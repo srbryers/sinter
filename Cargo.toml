@@ -1,0 +1,33 @@
+[package]
+name = "sinter"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/srbryers/sinter"
+description = "Pure Rust and hand-fused Metal 4 persistent LLM inference engine for Apple Silicon"
+keywords = ["metal", "llm", "inference", "apple-silicon", "speculative-decoding"]
+categories = ["science", "command-line-utilities"]
+
+[dependencies]
+axum = "0.8"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = [
+    "NSArray",
+    "NSData",
+    "NSError",
+    "NSObject",
+    "NSRange",
+    "NSString",
+] }
+objc2-metal = "0.3.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio-stream = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

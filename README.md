@@ -1,0 +1,161 @@
+# sinter
+
+A pure Rust + hand-fused **Metal 4** persistent LLM inference engine for Apple Silicon, supporting both the **Qwen3.5 / Qwen3.6 / Qwen3-Next MoE** family and **Dense GQA Transformers** (`Qwen3`, `Llama 3`, `Mistral`, `Qwen2`) with native speculative decoding and one-command Hugging Face downloads.
+
+`sinter` reads `config.json` at load time, injects model-specific constants into hand-tuned Metal 4 shaders, fuses all transformer layers into a single persistent GPU kernel, packs 4-bit weights into unified GPU-private buffers, and serves an OpenAI-compatible HTTP API with zero quality loss by default.
+
+## Supported Models
+
+### Hybrid MoE Models (`qwen3_5_moe`, `qwen3_next`)
+
+Any 4-bit MLX affine (`group_size=64`) checkpoint with `H=2048`, `I=512`, 16/2 GQA, 16/32 DeltaNet, any layer count, vocab size, 256 or 512 experts, and top-8 or top-10 routing:
+
+| Model | Layers | Experts | Routing | Vocab | Status |
+|---|---|---|---|---|---|
+| `mlx-community/Qwen3.6-35B-A3B-4bit` (+ `MTP-4bit`) | 40 (30 DN + 10 FA) | 256 + 1 | Top-8 | 248,320 | Verified exact parity + M3 Ultra benchmarks |
+| `mlx-community/Qwen3.5-35B-A3B-4bit` | 40 (30 DN + 10 FA) | 256 + 1 | Top-8 | 248,320 | Config-driven (`qwen3_5_moe`) |
+| `lmstudio-community/Qwen3-Coder-Next-MLX-4bit` | 48 (36 DN + 12 FA) | 512 + 1 | Top-10 | 151,936 | Config-driven (`qwen3_next`) |
+| `mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit` | 48 (36 DN + 12 FA) | 512 + 1 | Top-10 | 151,936 | Config-driven (`qwen3_next`) |
+
+### Dense GQA Transformers (`qwen3`, `llama`, `mistral`, `qwen2`)
+
+Any 4-bit MLX affine (`group_size=64`, `BF16` or `F16` scales/norms) dense checkpoint with SwiGLU MLP, optional QK-norm, optional QKV biases, standard or Llama 3 RoPE scaling, and tied or untied embeddings:
+
+| Model | Geometry | `mlx_lm` Decode | `sinter` 1-Step (`B=1`) | `sinter` GPU-Burst (Live Stream) | Prefill (`pp256`) | Parity vs `mlx_lm` |
+|---|---|---|---|---|---|---|
+| `mlx-community/Qwen3-0.6B-4bit` | 28L, H=1024, I=3072, GQA 16/8, QK-norm (`BF16`) | 179.9 tok/s | **301.5–446.3 tok/s** | **457.4 tok/s** (peak **507.3**, **2.54x–2.82x**) | 1,056 tok/s | Exact (`prefill` + `spec B=4` + `burst` exact; step-1 18.5/18.5 tie) |
+| `mlx-community/Llama-3.2-1B-Instruct-4bit` | 16L, H=2048, I=8192, GQA 32/8, Llama 3 RoPE (`F16`) | 218.5 tok/s | **320.9–383.9 tok/s** | **423.7 tok/s** (peak **449.4**, **417.5** live HTTP, **1.94x–2.06x**) | 778 tok/s | **32/32 exact** + live HTTP chat verified |
+
+## Verified M3 Ultra Benchmarks
+
+Measured cold-first over live OpenAI-compatible HTTP streaming (`temperature=0`, default lossless 4-bit mode) on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx_lm` serving the exact same `mlx-community/Qwen3.6-35B-A3B-4bit` weights:
+
+| Workload | `mlx_lm` HTTP | `sinter` Base (`B=1`) | `sinter` Speculative (Lossless) | Speedup vs `mlx_lm` | Exact Match vs `mlx_lm` |
+|---|---|---|---|---|---|
+| **Cold Prose** | 48.7 tok/s | 109.4 tok/s | **138.3 tok/s** (146.8 direct) | **2.84x** | Floating-point tie-break near argmax |
+| **Math Reasoning (`<think>`)** | 48.4 tok/s | 108.9 tok/s | **165.0 tok/s** | **3.41x** | **Exact** |
+| **Code Edit** | 48.4 tok/s | 105.8 tok/s | **187.3 tok/s** | **3.87x** | **Exact** |
+| **Structured JSON** | 48.7 tok/s | 107.9 tok/s | **204.9 tok/s** | **4.21x** | **Exact** |
+
+- **Prompt prefill (`pp512`):** ~905 tok/s via batched Metal 4 MMA kernels.
+- **Weight footprint:** ~20.1 GB GPU-private packed 4-bit weights (plus ~480 MB MTP draft head); drops below 1 GB when idle via `--idle-unload-secs` or `POST /v1/unload`.
+- **Optional `--moe-budget <N>` (MoE-Spec turbo mode):** Caps unique routed experts per layer during speculative verification while keeping token 0 100% exact (`--moe-budget 16` pushes direct Code Edit to **198.7 tok/s** and JSON to **214.0 tok/s**, at a small accuracy tradeoff on open-ended reasoning). Default is `0` (100% exact lossless).
+
+## Architecture Highlights
+
+- **Single-Dispatch Persistent Megakernels + GPU-Resident Streaming Bursts:** Uses Metal 4 `MTL4CommandQueue`, residency sets, argument tables, and 128-byte cache-line-padded device-coherent grid barriers to run all layers (plus Final RMSNorm, LM Head, and Argmax on dense models) inside a single GPU launch. Greedy dense requests stream up to 32 tokens per launch directly through a unified-memory atomic counter, eliminating per-token macOS command-queue scheduling jitter.
+- **Bank-Conflict-Free Threadgroup SRAM & Half-SIMD Packing:** Pads 64-element activation groups to 68 elements (`17 x float4/half4`) to eliminate 32-way Apple9 TG-SRAM bank conflicts, tiles wide MLP layers (`I > 4096`) to stay under 9 KB per threadgroup, and packs 2 rows per SIMD group (16 lanes/row) when `H=1024` or `I_GROUPS % 32 == 16`.
+- **Auto-Scaled Apple Silicon Residency:** Reads `gpu-core-count` from `AGXAccelerator` and reserves headroom for macOS WindowServer so persistent grid barriers stay safe on 10-core to 80-core Macs (overridable via `--tgs`).
+- **Packed 1-Buffer Q4 & Native Apple9 `half4` Dot Products:** Repacks MLX 3-buffer `(weight, scales, biases)` into contiguous GPU-private `StorageModePrivate` row blocks and unpacks nibbles once across batched tokens in threadgroup SRAM.
+- **Hybrid Speculative Decoding (`B = 1..6` + 2-Branch Trees):**
+  - Tier 1: zero-cost exact 6-gram prompt/output match (`B = 6` verification at 22.7 ms).
+  - Tier 2: official `Qwen3.6-35B-A3B-MTP-4bit` neural draft head running in a single Metal 4 command buffer with **hardware indirect-dispatch early stop** (`dispatchThreadgroupsWithIndirectBuffer`), skipping low-confidence draft steps with zero launched threadgroups.
+  - Supports linear chains (`B = 2..6`), Root-Split (`[0 -> {1 -> 2, 3}]`), and Depth-1-Split (`[0 -> 1 -> {2, 3}]`) trees compiled via `template<bool>` + `if constexpr` pipelines for zero runtime overhead on linear paths.
+  - Zero-copy DeltaNet double-buffered state swap on full accept, and deferred single-CB GPU DeltaNet replay commit (`deltanet_commit_all30`) on partial or tree accept.
+- **EcoSpec Online Expert-Overlap Feedback:** Accumulates active unique switch experts across all 40 layers on GPU and feeds a rolling overlap estimate into the expected-throughput planner so batch depth adapts automatically to MoE routing density.
+- **FP16 KV Cache + Prefix Snapshot Cache:** Compact FP16 KV caches across all 10 Full Attention layers and the MTP layer, plus LRU prefix snapshots for instant multi-turn TTFT.
+
+## Requirements
+
+- Apple Silicon Mac with **Metal 4** support (macOS 26 / Metal 4 runtime).
+- Rust toolchain (`rustup` / `cargo`, Rust 2024 edition).
+- At least **32 GB unified memory** (48 GB+ recommended for comfortable headroom).
+- Model weights from Hugging Face:
+  - Base model: `mlx-community/Qwen3.6-35B-A3B-4bit`
+  - Optional (recommended) neural drafter: `mlx-community/Qwen3.6-35B-A3B-MTP-4bit`
+
+## Quick Start
+
+1. **Build the release binary:**
+
+```bash
+cargo build --release
+```
+
+2. **Pull or serve any supported Hugging Face model in one command** (downloads into `$HF_HOME/hub` or `~/.cache/huggingface/hub` using `hf` if installed, or macOS built-in `curl` with resumable transfers):
+
+```bash
+# Optional: pull the Qwen3.6 MTP draft head for 3-4x speculative decode speed
+./target/release/sinter pull mlx-community/Qwen3.6-35B-A3B-MTP-4bit
+
+# Start the OpenAI-compatible HTTP server (auto-downloads if not yet cached)
+./target/release/sinter serve mlx-community/Qwen3.6-35B-A3B-4bit \
+  --host 127.0.0.1 \
+  --port 8089 \
+  --idle-unload-secs 300 \
+  --lazy
+```
+
+You can also serve other supported checkpoints directly by repo ID (for example `sinter serve mlx-community/Llama-3.2-1B-Instruct-4bit`, `sinter serve mlx-community/Qwen3-0.6B-4bit`, or `sinter serve lmstudio-community/Qwen3-Coder-Next-MLX-4bit`) or pass a local snapshot folder.
+
+3. **Send a streaming chat completion request:**
+
+```bash
+curl http://127.0.0.1:8089/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+    "messages": [{"role": "user", "content": "Explain why ocean tides happen twice a day."}],
+    "temperature": 0.0,
+    "max_tokens": 128,
+    "stream": true
+  }'
+```
+
+## CLI Options
+
+```text
+sinter pull <org/repo>                   Download a Hugging Face model into the local HF cache
+sinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)
+sinter --bench-autoresearch              Run 4-workload speculative benchmark
+sinter --xray                            Stage-by-stage GPU timing X-ray
+sinter --ref <dir> [--out <path>]        Run MLX layer/token parity & latency suite
+sinter --phase0 [--out <path>]           Run Metal 4 microbenchmark suite
+```
+
+Key server flags:
+
+| Flag | Default | Description |
+|---|---|---|
+| `--host <addr>` | `127.0.0.1` | Bind address |
+| `--port <port>` | `8089` | Bind port |
+| `--model <path-or-repo>` | `mlx-community/Qwen3.6-35B-A3B-4bit` | Local snapshot directory or HF repo ID (auto-downloads if needed) |
+| `--mtp <path-or-repo>` | HF cache auto | Local snapshot or HF repo ID for MTP draft head |
+| `--model-id <name>` | repo ID / folder name | Model name returned by `/v1/models` |
+| `--max-seq <n>` | `8192` | Maximum context length |
+| `--idle-unload-secs <n>` | `300` | Unload GPU weights after idle seconds (`0` disables) |
+| `--lazy` | off | Defer loading weights until first request |
+| `--no-mtp` | off | Disable MTP neural drafter (keep n-gram drafter) |
+| `--no-speculative` | off | Disable speculative decoding (`B = 1` persistent only) |
+| `--moe-budget <n>` | `0` (exact) | Optional MoE-Spec max unique switch experts/layer during verification (e.g. `16`) |
+| `--moe-3bit` | off | Opt-in 3-bit MoE weight compression |
+| `--tgs <n>` | auto | Override auto-scaled persistent threadgroup count |
+
+Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/unload`.
+
+## Reproducing Benchmarks
+
+Run the portable HTTP benchmark against `mlx_lm` (or standalone with `--mlx-url none`):
+
+```bash
+python3 scripts/bench_vs_mlx.py \
+  --sinter-url http://127.0.0.1:8089 \
+  --mlx-url http://127.0.0.1:8088 \
+  --out bench_results.json
+```
+
+Run the direct engine 4-workload benchmark (with strict exact-match gate in lossless mode):
+
+```bash
+./target/release/sinter --bench-autoresearch
+```
+
+## Roadmap
+
+- **GGUF quantization support:** Load standard `Q4_K_M` / `Q8_0` GGUF files directly alongside 4-bit MLX checkpoints.
+- **Continuous batching & native tool-call parsing:** Serve concurrent HTTP requests and structured OpenAI `tool_calls` streaming.
+- **Apple M5 / Metal 4 TensorOps (`MTLTensor` / neural accelerators):** Add a TensorOps matmul path for prefill and `B >= 4` verification once M5 hardware is available.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,417 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokenizers::Tokenizer;
+
+#[allow(dead_code)]
+pub const EOS_IM_END: u32 = 248_046;
+#[allow(dead_code)]
+pub const EOS_ENDOFTEXT: u32 = 248_044;
+
+#[allow(dead_code)]
+pub fn is_eos_token(id: u32) -> bool {
+    id == EOS_IM_END || id == EOS_ENDOFTEXT
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ChatMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: Option<Value>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatTemplateOptions {
+    pub enable_thinking: bool,
+    pub preserve_thinking: bool,
+    pub add_generation_prompt: bool,
+}
+
+impl Default for ChatTemplateOptions {
+    fn default() -> Self {
+        Self {
+            enable_thinking: true,
+            preserve_thinking: false,
+            add_generation_prompt: true,
+        }
+    }
+}
+
+fn render_content(content: &Option<Value>) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                } else if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                }
+            }
+            out
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFormat {
+    QwenChatMl,
+    Llama3,
+}
+
+pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
+    let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) else {
+        return ChatFormat::QwenChatMl;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return ChatFormat::QwenChatMl;
+    };
+    match val.get("model_type").and_then(|v| v.as_str()) {
+        Some("llama") => ChatFormat::Llama3,
+        _ => ChatFormat::QwenChatMl,
+    }
+}
+
+pub fn apply_llama3_chat_template(
+    messages: &[ChatMessage],
+    opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+    let mut out = String::with_capacity(1024);
+    out.push_str("<|begin_of_text|>");
+    for msg in messages {
+        let content = render_content(&msg.content);
+        out.push_str("<|start_header_id|>");
+        out.push_str(msg.role.as_str());
+        out.push_str("<|end_header_id|>\n\n");
+        out.push_str(content.trim());
+        out.push_str("<|eot_id|>");
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    }
+    Ok(out)
+}
+
+pub fn apply_chat_template(
+    format: ChatFormat,
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    match format {
+        ChatFormat::QwenChatMl => apply_qwen36_chat_template(messages, tools, opts),
+        ChatFormat::Llama3 => apply_llama3_chat_template(messages, opts),
+    }
+}
+
+/// Exact Rust implementation of Qwen3.6-35B-A3B's chat_template.jinja.
+pub fn apply_qwen36_chat_template(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+
+    let mut out = String::with_capacity(2048);
+
+    // System message & optional tools block
+    if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+        out.push_str("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for tool in tool_list {
+            out.push('\n');
+            out.push_str(&serde_json::to_string(tool).unwrap_or_default());
+        }
+        out.push_str("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+        if messages[0].role == "system" {
+            let sys = render_content(&messages[0].content);
+            let trimmed = sys.trim();
+            if !trimmed.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(trimmed);
+            }
+        }
+        out.push_str("<|im_end|>\n");
+    } else if messages[0].role == "system" {
+        let sys = render_content(&messages[0].content);
+        out.push_str("<|im_start|>system\n");
+        out.push_str(sys.trim());
+        out.push_str("<|im_end|>\n");
+    }
+
+    // Find last non-tool-response user query index
+    let mut last_query_index = messages.len() - 1;
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if msg.role == "user" {
+            let c = render_content(&msg.content);
+            let t = c.trim();
+            if !(t.starts_with("<tool_response>") && t.ends_with("</tool_response>")) {
+                last_query_index = idx;
+                break;
+            }
+        }
+    }
+
+    for (i, msg) in messages.iter().enumerate() {
+        let raw_content = render_content(&msg.content);
+        let mut content = raw_content.trim().to_string();
+
+        match msg.role.as_str() {
+            "system" => {
+                if i != 0 {
+                    return Err("System message must be at the beginning.".into());
+                }
+            }
+            "user" => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(&content);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                let mut reasoning = String::new();
+                if let Some(rc) = &msg.reasoning_content {
+                    reasoning = rc.clone();
+                } else if let Some(end_pos) = content.find("</think>") {
+                    let before = &content[..end_pos];
+                    let after = &content[end_pos + "</think>".len()..];
+                    let r = before
+                        .trim_end_matches('\n')
+                        .rsplit("<think>")
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('\n');
+                    reasoning = r.to_string();
+                    content = after.trim_start_matches('\n').to_string();
+                }
+                let reasoning = reasoning.trim();
+
+                if opts.preserve_thinking || i > last_query_index {
+                    out.push_str("<|im_start|>assistant\n<think>\n");
+                    out.push_str(reasoning);
+                    out.push_str("\n</think>\n\n");
+                    out.push_str(&content);
+                } else {
+                    out.push_str("<|im_start|>assistant\n");
+                    out.push_str(&content);
+                }
+
+                if let Some(tool_calls) = &msg.tool_calls {
+                    for (tc_idx, tc_val) in tool_calls.iter().enumerate() {
+                        let func = tc_val.get("function").unwrap_or(tc_val);
+                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if tc_idx == 0 {
+                            if !content.trim().is_empty() {
+                                out.push_str("\n\n<tool_call>\n<function=");
+                            } else {
+                                out.push_str("<tool_call>\n<function=");
+                            }
+                        } else {
+                            out.push_str("\n<tool_call>\n<function=");
+                        }
+                        out.push_str(name);
+                        out.push_str(">\n");
+
+                        if let Some(args_val) = func.get("arguments") {
+                            let parsed_map = match args_val {
+                                Value::Object(m) => Some(m.clone()),
+                                Value::String(s) => serde_json::from_str::<serde_json::Map<String, Value>>(s).ok(),
+                                _ => None,
+                            };
+                            if let Some(map) = parsed_map {
+                                for (k, v) in map {
+                                    out.push_str("<parameter=");
+                                    out.push_str(&k);
+                                    out.push_str(">\n");
+                                    match v {
+                                        Value::String(s) => out.push_str(&s),
+                                        other => out.push_str(&serde_json::to_string(&other).unwrap_or_default()),
+                                    }
+                                    out.push_str("\n</parameter>\n");
+                                }
+                            }
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                let prev_is_tool = i > 0 && messages[i - 1].role == "tool";
+                let next_is_tool = i + 1 < messages.len() && messages[i + 1].role == "tool";
+                if !prev_is_tool {
+                    out.push_str("<|im_start|>user");
+                }
+                out.push_str("\n<tool_response>\n");
+                out.push_str(&content);
+                out.push_str("\n</tool_response>");
+                if !next_is_tool {
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            other => {
+                return Err(format!("Unexpected message role: {other}"));
+            }
+        }
+    }
+
+    if opts.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+        if opts.enable_thinking {
+            out.push_str("<think>\n");
+        } else {
+            out.push_str("<think>\n\n</think>\n\n");
+        }
+    }
+
+    Ok(out)
+}
+
+pub struct QwenTokenizer {
+    inner: Tokenizer,
+}
+
+impl QwenTokenizer {
+    pub fn load(model_dir: &Path) -> Result<Self, String> {
+        let path = model_dir.join("tokenizer.json");
+        let inner = Tokenizer::from_file(&path)
+            .map_err(|e| format!("Failed to load tokenizer from {}: {e}", path.display()))?;
+        Ok(Self { inner })
+    }
+
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        let enc = self
+            .inner
+            .encode(text, true)
+            .map_err(|e| format!("Tokenizer encode failed: {e}"))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    pub fn encode_no_special(&self, text: &str) -> Result<Vec<u32>, String> {
+        let enc = self
+            .inner
+            .encode(text, false)
+            .map_err(|e| format!("Tokenizer encode failed: {e}"))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, String> {
+        self.inner
+            .decode(ids, skip_special_tokens)
+            .map_err(|e| format!("Tokenizer decode failed: {e}"))
+    }
+}
+
+/// UTF-8 safe incremental token stream decoder that splits optional `<think>...</think>` into
+/// `reasoning_content` vs `content` deltas cleanly.
+pub struct StreamTextSplitter {
+    tokens: Vec<u32>,
+    emitted_bytes: usize,
+    in_thinking: bool,
+    pending_close_check: String,
+    skip_leading_newlines: bool,
+}
+
+impl StreamTextSplitter {
+    pub fn new(started_in_thinking: bool) -> Self {
+        Self {
+            tokens: Vec::new(),
+            emitted_bytes: 0,
+            in_thinking: started_in_thinking,
+            pending_close_check: String::new(),
+            skip_leading_newlines: false,
+        }
+    }
+
+    /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
+    pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
+        self.tokens.push(id);
+        let full = match tok.decode(&self.tokens, true) {
+            Ok(s) => s,
+            Err(_) => return (String::new(), String::new()),
+        };
+
+        // Hold back incomplete UTF-8 sequences (tokenizers emits U+FFFD at the tail when incomplete)
+        let safe_end = if full.ends_with('\u{FFFD}') {
+            full.len().saturating_sub('\u{FFFD}'.len_utf8())
+        } else {
+            full.len()
+        };
+
+        if safe_end <= self.emitted_bytes {
+            return (String::new(), String::new());
+        }
+
+        let new_text = full[self.emitted_bytes..safe_end].to_string();
+        self.emitted_bytes = safe_end;
+
+        self.route_delta(&new_text)
+    }
+
+    pub fn flush(&mut self) -> (String, String) {
+        if self.pending_close_check.is_empty() {
+            return (String::new(), String::new());
+        }
+        let rem = std::mem::take(&mut self.pending_close_check);
+        if self.in_thinking {
+            (rem, String::new())
+        } else {
+            (String::new(), rem)
+        }
+    }
+
+    fn route_delta(&mut self, delta: &str) -> (String, String) {
+        if !self.in_thinking {
+            if self.skip_leading_newlines {
+                let trimmed = delta.trim_start_matches('\n');
+                if trimmed.is_empty() {
+                    return (String::new(), String::new());
+                }
+                self.skip_leading_newlines = false;
+                return (String::new(), trimmed.to_string());
+            }
+            return (String::new(), delta.to_string());
+        }
+
+        // Currently inside <think>: watch for "</think>" across token boundaries
+        self.pending_close_check.push_str(delta);
+        if let Some(pos) = self.pending_close_check.find("</think>") {
+            let reason_part = self.pending_close_check[..pos].to_string();
+            let after = self.pending_close_check[pos + "</think>".len()..].to_string();
+            self.pending_close_check.clear();
+            self.in_thinking = false;
+            let trimmed = after.trim_start_matches('\n').to_string();
+            self.skip_leading_newlines = trimmed.is_empty();
+            return (reason_part, trimmed);
+        }
+
+        // Keep at most 7 trailing bytes if they could be a partial prefix of "</think>"
+        const TAG: &str = "</think>";
+        let mut hold = 0usize;
+        let bytes = self.pending_close_check.as_bytes();
+        for len in (1..TAG.len().min(bytes.len() + 1)).rev() {
+            if bytes.ends_with(&TAG.as_bytes()[..len]) {
+                hold = len;
+                break;
+            }
+        }
+        let emit_len = self.pending_close_check.len() - hold;
+        if emit_len == 0 {
+            return (String::new(), String::new());
+        }
+        let emit = self.pending_close_check[..emit_len].to_string();
+        self.pending_close_check = self.pending_close_check[emit_len..].to_string();
+        (emit, String::new())
+    }
+}

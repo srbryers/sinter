@@ -1,0 +1,582 @@
+mod bench;
+mod config;
+mod dense;
+mod download;
+mod metal4;
+mod model;
+mod mtp;
+mod sampler;
+mod server;
+mod speculate;
+mod tokenizer;
+mod weights;
+
+use std::path::PathBuf;
+
+fn flag_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn serve_positional_model(args: &[String]) -> Option<String> {
+    let start = if args.get(1).map(|s| s.as_str()) == Some("serve") {
+        2
+    } else {
+        return None;
+    };
+    let cand = args.get(start)?;
+    if cand.starts_with('-') {
+        None
+    } else {
+        Some(cand.clone())
+    }
+}
+
+fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, String) {
+    let explicit_spec = flag_val(args, "--model").or_else(|| serve_positional_model(args));
+    if let Some(spec) = explicit_spec {
+        match download::resolve_or_download_model(&spec) {
+            Ok(dir) => {
+                let default_id = if download::looks_like_repo_id(&spec) {
+                    spec
+                } else {
+                    dir.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(weights::DEFAULT_MODEL_REPO)
+                        .to_string()
+                };
+                return (dir, default_id);
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(p) = download::find_cached_snapshot(weights::DEFAULT_MODEL_REPO) {
+        return (p, weights::DEFAULT_MODEL_REPO.to_string());
+    }
+    if allow_auto_download {
+        match download::ensure_hf_repo(weights::DEFAULT_MODEL_REPO) {
+            Ok(p) => return (p, weights::DEFAULT_MODEL_REPO.to_string()),
+            Err(e) => {
+                eprintln!("Failed to download default model `{}`: {e}", weights::DEFAULT_MODEL_REPO);
+                std::process::exit(1);
+            }
+        }
+    }
+    eprintln!(
+        "Could not find `{}` in Hugging Face cache ($HF_HOME/hub or ~/.cache/huggingface/hub).\n\
+         Run `sinter pull {}` or pass `--model <path-or-repo>`.",
+        weights::DEFAULT_MODEL_REPO,
+        weights::DEFAULT_MODEL_REPO
+    );
+    std::process::exit(1);
+}
+
+fn resolve_mtp_dir(args: &[String]) -> (Option<PathBuf>, bool) {
+    if let Some(spec) = flag_val(args, "--mtp") {
+        match download::resolve_or_download_model(&spec) {
+            Ok(p) => return (Some(p), true),
+            Err(e) => {
+                eprintln!("Error resolving --mtp `{spec}`: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let auto = download::find_cached_snapshot(weights::DEFAULT_MTP_REPO)
+        .filter(|p| p.join("model.safetensors").exists());
+    (auto, false)
+}
+
+fn print_usage() {
+    println!(
+        "sinter — Metal 4 persistent LLM inference engine for Apple Silicon\n\
+         Supports 4-bit MLX Qwen3.5 / Qwen3.6 / Qwen3-Next MoE AND Dense Qwen3 / Llama 3 / Mistral models.\n\n\
+         USAGE:\n\
+         \tsinter pull <org/repo>                   Download a Hugging Face model into the local HF cache\n\
+         \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)\n\
+         \tsinter --bench-dense --model <repo>      Verify & benchmark a dense model (persistent B=1 + prefill + spec)\n\
+         \tsinter --bench-autoresearch              Run 4-workload speculative benchmark\n\
+         \tsinter --xray                            Stage-by-stage GPU timing X-ray\n\
+         \tsinter --ref <dir> [--out <path>]        Run MLX layer/token parity & latency suite\n\
+         \tsinter --phase0 [--out <path>]           Run Metal 4 microbenchmark suite\n\n\
+         SERVER OPTIONS:\n\
+         \t--host <addr>            Bind address (default: 127.0.0.1)\n\
+         \t--port <port>            Bind port (default: 8089)\n\
+         \t--model <path-or-repo>   Local snapshot directory or HF repo ID (default: {})\n\
+         \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-discovered if cached)\n\
+         \t--model-id <name>        Model name returned by /v1/models\n\
+         \t--max-seq <n>            Max context length (default: 8192)\n\
+         \t--idle-unload-secs <n>   Unload GPU weights after idle seconds; 0 disables (default: 300)\n\
+         \t--lazy                   Defer weight load until first request\n\
+         \t--no-mtp                 Disable MTP neural drafter\n\
+         \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
+         \t--moe-budget <n>         Optional MoE-Spec max unique experts/layer (0 = 100% exact lossless; e.g. 16)\n\
+         \t--moe-3bit               Opt-in 3-bit MoE weight compression\n\
+         \t--tgs <n>                Override auto-scaled persistent threadgroup count",
+        weights::DEFAULT_MODEL_REPO
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return;
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("pull") {
+        let Some(repo) = args.get(2) else {
+            eprintln!("Usage: sinter pull <org/repo>");
+            std::process::exit(1);
+        };
+        if !download::looks_like_repo_id(repo) {
+            eprintln!("Expected a Hugging Face repo ID in `org/repo` format, got `{repo}`.");
+            std::process::exit(1);
+        }
+        match download::ensure_hf_repo(repo) {
+            Ok(dir) => {
+                println!("Cached `{repo}` at {}", dir.display());
+                if let Ok(fam) = config::detect_model_family(&dir) {
+                    match fam {
+                        config::ModelFamily::HybridMoe(c) => println!("Config: {}", c.summary_line()),
+                        config::ModelFamily::Dense(c) => println!("Config: {}", c.summary_line()),
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("sinter pull failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("serve") || args.iter().any(|a| a == "--serve") {
+        let host = flag_val(&args, "--host").unwrap_or_else(|| "127.0.0.1".into());
+        let port: u16 = flag_val(&args, "--port")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8089);
+        let (model_dir, default_model_id) = resolve_model_dir(&args, true);
+        let model_id = flag_val(&args, "--model-id").unwrap_or(default_model_id);
+        let max_seq: usize = flag_val(&args, "--max-seq")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let idle_unload_secs: u64 = flag_val(&args, "--idle-unload-secs")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        let lazy_load = args.iter().any(|a| a == "--lazy");
+        let speculative = !args.iter().any(|a| a == "--no-speculative");
+        let moe_3bit = args.iter().any(|a| a == "--moe-3bit");
+        let moe_budget: u32 = flag_val(&args, "--moe-budget")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let tgs_override: Option<usize> = flag_val(&args, "--tgs").and_then(|s| s.parse().ok());
+        let no_mtp = args.iter().any(|a| a == "--no-mtp");
+        let (mtp_dir, mtp_explicit) = if no_mtp || !speculative {
+            (None, false)
+        } else {
+            resolve_mtp_dir(&args)
+        };
+
+        let cfg = server::ServerConfig {
+            host,
+            port,
+            model_dir,
+            mtp_dir,
+            mtp_explicit,
+            model_id,
+            max_seq,
+            idle_unload_secs,
+            lazy_load,
+            speculative,
+            moe_3bit,
+            moe_budget,
+            tgs_override,
+        };
+        if let Err(e) = server::run_server(cfg) {
+            eprintln!("sinter serve failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let mode_phase0 = args.iter().any(|a| a == "--phase0");
+    let mode_xray = args.iter().any(|a| a == "--xray");
+    let mode_test_mtp = args.iter().any(|a| a == "--test-mtp");
+    let mode_bench_auto = args.iter().any(|a| a == "--bench-autoresearch");
+    let mode_bench_dense = args.iter().any(|a| a == "--bench-dense");
+
+    if mode_bench_dense {
+        let (model_dir, model_id) = resolve_model_dir(&args, true);
+        let gen_len: usize = flag_val(&args, "--gen")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let prompt_str = flag_val(&args, "--prompt")
+            .unwrap_or_else(|| "The capital of France is".to_string());
+        let tok = tokenizer::QwenTokenizer::load(&model_dir).expect("load tokenizer");
+        let prompt_ids: Vec<u32> = if let Some(csv) = flag_val(&args, "--prompt-ids") {
+            csv.split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim().parse::<u32>().expect("invalid token id"))
+                .collect()
+        } else {
+            tok.encode(&prompt_str).expect("encode prompt")
+        };
+
+        let mut engine = dense::DenseEngine::load(&model_dir, 2048).expect("DenseEngine::load failed");
+        if args.iter().any(|a| a == "--xray") {
+            engine.xray_dense().expect("xray_dense failed");
+            return;
+        }
+        println!(
+            "Model={} | {} | weights={:.3} GB ({:.2}s) | {} GPU cores ({} TGs)",
+            model_id,
+            engine.cfg.summary_line(),
+            engine.total_weight_bytes() as f64 / 1e9,
+            engine.weights.load_seconds,
+            engine.ctx.gpu_cores,
+            engine.optimal_dense_tgs(),
+        );
+
+        // Warm up GPU DVFS clocks (~30 ms) before timed decode
+        engine.reset_state();
+        for i in 0..12u32 {
+            let _ = engine.step_decode(prompt_ids[(i as usize) % prompt_ids.len()]).expect("warmup");
+        }
+
+        // 1. Step-by-step persistent B=1 reference
+        engine.reset_state();
+        let mut step_first = 0u32;
+        for &pid in &prompt_ids {
+            let (nxt, _) = engine.step_decode(pid).expect("step_decode");
+            step_first = nxt;
+        }
+        let mut step_out = vec![step_first];
+        let mut cur = step_first;
+        let t0 = std::time::Instant::now();
+        for _ in 1..gen_len {
+            let (nxt, _) = engine.step_decode(cur).expect("step_decode");
+            step_out.push(nxt);
+            cur = nxt;
+        }
+        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let step_tps = (gen_len.saturating_sub(1)) as f64 / (step_ms / 1000.0);
+
+        // 1b. GPU-resident streaming burst parity & speed against step-by-step
+        engine.reset_state();
+        let (burst_first, _) = engine.prefill_tokens(&prompt_ids, true).expect("prefill_tokens");
+        let mut burst_out = vec![burst_first];
+        let t_burst = std::time::Instant::now();
+        let _ = engine
+            .step_decode_greedy_burst(burst_first, gen_len.saturating_sub(1), &[], |tok| {
+                burst_out.push(tok);
+                true
+            })
+            .expect("step_decode_greedy_burst");
+        let burst_ms = t_burst.elapsed().as_secs_f64() * 1000.0;
+        let burst_tps = (burst_out.len().saturating_sub(1)) as f64 / (burst_ms / 1000.0);
+        let burst_exact = burst_out == step_out;
+
+        // 2. Batched prefill parity against step-by-step
+        engine.reset_state();
+        let (pf_first, _) = engine.prefill_tokens(&prompt_ids, true).expect("prefill_tokens");
+        let mut pf_out = vec![pf_first];
+        let mut cur = pf_first;
+        for _ in 1..gen_len.min(16) {
+            let (nxt, _) = engine.step_decode(cur).expect("step_decode");
+            pf_out.push(nxt);
+            cur = nxt;
+        }
+        let pf_exact = pf_out == step_out[..pf_out.len()];
+
+        // 3. Speculative B=4 verify parity against step-by-step
+        engine.reset_state();
+        engine.prefill_tokens(&prompt_ids, false).expect("prefill");
+        let spec_in = &step_out[..4.min(step_out.len())];
+        let spec_res = engine.verify_spec_batch(spec_in).expect("verify_spec_batch");
+        let spec_ids: Vec<u32> = spec_res.iter().map(|&(id, _)| id).collect();
+        let spec_exact = spec_ids == step_out[1..1 + spec_ids.len()];
+
+        // 4. pp256 prefill speed
+        let dummy_256: Vec<u32> = (0..256).map(|i| prompt_ids[i % prompt_ids.len()]).collect();
+        engine.reset_state();
+        let _ = engine.prefill_tokens(&dummy_256[..64], false).expect("warmup");
+        engine.reset_state();
+        let t_pp = std::time::Instant::now();
+        let _ = engine.prefill_tokens(&dummy_256, true).expect("pp256");
+        let pp_tps = 256.0 / t_pp.elapsed().as_secs_f64();
+
+        let decoded = tok.decode(&step_out, true).unwrap_or_default();
+        println!("prompt_ids={prompt_ids:?}");
+        println!("gen_ids={:?}", &step_out[..step_out.len().min(32)]);
+        println!("decoded={decoded:?}");
+        println!(
+            "B=1 persistent: {:.1} tok/s ({:.2} ms/tok) | GPU-burst: {:.1} tok/s ({:.2} ms/tok) | pp256: {:.1} tok/s | prefill_exact={} | spec_b4_exact={} | burst_exact={}",
+            step_tps,
+            step_ms / (gen_len.saturating_sub(1).max(1)) as f64,
+            burst_tps,
+            burst_ms / (burst_out.len().saturating_sub(1).max(1)) as f64,
+            pp_tps,
+            pf_exact,
+            spec_exact,
+            burst_exact,
+        );
+        if !pf_exact || !spec_exact || !burst_exact {
+            eprintln!("Dense internal parity check FAILED! pf_exact={pf_exact} spec_exact={spec_exact} burst_exact={burst_exact}");
+            eprintln!("  step_out[..16]  = {:?}", &step_out[..step_out.len().min(16)]);
+            eprintln!("  pf_out  [..16]  = {:?}", &pf_out);
+            eprintln!("  burst_out[..16] = {:?}", &burst_out[..burst_out.len().min(16)]);
+            eprintln!("  spec_ids        = {:?}", &spec_ids);
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    if mode_bench_auto {
+        let (model_dir, _) = resolve_model_dir(&args, false);
+        let (mtp_opt, _) = resolve_mtp_dir(&args);
+        let mtp_dir = mtp_opt.unwrap_or_else(|| {
+            eprintln!(
+                "Could not find MTP draft head `{}`. Run `sinter pull {}` or pass `--mtp <path-or-repo>`.",
+                weights::DEFAULT_MTP_REPO,
+                weights::DEFAULT_MTP_REPO
+            );
+            std::process::exit(1);
+        });
+        let moe_budget: u32 = flag_val(&args, "--moe-budget")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut engine = model::Qwen36Engine::load(&model_dir, 2048).expect("load failed");
+        engine.moe_budget = moe_budget;
+        if let Some(tgs) = flag_val(&args, "--tgs").and_then(|s| s.parse::<usize>().ok()) {
+            let clamped = (tgs & !1).max(16);
+            engine.ctx.persistent_tgs = clamped;
+            engine.ctx.mtp_persistent_tgs = clamped.saturating_sub(4).max(16);
+        }
+        engine.load_mtp(&mtp_dir).expect("load_mtp failed");
+        if let Err(e) = engine.bench_autoresearch(&model_dir) {
+            eprintln!("bench-autoresearch failed: {e}");
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    if mode_test_mtp {
+        let (model_dir, _) = resolve_model_dir(&args, false);
+        let (mtp_opt, _) = resolve_mtp_dir(&args);
+        let mtp_dir = mtp_opt.unwrap_or_else(|| {
+            eprintln!("MTP model not found; run `sinter pull {}` or pass `--mtp <path-or-repo>`.", weights::DEFAULT_MTP_REPO);
+            std::process::exit(1);
+        });
+        let moe_3bit = args.iter().any(|a| a == "--moe-3bit");
+        let mut engine = model::Qwen36Engine::load_with_opts(&model_dir, 2048, moe_3bit).expect("load failed");
+        engine.load_mtp(&mtp_dir).expect("load_mtp failed");
+        let m = engine.mtp.as_ref().unwrap();
+        println!(
+            "Mode={} | Base weights={:.3} GB (load {:.2}s) | MTP={:.1} MB ({:.2}s) | Total={:.3} GB",
+            if moe_3bit { "3-bit MoE (opt-in)" } else { "4-bit lossless" },
+            engine.weights.total_weight_bytes as f64 / 1e9,
+            engine.weights.load_seconds,
+            m.weights.total_weight_bytes as f64 / 1e6,
+            m.weights.load_seconds,
+            engine.total_weight_bytes() as f64 / 1e9
+        );
+        engine.test_mtp_parity_and_speed(&model_dir).expect("test_mtp failed");
+        return;
+    }
+
+    if mode_xray {
+        let (model_dir, _) = resolve_model_dir(&args, false);
+        let mut engine = model::Qwen36Engine::load(&model_dir, 512).expect("load failed");
+        let tgs = flag_val(&args, "--tgs")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(engine.ctx.persistent_tgs);
+        engine.xray_persistent_and_spec(tgs).expect("xray failed");
+        engine.profile_stages().expect("profile_stages failed");
+        return;
+    }
+
+    if mode_phase0 {
+        let out_path = flag_val(&args, "--out")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("phase0_results.json"));
+        run_phase0_cli(out_path);
+        return;
+    }
+
+    let (model_dir, _) = resolve_model_dir(&args, false);
+    let ref_dir = flag_val(&args, "--ref")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ref"));
+    let out_path = flag_val(&args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("parity_and_bench.json"));
+
+    match model::run_phase1_verify_and_bench(&model_dir, &ref_dir) {
+        Ok(report) => {
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let json = serde_json::to_string_pretty(&report).expect("serialize phase1 report");
+            std::fs::write(&out_path, json).expect("write phase1 report");
+            println!("\nSaved Phase 1 report: {}", out_path.display());
+
+            if !report.exact_token_match || !report.all_9_steps_exact_argmax {
+                eprintln!("Parity check failed: token mismatch against MLX!");
+                std::process::exit(2);
+            }
+        }
+        Err(err) => {
+            eprintln!("Phase 1 failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_phase0_cli(out_path: PathBuf) {
+    match bench::run_phase0() {
+        Ok(report) => {
+            println!("=== Sinter Phase 0 (All-Out): Metal 4 Persistent + Pre-Scaled Shiftless Q4 ===");
+            println!(
+                "Device: {} | Apple9={} | Metal4={} | PersistentAPI={} | WorkingSet={} MB",
+                report.device_name,
+                report.supports_apple9,
+                report.supports_metal4,
+                report.persistent_api_supported,
+                report.working_set_mb
+            );
+
+            println!("\n[Numerical Verification vs f64 CPU]");
+            for c in &report.checks {
+                println!(
+                    "  {:<26} pass={:<5} cos={:.8} max_err={:.3e} ({})",
+                    c.name, c.passed, c.cosine_sim, c.max_abs_err, c.detail
+                );
+            }
+            println!("  failure_control            pass={}", report.failure_control_passed);
+
+            println!(
+                "\n[Q4 Pre-Scaled Bandwidth @ {:.3} GB Working Set — Differential 3x-1x Timing]",
+                report.bandwidth_mlx_shared.working_set_bytes as f64 / 1e9
+            );
+            println!(
+                "  Raw uint4 4x-unrolled:     {:.1} GB/s Shared | {:.1} GB/s Private",
+                report.raw_dram_shared_gbps, report.raw_dram_private_gbps
+            );
+            println!(
+                "  MLX 3-buf Shared:          {:.1} GB/s diff ({:.1} GB/s 1x wall, {:.2} ms diff / {:.2} ms wall)",
+                report.bandwidth_mlx_shared.diff_gbps,
+                report.bandwidth_mlx_shared.wall_1x_gbps,
+                report.bandwidth_mlx_shared.diff_ms,
+                report.bandwidth_mlx_shared.wall_1x_ms
+            );
+            println!(
+                "  Packed 1-buf Shared:       {:.1} GB/s diff ({:.1} GB/s 1x wall, {:.2} ms diff / {:.2} ms wall)",
+                report.bandwidth_packed_shared.diff_gbps,
+                report.bandwidth_packed_shared.wall_1x_gbps,
+                report.bandwidth_packed_shared.diff_ms,
+                report.bandwidth_packed_shared.wall_1x_ms
+            );
+            println!(
+                "  Packed 1-buf Private:      {:.1} GB/s diff ({:.1} GB/s 1x wall, {:.2} ms diff / {:.2} ms wall)",
+                report.bandwidth_packed_private.diff_gbps,
+                report.bandwidth_packed_private.wall_1x_gbps,
+                report.bandwidth_packed_private.diff_ms,
+                report.bandwidth_packed_private.wall_1x_ms
+            );
+            println!(
+                "  Speculative Batch=4:       {:.2} ms diff ({:.2}x vs B=1 => {:.2}x @ 3 accepted, {:.0} GB/s eff)",
+                report.speculative_batch4.diff_ms,
+                report.speculative_batch4.batch4_vs_batch1_time_ratio,
+                report.speculative_batch4.speedup_at_3_accepted,
+                report.speculative_batch4.effective_weight_gbps
+            );
+
+            println!("\n[Dispatch & Barrier Tax — Differential Timing]");
+            println!(
+                "  Metal 3 (800 dispatches):          {:.3} ms",
+                report.dispatch_tax.m3_800_dispatches_ms
+            );
+            println!(
+                "  Metal 4 (80 encoder barriers):     {:.3} ms",
+                report.dispatch_tax.m4_80_encoder_barriers_ms
+            );
+            println!(
+                "  Metal 4 (120 encoder barriers):    {:.3} ms",
+                report.dispatch_tax.m4_120_encoder_barriers_ms
+            );
+            println!(
+                "  Persistent (80 grid barriers):     {:.3} ms | {:.1}x vs M4 enc | {:.1}x vs M3",
+                report.dispatch_tax.persistent_80_grid_barriers_ms,
+                report.dispatch_tax.persistent_vs_m4_encoder_speedup,
+                report.dispatch_tax.persistent_vs_m3_speedup
+            );
+            println!(
+                "  Persistent (120 grid barriers):    {:.3} ms",
+                report.dispatch_tax.persistent_120_grid_barriers_ms
+            );
+
+            println!("\n[Persistent 40-Layer MoE ({} TGs = 960 SGs, 9 Experts) & DeltaNet]", report.persistent_moe_mlx.num_tgs);
+            println!(
+                "  Persistent MoE MLX (1 disp):       {:.2} ms diff ({:.1} us/layer, {:.1} GB/s)",
+                report.persistent_moe_mlx.diff_ms,
+                report.persistent_moe_mlx.us_per_layer,
+                report.persistent_moe_mlx.achieved_gbps
+            );
+            println!(
+                "  Persistent MoE Packed (1 disp):    {:.2} ms diff ({:.1} us/layer, {:.1} GB/s)",
+                report.persistent_moe_packed.diff_ms,
+                report.persistent_moe_packed.us_per_layer,
+                report.persistent_moe_packed.achieved_gbps
+            );
+            println!(
+                "  Non-Persist MoE Packed (80 disp):  {:.2} ms diff ({:.1} us/layer, {:.1} GB/s)",
+                report.nonpersist_moe_packed.diff_ms,
+                report.nonpersist_moe_packed.us_per_layer,
+                report.nonpersist_moe_packed.achieved_gbps
+            );
+            println!(
+                "  DeltaNet (30 layers, 1-disp/l):    {:.2} ms diff ({:.1} us/layer, {:.1} GB/s)",
+                report.deltanet.diff_ms,
+                report.deltanet.us_per_layer,
+                report.deltanet.achieved_gbps
+            );
+
+            println!("\n[Projected Qwen3.6-35B-A3B Decode — Zero Double-Counting]");
+            println!(
+                "  MLX in-place mmap + Persistent:    {:.2} ms/tok => {:.1} tok/s",
+                report.projected_mlx_token_ms, report.projected_mlx_tok_s
+            );
+            println!(
+                "  Packed 1-buf + Persistent MoE:     {:.2} ms/tok => {:.1} tok/s",
+                report.projected_packed_token_ms, report.projected_packed_tok_s
+            );
+            println!(
+                "  Best Single-Token Decode:          {:.2} ms/tok => {:.1} tok/s",
+                report.projected_best_single_ms, report.projected_best_single_tok_s
+            );
+            println!(
+                "  Best + Speculative (3 acc/step):   {:.1} tok/s effective",
+                report.projected_speculative_3tok_s
+            );
+
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let json = serde_json::to_string_pretty(&report).expect("serialize report");
+            std::fs::write(&out_path, json).expect("write report");
+            println!("\nSaved JSON: {}", out_path.display());
+
+            let all_passed = report.failure_control_passed && report.checks.iter().all(|c| c.passed);
+            if !all_passed {
+                eprintln!("Verification failure detected!");
+                std::process::exit(2);
+            }
+        }
+        Err(err) => {
+            eprintln!("Phase 0 failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}

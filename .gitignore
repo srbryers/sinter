@@ -1,0 +1,8 @@
+target/
+.DS_Store
+*.profraw
+*.profdata
+.auto/
+phase0_results.json
+parity_and_bench.json
+bench_results.json

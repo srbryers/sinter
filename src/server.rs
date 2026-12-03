@@ -1,0 +1,1576 @@
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use crate::config::{detect_model_family, ModelFamily};
+use crate::dense::{DenseEngine, DENSE_MAX_SPEC_B};
+use crate::model::{Qwen36Engine, StateSnapshot};
+use crate::sampler::{Sampler, SamplingParams};
+use crate::speculate::{RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
+use crate::tokenizer::{
+    apply_chat_template, detect_chat_format, ChatFormat, ChatMessage, ChatTemplateOptions,
+    QwenTokenizer, StreamTextSplitter,
+};
+
+enum SinterEngine {
+    Hybrid(Qwen36Engine),
+    Dense(DenseEngine),
+}
+
+impl SinterEngine {
+    fn max_seq(&self) -> usize {
+        match self {
+            SinterEngine::Hybrid(e) => e.max_seq,
+            SinterEngine::Dense(e) => e.max_seq,
+        }
+    }
+
+    fn pos(&self) -> u32 {
+        match self {
+            SinterEngine::Hybrid(e) => e.pos,
+            SinterEngine::Dense(e) => e.pos,
+        }
+    }
+
+    fn eos_token_ids(&self) -> &[u32] {
+        match self {
+            SinterEngine::Hybrid(e) => &e.cfg.eos_token_ids,
+            SinterEngine::Dense(e) => &e.cfg.eos_token_ids,
+        }
+    }
+
+    fn vocab_size(&self) -> usize {
+        match self {
+            SinterEngine::Hybrid(e) => e.cfg.vocab_size,
+            SinterEngine::Dense(e) => e.cfg.vocab_size,
+        }
+    }
+
+    fn top_k(&self) -> usize {
+        match self {
+            SinterEngine::Hybrid(e) => e.cfg.top_k,
+            SinterEngine::Dense(_) => 8,
+        }
+    }
+
+    fn max_spec_draft(&self) -> usize {
+        match self {
+            SinterEngine::Hybrid(_) => MAX_SPEC_DRAFT,
+            SinterEngine::Dense(_) => DENSE_MAX_SPEC_B - 1,
+        }
+    }
+
+    fn has_mtp(&self) -> bool {
+        match self {
+            SinterEngine::Hybrid(e) => e.mtp.is_some(),
+            SinterEngine::Dense(_) => false,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            SinterEngine::Hybrid(e) => e.reset_state(),
+            SinterEngine::Dense(e) => e.reset_state(),
+        }
+    }
+
+    fn snapshot_state(&mut self, tokens: Vec<u32>) -> StateSnapshot {
+        match self {
+            SinterEngine::Hybrid(e) => e.snapshot_state(tokens),
+            SinterEngine::Dense(e) => e.snapshot_state(tokens),
+        }
+    }
+
+    fn restore_state(&mut self, snap: &StateSnapshot) {
+        match self {
+            SinterEngine::Hybrid(e) => e.restore_state(snap),
+            SinterEngine::Dense(e) => e.restore_state(snap),
+        }
+    }
+
+    fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<(u32, f32), String> {
+        match self {
+            SinterEngine::Hybrid(e) => e.prefill_tokens(tokens, compute_logits),
+            SinterEngine::Dense(e) => e.prefill_tokens(tokens, compute_logits),
+        }
+    }
+
+    fn step_decode(&mut self, token_id: u32) -> Result<(u32, f32), String> {
+        match self {
+            SinterEngine::Hybrid(e) => e.step_decode(token_id),
+            SinterEngine::Dense(e) => e.step_decode(token_id),
+        }
+    }
+
+    fn logits_slice(&self) -> &[f32] {
+        match self {
+            SinterEngine::Hybrid(e) => e.logits_slice(),
+            SinterEngine::Dense(e) => e.logits_slice(),
+        }
+    }
+
+    fn spec_logits_slice(&self, b_idx: usize) -> &[f32] {
+        match self {
+            SinterEngine::Hybrid(e) => e.spec_logits_slice(b_idx),
+            SinterEngine::Dense(e) => e.spec_logits_slice(b_idx),
+        }
+    }
+
+    fn verify_spec_tree(&mut self, batch: &[u32], tree_mode: u32) -> Result<Vec<(u32, f32)>, String> {
+        match self {
+            SinterEngine::Hybrid(e) => e.verify_spec_tree(batch, tree_mode),
+            SinterEngine::Dense(e) => e.verify_spec_batch(batch),
+        }
+    }
+
+    fn commit_spec_path(&mut self, batch_len: usize, tree_mode: u32, path_slots: &[usize]) -> Result<(), String> {
+        match self {
+            SinterEngine::Hybrid(e) => e.commit_spec_path(batch_len, tree_mode, path_slots),
+            SinterEngine::Dense(e) => {
+                e.commit_spec_batch(path_slots.len());
+                Ok(())
+            }
+        }
+    }
+}
+
+const PREFIX_CACHE_SLOTS: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub model_dir: PathBuf,
+    pub mtp_dir: Option<PathBuf>,
+    pub mtp_explicit: bool,
+    pub model_id: String,
+    pub max_seq: usize,
+    pub idle_unload_secs: u64,
+    pub lazy_load: bool,
+    pub speculative: bool,
+    pub moe_3bit: bool,
+    pub moe_budget: u32,
+    pub tgs_override: Option<usize>,
+}
+
+struct StatusMetrics {
+    loaded: AtomicBool,
+    weight_bytes: AtomicU64,
+    prefix_cache_entries: AtomicUsize,
+    prefix_cache_bytes: AtomicU64,
+    last_activity_epoch_ms: AtomicU64,
+    requests_served: AtomicU64,
+    idle_unload_secs: u64,
+}
+
+#[derive(Clone)]
+struct AppState {
+    model_id: String,
+    chat_format: ChatFormat,
+    default_speculative: bool,
+    tokenizer: Arc<QwenTokenizer>,
+    worker_tx: std_mpsc::Sender<WorkerCmd>,
+    metrics: Arc<StatusMetrics>,
+}
+
+struct GenerateJob {
+    prompt_tokens: Vec<u32>,
+    max_tokens: usize,
+    sampling: SamplingParams,
+    stop_sequences: Vec<String>,
+    started_in_thinking: bool,
+    speculative: bool,
+    event_tx: mpsc::UnboundedSender<GenEvent>,
+}
+
+enum WorkerCmd {
+    Generate(GenerateJob),
+    Unload(oneshot::Sender<u64>),
+}
+
+enum GenEvent {
+    Delta {
+        reasoning: String,
+        content: String,
+    },
+    Done {
+        finish_reason: String,
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        completion_tokens: usize,
+        ttft_ms: f64,
+        decode_tok_s: f64,
+        spec_drafted: usize,
+        spec_accepted: usize,
+    },
+    Error(String),
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn gen_req_id(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{n}", now_unix_ms())
+}
+
+/// Query macOS physical memory footprint (`ri_phys_footprint`) for this process via `proc_pid_rusage`.
+pub fn current_phys_footprint_bytes() -> u64 {
+    // RUSAGE_INFO_V4 = 4, struct rusage_info_v4 is 296 bytes; ri_phys_footprint is at byte offset 72 (u64).
+    const RUSAGE_INFO_V4: i32 = 4;
+    unsafe extern "C" {
+        fn getpid() -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u8) -> i32;
+    }
+    let mut buf = [0u8; 512];
+    let rc = unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, buf.as_mut_ptr()) };
+    if rc == 0 {
+        u64::from_ne_bytes(buf[72..80].try_into().unwrap_or([0; 8]))
+    } else {
+        0
+    }
+}
+
+fn check_stop_suffix(text: &str, stops: &[String]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for s in stops {
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(s.as_str()) {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(pos),
+                None => pos,
+            });
+        }
+    }
+    earliest
+}
+
+fn spawn_gpu_worker(
+    cfg: ServerConfig,
+    tokenizer: Arc<QwenTokenizer>,
+    metrics: Arc<StatusMetrics>,
+) -> std_mpsc::Sender<WorkerCmd> {
+    let (tx, rx) = std_mpsc::channel::<WorkerCmd>();
+
+    std::thread::Builder::new()
+        .name("sinter-gpu-worker".into())
+        .spawn(move || {
+            let mut engine: Option<SinterEngine> = None;
+            let mut prefix_cache: VecDeque<StateSnapshot> = VecDeque::with_capacity(PREFIX_CACHE_SLOTS);
+            let mut session_bank = SessionNgramBank::new();
+            let mut last_active = Instant::now();
+
+            let load_model = |eng_slot: &mut Option<SinterEngine>, metrics: &StatusMetrics| -> Result<(), String> {
+                if eng_slot.is_some() {
+                    return Ok(());
+                }
+                objc2::rc::autoreleasepool(|_| {
+                    let mode_label = if cfg.moe_3bit { "3-bit MoE (opt-in)" } else { "4-bit lossless" };
+                    eprintln!(
+                        "[sinter] Loading {} ({mode_label}) from {} ...",
+                        cfg.model_id,
+                        cfg.model_dir.display()
+                    );
+                    let t0 = Instant::now();
+                    let (wrapped, wbytes, dev_name, gpu_cores, ptgs, mtgs) = match detect_model_family(&cfg.model_dir)? {
+                        ModelFamily::HybridMoe(_) => {
+                            let mut eng = Qwen36Engine::load_with_opts(&cfg.model_dir, cfg.max_seq, cfg.moe_3bit)?;
+                            eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
+                            eng.moe_budget = cfg.moe_budget;
+                            if let Some(tgs) = cfg.tgs_override {
+                                let clamped = (tgs & !1).max(16);
+                                eng.ctx.persistent_tgs = clamped;
+                                eng.ctx.mtp_persistent_tgs = clamped.saturating_sub(4).max(16);
+                            }
+                            if let Some(mtp_dir) = &cfg.mtp_dir {
+                                match eng.load_mtp(mtp_dir) {
+                                    Ok(()) => {
+                                        let m = eng.mtp.as_ref().unwrap();
+                                        eprintln!(
+                                            "[sinter] Loaded official MTP draft head: {:.1} MB in {:.2}s",
+                                            m.weights.total_weight_bytes as f64 / 1e6,
+                                            m.weights.load_seconds
+                                        );
+                                    }
+                                    Err(e) if !cfg.mtp_explicit => {
+                                        eprintln!("[sinter] Skipping auto-discovered MTP draft head: {e}");
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            let wb = eng.total_weight_bytes();
+                            let dev = eng.ctx.summary().name;
+                            let gc = eng.ctx.gpu_cores;
+                            let pt = eng.ctx.persistent_tgs;
+                            let mt = eng.ctx.mtp_persistent_tgs;
+                            (SinterEngine::Hybrid(eng), wb, dev, gc, pt, mt)
+                        }
+                        ModelFamily::Dense(_) => {
+                            let mut eng = DenseEngine::load(&cfg.model_dir, cfg.max_seq)?;
+                            eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
+                            if let Some(tgs) = cfg.tgs_override {
+                                eng.ctx.persistent_tgs = (tgs & !1).max(16);
+                            }
+                            let wb = eng.total_weight_bytes();
+                            let dev = eng.ctx.summary().name;
+                            let gc = eng.ctx.gpu_cores;
+                            let pt = eng.ctx.persistent_tgs;
+                            (SinterEngine::Dense(eng), wb, dev, gc, pt, 0)
+                        }
+                    };
+                    eprintln!(
+                        "[sinter] Ready: {:.3} GB weights loaded in {:.2}s on {} ({} GPU cores, {}/{} TGs, moe_budget={}, phys {:.2} GB)",
+                        wbytes as f64 / 1e9,
+                        t0.elapsed().as_secs_f64(),
+                        dev_name,
+                        gpu_cores,
+                        ptgs,
+                        mtgs,
+                        cfg.moe_budget,
+                        current_phys_footprint_bytes() as f64 / 1e9
+                    );
+                    metrics.weight_bytes.store(wbytes, Ordering::Relaxed);
+                    metrics.loaded.store(true, Ordering::Relaxed);
+                    *eng_slot = Some(wrapped);
+                    Ok(())
+                })
+            };
+
+            let unload_model = |eng_slot: &mut Option<SinterEngine>,
+                                cache: &mut VecDeque<StateSnapshot>,
+                                bank: &mut SessionNgramBank,
+                                metrics: &StatusMetrics| {
+                if eng_slot.is_some() || !cache.is_empty() {
+                    let before = current_phys_footprint_bytes();
+                    objc2::rc::autoreleasepool(|_| {
+                        *eng_slot = None;
+                        cache.clear();
+                        cache.shrink_to_fit();
+                        bank.clear();
+                    });
+                    unsafe extern "C" {
+                        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+                    }
+                    unsafe {
+                        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                    }
+                    metrics.loaded.store(false, Ordering::Relaxed);
+                    metrics.weight_bytes.store(0, Ordering::Relaxed);
+                    metrics.prefix_cache_entries.store(0, Ordering::Relaxed);
+                    metrics.prefix_cache_bytes.store(0, Ordering::Relaxed);
+                    let after = current_phys_footprint_bytes();
+                    eprintln!(
+                        "[sinter] Unloaded model & cache (phys footprint {:.2} GB -> {:.3} GB)",
+                        before as f64 / 1e9,
+                        after as f64 / 1e9
+                    );
+                }
+            };
+
+            let push_snapshot = |cache: &mut VecDeque<StateSnapshot>,
+                                 snap: StateSnapshot,
+                                 metrics: &StatusMetrics| {
+                // Avoid storing duplicate token sequences
+                if let Some(pos) = cache.iter().position(|s| s.tokens == snap.tokens) {
+                    cache.remove(pos);
+                }
+                while cache.len() >= PREFIX_CACHE_SLOTS {
+                    cache.pop_front();
+                }
+                cache.push_back(snap);
+                let total_b: usize = cache.iter().map(|s| s.approx_bytes()).sum();
+                metrics.prefix_cache_entries.store(cache.len(), Ordering::Relaxed);
+                metrics.prefix_cache_bytes.store(total_b as u64, Ordering::Relaxed);
+            };
+
+            if !cfg.lazy_load {
+                if let Err(e) = load_model(&mut engine, &metrics) {
+                    eprintln!("[sinter] Initial model load failed: {e}");
+                }
+            } else {
+                eprintln!("[sinter] Started in lazy mode (0 GB RAM held until first request).");
+            }
+
+            loop {
+                let poll = Duration::from_secs(2);
+                match rx.recv_timeout(poll) {
+                    Ok(WorkerCmd::Unload(reply)) => {
+                        unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                        let _ = reply.send(current_phys_footprint_bytes());
+                    }
+                    Ok(WorkerCmd::Generate(job)) => {
+                        objc2::rc::autoreleasepool(|_| {
+                        last_active = Instant::now();
+                        metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
+
+                        if let Err(e) = load_model(&mut engine, &metrics) {
+                            let _ = job.event_tx.send(GenEvent::Error(e));
+                            return;
+                        }
+                        let eng = engine.as_mut().unwrap();
+                        let req_t0 = Instant::now();
+                        let prompt_len = job.prompt_tokens.len();
+
+                        if prompt_len == 0 {
+                            let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
+                            return;
+                        }
+                        if prompt_len >= eng.max_seq() {
+                            let _ = job.event_tx.send(GenEvent::Error(format!(
+                                "Prompt length {prompt_len} exceeds max_seq {}",
+                                eng.max_seq()
+                            )));
+                            return;
+                        }
+
+                        // 1. Find longest strict prefix match in LRU cache (strict so final token runs fresh -> logits!)
+                        let mut best_idx: Option<usize> = None;
+                        let mut best_len = 0usize;
+                        for (idx, snap) in prefix_cache.iter().enumerate() {
+                            if snap.tokens.len() < prompt_len
+                                && snap.tokens.len() > best_len
+                                && job.prompt_tokens.starts_with(&snap.tokens)
+                            {
+                                best_len = snap.tokens.len();
+                                best_idx = Some(idx);
+                            }
+                        }
+
+                        let cached_tokens = if let Some(idx) = best_idx {
+                            let snap = prefix_cache.remove(idx).unwrap();
+                            eng.restore_state(&snap);
+                            let n = snap.tokens.len();
+                            prefix_cache.push_back(snap);
+                            n
+                        } else {
+                            eng.reset_state();
+                            0
+                        };
+
+                        // 2. Prefill uncached suffix; snapshot right before the last token when >= 8 tokens
+                        let suffix = &job.prompt_tokens[cached_tokens..];
+                        let prefill_res = if suffix.len() >= 2 && prompt_len >= 8 {
+                            let body = &suffix[..suffix.len() - 1];
+                            let last_tok = *suffix.last().unwrap();
+                            match eng.prefill_tokens(body, false) {
+                                Ok(_) => {
+                                    let snap = eng.snapshot_state(job.prompt_tokens[..prompt_len - 1].to_vec());
+                                    push_snapshot(&mut prefix_cache, snap, &metrics);
+                                    eng.step_decode(last_tok)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else if suffix.len() == 1 {
+                            eng.step_decode(suffix[0])
+                        } else {
+                            eng.prefill_tokens(suffix, true)
+                        };
+
+                        let (first_argmax, _) = match prefill_res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = job.event_tx.send(GenEvent::Error(e));
+                                return;
+                            }
+                        };
+
+                        let mut sampler = Sampler::new(job.sampling.clone());
+                        let mut generated_ids: Vec<u32> = Vec::with_capacity(job.max_tokens.min(4096));
+                        let mut splitter = StreamTextSplitter::new(job.started_in_thinking);
+                        let mut full_content_so_far = String::new();
+                        let mut drafter = RequestDrafter::new(&job.prompt_tokens);
+                        let mut draft_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT);
+                        let mut batch_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT + 1);
+                        let mut spec_drafted = 0usize;
+                        let mut spec_accepted = 0usize;
+                        let mut eco = crate::mtp::EcoSpecEstimator::new(eng.top_k());
+                        let mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
+                        let eos_ids = eng.eos_token_ids().to_vec();
+
+                        let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &generated_ids);
+                        let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
+                        let decode_t0 = Instant::now();
+                        let mut finish_reason = "length".to_string();
+                        let mut client_disconnected = false;
+
+                        let max_gen = job.max_tokens.min(eng.max_seq().saturating_sub(prompt_len));
+                        let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5;
+
+                        // Helper to emit a single verified token; returns true if generation should stop.
+                        let emit_verified = |tok: u32,
+                                                 generated_ids: &mut Vec<u32>,
+                                                 drafter: &mut RequestDrafter,
+                                                 splitter: &mut StreamTextSplitter,
+                                                 full_content_so_far: &mut String,
+                                                 finish_reason: &mut String,
+                                                 client_disconnected: &mut bool|
+                         -> bool {
+                            if eos_ids.contains(&tok) {
+                                *finish_reason = "stop".to_string();
+                                return true;
+                            }
+
+                            generated_ids.push(tok);
+                            drafter.push_token(tok);
+                            let (r_delta, mut c_delta) = splitter.push(&tokenizer, tok);
+
+                            let mut hit_stop = false;
+                            if !job.stop_sequences.is_empty() && !c_delta.is_empty() {
+                                let prev_len = full_content_so_far.len();
+                                full_content_so_far.push_str(&c_delta);
+                                if let Some(stop_pos) = check_stop_suffix(full_content_so_far, &job.stop_sequences) {
+                                    c_delta = if stop_pos > prev_len {
+                                        full_content_so_far[prev_len..stop_pos].to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    hit_stop = true;
+                                }
+                            }
+
+                            if !r_delta.is_empty() || !c_delta.is_empty() {
+                                if job
+                                    .event_tx
+                                    .send(GenEvent::Delta {
+                                        reasoning: r_delta,
+                                        content: c_delta,
+                                    })
+                                    .is_err()
+                                {
+                                    *client_disconnected = true;
+                                    return true;
+                                }
+                            }
+
+                            if hit_stop {
+                                *finish_reason = "stop".to_string();
+                                return true;
+                            }
+                            generated_ids.len() >= max_gen
+                        };
+
+                        // Fast GPU-resident streaming greedy burst for dense models (400-500+ tok/s live SSE!)
+                        let use_dense_burst = matches!(eng, SinterEngine::Dense(_))
+                            && job.sampling.temperature <= 0.0
+                            && !apply_rep;
+                        if use_dense_burst && generated_ids.len() < max_gen {
+                            let stop_first = emit_verified(
+                                next_tok,
+                                &mut generated_ids,
+                                &mut drafter,
+                                &mut splitter,
+                                &mut full_content_so_far,
+                                &mut finish_reason,
+                                &mut client_disconnected,
+                            );
+                            if !stop_first {
+                                let remaining = max_gen.saturating_sub(generated_ids.len());
+                                if remaining > 0 {
+                                    if let SinterEngine::Dense(dense_eng) = eng {
+                                        let pos_before = dense_eng.pos;
+                                        let gen_before = generated_ids.len();
+                                        let mut stopped = false;
+                                        if let Err(e) = dense_eng.step_decode_greedy_burst(
+                                            next_tok,
+                                            remaining,
+                                            &eos_ids,
+                                            |tok| {
+                                                if stopped {
+                                                    return false;
+                                                }
+                                                if emit_verified(
+                                                    tok,
+                                                    &mut generated_ids,
+                                                    &mut drafter,
+                                                    &mut splitter,
+                                                    &mut full_content_so_far,
+                                                    &mut finish_reason,
+                                                    &mut client_disconnected,
+                                                ) {
+                                                    stopped = true;
+                                                    return false;
+                                                }
+                                                true
+                                            },
+                                        ) {
+                                            let _ = job.event_tx.send(GenEvent::Error(e));
+                                            client_disconnected = true;
+                                        }
+                                        // Trim any trailing burst KV slots if stopped early on stop_sequence/disconnect
+                                        let kept = generated_ids.len().saturating_sub(gen_before) as u32;
+                                        let target_pos = pos_before + kept;
+                                        if dense_eng.pos > target_pos {
+                                            dense_eng.pos = target_pos;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                        while generated_ids.len() < max_gen {
+                            if emit_verified(
+                                next_tok,
+                                &mut generated_ids,
+                                &mut drafter,
+                                &mut splitter,
+                                &mut full_content_so_far,
+                                &mut finish_reason,
+                                &mut client_disconnected,
+                            ) {
+                                break;
+                            }
+
+                            let remaining = max_gen.saturating_sub(generated_ids.len());
+                            let seq_room = eng.max_seq().saturating_sub(eng.pos() as usize + 1);
+                            let max_k = if job.speculative {
+                                remaining.saturating_sub(1).min(seq_room).min(eng.max_spec_draft())
+                            } else {
+                                0
+                            };
+
+                            let mut used_mtp = false;
+                            let mut mtp_aborted = false;
+                            let mut tree_mode = 0u32;
+                            let plan = if max_k > 0 {
+                                let k_ng = drafter.propose(&session_bank, max_k, eng.has_mtp(), &eos_ids, &mut draft_buf);
+                                if k_ng > 0 {
+                                    crate::mtp::SpecPlan::Linear(k_ng)
+                                } else if let SinterEngine::Hybrid(hyb) = eng {
+                                    if hyb.mtp.is_some() {
+                                        let td = Instant::now();
+                                        let ask_k = max_k.min(4);
+                                        match hyb.mtp_draft_top2_with_early_stop(next_tok, ask_k, mtp_vocab_limit, 0.16, 0.66) {
+                                            Ok(cands) if !cands.is_empty() => {
+                                                let d_ms = td.elapsed().as_secs_f64() * 1000.0;
+                                                let p = crate::mtp::pick_optimal_spec_plan(&cands, d_ms.min(2.8), max_k, eco.scale());
+                                                match p {
+                                                    crate::mtp::SpecPlan::Abort => {
+                                                        mtp_aborted = true;
+                                                    }
+                                                    crate::mtp::SpecPlan::Linear(k) => {
+                                                        draft_buf.clear();
+                                                        for c in &cands[..k] {
+                                                            draft_buf.push(c.tok1);
+                                                        }
+                                                        used_mtp = true;
+                                                    }
+                                                    crate::mtp::SpecPlan::RootSplit(d1a, d2a, d1b) => {
+                                                        draft_buf.clear();
+                                                        draft_buf.extend_from_slice(&[d1a, d2a, d1b]);
+                                                        tree_mode = 1;
+                                                        used_mtp = true;
+                                                    }
+                                                    crate::mtp::SpecPlan::Depth1Split(d1a, d2a, d2b) => {
+                                                        draft_buf.clear();
+                                                        draft_buf.extend_from_slice(&[d1a, d2a, d2b]);
+                                                        tree_mode = 2;
+                                                        used_mtp = true;
+                                                    }
+                                                }
+                                                p
+                                            }
+                                            Ok(_) => crate::mtp::SpecPlan::Abort,
+                                            Err(e) => {
+                                                let _ = job.event_tx.send(GenEvent::Error(e));
+                                                client_disconnected = true;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        crate::mtp::SpecPlan::Abort
+                                    }
+                                } else {
+                                    crate::mtp::SpecPlan::Abort
+                                }
+                            } else {
+                                crate::mtp::SpecPlan::Abort
+                            };
+
+                            if plan == crate::mtp::SpecPlan::Abort {
+                                // Zero-overhead B=1 persistent megakernel fallback (preserving exact MTP pos if aborted!)
+                                let step_res = match &mut *eng {
+                                    SinterEngine::Hybrid(hyb) if mtp_aborted => hyb.step_decode_after_mtp_abort(next_tok),
+                                    other => other.step_decode(next_tok),
+                                };
+                                match step_res {
+                                    Ok((argmax_id, _)) => {
+                                        next_tok = sampler.sample(eng.logits_slice(), argmax_id, &generated_ids);
+                                    }
+                                    Err(e) => {
+                                        let _ = job.event_tx.send(GenEvent::Error(e));
+                                        client_disconnected = true;
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            let k = draft_buf.len();
+                            // Lossless speculative batch/tree verification: batch = [next_tok, draft_0, ..., draft_{k-1}]
+                            batch_buf.clear();
+                            batch_buf.push(next_tok);
+                            batch_buf.extend_from_slice(&draft_buf[..k]);
+
+                            let argmaxes = match eng.verify_spec_tree(&batch_buf, tree_mode) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    let _ = job.event_tx.send(GenEvent::Error(e));
+                                    client_disconnected = true;
+                                    break;
+                                }
+                            };
+                            if let SinterEngine::Hybrid(hyb) = eng {
+                                eco.observe(batch_buf.len(), hyb.last_avg_unique_switch_experts());
+                            }
+
+                            let mut path_slots = Vec::with_capacity(6);
+                            path_slots.push(0usize);
+                            let mut accepted_toks = Vec::with_capacity(5);
+                            let next_after_batch: u32;
+                            let mut recent_scratch: Vec<u32> = if apply_rep {
+                                generated_ids.clone()
+                            } else {
+                                Vec::new()
+                            };
+
+                            if tree_mode == 0 {
+                                let mut correction_tok = 0u32;
+                                let mut matched_all = true;
+                                for i in 0..k {
+                                    let recent_ref: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                    match sampler.verify_draft_token(
+                                        draft_buf[i],
+                                        eng.spec_logits_slice(i),
+                                        argmaxes[i].0,
+                                        recent_ref,
+                                    ) {
+                                        Ok(()) => {
+                                            path_slots.push(i + 1);
+                                            accepted_toks.push(draft_buf[i]);
+                                            if apply_rep {
+                                                recent_scratch.push(draft_buf[i]);
+                                            }
+                                        }
+                                        Err(correction) => {
+                                            correction_tok = correction;
+                                            matched_all = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if matched_all {
+                                    let recent_ref: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                    next_after_batch =
+                                        sampler.sample(eng.spec_logits_slice(k), argmaxes[k].0, recent_ref);
+                                } else {
+                                    next_after_batch = correction_tok;
+                                }
+                            } else if tree_mode == 1 {
+                                // Root-Split [t0, d1a, d2a, d1b]
+                                let r0: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                match sampler.verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0) {
+                                    Ok(()) => {
+                                        path_slots.push(1);
+                                        accepted_toks.push(draft_buf[0]);
+                                        if apply_rep { recent_scratch.push(draft_buf[0]); }
+                                        let r1: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                        match sampler.verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1) {
+                                            Ok(()) => {
+                                                path_slots.push(2);
+                                                accepted_toks.push(draft_buf[1]);
+                                                if apply_rep { recent_scratch.push(draft_buf[1]); }
+                                                let r2: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                                next_after_batch = sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
+                                            }
+                                            Err(c1) => { next_after_batch = c1; }
+                                        }
+                                    }
+                                    Err(c0) if c0 == draft_buf[2] => {
+                                        path_slots.push(3);
+                                        accepted_toks.push(draft_buf[2]);
+                                        if apply_rep { recent_scratch.push(draft_buf[2]); }
+                                        let r3: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                        next_after_batch = sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
+                                    }
+                                    Err(c0) => { next_after_batch = c0; }
+                                }
+                            } else {
+                                // Depth-1-Split [t0, d1a, d2a, d2b]
+                                let r0: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                match sampler.verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0) {
+                                    Ok(()) => {
+                                        path_slots.push(1);
+                                        accepted_toks.push(draft_buf[0]);
+                                        if apply_rep { recent_scratch.push(draft_buf[0]); }
+                                        let r1: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                        match sampler.verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1) {
+                                            Ok(()) => {
+                                                path_slots.push(2);
+                                                accepted_toks.push(draft_buf[1]);
+                                                if apply_rep { recent_scratch.push(draft_buf[1]); }
+                                                let r2: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                                next_after_batch = sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
+                                            }
+                                            Err(c1) if c1 == draft_buf[2] => {
+                                                path_slots.push(3);
+                                                accepted_toks.push(draft_buf[2]);
+                                                if apply_rep { recent_scratch.push(draft_buf[2]); }
+                                                let r3: &[u32] = if apply_rep { &recent_scratch } else { &[] };
+                                                next_after_batch = sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
+                                            }
+                                            Err(c1) => { next_after_batch = c1; }
+                                        }
+                                    }
+                                    Err(c0) => { next_after_batch = c0; }
+                                }
+                            }
+
+                            let accepted_drafts = accepted_toks.len();
+                            if let Err(e) = eng.commit_spec_path(batch_buf.len(), tree_mode, &path_slots) {
+                                let _ = job.event_tx.send(GenEvent::Error(e));
+                                client_disconnected = true;
+                                break;
+                            }
+                            if let SinterEngine::Hybrid(hyb) = eng {
+                                hyb.mtp_record_spec_path(&batch_buf, &path_slots, used_mtp);
+                            }
+
+                            let eff_k = if tree_mode == 0 { k } else { 2 };
+                            spec_drafted += eff_k;
+                            spec_accepted += accepted_drafts;
+                            if !used_mtp {
+                                drafter.record_outcome(k, accepted_drafts);
+                            }
+
+                            // Stream all accepted draft tokens immediately!
+                            let mut stopped_mid_batch = false;
+                            for &t in &accepted_toks {
+                                if emit_verified(
+                                    t,
+                                    &mut generated_ids,
+                                    &mut drafter,
+                                    &mut splitter,
+                                    &mut full_content_so_far,
+                                    &mut finish_reason,
+                                    &mut client_disconnected,
+                                ) {
+                                    stopped_mid_batch = true;
+                                    break;
+                                }
+                            }
+                            if stopped_mid_batch {
+                                break;
+                            }
+                            next_tok = next_after_batch;
+                        }
+                        } // end else (non-burst loop)
+
+                        // Feed prompt + generated tokens into Tier-2 cross-request n-gram bank
+                        session_bank.push_slice(&job.prompt_tokens);
+                        session_bank.push_slice(&generated_ids);
+
+                        if !client_disconnected {
+                            let (r_rem, c_rem) = splitter.flush();
+                            if !r_rem.is_empty() || !c_rem.is_empty() {
+                                let _ = job.event_tx.send(GenEvent::Delta {
+                                    reasoning: r_rem,
+                                    content: c_rem,
+                                });
+                            }
+
+                            // Cache post-turn state for fast multi-turn conversations!
+                            if !generated_ids.is_empty() && (eng.pos() as usize) < eng.max_seq().saturating_sub(16) {
+                                let mut all_toks = Vec::with_capacity(prompt_len + generated_ids.len());
+                                all_toks.extend_from_slice(&job.prompt_tokens);
+                                let processed_gen = (eng.pos() as usize).saturating_sub(prompt_len);
+                                all_toks.extend_from_slice(&generated_ids[..processed_gen.min(generated_ids.len())]);
+                                if all_toks.len() == eng.pos() as usize && all_toks.len() >= 8 {
+                                    let snap = eng.snapshot_state(all_toks);
+                                    push_snapshot(&mut prefix_cache, snap, &metrics);
+                                }
+                            }
+
+                            let decode_secs = decode_t0.elapsed().as_secs_f64();
+                            let decode_tok_s = if generated_ids.len() > 1 && decode_secs > 1e-6 {
+                                (generated_ids.len() - 1) as f64 / decode_secs
+                            } else {
+                                0.0
+                            };
+
+                            let _ = job.event_tx.send(GenEvent::Done {
+                                finish_reason,
+                                prompt_tokens: prompt_len,
+                                cached_tokens,
+                                completion_tokens: generated_ids.len(),
+                                ttft_ms,
+                                decode_tok_s,
+                                spec_drafted,
+                                spec_accepted,
+                            });
+                        }
+
+                        metrics.requests_served.fetch_add(1, Ordering::Relaxed);
+                        last_active = Instant::now();
+                        metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
+                        });
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                        if cfg.idle_unload_secs > 0
+                            && engine.is_some()
+                            && last_active.elapsed() >= Duration::from_secs(cfg.idle_unload_secs)
+                        {
+                            eprintln!(
+                                "[sinter] Idle for {}s >= {}s threshold; releasing GPU weights.",
+                                last_active.elapsed().as_secs(),
+                                cfg.idle_unload_secs
+                            );
+                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                        }
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                        unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("Failed to spawn sinter GPU worker thread");
+
+    tx
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StopParam {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StopParam {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            StopParam::One(s) => vec![s],
+            StopParam::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChatTemplateKwargs {
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    preserve_thinking: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionRequest {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    stop: Option<StopParam>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(default)]
+    speculative: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionRequest {
+    #[serde(default)]
+    model: Option<String>,
+    prompt: String,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    stop: Option<StopParam>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    speculative: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    engine: &'static str,
+    model: String,
+    loaded: bool,
+    weight_bytes: u64,
+    phys_footprint_bytes: u64,
+    prefix_cache_entries: usize,
+    prefix_cache_bytes: u64,
+    idle_unload_secs: u64,
+    idle_secs: u64,
+    requests_served: u64,
+}
+
+async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
+    let last_ms = st.metrics.last_activity_epoch_ms.load(Ordering::Relaxed);
+    let now_ms = now_unix_ms();
+    let idle_secs = if last_ms == 0 {
+        0
+    } else {
+        now_ms.saturating_sub(last_ms) / 1000
+    };
+    Json(HealthResponse {
+        status: "ok",
+        engine: "sinter-metal4",
+        model: st.model_id.clone(),
+        loaded: st.metrics.loaded.load(Ordering::Relaxed),
+        weight_bytes: st.metrics.weight_bytes.load(Ordering::Relaxed),
+        phys_footprint_bytes: current_phys_footprint_bytes(),
+        prefix_cache_entries: st.metrics.prefix_cache_entries.load(Ordering::Relaxed),
+        prefix_cache_bytes: st.metrics.prefix_cache_bytes.load(Ordering::Relaxed),
+        idle_unload_secs: st.metrics.idle_unload_secs,
+        idle_secs,
+        requests_served: st.metrics.requests_served.load(Ordering::Relaxed),
+    })
+}
+
+async fn handle_models(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [{
+            "id": st.model_id,
+            "object": "model",
+            "created": now_unix_secs(),
+            "owned_by": "sinter"
+        }]
+    }))
+}
+
+async fn handle_unload(State(st): State<AppState>) -> Response {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if st.worker_tx.send(WorkerCmd::Unload(reply_tx)).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "GPU worker unavailable"}))).into_response();
+    }
+    match reply_rx.await {
+        Ok(rss) => Json(json!({
+            "status": "unloaded",
+            "loaded": false,
+            "phys_footprint_bytes": rss
+        }))
+        .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Unload failed"}))).into_response(),
+    }
+}
+
+async fn handle_chat_completions(
+    State(st): State<AppState>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    let enable_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.enable_thinking)
+        .or(req.enable_thinking)
+        .unwrap_or(true);
+    let preserve_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.preserve_thinking)
+        .unwrap_or(false);
+
+    let tpl_opts = ChatTemplateOptions {
+        enable_thinking,
+        preserve_thinking,
+        add_generation_prompt: true,
+    };
+
+    let formatted = match apply_chat_template(st.chat_format, &req.messages, req.tools.as_deref(), &tpl_opts) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+    };
+    let prompt_tokens = match if st.chat_format == ChatFormat::Llama3 {
+        st.tokenizer.encode_no_special(&formatted)
+    } else {
+        st.tokenizer.encode(&formatted)
+    } {
+        Ok(ids) => ids,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+    };
+    let started_in_thinking = st.chat_format == ChatFormat::QwenChatMl && enable_thinking;
+
+    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048);
+    let sampling = SamplingParams {
+        temperature: req.temperature.unwrap_or(0.7),
+        top_p: req.top_p.unwrap_or(0.95),
+        top_k: req.top_k.unwrap_or(20),
+        min_p: req.min_p.unwrap_or(0.0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        seed: req.seed,
+    };
+    let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let job = GenerateJob {
+        prompt_tokens,
+        max_tokens,
+        sampling,
+        stop_sequences,
+        started_in_thinking,
+        speculative: req.speculative.unwrap_or(st.default_speculative),
+        event_tx: ev_tx,
+    };
+    if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "GPU worker stopped"}})))
+            .into_response();
+    }
+
+    let req_id = gen_req_id("chatcmpl");
+    let created = now_unix_secs();
+
+    if req.stream {
+        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    GenEvent::Delta { reasoning, content } => {
+                        let mut delta = serde_json::Map::new();
+                        delta.insert("role".into(), json!("assistant"));
+                        if !reasoning.is_empty() {
+                            delta.insert("reasoning_content".into(), json!(reasoning));
+                        }
+                        if !content.is_empty() {
+                            delta.insert("content".into(), json!(content));
+                        }
+                        let chunk = json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "system_fingerprint": "sinter-metal4-m3ultra",
+                            "choices": [{
+                                "index": 0,
+                                "delta": Value::Object(delta),
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                            break;
+                        }
+                    }
+                    GenEvent::Done {
+                        finish_reason,
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        ttft_ms,
+                        decode_tok_s,
+                        spec_drafted,
+                        spec_accepted,
+                    } => {
+                        let final_chunk = json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "system_fingerprint": "sinter-metal4-m3ultra",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"role": "assistant"},
+                                "finish_reason": finish_reason
+                            }],
+                            "timings": {
+                                "ttft_ms": ttft_ms,
+                                "decode_tok_s": decode_tok_s,
+                                "spec_drafted": spec_drafted,
+                                "spec_accepted": spec_accepted
+                            }
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+
+                        if include_usage {
+                            let usage_chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": completion_tokens,
+                                    "total_tokens": prompt_tokens + completion_tokens,
+                                    "prompt_tokens_details": {
+                                        "cached_tokens": cached_tokens
+                                    }
+                                }
+                            });
+                            let _ = sse_tx.send(Ok(Event::default().data(usage_chunk.to_string())));
+                        }
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                    GenEvent::Error(msg) => {
+                        let err_chunk = json!({"error": {"message": msg}});
+                        let _ = sse_tx.send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                }
+            }
+        });
+
+        return Sse::new(UnboundedReceiverStream::new(sse_rx))
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
+            .into_response();
+    }
+
+    // Non-streaming accumulation
+    let mut full_reasoning = String::new();
+    let mut full_content = String::new();
+    let mut finish_reason = "stop".to_string();
+    let mut p_toks = 0usize;
+    let mut c_cached = 0usize;
+    let mut c_toks = 0usize;
+    let mut ttft_ms = 0.0f64;
+    let mut decode_tok_s = 0.0f64;
+    let mut s_drafted = 0usize;
+    let mut s_accepted = 0usize;
+
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            GenEvent::Delta { reasoning, content } => {
+                full_reasoning.push_str(&reasoning);
+                full_content.push_str(&content);
+            }
+            GenEvent::Done {
+                finish_reason: fr,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                ttft_ms: t,
+                decode_tok_s: d,
+                spec_drafted: sd,
+                spec_accepted: sa,
+            } => {
+                finish_reason = fr;
+                p_toks = prompt_tokens;
+                c_cached = cached_tokens;
+                c_toks = completion_tokens;
+                ttft_ms = t;
+                decode_tok_s = d;
+                s_drafted = sd;
+                s_accepted = sa;
+            }
+            GenEvent::Error(msg) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": msg}}))).into_response();
+            }
+        }
+    }
+
+    let mut msg_obj = serde_json::Map::new();
+    msg_obj.insert("role".into(), json!("assistant"));
+    msg_obj.insert("content".into(), json!(full_content));
+    if !full_reasoning.is_empty() {
+        msg_obj.insert("reasoning_content".into(), json!(full_reasoning));
+    }
+
+    Json(json!({
+        "id": req_id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model_name,
+        "system_fingerprint": "sinter-metal4-m3ultra",
+        "choices": [{
+            "index": 0,
+            "finish_reason": finish_reason,
+            "message": Value::Object(msg_obj)
+        }],
+        "usage": {
+            "prompt_tokens": p_toks,
+            "completion_tokens": c_toks,
+            "total_tokens": p_toks + c_toks,
+            "prompt_tokens_details": {
+                "cached_tokens": c_cached
+            }
+        },
+        "timings": {
+            "ttft_ms": ttft_ms,
+            "decode_tok_s": decode_tok_s,
+            "spec_drafted": s_drafted,
+            "spec_accepted": s_accepted
+        }
+    }))
+    .into_response()
+}
+
+async fn handle_completions(
+    State(st): State<AppState>,
+    Json(req): Json<CompletionRequest>,
+) -> Response {
+    let prompt_tokens = match st.tokenizer.encode(&req.prompt) {
+        Ok(ids) => ids,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+    };
+
+    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let max_tokens = req.max_tokens.unwrap_or(512);
+    let sampling = SamplingParams {
+        temperature: req.temperature.unwrap_or(0.7),
+        top_p: req.top_p.unwrap_or(0.95),
+        top_k: req.top_k.unwrap_or(20),
+        min_p: req.min_p.unwrap_or(0.0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        seed: req.seed,
+    };
+    let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let job = GenerateJob {
+        prompt_tokens,
+        max_tokens,
+        sampling,
+        stop_sequences,
+        started_in_thinking: false,
+        speculative: req.speculative.unwrap_or(st.default_speculative),
+        event_tx: ev_tx,
+    };
+    if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "GPU worker stopped"}})))
+            .into_response();
+    }
+
+    let req_id = gen_req_id("cmpl");
+    let created = now_unix_secs();
+
+    if req.stream {
+        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    GenEvent::Delta { content, .. } => {
+                        let chunk = json!({
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "text": content,
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                            break;
+                        }
+                    }
+                    GenEvent::Done { finish_reason, .. } => {
+                        let chunk = json!({
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "text": "",
+                                "finish_reason": finish_reason
+                            }]
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                    GenEvent::Error(msg) => {
+                        let _ = sse_tx.send(Ok(Event::default().data(json!({"error": {"message": msg}}).to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                }
+            }
+        });
+        return Sse::new(UnboundedReceiverStream::new(sse_rx)).into_response();
+    }
+
+    let mut full_text = String::new();
+    let mut finish_reason = "stop".to_string();
+    let mut p_toks = 0usize;
+    let mut c_cached = 0usize;
+    let mut c_toks = 0usize;
+    let mut ttft_ms = 0.0f64;
+    let mut decode_tok_s = 0.0f64;
+
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            GenEvent::Delta { content, .. } => full_text.push_str(&content),
+            GenEvent::Done {
+                finish_reason: fr,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                ttft_ms: t,
+                decode_tok_s: d,
+                ..
+            } => {
+                finish_reason = fr;
+                p_toks = prompt_tokens;
+                c_cached = cached_tokens;
+                c_toks = completion_tokens;
+                ttft_ms = t;
+                decode_tok_s = d;
+            }
+            GenEvent::Error(msg) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": msg}}))).into_response();
+            }
+        }
+    }
+
+    Json(json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "text": full_text,
+            "finish_reason": finish_reason
+        }],
+        "usage": {
+            "prompt_tokens": p_toks,
+            "completion_tokens": c_toks,
+            "total_tokens": p_toks + c_toks,
+            "prompt_tokens_details": {
+                "cached_tokens": c_cached
+            }
+        },
+        "timings": {
+            "ttft_ms": ttft_ms,
+            "decode_tok_s": decode_tok_s
+        }
+    }))
+    .into_response()
+}
+
+pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
+    let tokenizer = Arc::new(QwenTokenizer::load(&cfg.model_dir)?);
+    let chat_format = detect_chat_format(&cfg.model_dir);
+    let metrics = Arc::new(StatusMetrics {
+        loaded: AtomicBool::new(false),
+        weight_bytes: AtomicU64::new(0),
+        prefix_cache_entries: AtomicUsize::new(0),
+        prefix_cache_bytes: AtomicU64::new(0),
+        last_activity_epoch_ms: AtomicU64::new(now_unix_ms()),
+        requests_served: AtomicU64::new(0),
+        idle_unload_secs: cfg.idle_unload_secs,
+    });
+
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let model_id = cfg.model_id.clone();
+    let idle_secs = cfg.idle_unload_secs;
+    let default_speculative = cfg.speculative;
+    let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
+
+    let state = AppState {
+        model_id: model_id.clone(),
+        chat_format,
+        default_speculative,
+        tokenizer,
+        worker_tx,
+        metrics,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed creating tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let app = Router::new()
+            .route("/health", get(handle_health))
+            .route("/v1/models", get(handle_models))
+            .route("/v1/unload", post(handle_unload))
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .route("/v1/completions", post(handle_completions))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind(&bind_addr)
+            .await
+            .map_err(|e| format!("Failed to bind {bind_addr}: {e}"))?;
+
+        eprintln!(
+            "[sinter] Listening on http://{bind_addr} | model={model_id} | idle_unload={}s",
+            idle_secs
+        );
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+                eprintln!("[sinter] Shutting down cleanly...");
+            })
+            .await
+            .map_err(|e| format!("HTTP server error: {e}"))
+    })
+}

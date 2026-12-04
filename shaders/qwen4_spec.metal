@@ -1724,19 +1724,16 @@ kernel void q4_spec_commit_dn_all30(
     device const Q4CommitLinearDesc& D = descs[dl];
 
     if (tid < 128u) {
-        const uint q_idx = hk * 128u + tid;
         const uint k_idx = 2048u + hk * 128u + tid;
         const uint v_idx = 4096u + hv * 128u + tid;
 
-        device coherent(device) float* q_st = D.conv_state + q_idx * 4u;
-        float q_ring[4] = { q_st[0], q_st[1], q_st[2], q_st[3] };
-
-        device coherent(device) float* k_st = D.conv_state + k_idx * 4u;
+        // Read k_st read-only here! Shared q_st / k_st ring buffers are updated in
+        // q4_spec_commit_dn_qk_all30 after a dispatch barrier so even/odd hv TGs never race!
+        device const coherent(device) float* k_st = D.conv_state + k_idx * 4u;
         device const float* kw = D.conv_w + k_idx * 4u;
         float kh0 = k_st[args.start_pos & 3u];
         float kh1 = k_st[(args.start_pos + 1u) & 3u];
         float kh2 = k_st[(args.start_pos + 2u) & 3u];
-        float k_ring[4] = { k_st[0], k_st[1], k_st[2], k_st[3] };
 
         device coherent(device) float* v_st = D.conv_state + v_idx * 4u;
         device const float* vw = D.conv_w + v_idx * 4u;
@@ -1747,24 +1744,14 @@ kernel void q4_spec_commit_dn_all30(
 
         for (uint b = 0u; b < N; ++b) {
             const uint sw = (args.start_pos + b + 3u) & 3u;
-            if ((hv & 1u) == 0u) {
-                float q_new = D.replay_qkv[(ulong)b * 8192ul + q_idx];
-                if (sw == 0u) q_ring[0] = q_new; else if (sw == 1u) q_ring[1] = q_new;
-                else if (sw == 2u) q_ring[2] = q_new; else q_ring[3] = q_new;
-            }
             float k_new = D.replay_qkv[(ulong)b * 8192ul + k_idx];
             k_s[b * 128u + tid] = silu_f(fma(kh0, kw[0], fma(kh1, kw[1], fma(kh2, kw[2], k_new * kw[3]))));
             kh0 = kh1; kh1 = kh2; kh2 = k_new;
-            if (sw == 0u) k_ring[0] = k_new; else if (sw == 1u) k_ring[1] = k_new; else if (sw == 2u) k_ring[2] = k_new; else k_ring[3] = k_new;
 
             float v_new = D.replay_qkv[(ulong)b * 8192ul + v_idx];
             v_s[b * 128u + tid] = silu_f(fma(vh0, vw[0], fma(vh1, vw[1], fma(vh2, vw[2], v_new * vw[3]))));
             vh0 = vh1; vh1 = vh2; vh2 = v_new;
             if (sw == 0u) v_ring[0] = v_new; else if (sw == 1u) v_ring[1] = v_new; else if (sw == 2u) v_ring[2] = v_new; else v_ring[3] = v_new;
-        }
-        if ((hv & 1u) == 0u) {
-            q_st[0] = q_ring[0]; q_st[1] = q_ring[1]; q_st[2] = q_ring[2]; q_st[3] = q_ring[3];
-            k_st[0] = k_ring[0]; k_st[1] = k_ring[1]; k_st[2] = k_ring[2]; k_st[3] = k_ring[3];
         }
         v_st[0] = v_ring[0]; v_st[1] = v_ring[1]; v_st[2] = v_ring[2]; v_st[3] = v_ring[3];
     }
@@ -1818,6 +1805,39 @@ kernel void q4_spec_commit_dn_all30(
         S_head[dv2 * 32u + lane] = sv2;
         S_head[dv3 * 32u + lane] = sv3;
     }
+}
+
+// Grid: (16, 30, 1), TG: (128, 1, 1) -> race-free commit of shared q/k conv rings after q4_spec_commit_dn_all30!
+kernel void q4_spec_commit_dn_qk_all30(
+    device const Q4CommitLinearDesc* descs [[buffer(0)]],
+    constant Q4CommitArgs&           args  [[buffer(1)]],
+    uint2 tgid                             [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]]
+) {
+    const uint N = args.num_accept;
+    if (N == 0u || tid >= 128u) return;
+    const uint hk = tgid.x;
+    const uint dl = tgid.y;
+    device const Q4CommitLinearDesc& D = descs[dl];
+
+    const uint q_idx = hk * 128u + tid;
+    const uint k_idx = 2048u + hk * 128u + tid;
+    device coherent(device) float* q_st = D.conv_state + q_idx * 4u;
+    device coherent(device) float* k_st = D.conv_state + k_idx * 4u;
+
+    float q_ring[4] = { q_st[0], q_st[1], q_st[2], q_st[3] };
+    float k_ring[4] = { k_st[0], k_st[1], k_st[2], k_st[3] };
+    for (uint b = 0u; b < N; ++b) {
+        const uint sw = (args.start_pos + b + 3u) & 3u;
+        float q_new = D.replay_qkv[(ulong)b * 8192ul + q_idx];
+        float k_new = D.replay_qkv[(ulong)b * 8192ul + k_idx];
+        if (sw == 0u) { q_ring[0] = q_new; k_ring[0] = k_new; }
+        else if (sw == 1u) { q_ring[1] = q_new; k_ring[1] = k_new; }
+        else if (sw == 2u) { q_ring[2] = q_new; k_ring[2] = k_new; }
+        else { q_ring[3] = q_new; k_ring[3] = k_new; }
+    }
+    q_st[0] = q_ring[0]; q_st[1] = q_ring[1]; q_st[2] = q_ring[2]; q_st[3] = q_ring[3];
+    k_st[0] = k_ring[0]; k_st[1] = k_ring[1]; k_st[2] = k_ring[2]; k_st[3] = k_ring[3];
 }
 
 // Grid: (32, 1, 1), TG: (256, 1, 1) -> 8192 channels, commits PLE dilated conv ring in 5 us!

@@ -1711,6 +1711,7 @@ pub struct Qwen4Engine {
     p_spec_lm_head: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_argmax_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_dn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_spec_commit_dn_qk: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_ple: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1757,6 +1758,7 @@ impl Qwen4Engine {
         let p_spec_lm_head = ctx.make_pipeline(&spec_lib, "q4_spec_lm_head_b5", false, None)?;
         let p_spec_argmax_final = ctx.make_pipeline(&spec_lib, "q4_spec_argmax_final_b", false, None)?;
         let p_spec_commit_dn = ctx.make_pipeline(&spec_lib, "q4_spec_commit_dn_all30", false, None)?;
+        let p_spec_commit_dn_qk = ctx.make_pipeline(&spec_lib, "q4_spec_commit_dn_qk_all30", false, None)?;
         let p_spec_commit_ple = ctx.make_pipeline(&spec_lib, "q4_spec_commit_ple", false, None)?;
         let p_embed_batch = ctx.make_pipeline(&lib, "q4_embed_batch", false, None)?;
         let p_gemm_mma = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None)?;
@@ -2170,6 +2172,7 @@ impl Qwen4Engine {
             p_spec_lm_head,
             p_spec_argmax_final,
             p_spec_commit_dn,
+            p_spec_commit_dn_qk,
             p_spec_commit_ple,
             p_embed_batch,
             p_gemm_mma,
@@ -3413,7 +3416,7 @@ impl Qwen4Engine {
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 commit encoder failed")?;
 
-        // 1. Commit all 30 DeltaNet layers in 1 single dispatch!
+        // 1. Commit all 30 DeltaNet recurrent states & v conv rings (reads k_st read-only!)
         enc.setComputePipelineState(&self.p_spec_commit_dn);
         self.ctx.bind_buf(&self.spec.commit_descs, 0, 0);
         self.ctx.bind_buf(&self.spec.commit_args, 0, 1);
@@ -3421,6 +3424,17 @@ impl Qwen4Engine {
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             mtl_size(32, self.cfg.num_linear_layers, 1),
             mtl_size(256, 1, 1),
+        );
+        self.ctx.barrier_dispatch(&enc);
+
+        // 1b. Race-free commit of shared q/k conv rings (16 unique hk per layer)
+        enc.setComputePipelineState(&self.p_spec_commit_dn_qk);
+        self.ctx.bind_buf(&self.spec.commit_descs, 0, 0);
+        self.ctx.bind_buf(&self.spec.commit_args, 0, 1);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(16, self.cfg.num_linear_layers, 1),
+            mtl_size(128, 1, 1),
         );
 
         // 2. Commit PLE dilated conv ring in 1 tiny dispatch!
@@ -4064,6 +4078,7 @@ mod tests {
             ("q4_spec_lm_head_b5", false),
             ("q4_spec_argmax_final_b", false),
             ("q4_spec_commit_dn_all30", false),
+            ("q4_spec_commit_dn_qk_all30", false),
             ("q4_spec_commit_ple", false),
         ] {
             let _ = ctx

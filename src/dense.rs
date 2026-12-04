@@ -23,7 +23,17 @@ const DENSE_SHADER: &str = include_str!("../shaders/dense.metal");
 
 pub const DENSE_PREFILL_CHUNK: usize = 128;
 pub const DENSE_MAX_SPEC_B: usize = 4;
+pub const DENSE_MAX_BATCH_SLOTS: usize = 4;
 pub const DENSE_BURST_CHUNK: usize = 32;
+const DENSE_MULTI_SLOT_META_STRIDE: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DenseMultiSlotMeta {
+    k_caches: [u64; DENSE_MAX_BATCH_SLOTS],
+    v_caches: [u64; DENSE_MAX_BATCH_SLOTS],
+    slot_pos: [u32; DENSE_MAX_BATCH_SLOTS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1183,8 +1193,12 @@ pub struct DenseEngine {
     p_prescale_inter: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_attn_prep_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gqa_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_attn_prep_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gqa_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 
     kv_caches: Vec<DenseKvCache>,
+    extra_kv_slots: Vec<Option<Vec<DenseKvCache>>>,
+    extra_slot_pos: [u32; DENSE_MAX_BATCH_SLOTS],
 
     // Persistent B=1 scratch (kept alive for GPU residency pointers in DenseScratchDesc)
     #[allow(dead_code)]
@@ -1250,6 +1264,7 @@ pub struct DenseEngine {
     b_args_o: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_dn: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_attn: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_multi_slot_meta: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
 impl Drop for DenseEngine {
@@ -1292,6 +1307,8 @@ impl DenseEngine {
         let p_prescale_inter = ctx.make_pipeline(&lib, "dense_prescale_inter_batch", false, None)?;
         let p_attn_prep_batch = ctx.make_pipeline(&lib, "dense_attn_prep_batch", false, None)?;
         let p_gqa_batch = ctx.make_pipeline(&lib, "dense_gqa_batch", false, None)?;
+        let p_attn_prep_multi_slot = ctx.make_pipeline(&lib, "dense_attn_prep_multi_slot", false, None)?;
+        let p_gqa_multi_slot = ctx.make_pipeline(&lib, "dense_gqa_multi_slot", false, None)?;
 
         let h = cfg.hidden_size;
         let i_dim = cfg.intermediate_size;
@@ -1407,6 +1424,7 @@ impl DenseEngine {
         let b_args_o = ctx.alloc_shared_zeroed(64)?;
         let b_args_dn = ctx.alloc_shared_zeroed(64)?;
         let b_args_attn = ctx.alloc_shared_zeroed(64)?;
+        let b_multi_slot_meta = ctx.alloc_shared_zeroed(cfg.num_layers * DENSE_MULTI_SLOT_META_STRIDE)?;
 
         ctx.commit_residency();
 
@@ -1442,7 +1460,11 @@ impl DenseEngine {
             p_prescale_inter,
             p_attn_prep_batch,
             p_gqa_batch,
+            p_attn_prep_multi_slot,
+            p_gqa_multi_slot,
             kv_caches,
+            extra_kv_slots: (0..DENSE_MAX_BATCH_SLOTS - 1).map(|_| None).collect(),
+            extra_slot_pos: [0; DENSE_MAX_BATCH_SLOTS],
             hidden,
             x_scaled,
             x_gsum,
@@ -1494,6 +1516,7 @@ impl DenseEngine {
             b_args_o,
             b_args_dn,
             b_args_attn,
+            b_multi_slot_meta,
         })
     }
 
@@ -2130,6 +2153,423 @@ impl DenseEngine {
         self.pos += num_accept as u32;
     }
 
+    /// Lazily allocate per-slot KV cache buffers for continuous batching (`slot` in `0..DENSE_MAX_BATCH_SLOTS`).
+    pub fn ensure_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= DENSE_MAX_BATCH_SLOTS {
+            return Err(format!("Dense batch slot {slot} exceeds max {DENSE_MAX_BATCH_SLOTS}"));
+        }
+        if slot == 0 {
+            return Ok(());
+        }
+        let idx = slot - 1;
+        if self.extra_kv_slots[idx].is_some() {
+            return Ok(());
+        }
+        let kv_bytes = self.cfg.num_key_value_heads * self.max_seq * self.cfg.head_dim * 2;
+        let mut caches = Vec::with_capacity(self.cfg.num_layers);
+        for _ in 0..self.cfg.num_layers {
+            caches.push(DenseKvCache {
+                k_cache: self.ctx.alloc_shared_zeroed(kv_bytes)?,
+                v_cache: self.ctx.alloc_shared_zeroed(kv_bytes)?,
+            });
+        }
+        self.ctx.commit_residency();
+        self.extra_kv_slots[idx] = Some(caches);
+        self.extra_slot_pos[slot] = 0;
+        Ok(())
+    }
+
+    pub fn slot_pos(&self, slot: usize) -> u32 {
+        if slot == 0 {
+            self.pos
+        } else {
+            self.extra_slot_pos[slot]
+        }
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot == 0 {
+            self.pos = 0;
+        } else if slot < DENSE_MAX_BATCH_SLOTS {
+            self.extra_slot_pos[slot] = 0;
+        }
+    }
+
+    fn swap_extra_slot(&mut self, slot: usize) {
+        debug_assert!(slot > 0 && slot < DENSE_MAX_BATCH_SLOTS);
+        let extra = self.extra_kv_slots[slot - 1]
+            .as_mut()
+            .expect("extra slot must be allocated before swap");
+        std::mem::swap(&mut self.kv_caches, extra);
+        std::mem::swap(&mut self.pos, &mut self.extra_slot_pos[slot]);
+    }
+
+    pub fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> StateSnapshot {
+        if slot == 0 {
+            return self.snapshot_state(tokens);
+        }
+        self.swap_extra_slot(slot);
+        let snap = self.snapshot_state(tokens);
+        self.swap_extra_slot(slot);
+        snap
+    }
+
+    pub fn restore_slot(&mut self, slot: usize, snap: &StateSnapshot) -> Result<(), String> {
+        self.ensure_slot(slot)?;
+        if slot == 0 {
+            self.restore_state(snap);
+            return Ok(());
+        }
+        self.swap_extra_slot(slot);
+        self.restore_state(snap);
+        self.swap_extra_slot(slot);
+        Ok(())
+    }
+
+    /// Prefill tokens into any batch slot (`0..DENSE_MAX_BATCH_SLOTS`).
+    /// When `compute_logits` is true, the final token's logits are placed in `self.logits_slice()`.
+    pub fn prefill_tokens_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_slot called with empty slice".into());
+        }
+        self.ensure_slot(slot)?;
+        if slot == 0 {
+            return self.prefill_tokens(tokens, compute_logits);
+        }
+        if tokens.len() == 1 && compute_logits {
+            let res = self.step_decode_multi_slot(&[(slot, tokens[0])])?;
+            let v = self.cfg.vocab_size;
+            let src = buf_slice::<f32>(&self.b_logits, v).to_vec();
+            buf_slice_mut::<f32>(&self.logits, v).copy_from_slice(&src);
+            return Ok(res[0]);
+        }
+        self.swap_extra_slot(slot);
+        let mut last = (0u32, 0.0f32);
+        let chunks: Vec<&[u32]> = tokens.chunks(DENSE_PREFILL_CHUNK).collect();
+        let mut err: Option<String> = None;
+        for (idx, ch) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            let mode = if compute_logits && is_last { 1 } else { 0 };
+            match self.run_batch_forward(ch, mode) {
+                Ok(res) => {
+                    if let Some(&r) = res.first() {
+                        last = r;
+                    }
+                }
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        self.swap_extra_slot(slot);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(last)
+    }
+
+    /// True single-pass GPU-batched continuous decode across `1..=4` independent sequences/KV slots.
+    /// Reads every model weight matrix ONCE per step for all active sequences; per-slot logits
+    /// are available via `self.batch_logits_slice(i)`.
+    pub fn step_decode_multi_slot(&mut self, active: &[(usize, u32)]) -> Result<Vec<(u32, f32)>, String> {
+        let b = active.len();
+        if b == 0 || b > DENSE_MAX_BATCH_SLOTS {
+            return Err(format!("step_decode_multi_slot batch size {b} must be in 1..={DENSE_MAX_BATCH_SLOTS}"));
+        }
+        for &(slot, _) in active {
+            self.ensure_slot(slot)?;
+            let pos = self.slot_pos(slot) as usize;
+            if pos >= self.max_seq {
+                return Err(format!("Slot {slot} sequence exceeded max_seq={}", self.max_seq));
+            }
+        }
+
+        let h = self.cfg.hidden_size;
+        let q_dim = self.cfg.q_dim();
+        let kv_dim = self.cfg.kv_dim();
+        let i_dim = self.cfg.intermediate_size;
+        let tgs_b = (b + 7) / 8;
+
+        {
+            let tids = buf_slice_mut::<u32>(&self.b_token_ids, b);
+            for (i, &(_, tok)) in active.iter().enumerate() {
+                tids[i] = tok;
+            }
+        }
+
+        // Write per-layer multi-slot KV pointers and current sequence positions (256-byte aligned per layer)
+        let meta_base = self.b_multi_slot_meta.contents().as_ptr() as *mut u8;
+        for l in 0..self.cfg.num_layers {
+            let mut meta = DenseMultiSlotMeta {
+                k_caches: [0; DENSE_MAX_BATCH_SLOTS],
+                v_caches: [0; DENSE_MAX_BATCH_SLOTS],
+                slot_pos: [0; DENSE_MAX_BATCH_SLOTS],
+            };
+            for (bi, &(slot, _)) in active.iter().enumerate() {
+                let kv = if slot == 0 {
+                    &self.kv_caches[l]
+                } else {
+                    &self.extra_kv_slots[slot - 1].as_ref().unwrap()[l]
+                };
+                meta.k_caches[bi] = kv.k_cache.gpuAddress();
+                meta.v_caches[bi] = kv.v_cache.gpuAddress();
+                meta.slot_pos[bi] = self.slot_pos(slot);
+            }
+            unsafe {
+                let dst = meta_base.add(l * DENSE_MULTI_SLOT_META_STRIDE) as *mut DenseMultiSlotMeta;
+                std::ptr::write(dst, meta);
+            }
+        }
+
+        let mk = |m: usize, k: usize, add_res: u32, has_bias: u32| DenseBatchArgs {
+            b: b as u32,
+            start_pos: 0,
+            max_seq: self.max_seq as u32,
+            m: m as u32,
+            k: k as u32,
+            add_residual: add_res,
+            has_bias,
+            eps: self.cfg.rms_norm_eps,
+        };
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_base, 1)[0] = mk(h, h, 0, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_q, 1)[0] = mk(
+            q_dim,
+            h,
+            0,
+            if self.weights.has_qkv_bias && self.weights.layers[0].q_bias != 0 { 1 } else { 0 },
+        );
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_k, 1)[0] = mk(
+            kv_dim,
+            h,
+            0,
+            if self.weights.has_qkv_bias && self.weights.layers[0].k_bias != 0 { 1 } else { 0 },
+        );
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_v, 1)[0] = mk(
+            kv_dim,
+            h,
+            0,
+            if self.weights.has_qkv_bias && self.weights.layers[0].v_bias != 0 { 1 } else { 0 },
+        );
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_o, 1)[0] = mk(h, q_dim, 1, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_dn, 1)[0] = mk(h, i_dim, 1, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_attn, 1)[0] =
+            mk(h, h, 0, if self.weights.has_qk_norm { 1 } else { 0 });
+
+        self.decode_allocator.reset();
+        self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
+        let enc = self
+            .decode_cb
+            .computeCommandEncoder()
+            .ok_or("Dense multi-slot encoder failed")?;
+
+        // 0. Batched Embedding
+        enc.setComputePipelineState(&self.p_embed_batch);
+        self.ctx.bind_addr(self.weights.embed_tokens.packed, 0);
+        self.ctx.bind_buf(&self.b_token_ids, 0, 1);
+        self.ctx.bind_buf(&self.b_hidden, 0, 2);
+        self.ctx.bind_buf(&self.b_args_base, 0, 3);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        let dummy_addr = self.dummy_bias.gpuAddress();
+        for l in 0..self.cfg.num_layers {
+            let lw = &self.weights.layers[l];
+            let meta_off = (l * DENSE_MULTI_SLOT_META_STRIDE) as u64;
+
+            // 1. Input RMSNorm
+            enc.setComputePipelineState(&self.p_rmsnorm_batch);
+            self.ctx.bind_buf(&self.b_hidden, 0, 0);
+            self.ctx.bind_addr(lw.input_layernorm, 1);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
+            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            // 2. Q, K, V projections (weights read ONCE for all B sequences)
+            enc.setComputePipelineState(&self.p_q4_matmul);
+            self.ctx.bind_addr(lw.q_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+            self.ctx.bind_addr(if lw.q_bias != 0 { lw.q_bias } else { dummy_addr }, 3);
+            self.ctx.bind_buf(&self.b_q_tmp, 0, 4);
+            self.ctx.bind_buf(&self.b_args_q, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+
+            self.ctx.bind_addr(lw.k_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+            self.ctx.bind_addr(if lw.k_bias != 0 { lw.k_bias } else { dummy_addr }, 3);
+            self.ctx.bind_buf(&self.b_k_tmp, 0, 4);
+            self.ctx.bind_buf(&self.b_args_k, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+
+            self.ctx.bind_addr(lw.v_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+            self.ctx.bind_addr(if lw.v_bias != 0 { lw.v_bias } else { dummy_addr }, 3);
+            self.ctx.bind_buf(&self.b_v_tmp, 0, 4);
+            self.ctx.bind_buf(&self.b_args_v, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            // 3. Per-slot QK-Norm + RoPE + KV cache write
+            enc.setComputePipelineState(&self.p_attn_prep_multi_slot);
+            self.ctx.bind_buf(&self.b_q_tmp, 0, 0);
+            self.ctx.bind_buf(&self.b_k_tmp, 0, 1);
+            self.ctx.bind_buf(&self.b_v_tmp, 0, 2);
+            self.ctx.bind_addr(if lw.q_norm != 0 { lw.q_norm } else { dummy_addr }, 3);
+            self.ctx.bind_addr(if lw.k_norm != 0 { lw.k_norm } else { dummy_addr }, 4);
+            self.ctx.bind_buf(&self.b_q_rope, 0, 5);
+            self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 6);
+            self.ctx.bind_buf(&self.b_args_attn, 0, 7);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
+                mtl_size(256, 1, 1),
+            );
+            self.ctx.barrier_dispatch(&enc);
+
+            // 4. Per-slot Causal GQA
+            enc.setComputePipelineState(&self.p_gqa_multi_slot);
+            self.ctx.bind_buf(&self.b_q_rope, 0, 0);
+            self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 1);
+            self.ctx.bind_buf(&self.b_attn_scaled, 0, 2);
+            self.ctx.bind_buf(&self.b_attn_gsum, 0, 3);
+            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(self.cfg.num_attention_heads, b, 1),
+                mtl_size(256, 1, 1),
+            );
+            self.ctx.barrier_dispatch(&enc);
+
+            // 5. O-proj + residual
+            enc.setComputePipelineState(&self.p_q4_matmul);
+            self.ctx.bind_addr(lw.o_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_attn_gsum, 0, 2);
+            self.ctx.bind_addr(dummy_addr, 3);
+            self.ctx.bind_buf(&self.b_hidden, 0, 4);
+            self.ctx.bind_buf(&self.b_args_o, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            // 6. Post-attention RMSNorm
+            enc.setComputePipelineState(&self.p_rmsnorm_batch);
+            self.ctx.bind_buf(&self.b_hidden, 0, 0);
+            self.ctx.bind_addr(lw.post_attention_layernorm, 1);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
+            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            // 7. Fused Gate+Up+SwiGLU + 8. Down-proj + residual
+            enc.setComputePipelineState(&self.p_gate_up_batch);
+            self.ctx.bind_addr(lw.gate_up.packed, 0);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+            self.ctx.bind_buf(&self.b_inter, 0, 3);
+            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((i_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_prescale_inter);
+            self.ctx.bind_buf(&self.b_inter, 0, 0);
+            self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
+            self.ctx.bind_buf(&self.b_args_base, 0, 3);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_q4_matmul);
+            self.ctx.bind_addr(lw.down_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
+            self.ctx.bind_addr(dummy_addr, 3);
+            self.ctx.bind_buf(&self.b_hidden, 0, 4);
+            self.ctx.bind_buf(&self.b_args_dn, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+        }
+
+        // Final norm + batched LM head + per-slot argmax
+        enc.setComputePipelineState(&self.p_rmsnorm_batch);
+        self.ctx.bind_buf(&self.b_hidden, 0, 0);
+        self.ctx.bind_addr(self.weights.final_norm, 1);
+        self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
+        self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
+        self.ctx.bind_buf(&self.b_args_base, 0, 4);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        buf_slice_mut::<DenseLmArgs>(&self.lm_args, 1)[0] = DenseLmArgs {
+            vocab_size: self.cfg.vocab_size as u32,
+            b: b as u32,
+        };
+        enc.setComputePipelineState(&self.p_lm_batch);
+        self.ctx.bind_addr(self.weights.lm_head.packed, 0);
+        self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+        self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+        self.ctx.bind_buf(&self.b_logits, 0, 3);
+        self.ctx.bind_buf(&self.lm_args, 0, 4);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size((self.cfg.vocab_size + 7) / 8, 1, 1),
+            mtl_size(256, 1, 1),
+        );
+        self.ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&self.p_argmax_part);
+        self.ctx.bind_buf(&self.b_logits, 0, 0);
+        self.ctx.bind_buf(&self.argmax_part_val, 0, 1);
+        self.ctx.bind_buf(&self.argmax_part_idx, 0, 2);
+        self.ctx.bind_buf(&self.lm_args, 0, 3);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(64, b, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&self.p_argmax_final);
+        self.ctx.bind_buf(&self.argmax_part_val, 0, 0);
+        self.ctx.bind_buf(&self.argmax_part_idx, 0, 1);
+        self.ctx.bind_buf(&self.argmax_id, 0, 2);
+        self.ctx.bind_buf(&self.argmax_val, 0, 3);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, b, 1), mtl_size(64, 1, 1));
+
+        enc.endEncoding();
+        self.ctx.submit_and_wait4_fast(&self.decode_cb)?;
+
+        for &(slot, _) in active {
+            if slot == 0 {
+                self.pos += 1;
+            } else {
+                self.extra_slot_pos[slot] += 1;
+            }
+        }
+        let ids = buf_slice::<u32>(&self.argmax_id, b);
+        let vals = buf_slice::<f32>(&self.argmax_val, b);
+        Ok((0..b).map(|i| (ids[i], vals[i])).collect())
+    }
+
     pub fn xray_dense(&mut self) -> Result<(), String> {
         self.reset_state();
         // Warm up GPU clocks (~50 ms) before X-ray profiling so DVFS is at peak frequency
@@ -2283,5 +2723,9 @@ impl DenseEngine {
         let v = self.cfg.vocab_size;
         let all = buf_slice::<f32>(&self.b_logits, DENSE_MAX_SPEC_B * v);
         &all[b_idx * v..(b_idx + 1) * v]
+    }
+
+    pub fn batch_logits_slice(&self, b_idx: usize) -> &[f32] {
+        self.spec_logits_slice(b_idx)
     }
 }

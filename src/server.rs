@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::config::{detect_model_family, ModelFamily};
-use crate::dense::{DenseEngine, DENSE_MAX_SPEC_B};
+use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
 use crate::metal4::Metal4Context;
 use crate::model::{Qwen36Engine, StateSnapshot};
 use crate::moe::{MoeEngine, MOE_MAX_SPEC_B};
@@ -207,6 +207,7 @@ pub struct ServerConfig {
     pub mtp_explicit: bool,
     pub model_id: String,
     pub max_seq: usize,
+    pub max_batch: usize,
     pub idle_unload_secs: u64,
     pub lazy_load: bool,
     pub speculative: bool,
@@ -224,6 +225,8 @@ struct StatusMetrics {
     prefix_cache_bytes: AtomicU64,
     last_activity_epoch_ms: AtomicU64,
     requests_served: AtomicU64,
+    active_requests: AtomicUsize,
+    max_batch: usize,
     idle_unload_secs: u64,
 }
 
@@ -447,6 +450,905 @@ impl JsonObjectGuard {
     }
 }
 
+const INTERLEAVE_QUANTUM: usize = 16;
+
+struct ActiveSlot {
+    slot_id: usize,
+    job: GenerateJob,
+    prompt_len: usize,
+    cached_tokens: usize,
+    max_gen: usize,
+    apply_rep: bool,
+    sampler: Sampler,
+    generated_ids: Vec<u32>,
+    splitter: StreamTextSplitter,
+    full_content_so_far: String,
+    json_guard: JsonObjectGuard,
+    drafter: RequestDrafter,
+    eco: crate::mtp::EcoSpecEstimator,
+    mtp_vocab_limit: u32,
+    /// Last emitted token (already sent to client, waiting to be fed into the next decode step).
+    next_tok: u32,
+    ttft_ms: f64,
+    decode_t0: Instant,
+    finish_reason: String,
+    client_disconnected: bool,
+    spec_drafted: usize,
+    spec_accepted: usize,
+    done: bool,
+    /// Saved KV/SSM state when swapped out on single-slot engines (Qwen4 / Hybrid / StandardMoe).
+    saved_state: Option<StateSnapshot>,
+}
+
+impl ActiveSlot {
+    /// Emit a single verified token; returns true if this request is now finished.
+    fn emit_verified(&mut self, tok: u32, eos_ids: &[u32], tokenizer: &QwenTokenizer) -> bool {
+        if eos_ids.contains(&tok) {
+            self.finish_reason = "stop".to_string();
+            self.done = true;
+            return true;
+        }
+
+        self.generated_ids.push(tok);
+        self.drafter.push_token(tok);
+        let (r_delta, mut c_delta) = self.splitter.push(tokenizer, tok);
+
+        let mut hit_stop = false;
+        if self.job.json_object && !c_delta.is_empty() {
+            self.json_guard.feed(&c_delta);
+            if self.json_guard.done {
+                hit_stop = true;
+            }
+        }
+        if !self.job.stop_sequences.is_empty() && !c_delta.is_empty() {
+            let prev_len = self.full_content_so_far.len();
+            self.full_content_so_far.push_str(&c_delta);
+            if let Some(stop_pos) = check_stop_suffix(&self.full_content_so_far, &self.job.stop_sequences) {
+                c_delta = if stop_pos > prev_len {
+                    self.full_content_so_far[prev_len..stop_pos].to_string()
+                } else {
+                    String::new()
+                };
+                hit_stop = true;
+            }
+        }
+
+        if !r_delta.is_empty() || !c_delta.is_empty() {
+            if self
+                .job
+                .event_tx
+                .send(GenEvent::Delta {
+                    reasoning: r_delta,
+                    content: c_delta,
+                })
+                .is_err()
+            {
+                self.client_disconnected = true;
+                self.done = true;
+                return true;
+            }
+        }
+
+        if hit_stop {
+            self.finish_reason = "stop".to_string();
+            self.done = true;
+            return true;
+        }
+        if self.generated_ids.len() >= self.max_gen {
+            self.done = true;
+            return true;
+        }
+        false
+    }
+
+    fn processed_tokens(&self, current_pos: usize) -> Vec<u32> {
+        let processed_gen = current_pos.saturating_sub(self.prompt_len);
+        let mut all_toks = Vec::with_capacity(self.prompt_len + processed_gen);
+        all_toks.extend_from_slice(&self.job.prompt_tokens);
+        all_toks.extend_from_slice(&self.generated_ids[..processed_gen.min(self.generated_ids.len())]);
+        all_toks
+    }
+}
+
+fn push_prefix_snapshot(
+    cache: &mut VecDeque<(StateSnapshot, bool)>,
+    snap: StateSnapshot,
+    is_sys: bool,
+    metrics: &StatusMetrics,
+) {
+    let mut pinned = is_sys;
+    if let Some(pos) = cache.iter().position(|(s, _)| s.tokens == snap.tokens) {
+        pinned |= cache[pos].1;
+        cache.remove(pos);
+    }
+    let cap = if pinned { SYS_PREFIX_CACHE_SLOTS } else { PREFIX_CACHE_SLOTS };
+    while cache.iter().filter(|(_, p)| *p == pinned).count() >= cap {
+        if let Some(pos) = cache.iter().position(|(_, p)| *p == pinned) {
+            cache.remove(pos);
+        } else {
+            break;
+        }
+    }
+    cache.push_back((snap, pinned));
+    let total_b: usize = cache.iter().map(|(s, _)| s.approx_bytes()).sum();
+    metrics.prefix_cache_entries.store(cache.len(), Ordering::Relaxed);
+    metrics.prefix_cache_bytes.store(total_b as u64, Ordering::Relaxed);
+}
+
+fn finalize_active_slot(
+    mut slot: ActiveSlot,
+    eng: &mut SinterEngine,
+    loaded_slot_id: &mut Option<usize>,
+    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    session_bank: &mut SessionNgramBank,
+    metrics: &StatusMetrics,
+) {
+    session_bank.push_slice(&slot.job.prompt_tokens);
+    session_bank.push_slice(&slot.generated_ids);
+
+    if !slot.client_disconnected {
+        let (r_rem, c_rem) = slot.splitter.flush();
+        if !r_rem.is_empty() || !c_rem.is_empty() {
+            let _ = slot.job.event_tx.send(GenEvent::Delta {
+                reasoning: r_rem,
+                content: c_rem,
+            });
+        }
+
+        // Cache post-turn state for fast multi-turn conversations
+        if !slot.generated_ids.is_empty() {
+            match eng {
+                SinterEngine::Dense(dense_eng) => {
+                    let cur_pos = dense_eng.slot_pos(slot.slot_id) as usize;
+                    if cur_pos < dense_eng.max_seq.saturating_sub(16) {
+                        let all_toks = slot.processed_tokens(cur_pos);
+                        if all_toks.len() == cur_pos && all_toks.len() >= 8 {
+                            let snap = dense_eng.snapshot_slot(slot.slot_id, all_toks);
+                            push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                        }
+                    }
+                }
+                _ => {
+                    if *loaded_slot_id == Some(slot.slot_id) {
+                        let cur_pos = eng.pos() as usize;
+                        if cur_pos < eng.max_seq().saturating_sub(16) {
+                            let all_toks = slot.processed_tokens(cur_pos);
+                            if all_toks.len() == cur_pos && all_toks.len() >= 8 {
+                                let snap = eng.snapshot_state(all_toks);
+                                push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                            }
+                        }
+                    } else if let Some(snap) = slot.saved_state.take() {
+                        if snap.tokens.len() >= 8 && snap.tokens.len() < eng.max_seq().saturating_sub(16) {
+                            push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                        }
+                    }
+                }
+            }
+        }
+
+        let decode_secs = slot.decode_t0.elapsed().as_secs_f64();
+        let decode_tok_s = if slot.generated_ids.len() > 1 && decode_secs > 1e-6 {
+            (slot.generated_ids.len() - 1) as f64 / decode_secs
+        } else {
+            0.0
+        };
+
+        let _ = slot.job.event_tx.send(GenEvent::Done {
+            finish_reason: slot.finish_reason,
+            prompt_tokens: slot.prompt_len,
+            cached_tokens: slot.cached_tokens,
+            completion_tokens: slot.generated_ids.len(),
+            ttft_ms: slot.ttft_ms,
+            decode_tok_s,
+            spec_drafted: slot.spec_drafted,
+            spec_accepted: slot.spec_accepted,
+        });
+    }
+
+    if *loaded_slot_id == Some(slot.slot_id) {
+        *loaded_slot_id = None;
+    }
+    metrics.requests_served.fetch_add(1, Ordering::Relaxed);
+}
+
+fn save_resident_slot_if_needed(
+    eng: &mut SinterEngine,
+    active: &mut [ActiveSlot],
+    loaded_slot_id: &mut Option<usize>,
+) {
+    if matches!(eng, SinterEngine::Dense(_)) {
+        return;
+    }
+    if let Some(res_id) = *loaded_slot_id {
+        if let Some(prev) = active.iter_mut().find(|s| s.slot_id == res_id && !s.done) {
+            let cur_pos = eng.pos() as usize;
+            let all_toks = prev.processed_tokens(cur_pos);
+            prev.saved_state = Some(eng.snapshot_state(all_toks));
+        }
+        *loaded_slot_id = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_job_into_slot(
+    slot_id: usize,
+    job: GenerateJob,
+    eng: &mut SinterEngine,
+    active: &mut [ActiveSlot],
+    loaded_slot_id: &mut Option<usize>,
+    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    session_bank: &mut SessionNgramBank,
+    tokenizer: &QwenTokenizer,
+    metrics: &StatusMetrics,
+) -> Option<ActiveSlot> {
+    let req_t0 = Instant::now();
+    let prompt_len = job.prompt_tokens.len();
+
+    if prompt_len == 0 {
+        let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
+        return None;
+    }
+    if prompt_len >= eng.max_seq() {
+        let _ = job.event_tx.send(GenEvent::Error(format!(
+            "Prompt length {prompt_len} exceeds max_seq {}",
+            eng.max_seq()
+        )));
+        return None;
+    }
+
+    // If a single-slot engine currently holds another active request, save its KV/SSM state first.
+    save_resident_slot_if_needed(eng, active, loaded_slot_id);
+
+    // 1. Find longest strict prefix match in LRU cache (strict so final token runs fresh -> logits!)
+    let mut best_idx: Option<usize> = None;
+    let mut best_len = 0usize;
+    for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+        if snap.tokens.len() < prompt_len
+            && snap.tokens.len() > best_len
+            && job.prompt_tokens.starts_with(&snap.tokens)
+        {
+            best_len = snap.tokens.len();
+            best_idx = Some(idx);
+        }
+    }
+
+    let cached_tokens = if let Some(idx) = best_idx {
+        let (snap, pinned) = prefix_cache.remove(idx).unwrap();
+        let n = snap.tokens.len();
+        let restore_res = match eng {
+            SinterEngine::Dense(dense_eng) => dense_eng.restore_slot(slot_id, &snap),
+            _ => {
+                eng.restore_state(&snap);
+                Ok(())
+            }
+        };
+        prefix_cache.push_back((snap, pinned));
+        if let Err(e) = restore_res {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return None;
+        }
+        n
+    } else {
+        match eng {
+            SinterEngine::Dense(dense_eng) => {
+                if let Err(e) = dense_eng.ensure_slot(slot_id) {
+                    let _ = job.event_tx.send(GenEvent::Error(e));
+                    return None;
+                }
+                dense_eng.reset_slot(slot_id);
+            }
+            _ => eng.reset_state(),
+        }
+        0
+    };
+
+    // 2. Prefill uncached suffix; checkpoint system-prompt prefix (if any) and final prompt-1
+    let mut cursor = cached_tokens;
+    let mut sys_err: Option<String> = None;
+    if let Some(sys_len) = job.system_prefix_len {
+        if sys_len > cursor && sys_len < prompt_len - 1 {
+            let res = match eng {
+                SinterEngine::Dense(dense_eng) => {
+                    dense_eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..sys_len], false)
+                }
+                _ => eng.prefill_tokens(&job.prompt_tokens[cursor..sys_len], false),
+            };
+            match res {
+                Ok(_) => {
+                    let snap = match eng {
+                        SinterEngine::Dense(dense_eng) => {
+                            dense_eng.snapshot_slot(slot_id, job.prompt_tokens[..sys_len].to_vec())
+                        }
+                        _ => eng.snapshot_state(job.prompt_tokens[..sys_len].to_vec()),
+                    };
+                    push_prefix_snapshot(prefix_cache, snap, true, metrics);
+                    cursor = sys_len;
+                }
+                Err(e) => {
+                    sys_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let suffix = &job.prompt_tokens[cursor..];
+    let prefill_res = if let Some(e) = sys_err {
+        Err(e)
+    } else if suffix.len() >= 2 && prompt_len >= 8 {
+        let body = &suffix[..suffix.len() - 1];
+        let last_tok = *suffix.last().unwrap();
+        let body_res = match eng {
+            SinterEngine::Dense(dense_eng) => dense_eng.prefill_tokens_slot(slot_id, body, false),
+            _ => eng.prefill_tokens(body, false),
+        };
+        match body_res {
+            Ok(_) => {
+                let snap = match eng {
+                    SinterEngine::Dense(dense_eng) => {
+                        dense_eng.snapshot_slot(slot_id, job.prompt_tokens[..prompt_len - 1].to_vec())
+                    }
+                    _ => eng.snapshot_state(job.prompt_tokens[..prompt_len - 1].to_vec()),
+                };
+                push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                match eng {
+                    SinterEngine::Dense(dense_eng) => {
+                        dense_eng.prefill_tokens_slot(slot_id, &[last_tok], true)
+                    }
+                    _ => eng.step_decode(last_tok),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else if suffix.len() == 1 {
+        match eng {
+            SinterEngine::Dense(dense_eng) => dense_eng.prefill_tokens_slot(slot_id, &[suffix[0]], true),
+            _ => eng.step_decode(suffix[0]),
+        }
+    } else {
+        match eng {
+            SinterEngine::Dense(dense_eng) => dense_eng.prefill_tokens_slot(slot_id, suffix, true),
+            _ => eng.prefill_tokens(suffix, true),
+        }
+    };
+
+    let (first_argmax, _) = match prefill_res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return None;
+        }
+    };
+
+    if !matches!(eng, SinterEngine::Dense(_)) {
+        *loaded_slot_id = Some(slot_id);
+    }
+
+    let eos_ids = eng.eos_token_ids().to_vec();
+    let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
+    match &mut *eng {
+        SinterEngine::Hybrid(hyb) => {
+            mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
+        }
+        SinterEngine::Qwen4(q4) => {
+            let _ = q4.prepare_mtp_dvocab(&job.prompt_tokens, &eos_ids);
+        }
+        _ => {}
+    }
+
+    let mut sampler = Sampler::new(job.sampling.clone());
+    let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &[]);
+    let json_guard = JsonObjectGuard::default();
+    if job.json_object && !job.started_in_thinking {
+        next_tok = json_guard.constrain_token(next_tok, eng.logits_slice(), tokenizer);
+    }
+    let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
+    let decode_t0 = Instant::now();
+    let max_gen = job.max_tokens.min(eng.max_seq().saturating_sub(prompt_len));
+    let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5;
+    let started_in_thinking = job.started_in_thinking;
+    let drafter = RequestDrafter::new(&job.prompt_tokens);
+
+    let mut slot = ActiveSlot {
+        slot_id,
+        job,
+        prompt_len,
+        cached_tokens,
+        max_gen,
+        apply_rep,
+        sampler,
+        generated_ids: Vec::with_capacity(max_gen.min(4096)),
+        splitter: StreamTextSplitter::new(started_in_thinking),
+        full_content_so_far: String::new(),
+        json_guard,
+        drafter,
+        eco: crate::mtp::EcoSpecEstimator::new(eng.top_k()),
+        mtp_vocab_limit,
+        next_tok,
+        ttft_ms,
+        decode_t0,
+        finish_reason: "length".to_string(),
+        client_disconnected: false,
+        spec_drafted: 0,
+        spec_accepted: 0,
+        done: false,
+        saved_state: None,
+    };
+
+    if max_gen == 0 {
+        slot.done = true;
+        finalize_active_slot(slot, eng, loaded_slot_id, prefix_cache, session_bank, metrics);
+        return None;
+    }
+
+    // Immediately stream token 0 so concurrent requests achieve instant TTFT!
+    if slot.emit_verified(next_tok, &eos_ids, tokenizer) {
+        finalize_active_slot(slot, eng, loaded_slot_id, prefix_cache, session_bank, metrics);
+        return None;
+    }
+
+    Some(slot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_single_slot_quantum(
+    slot: &mut ActiveSlot,
+    eng: &mut SinterEngine,
+    session_bank: &SessionNgramBank,
+    tokenizer: &QwenTokenizer,
+    quantum_tokens: usize,
+    allow_mtp: bool,
+) {
+    if slot.done || slot.generated_ids.len() >= slot.max_gen {
+        slot.done = true;
+        return;
+    }
+    let eos_ids = eng.eos_token_ids().to_vec();
+    let remaining_total = slot.max_gen.saturating_sub(slot.generated_ids.len());
+    let budget = remaining_total.min(quantum_tokens);
+    if budget == 0 {
+        slot.done = true;
+        return;
+    }
+
+    // Fast GPU-resident greedy burst for Dense (slot 0) and StandardMoe!
+    let use_burst = match eng {
+        SinterEngine::Dense(_) => slot.slot_id == 0,
+        SinterEngine::StandardMoe(_) => true,
+        _ => false,
+    } && slot.job.sampling.temperature <= 0.0
+        && !slot.apply_rep
+        && !slot.job.json_object;
+
+    if use_burst {
+        match eng {
+            SinterEngine::Dense(dense_eng) => {
+                let pos_before = dense_eng.pos;
+                let gen_before = slot.generated_ids.len();
+                let mut stopped = false;
+                if let Err(e) = dense_eng.step_decode_greedy_burst(slot.next_tok, budget, &eos_ids, |tok| {
+                    if stopped {
+                        return false;
+                    }
+                    if slot.emit_verified(tok, &eos_ids, tokenizer) {
+                        stopped = true;
+                        return false;
+                    }
+                    true
+                }) {
+                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                    slot.client_disconnected = true;
+                    slot.done = true;
+                    return;
+                }
+                let kept = slot.generated_ids.len().saturating_sub(gen_before) as u32;
+                let target_pos = pos_before + kept;
+                if dense_eng.pos > target_pos {
+                    dense_eng.pos = target_pos;
+                }
+                if !slot.done {
+                    if let Some(&last) = slot.generated_ids.last() {
+                        slot.next_tok = last;
+                    }
+                }
+                return;
+            }
+            SinterEngine::StandardMoe(moe_eng) => {
+                let pos_before = moe_eng.pos;
+                let gen_before = slot.generated_ids.len();
+                let mut stopped = false;
+                if let Err(e) = moe_eng.step_persistent_burst(slot.next_tok, budget, &eos_ids, |tok| {
+                    if stopped {
+                        return false;
+                    }
+                    if slot.emit_verified(tok, &eos_ids, tokenizer) {
+                        stopped = true;
+                        return false;
+                    }
+                    true
+                }) {
+                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                    slot.client_disconnected = true;
+                    slot.done = true;
+                    return;
+                }
+                let kept = slot.generated_ids.len().saturating_sub(gen_before) as u32;
+                let target_pos = pos_before + kept;
+                if moe_eng.pos > target_pos {
+                    moe_eng.truncate_to(target_pos);
+                }
+                if !slot.done {
+                    if let Some(&last) = slot.generated_ids.last() {
+                        slot.next_tok = last;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let mut draft_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT);
+    let mut batch_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT + 1);
+    let target_len = (slot.generated_ids.len() + budget).min(slot.max_gen);
+
+    while !slot.done && slot.generated_ids.len() < target_len {
+        let remaining = target_len.saturating_sub(slot.generated_ids.len());
+        let seq_room = eng.max_seq().saturating_sub(eng.pos() as usize + 1);
+        let max_k = if slot.job.speculative && !(slot.job.json_object && slot.json_guard.needs_check()) {
+            remaining.saturating_sub(1).min(seq_room).min(eng.max_spec_draft())
+        } else {
+            0
+        };
+
+        let mut used_mtp = false;
+        let mut mtp_aborted = false;
+        let mut tree_mode = 0u32;
+        draft_buf.clear();
+
+        let plan = if max_k > 0 {
+            let k_ng = slot
+                .drafter
+                .propose(session_bank, max_k, allow_mtp && eng.has_mtp(), &eos_ids, &mut draft_buf);
+            if k_ng > 0 {
+                crate::mtp::SpecPlan::Linear(k_ng)
+            } else if allow_mtp {
+                if let SinterEngine::Hybrid(hyb) = eng {
+                    if hyb.mtp.is_some() {
+                        let td = Instant::now();
+                        let ask_k = max_k.min(4);
+                        match hyb.mtp_draft_top2_with_early_stop(
+                            slot.next_tok,
+                            ask_k,
+                            slot.mtp_vocab_limit,
+                            0.16,
+                            0.66,
+                        ) {
+                            Ok(cands) if !cands.is_empty() => {
+                                let d_ms = td.elapsed().as_secs_f64() * 1000.0;
+                                let p = crate::mtp::pick_optimal_spec_plan(
+                                    &cands,
+                                    d_ms.min(2.8),
+                                    max_k,
+                                    slot.eco.scale(),
+                                );
+                                match p {
+                                    crate::mtp::SpecPlan::Abort => {
+                                        mtp_aborted = true;
+                                    }
+                                    crate::mtp::SpecPlan::Linear(k) => {
+                                        draft_buf.clear();
+                                        for c in &cands[..k] {
+                                            draft_buf.push(c.tok1);
+                                        }
+                                        used_mtp = true;
+                                    }
+                                    crate::mtp::SpecPlan::RootSplit(d1a, d2a, d1b) => {
+                                        draft_buf.clear();
+                                        draft_buf.extend_from_slice(&[d1a, d2a, d1b]);
+                                        tree_mode = 1;
+                                        used_mtp = true;
+                                    }
+                                    crate::mtp::SpecPlan::Depth1Split(d1a, d2a, d2b) => {
+                                        draft_buf.clear();
+                                        draft_buf.extend_from_slice(&[d1a, d2a, d2b]);
+                                        tree_mode = 2;
+                                        used_mtp = true;
+                                    }
+                                }
+                                p
+                            }
+                            Ok(_) => crate::mtp::SpecPlan::Abort,
+                            Err(e) => {
+                                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                slot.client_disconnected = true;
+                                slot.done = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        crate::mtp::SpecPlan::Abort
+                    }
+                } else if let SinterEngine::Qwen4(q4) = eng {
+                    if q4.mtp.is_some() {
+                        let td = Instant::now();
+                        let ask_k = max_k.min(4);
+                        const Q4_MIN_CONT: [f32; 5] = [0.22, 0.16, 0.14, 0.12, 0.10];
+                        match q4.mtp_draft_chain(slot.next_tok, ask_k, &Q4_MIN_CONT) {
+                            Ok(cands) if !cands.is_empty() => {
+                                let d_ms = td.elapsed().as_secs_f64() * 1000.0;
+                                let k_m = Qwen4Engine::pick_qwen4_draft_k(&cands, d_ms, max_k);
+                                if k_m == 0 {
+                                    mtp_aborted = true;
+                                    crate::mtp::SpecPlan::Abort
+                                } else {
+                                    draft_buf.clear();
+                                    for c in &cands[..k_m] {
+                                        draft_buf.push(c.tok1);
+                                    }
+                                    used_mtp = true;
+                                    crate::mtp::SpecPlan::Linear(k_m)
+                                }
+                            }
+                            Ok(_) => {
+                                mtp_aborted = true;
+                                crate::mtp::SpecPlan::Abort
+                            }
+                            Err(e) => {
+                                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                slot.client_disconnected = true;
+                                slot.done = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        crate::mtp::SpecPlan::Abort
+                    }
+                } else {
+                    crate::mtp::SpecPlan::Abort
+                }
+            } else {
+                crate::mtp::SpecPlan::Abort
+            }
+        } else {
+            crate::mtp::SpecPlan::Abort
+        };
+
+        if slot.job.json_object && plan != crate::mtp::SpecPlan::Abort {
+            let mut sim = slot.json_guard.clone();
+            let mut ok = true;
+            for &dt in &draft_buf {
+                if let Ok(piece) = tokenizer.decode(&[dt], true) {
+                    if sim.needs_check() && !sim.is_valid_next_text(&piece) {
+                        ok = false;
+                        break;
+                    }
+                    sim.feed(&piece);
+                }
+            }
+            if sim.needs_check() {
+                ok = false;
+            }
+            if !ok {
+                if used_mtp {
+                    mtp_aborted = true;
+                    used_mtp = false;
+                }
+                draft_buf.clear();
+            }
+        }
+
+        if plan == crate::mtp::SpecPlan::Abort || draft_buf.is_empty() {
+            let step_res = match &mut *eng {
+                SinterEngine::Hybrid(hyb) if mtp_aborted => hyb.step_decode_after_mtp_abort(slot.next_tok),
+                SinterEngine::Qwen4(q4) if mtp_aborted => q4.step_decode_inner(slot.next_tok, false),
+                other => other.step_decode(slot.next_tok),
+            };
+            match step_res {
+                Ok((argmax_id, _)) => {
+                    let mut new_tok = slot.sampler.sample(eng.logits_slice(), argmax_id, &slot.generated_ids);
+                    if slot.job.json_object {
+                        new_tok = slot.json_guard.constrain_token(new_tok, eng.logits_slice(), tokenizer);
+                    }
+                    if slot.emit_verified(new_tok, &eos_ids, tokenizer) {
+                        break;
+                    }
+                    slot.next_tok = new_tok;
+                }
+                Err(e) => {
+                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                    slot.client_disconnected = true;
+                    slot.done = true;
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let k = draft_buf.len();
+        batch_buf.clear();
+        batch_buf.push(slot.next_tok);
+        batch_buf.extend_from_slice(&draft_buf[..k]);
+
+        let argmaxes = match eng.verify_spec_tree(&batch_buf, tree_mode) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                slot.client_disconnected = true;
+                slot.done = true;
+                break;
+            }
+        };
+        if let SinterEngine::Hybrid(hyb) = eng {
+            slot.eco.observe(batch_buf.len(), hyb.last_avg_unique_switch_experts());
+        }
+
+        let mut path_slots = Vec::with_capacity(6);
+        path_slots.push(0usize);
+        let mut accepted_toks = Vec::with_capacity(5);
+        let next_after_batch: u32;
+        let mut recent_scratch: Vec<u32> = if slot.apply_rep {
+            slot.generated_ids.clone()
+        } else {
+            Vec::new()
+        };
+
+        if tree_mode == 0 {
+            let mut correction_tok = 0u32;
+            let mut matched_all = true;
+            for i in 0..k {
+                let recent_ref: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                match slot.sampler.verify_draft_token(
+                    draft_buf[i],
+                    eng.spec_logits_slice(i),
+                    argmaxes[i].0,
+                    recent_ref,
+                ) {
+                    Ok(()) => {
+                        path_slots.push(i + 1);
+                        accepted_toks.push(draft_buf[i]);
+                        if slot.apply_rep {
+                            recent_scratch.push(draft_buf[i]);
+                        }
+                    }
+                    Err(correction) => {
+                        correction_tok = correction;
+                        matched_all = false;
+                        break;
+                    }
+                }
+            }
+            if matched_all {
+                let recent_ref: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                next_after_batch = slot.sampler.sample(eng.spec_logits_slice(k), argmaxes[k].0, recent_ref);
+            } else {
+                next_after_batch = correction_tok;
+            }
+        } else if tree_mode == 1 {
+            let r0: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+            match slot
+                .sampler
+                .verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0)
+            {
+                Ok(()) => {
+                    path_slots.push(1);
+                    accepted_toks.push(draft_buf[0]);
+                    if slot.apply_rep {
+                        recent_scratch.push(draft_buf[0]);
+                    }
+                    let r1: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                    match slot
+                        .sampler
+                        .verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1)
+                    {
+                        Ok(()) => {
+                            path_slots.push(2);
+                            accepted_toks.push(draft_buf[1]);
+                            if slot.apply_rep {
+                                recent_scratch.push(draft_buf[1]);
+                            }
+                            let r2: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                            next_after_batch = slot.sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
+                        }
+                        Err(c1) => {
+                            next_after_batch = c1;
+                        }
+                    }
+                }
+                Err(c0) if c0 == draft_buf[2] => {
+                    path_slots.push(3);
+                    accepted_toks.push(draft_buf[2]);
+                    if slot.apply_rep {
+                        recent_scratch.push(draft_buf[2]);
+                    }
+                    let r3: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                    next_after_batch = slot.sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
+                }
+                Err(c0) => {
+                    next_after_batch = c0;
+                }
+            }
+        } else {
+            let r0: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+            match slot
+                .sampler
+                .verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0)
+            {
+                Ok(()) => {
+                    path_slots.push(1);
+                    accepted_toks.push(draft_buf[0]);
+                    if slot.apply_rep {
+                        recent_scratch.push(draft_buf[0]);
+                    }
+                    let r1: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                    match slot
+                        .sampler
+                        .verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1)
+                    {
+                        Ok(()) => {
+                            path_slots.push(2);
+                            accepted_toks.push(draft_buf[1]);
+                            if slot.apply_rep {
+                                recent_scratch.push(draft_buf[1]);
+                            }
+                            let r2: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                            next_after_batch = slot.sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
+                        }
+                        Err(c1) if c1 == draft_buf[2] => {
+                            path_slots.push(3);
+                            accepted_toks.push(draft_buf[2]);
+                            if slot.apply_rep {
+                                recent_scratch.push(draft_buf[2]);
+                            }
+                            let r3: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
+                            next_after_batch = slot.sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
+                        }
+                        Err(c1) => {
+                            next_after_batch = c1;
+                        }
+                    }
+                }
+                Err(c0) => {
+                    next_after_batch = c0;
+                }
+            }
+        }
+
+        let accepted_drafts = accepted_toks.len();
+        if let Err(e) = eng.commit_spec_path(&batch_buf, tree_mode, &path_slots, used_mtp) {
+            let _ = slot.job.event_tx.send(GenEvent::Error(e));
+            slot.client_disconnected = true;
+            slot.done = true;
+            break;
+        }
+        if let SinterEngine::Hybrid(hyb) = eng {
+            hyb.mtp_record_spec_path(&batch_buf, &path_slots, used_mtp);
+        }
+
+        let eff_k = if tree_mode == 0 { k } else { 2 };
+        slot.spec_drafted += eff_k;
+        slot.spec_accepted += accepted_drafts;
+        if !used_mtp {
+            slot.drafter.record_outcome(k, accepted_drafts);
+        }
+
+        let mut stopped_mid_batch = false;
+        for &t in &accepted_toks {
+            if slot.emit_verified(t, &eos_ids, tokenizer) {
+                stopped_mid_batch = true;
+                break;
+            }
+        }
+        if stopped_mid_batch {
+            break;
+        }
+        if slot.emit_verified(next_after_batch, &eos_ids, tokenizer) {
+            break;
+        }
+        slot.next_tok = next_after_batch;
+    }
+}
+
 fn spawn_gpu_worker(
     cfg: ServerConfig,
     tokenizer: Arc<QwenTokenizer>,
@@ -612,28 +1514,16 @@ fn spawn_gpu_worker(
                 }
             };
 
-            let push_snapshot = |cache: &mut VecDeque<(StateSnapshot, bool)>,
-                                 snap: StateSnapshot,
-                                 is_sys: bool,
-                                 metrics: &StatusMetrics| {
-                // Avoid storing duplicate token sequences; preserve pinned status if promoted
-                let mut pinned = is_sys;
-                if let Some(pos) = cache.iter().position(|(s, _)| s.tokens == snap.tokens) {
-                    pinned |= cache[pos].1;
-                    cache.remove(pos);
-                }
-                let cap = if pinned { SYS_PREFIX_CACHE_SLOTS } else { PREFIX_CACHE_SLOTS };
-                while cache.iter().filter(|(_, p)| *p == pinned).count() >= cap {
-                    if let Some(pos) = cache.iter().position(|(_, p)| *p == pinned) {
-                        cache.remove(pos);
-                    } else {
-                        break;
-                    }
-                }
-                cache.push_back((snap, pinned));
-                let total_b: usize = cache.iter().map(|(s, _)| s.approx_bytes()).sum();
-                metrics.prefix_cache_entries.store(cache.len(), Ordering::Relaxed);
-                metrics.prefix_cache_bytes.store(total_b as u64, Ordering::Relaxed);
+            let max_batch = cfg.max_batch.clamp(1, DENSE_MAX_BATCH_SLOTS);
+            let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_batch);
+            let mut pending_jobs: VecDeque<GenerateJob> = VecDeque::new();
+            let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
+            let mut loaded_slot_id: Option<usize> = None;
+            let mut rr_cursor: usize = 0;
+            let mut rx_disconnected = false;
+
+            let pick_free_slot = |active: &[ActiveSlot], max_batch: usize| -> Option<usize> {
+                (0..max_batch).find(|&sid| !active.iter().any(|s| s.slot_id == sid))
             };
 
             if !cfg.lazy_load {
@@ -647,692 +1537,218 @@ fn spawn_gpu_worker(
             }
 
             loop {
-                let poll = Duration::from_secs(2);
-                match rx.recv_timeout(poll) {
-                    Ok(WorkerCmd::Unload(reply)) => {
+                // 1. Wait for work when idle, or drain incoming requests without blocking when active.
+                if active.is_empty() && pending_jobs.is_empty() {
+                    if !pending_unloads.is_empty() {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                        let _ = reply.send(current_phys_footprint_bytes());
-                    }
-                    Ok(WorkerCmd::Generate(job)) => {
-                        objc2::rc::autoreleasepool(|_| {
-                        last_active = Instant::now();
-                        metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
-
-                        if let Err(e) = load_model(&mut engine, &metrics) {
-                            let _ = job.event_tx.send(GenEvent::Error(e));
-                            return;
-                        }
-                        let eng = engine.as_mut().unwrap();
-                        let req_t0 = Instant::now();
-                        let prompt_len = job.prompt_tokens.len();
-
-                        if prompt_len == 0 {
-                            let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
-                            return;
-                        }
-                        if prompt_len >= eng.max_seq() {
-                            let _ = job.event_tx.send(GenEvent::Error(format!(
-                                "Prompt length {prompt_len} exceeds max_seq {}",
-                                eng.max_seq()
-                            )));
-                            return;
-                        }
-
-                        // 1. Find longest strict prefix match in LRU cache (strict so final token runs fresh -> logits!)
-                        let mut best_idx: Option<usize> = None;
-                        let mut best_len = 0usize;
-                        for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
-                            if snap.tokens.len() < prompt_len
-                                && snap.tokens.len() > best_len
-                                && job.prompt_tokens.starts_with(&snap.tokens)
-                            {
-                                best_len = snap.tokens.len();
-                                best_idx = Some(idx);
-                            }
-                        }
-
-                        let cached_tokens = if let Some(idx) = best_idx {
-                            let (snap, pinned) = prefix_cache.remove(idx).unwrap();
-                            eng.restore_state(&snap);
-                            let n = snap.tokens.len();
-                            prefix_cache.push_back((snap, pinned));
-                            n
-                        } else {
-                            eng.reset_state();
-                            0
-                        };
-
-                        // 2. Prefill uncached suffix; checkpoint system-prompt prefix (if any) and final prompt-1
-                        let mut cursor = cached_tokens;
-                        let mut sys_err: Option<String> = None;
-                        if let Some(sys_len) = job.system_prefix_len {
-                            if sys_len > cursor && sys_len < prompt_len - 1 {
-                                match eng.prefill_tokens(&job.prompt_tokens[cursor..sys_len], false) {
-                                    Ok(_) => {
-                                        let snap = eng.snapshot_state(job.prompt_tokens[..sys_len].to_vec());
-                                        push_snapshot(&mut prefix_cache, snap, true, &metrics);
-                                        cursor = sys_len;
-                                    }
-                                    Err(e) => {
-                                        sys_err = Some(e);
-                                    }
-                                }
-                            }
-                        }
-
-                        let suffix = &job.prompt_tokens[cursor..];
-                        let prefill_res = if let Some(e) = sys_err {
-                            Err(e)
-                        } else if suffix.len() >= 2 && prompt_len >= 8 {
-                            let body = &suffix[..suffix.len() - 1];
-                            let last_tok = *suffix.last().unwrap();
-                            match eng.prefill_tokens(body, false) {
-                                Ok(_) => {
-                                    let snap = eng.snapshot_state(job.prompt_tokens[..prompt_len - 1].to_vec());
-                                    push_snapshot(&mut prefix_cache, snap, false, &metrics);
-                                    eng.step_decode(last_tok)
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else if suffix.len() == 1 {
-                            eng.step_decode(suffix[0])
-                        } else {
-                            eng.prefill_tokens(suffix, true)
-                        };
-
-                        let (first_argmax, _) = match prefill_res {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let _ = job.event_tx.send(GenEvent::Error(e));
-                                return;
-                            }
-                        };
-
-                        let mut sampler = Sampler::new(job.sampling.clone());
-                        let mut generated_ids: Vec<u32> = Vec::with_capacity(job.max_tokens.min(4096));
-                        let mut splitter = StreamTextSplitter::new(job.started_in_thinking);
-                        let mut full_content_so_far = String::new();
-                        let mut json_guard = JsonObjectGuard::default();
-                        let mut drafter = RequestDrafter::new(&job.prompt_tokens);
-                        let mut draft_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT);
-                        let mut batch_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT + 1);
-                        let mut spec_drafted = 0usize;
-                        let mut spec_accepted = 0usize;
-                        let mut eco = crate::mtp::EcoSpecEstimator::new(eng.top_k());
-                        let eos_ids = eng.eos_token_ids().to_vec();
-                        let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
-                        match &mut *eng {
-                            SinterEngine::Hybrid(hyb) => {
-                                mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
-                            }
-                            SinterEngine::Qwen4(q4) => {
-                                let _ = q4.prepare_mtp_dvocab(&job.prompt_tokens, &eos_ids);
-                            }
-                            _ => {}
-                        }
-
-                        let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &generated_ids);
-                        if job.json_object && !job.started_in_thinking {
-                            next_tok = json_guard.constrain_token(next_tok, eng.logits_slice(), &tokenizer);
-                        }
-                        let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
-                        let decode_t0 = Instant::now();
-                        let mut finish_reason = "length".to_string();
-                        let mut client_disconnected = false;
-
-                        let max_gen = job.max_tokens.min(eng.max_seq().saturating_sub(prompt_len));
-                        let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5;
-
-                        // Helper to emit a single verified token; returns true if generation should stop.
-                        let emit_verified = |tok: u32,
-                                                 generated_ids: &mut Vec<u32>,
-                                                 drafter: &mut RequestDrafter,
-                                                 splitter: &mut StreamTextSplitter,
-                                                 full_content_so_far: &mut String,
-                                                 json_guard: &mut JsonObjectGuard,
-                                                 finish_reason: &mut String,
-                                                 client_disconnected: &mut bool|
-                         -> bool {
-                            if eos_ids.contains(&tok) {
-                                *finish_reason = "stop".to_string();
-                                return true;
-                            }
-
-                            generated_ids.push(tok);
-                            drafter.push_token(tok);
-                            let (r_delta, mut c_delta) = splitter.push(&tokenizer, tok);
-
-                            let mut hit_stop = false;
-                            if job.json_object && !c_delta.is_empty() {
-                                json_guard.feed(&c_delta);
-                                if json_guard.done {
-                                    hit_stop = true;
-                                }
-                            }
-                            if !job.stop_sequences.is_empty() && !c_delta.is_empty() {
-                                let prev_len = full_content_so_far.len();
-                                full_content_so_far.push_str(&c_delta);
-                                if let Some(stop_pos) = check_stop_suffix(full_content_so_far, &job.stop_sequences) {
-                                    c_delta = if stop_pos > prev_len {
-                                        full_content_so_far[prev_len..stop_pos].to_string()
-                                    } else {
-                                        String::new()
-                                    };
-                                    hit_stop = true;
-                                }
-                            }
-
-                            if !r_delta.is_empty() || !c_delta.is_empty() {
-                                if job
-                                    .event_tx
-                                    .send(GenEvent::Delta {
-                                        reasoning: r_delta,
-                                        content: c_delta,
-                                    })
-                                    .is_err()
-                                {
-                                    *client_disconnected = true;
-                                    return true;
-                                }
-                            }
-
-                            if hit_stop {
-                                *finish_reason = "stop".to_string();
-                                return true;
-                            }
-                            generated_ids.len() >= max_gen
-                        };
-
-                        // Fast GPU-resident streaming greedy burst for dense & standard MoE models!
-                        let use_dense_burst = matches!(eng, SinterEngine::Dense(_) | SinterEngine::StandardMoe(_))
-                            && job.sampling.temperature <= 0.0
-                            && !apply_rep
-                            && !job.json_object;
-                        if use_dense_burst && generated_ids.len() < max_gen {
-                            let stop_first = emit_verified(
-                                next_tok,
-                                &mut generated_ids,
-                                &mut drafter,
-                                &mut splitter,
-                                &mut full_content_so_far,
-                                &mut json_guard,
-                                &mut finish_reason,
-                                &mut client_disconnected,
-                            );
-                            if !stop_first {
-                                let remaining = max_gen.saturating_sub(generated_ids.len());
-                                if remaining > 0 {
-                                    match eng {
-                                        SinterEngine::Dense(dense_eng) => {
-                                            let pos_before = dense_eng.pos;
-                                            let gen_before = generated_ids.len();
-                                            let mut stopped = false;
-                                            if let Err(e) = dense_eng.step_decode_greedy_burst(
-                                                next_tok,
-                                                remaining,
-                                                &eos_ids,
-                                                |tok| {
-                                                    if stopped {
-                                                        return false;
-                                                    }
-                                                    if emit_verified(
-                                                        tok,
-                                                        &mut generated_ids,
-                                                        &mut drafter,
-                                                        &mut splitter,
-                                                        &mut full_content_so_far,
-                                                        &mut json_guard,
-                                                        &mut finish_reason,
-                                                        &mut client_disconnected,
-                                                    ) {
-                                                        stopped = true;
-                                                        return false;
-                                                    }
-                                                    true
-                                                },
-                                            ) {
-                                                let _ = job.event_tx.send(GenEvent::Error(e));
-                                                client_disconnected = true;
-                                            }
-                                            let kept = generated_ids.len().saturating_sub(gen_before) as u32;
-                                            let target_pos = pos_before + kept;
-                                            if dense_eng.pos > target_pos {
-                                                dense_eng.pos = target_pos;
-                                            }
-                                        }
-                                        SinterEngine::StandardMoe(moe_eng) => {
-                                            let pos_before = moe_eng.pos;
-                                            let gen_before = generated_ids.len();
-                                            let mut stopped = false;
-                                            if let Err(e) = moe_eng.step_persistent_burst(
-                                                next_tok,
-                                                remaining,
-                                                &eos_ids,
-                                                |tok| {
-                                                    if stopped {
-                                                        return false;
-                                                    }
-                                                    if emit_verified(
-                                                        tok,
-                                                        &mut generated_ids,
-                                                        &mut drafter,
-                                                        &mut splitter,
-                                                        &mut full_content_so_far,
-                                                        &mut json_guard,
-                                                        &mut finish_reason,
-                                                        &mut client_disconnected,
-                                                    ) {
-                                                        stopped = true;
-                                                        return false;
-                                                    }
-                                                    true
-                                                },
-                                            ) {
-                                                let _ = job.event_tx.send(GenEvent::Error(e));
-                                                client_disconnected = true;
-                                            }
-                                            let kept = generated_ids.len().saturating_sub(gen_before) as u32;
-                                            let target_pos = pos_before + kept;
-                                            if moe_eng.pos > target_pos {
-                                                moe_eng.truncate_to(target_pos);
-                                            }
-                                        }
-                                        SinterEngine::Hybrid(_) | SinterEngine::Qwen4(_) => {}
-                                    }
-                                }
-                            }
-                        } else {
-                        while generated_ids.len() < max_gen {
-                            if emit_verified(
-                                next_tok,
-                                &mut generated_ids,
-                                &mut drafter,
-                                &mut splitter,
-                                &mut full_content_so_far,
-                                &mut json_guard,
-                                &mut finish_reason,
-                                &mut client_disconnected,
-                            ) {
-                                break;
-                            }
-
-                            let remaining = max_gen.saturating_sub(generated_ids.len());
-                            let seq_room = eng.max_seq().saturating_sub(eng.pos() as usize + 1);
-                            let max_k = if job.speculative && !(job.json_object && json_guard.needs_check()) {
-                                remaining.saturating_sub(1).min(seq_room).min(eng.max_spec_draft())
-                            } else {
-                                0
-                            };
-
-                            let mut used_mtp = false;
-                            let mut mtp_aborted = false;
-                            let mut tree_mode = 0u32;
-                            let plan = if max_k > 0 {
-                                let k_ng = drafter.propose(&session_bank, max_k, eng.has_mtp(), &eos_ids, &mut draft_buf);
-                                if k_ng > 0 {
-                                    crate::mtp::SpecPlan::Linear(k_ng)
-                                } else if let SinterEngine::Hybrid(hyb) = eng {
-                                    if hyb.mtp.is_some() {
-                                        let td = Instant::now();
-                                        let ask_k = max_k.min(4);
-                                        match hyb.mtp_draft_top2_with_early_stop(next_tok, ask_k, mtp_vocab_limit, 0.16, 0.66) {
-                                            Ok(cands) if !cands.is_empty() => {
-                                                let d_ms = td.elapsed().as_secs_f64() * 1000.0;
-                                                let p = crate::mtp::pick_optimal_spec_plan(&cands, d_ms.min(2.8), max_k, eco.scale());
-                                                match p {
-                                                    crate::mtp::SpecPlan::Abort => {
-                                                        mtp_aborted = true;
-                                                    }
-                                                    crate::mtp::SpecPlan::Linear(k) => {
-                                                        draft_buf.clear();
-                                                        for c in &cands[..k] {
-                                                            draft_buf.push(c.tok1);
-                                                        }
-                                                        used_mtp = true;
-                                                    }
-                                                    crate::mtp::SpecPlan::RootSplit(d1a, d2a, d1b) => {
-                                                        draft_buf.clear();
-                                                        draft_buf.extend_from_slice(&[d1a, d2a, d1b]);
-                                                        tree_mode = 1;
-                                                        used_mtp = true;
-                                                    }
-                                                    crate::mtp::SpecPlan::Depth1Split(d1a, d2a, d2b) => {
-                                                        draft_buf.clear();
-                                                        draft_buf.extend_from_slice(&[d1a, d2a, d2b]);
-                                                        tree_mode = 2;
-                                                        used_mtp = true;
-                                                    }
-                                                }
-                                                p
-                                            }
-                                            Ok(_) => crate::mtp::SpecPlan::Abort,
-                                            Err(e) => {
-                                                let _ = job.event_tx.send(GenEvent::Error(e));
-                                                client_disconnected = true;
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        crate::mtp::SpecPlan::Abort
-                                    }
-                                } else if let SinterEngine::Qwen4(q4) = eng {
-                                    if q4.mtp.is_some() {
-                                        let td = Instant::now();
-                                        let ask_k = max_k.min(4);
-                                        const Q4_MIN_CONT: [f32; 5] = [0.22, 0.16, 0.14, 0.12, 0.10];
-                                        match q4.mtp_draft_chain(next_tok, ask_k, &Q4_MIN_CONT) {
-                                            Ok(cands) if !cands.is_empty() => {
-                                                let d_ms = td.elapsed().as_secs_f64() * 1000.0;
-                                                let k_m = Qwen4Engine::pick_qwen4_draft_k(&cands, d_ms, max_k);
-                                                if k_m == 0 {
-                                                    mtp_aborted = true;
-                                                    crate::mtp::SpecPlan::Abort
-                                                } else {
-                                                    draft_buf.clear();
-                                                    for c in &cands[..k_m] {
-                                                        draft_buf.push(c.tok1);
-                                                    }
-                                                    used_mtp = true;
-                                                    crate::mtp::SpecPlan::Linear(k_m)
-                                                }
-                                            }
-                                            Ok(_) => {
-                                                mtp_aborted = true;
-                                                crate::mtp::SpecPlan::Abort
-                                            }
-                                            Err(e) => {
-                                                let _ = job.event_tx.send(GenEvent::Error(e));
-                                                client_disconnected = true;
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        crate::mtp::SpecPlan::Abort
-                                    }
-                                } else {
-                                    crate::mtp::SpecPlan::Abort
-                                }
-                            } else {
-                                crate::mtp::SpecPlan::Abort
-                            };
-
-                            if job.json_object && plan != crate::mtp::SpecPlan::Abort {
-                                // Abort speculative draft if any drafted token could violate JSON value-start rules.
-                                let mut sim = json_guard.clone();
-                                let mut ok = true;
-                                for &dt in &draft_buf {
-                                    if let Ok(piece) = tokenizer.decode(&[dt], true) {
-                                        if sim.needs_check() && !sim.is_valid_next_text(&piece) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        sim.feed(&piece);
-                                    }
-                                }
-                                if sim.needs_check() {
-                                    ok = false;
-                                }
-                                if !ok {
-                                    if used_mtp {
-                                        mtp_aborted = true;
-                                        used_mtp = false;
-                                    }
-                                    // Fall through to exact single-token constrained decode below.
-                                    draft_buf.clear();
-                                }
-                            }
-
-                            if plan == crate::mtp::SpecPlan::Abort || draft_buf.is_empty() {
-                                // Zero-overhead B=1 persistent megakernel fallback (preserving exact MTP pos if aborted!)
-                                let step_res = match &mut *eng {
-                                    SinterEngine::Hybrid(hyb) if mtp_aborted => hyb.step_decode_after_mtp_abort(next_tok),
-                                    SinterEngine::Qwen4(q4) if mtp_aborted => q4.step_decode_inner(next_tok, false),
-                                    other => other.step_decode(next_tok),
-                                };
-                                match step_res {
-                                    Ok((argmax_id, _)) => {
-                                        next_tok = sampler.sample(eng.logits_slice(), argmax_id, &generated_ids);
-                                        if job.json_object {
-                                            next_tok = json_guard.constrain_token(next_tok, eng.logits_slice(), &tokenizer);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = job.event_tx.send(GenEvent::Error(e));
-                                        client_disconnected = true;
-                                        break;
-                                    }
-                                }
-                                continue;
-                            }
-
-                            let k = draft_buf.len();
-                            // Lossless speculative batch/tree verification: batch = [next_tok, draft_0, ..., draft_{k-1}]
-                            batch_buf.clear();
-                            batch_buf.push(next_tok);
-                            batch_buf.extend_from_slice(&draft_buf[..k]);
-
-                            let argmaxes = match eng.verify_spec_tree(&batch_buf, tree_mode) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    let _ = job.event_tx.send(GenEvent::Error(e));
-                                    client_disconnected = true;
-                                    break;
-                                }
-                            };
-                            if let SinterEngine::Hybrid(hyb) = eng {
-                                eco.observe(batch_buf.len(), hyb.last_avg_unique_switch_experts());
-                            }
-
-                            let mut path_slots = Vec::with_capacity(6);
-                            path_slots.push(0usize);
-                            let mut accepted_toks = Vec::with_capacity(5);
-                            let next_after_batch: u32;
-                            let mut recent_scratch: Vec<u32> = if apply_rep {
-                                generated_ids.clone()
-                            } else {
-                                Vec::new()
-                            };
-
-                            if tree_mode == 0 {
-                                let mut correction_tok = 0u32;
-                                let mut matched_all = true;
-                                for i in 0..k {
-                                    let recent_ref: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                    match sampler.verify_draft_token(
-                                        draft_buf[i],
-                                        eng.spec_logits_slice(i),
-                                        argmaxes[i].0,
-                                        recent_ref,
-                                    ) {
-                                        Ok(()) => {
-                                            path_slots.push(i + 1);
-                                            accepted_toks.push(draft_buf[i]);
-                                            if apply_rep {
-                                                recent_scratch.push(draft_buf[i]);
-                                            }
-                                        }
-                                        Err(correction) => {
-                                            correction_tok = correction;
-                                            matched_all = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if matched_all {
-                                    let recent_ref: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                    next_after_batch =
-                                        sampler.sample(eng.spec_logits_slice(k), argmaxes[k].0, recent_ref);
-                                } else {
-                                    next_after_batch = correction_tok;
-                                }
-                            } else if tree_mode == 1 {
-                                // Root-Split [t0, d1a, d2a, d1b]
-                                let r0: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                match sampler.verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0) {
-                                    Ok(()) => {
-                                        path_slots.push(1);
-                                        accepted_toks.push(draft_buf[0]);
-                                        if apply_rep { recent_scratch.push(draft_buf[0]); }
-                                        let r1: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                        match sampler.verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1) {
-                                            Ok(()) => {
-                                                path_slots.push(2);
-                                                accepted_toks.push(draft_buf[1]);
-                                                if apply_rep { recent_scratch.push(draft_buf[1]); }
-                                                let r2: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                                next_after_batch = sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
-                                            }
-                                            Err(c1) => { next_after_batch = c1; }
-                                        }
-                                    }
-                                    Err(c0) if c0 == draft_buf[2] => {
-                                        path_slots.push(3);
-                                        accepted_toks.push(draft_buf[2]);
-                                        if apply_rep { recent_scratch.push(draft_buf[2]); }
-                                        let r3: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                        next_after_batch = sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
-                                    }
-                                    Err(c0) => { next_after_batch = c0; }
-                                }
-                            } else {
-                                // Depth-1-Split [t0, d1a, d2a, d2b]
-                                let r0: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                match sampler.verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0) {
-                                    Ok(()) => {
-                                        path_slots.push(1);
-                                        accepted_toks.push(draft_buf[0]);
-                                        if apply_rep { recent_scratch.push(draft_buf[0]); }
-                                        let r1: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                        match sampler.verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1) {
-                                            Ok(()) => {
-                                                path_slots.push(2);
-                                                accepted_toks.push(draft_buf[1]);
-                                                if apply_rep { recent_scratch.push(draft_buf[1]); }
-                                                let r2: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                                next_after_batch = sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
-                                            }
-                                            Err(c1) if c1 == draft_buf[2] => {
-                                                path_slots.push(3);
-                                                accepted_toks.push(draft_buf[2]);
-                                                if apply_rep { recent_scratch.push(draft_buf[2]); }
-                                                let r3: &[u32] = if apply_rep { &recent_scratch } else { &[] };
-                                                next_after_batch = sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
-                                            }
-                                            Err(c1) => { next_after_batch = c1; }
-                                        }
-                                    }
-                                    Err(c0) => { next_after_batch = c0; }
-                                }
-                            }
-
-                            let accepted_drafts = accepted_toks.len();
-                            if let Err(e) = eng.commit_spec_path(&batch_buf, tree_mode, &path_slots, used_mtp) {
-                                let _ = job.event_tx.send(GenEvent::Error(e));
-                                client_disconnected = true;
-                                break;
-                            }
-                            if let SinterEngine::Hybrid(hyb) = eng {
-                                hyb.mtp_record_spec_path(&batch_buf, &path_slots, used_mtp);
-                            }
-
-                            let eff_k = if tree_mode == 0 { k } else { 2 };
-                            spec_drafted += eff_k;
-                            spec_accepted += accepted_drafts;
-                            if !used_mtp {
-                                drafter.record_outcome(k, accepted_drafts);
-                            }
-
-                            // Stream all accepted draft tokens immediately!
-                            let mut stopped_mid_batch = false;
-                            for &t in &accepted_toks {
-                                if emit_verified(
-                                    t,
-                                    &mut generated_ids,
-                                    &mut drafter,
-                                    &mut splitter,
-                                    &mut full_content_so_far,
-                                    &mut json_guard,
-                                    &mut finish_reason,
-                                    &mut client_disconnected,
-                                ) {
-                                    stopped_mid_batch = true;
-                                    break;
-                                }
-                            }
-                            if stopped_mid_batch {
-                                break;
-                            }
-                            next_tok = next_after_batch;
-                        }
-                        } // end else (non-burst loop)
-
-                        // Feed prompt + generated tokens into Tier-2 cross-request n-gram bank
-                        session_bank.push_slice(&job.prompt_tokens);
-                        session_bank.push_slice(&generated_ids);
-
-                        if !client_disconnected {
-                            let (r_rem, c_rem) = splitter.flush();
-                            if !r_rem.is_empty() || !c_rem.is_empty() {
-                                let _ = job.event_tx.send(GenEvent::Delta {
-                                    reasoning: r_rem,
-                                    content: c_rem,
-                                });
-                            }
-
-                            // Cache post-turn state for fast multi-turn conversations!
-                            if !generated_ids.is_empty() && (eng.pos() as usize) < eng.max_seq().saturating_sub(16) {
-                                let mut all_toks = Vec::with_capacity(prompt_len + generated_ids.len());
-                                all_toks.extend_from_slice(&job.prompt_tokens);
-                                let processed_gen = (eng.pos() as usize).saturating_sub(prompt_len);
-                                all_toks.extend_from_slice(&generated_ids[..processed_gen.min(generated_ids.len())]);
-                                if all_toks.len() == eng.pos() as usize && all_toks.len() >= 8 {
-                                    let snap = eng.snapshot_state(all_toks);
-                                    push_snapshot(&mut prefix_cache, snap, false, &metrics);
-                                }
-                            }
-
-                            let decode_secs = decode_t0.elapsed().as_secs_f64();
-                            let decode_tok_s = if generated_ids.len() > 1 && decode_secs > 1e-6 {
-                                (generated_ids.len() - 1) as f64 / decode_secs
-                            } else {
-                                0.0
-                            };
-
-                            let _ = job.event_tx.send(GenEvent::Done {
-                                finish_reason,
-                                prompt_tokens: prompt_len,
-                                cached_tokens,
-                                completion_tokens: generated_ids.len(),
-                                ttft_ms,
-                                decode_tok_s,
-                                spec_drafted,
-                                spec_accepted,
-                            });
-                        }
-
-                        metrics.requests_served.fetch_add(1, Ordering::Relaxed);
-                        last_active = Instant::now();
-                        metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
-                        });
-                    }
-                    Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                        if cfg.idle_unload_secs > 0
-                            && engine.is_some()
-                            && last_active.elapsed() >= Duration::from_secs(cfg.idle_unload_secs)
-                        {
-                            eprintln!(
-                                "[sinter] Idle for {}s >= {}s threshold; releasing GPU weights.",
-                                last_active.elapsed().as_secs(),
-                                cfg.idle_unload_secs
-                            );
-                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                        loaded_slot_id = None;
+                        let rss = current_phys_footprint_bytes();
+                        for reply in pending_unloads.drain(..) {
+                            let _ = reply.send(rss);
                         }
                     }
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    if rx_disconnected {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                         break;
                     }
+                    let poll = Duration::from_secs(2);
+                    match rx.recv_timeout(poll) {
+                        Ok(WorkerCmd::Unload(reply)) => {
+                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                            loaded_slot_id = None;
+                            let _ = reply.send(current_phys_footprint_bytes());
+                            continue;
+                        }
+                        Ok(WorkerCmd::Generate(job)) => {
+                            pending_jobs.push_back(job);
+                        }
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                            if cfg.idle_unload_secs > 0
+                                && engine.is_some()
+                                && last_active.elapsed() >= Duration::from_secs(cfg.idle_unload_secs)
+                            {
+                                eprintln!(
+                                    "[sinter] Idle for {}s >= {}s threshold; releasing GPU weights.",
+                                    last_active.elapsed().as_secs(),
+                                    cfg.idle_unload_secs
+                                );
+                                unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                                loaded_slot_id = None;
+                            }
+                            continue;
+                        }
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                            break;
+                        }
+                    }
                 }
+
+                // Drain any additional queued commands non-blockingly so concurrent arrivals batch immediately.
+                loop {
+                    match rx.try_recv() {
+                        Ok(WorkerCmd::Generate(job)) => pending_jobs.push_back(job),
+                        Ok(WorkerCmd::Unload(reply)) => pending_unloads.push(reply),
+                        Err(std_mpsc::TryRecvError::Empty) => break,
+                        Err(std_mpsc::TryRecvError::Disconnected) => {
+                            rx_disconnected = true;
+                            break;
+                        }
+                    }
+                }
+
+                // 2. Run one continuous-batching step inside a Metal autorelease pool.
+                objc2::rc::autoreleasepool(|_| {
+                    last_active = Instant::now();
+                    metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
+
+                    // Admit waiting requests up to `max_batch`
+                    while active.len() < max_batch {
+                        let Some(job) = pending_jobs.pop_front() else {
+                            break;
+                        };
+                        if let Err(e) = load_model(&mut engine, &metrics) {
+                            let _ = job.event_tx.send(GenEvent::Error(e));
+                            continue;
+                        }
+                        let Some(slot_id) = pick_free_slot(&active, max_batch) else {
+                            pending_jobs.push_front(job);
+                            break;
+                        };
+                        let eng = engine.as_mut().unwrap();
+                        if let Some(slot) = admit_job_into_slot(
+                            slot_id,
+                            job,
+                            eng,
+                            &mut active,
+                            &mut loaded_slot_id,
+                            &mut prefix_cache,
+                            &mut session_bank,
+                            &tokenizer,
+                            &metrics,
+                        ) {
+                            active.push(slot);
+                        }
+                    }
+
+                    metrics.active_requests.store(active.len(), Ordering::Relaxed);
+                    if active.is_empty() {
+                        return;
+                    }
+
+                    let eng = engine.as_mut().unwrap();
+                    let eos_ids = eng.eos_token_ids().to_vec();
+
+                    // 3. Advance active requests!
+                    match eng {
+                        SinterEngine::Dense(dense_eng) if active.len() >= 2 => {
+                            // True single-pass GPU-batched continuous decode across B = 2..=4 sequences!
+                            let pairs: Vec<(usize, u32)> =
+                                active.iter().map(|s| (s.slot_id, s.next_tok)).collect();
+                            match dense_eng.step_decode_multi_slot(&pairs) {
+                                Ok(results) => {
+                                    for (bi, slot) in active.iter_mut().enumerate() {
+                                        let (argmax_id, _) = results[bi];
+                                        let logits = dense_eng.batch_logits_slice(bi);
+                                        let mut new_tok =
+                                            slot.sampler.sample(logits, argmax_id, &slot.generated_ids);
+                                        if slot.job.json_object {
+                                            new_tok = slot
+                                                .json_guard
+                                                .constrain_token(new_tok, logits, &tokenizer);
+                                        }
+                                        if !slot.emit_verified(new_tok, &eos_ids, &tokenizer) {
+                                            slot.next_tok = new_tok;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    for slot in active.iter_mut() {
+                                        let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                        slot.client_disconnected = true;
+                                        slot.done = true;
+                                    }
+                                }
+                            }
+                        }
+                        SinterEngine::Dense(dense_eng) if active[0].slot_id != 0 => {
+                            // Single surviving request on non-zero KV slot: decode 1 step via multi-slot kernel
+                            let pair = [(active[0].slot_id, active[0].next_tok)];
+                            match dense_eng.step_decode_multi_slot(&pair) {
+                                Ok(results) => {
+                                    let (argmax_id, _) = results[0];
+                                    let logits = dense_eng.batch_logits_slice(0);
+                                    let slot = &mut active[0];
+                                    let mut new_tok =
+                                        slot.sampler.sample(logits, argmax_id, &slot.generated_ids);
+                                    if slot.job.json_object {
+                                        new_tok = slot
+                                            .json_guard
+                                            .constrain_token(new_tok, logits, &tokenizer);
+                                    }
+                                    if !slot.emit_verified(new_tok, &eos_ids, &tokenizer) {
+                                        slot.next_tok = new_tok;
+                                    }
+                                }
+                                Err(e) => {
+                                    let slot = &mut active[0];
+                                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                    slot.client_disconnected = true;
+                                    slot.done = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            // Single-request fast path (slot 0 on Dense, or round-robin interleaved micro-quanta on Qwen4/Hybrid/MoE)
+                            let idx = rr_cursor % active.len();
+                            rr_cursor = idx + 1;
+                            let target_slot_id = active[idx].slot_id;
+                            let allow_mtp = active.len() == 1;
+
+                            if !matches!(eng, SinterEngine::Dense(_)) && loaded_slot_id != Some(target_slot_id) {
+                                save_resident_slot_if_needed(eng, &mut active, &mut loaded_slot_id);
+                                if let Some(snap) = active[idx].saved_state.take() {
+                                    eng.restore_state(&snap);
+                                }
+                                loaded_slot_id = Some(target_slot_id);
+                            }
+
+                            step_single_slot_quantum(
+                                &mut active[idx],
+                                eng,
+                                &session_bank,
+                                &tokenizer,
+                                INTERLEAVE_QUANTUM,
+                                allow_mtp,
+                            );
+                        }
+                    }
+
+                    // 4. Retire finished slots immediately so waiting requests enter on the next tick.
+                    let mut i = 0usize;
+                    while i < active.len() {
+                        if active[i].done {
+                            let finished = active.remove(i);
+                            finalize_active_slot(
+                                finished,
+                                eng,
+                                &mut loaded_slot_id,
+                                &mut prefix_cache,
+                                &mut session_bank,
+                                &metrics,
+                            );
+                            if rr_cursor > i {
+                                rr_cursor -= 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+
+                    metrics.active_requests.store(active.len(), Ordering::Relaxed);
+                    last_active = Instant::now();
+                    metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
+                });
             }
         })
         .expect("Failed to spawn sinter GPU worker thread");
@@ -1449,6 +1865,8 @@ struct HealthResponse {
     idle_unload_secs: u64,
     idle_secs: u64,
     requests_served: u64,
+    active_requests: usize,
+    max_batch: usize,
 }
 
 async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
@@ -1482,6 +1900,8 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
             idle_unload_secs: st.metrics.idle_unload_secs,
             idle_secs,
             requests_served: st.metrics.requests_served.load(Ordering::Relaxed),
+            active_requests: st.metrics.active_requests.load(Ordering::Relaxed),
+            max_batch: st.metrics.max_batch,
         }),
     )
 }
@@ -2083,6 +2503,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let chat_format = detect_chat_format(&cfg.model_dir);
     let thinking_default = detect_thinking_default(&cfg.model_dir, chat_format);
     let lazy_load = cfg.lazy_load;
+    let max_batch = cfg.max_batch.clamp(1, DENSE_MAX_BATCH_SLOTS);
     let metrics = Arc::new(StatusMetrics {
         initializing: AtomicBool::new(!lazy_load),
         load_failed: AtomicBool::new(false),
@@ -2092,6 +2513,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         prefix_cache_bytes: AtomicU64::new(0),
         last_activity_epoch_ms: AtomicU64::new(now_unix_ms()),
         requests_served: AtomicU64::new(0),
+        active_requests: AtomicUsize::new(0),
+        max_batch,
         idle_unload_secs: cfg.idle_unload_secs,
     });
 
@@ -2125,6 +2548,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/completions", post(handle_completions))
             .route("/v1/messages", post(handle_anthropic_messages))
             .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -3130,6 +3554,7 @@ async fn handle_anthropic_messages(
                     }
                     GenEvent::Done {
                         finish_reason,
+                        cached_tokens,
                         completion_tokens,
                         ..
                     } => {
@@ -3180,7 +3605,8 @@ async fn handle_anthropic_messages(
                                     "stop_sequence": Value::Null
                                 },
                                 "usage": {
-                                    "output_tokens": completion_tokens
+                                    "output_tokens": completion_tokens,
+                                    "cache_read_input_tokens": cached_tokens
                                 }
                             }),
                         );

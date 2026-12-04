@@ -529,6 +529,22 @@ kernel void moe_persistent_decode(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
 #if MOE_HAS_QK_NORM
                     {
+#if MOE_QK_NORM_FULL
+                        float sq = 0.0f;
+                        for (uint d = tid; d < MOE_KV_DIM; d += 256u) {
+                            float v = sc.k_tmp[d];
+                            sq = fma(v, v, sq);
+                        }
+                        float ss = simd_sum(sq);
+                        if (lane == 0u) s_aux[sg] = ss;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (sg == 0u) {
+                            float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                            if (lane == 0u) s_scalar = rsqrt(t / float(MOE_KV_DIM) + args.eps);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (tid < MOE_HD) s_kcur[tid] *= s_scalar * float(L.k_norm[kvh * MOE_HD + tid]);
+#else
                         float sq = (tid < MOE_HD) ? (s_kcur[tid] * s_kcur[tid]) : 0.0f;
                         float ss = simd_sum(sq);
                         if (lane == 0u) s_aux[sg] = ss;
@@ -539,6 +555,7 @@ kernel void moe_persistent_decode(
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                         if (tid < MOE_HD) s_kcur[tid] *= s_scalar * float(L.k_norm[tid]);
+#endif
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                     }
 #endif
@@ -564,6 +581,22 @@ kernel void moe_persistent_decode(
                         threadgroup_barrier(mem_flags::mem_threadgroup);
 #if MOE_HAS_QK_NORM
                         {
+#if MOE_QK_NORM_FULL
+                            float sq = 0.0f;
+                            for (uint d = tid; d < MOE_Q_DIM; d += 256u) {
+                                float v = sc.q_tmp[d];
+                                sq = fma(v, v, sq);
+                            }
+                            float ss = simd_sum(sq);
+                            if (lane == 0u) s_aux[sg] = ss;
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (sg == 0u) {
+                                float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                                if (lane == 0u) s_scalar = rsqrt(t / float(MOE_Q_DIM) + args.eps);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (tid < MOE_HD) s_q[tid] *= s_scalar * float(L.q_norm[hq * MOE_HD + tid]);
+#else
                             float sq = (tid < MOE_HD) ? (s_q[tid] * s_q[tid]) : 0.0f;
                             float ss = simd_sum(sq);
                             if (lane == 0u) s_aux[sg] = ss;
@@ -574,6 +607,7 @@ kernel void moe_persistent_decode(
                             }
                             threadgroup_barrier(mem_flags::mem_threadgroup);
                             if (tid < MOE_HD) s_q[tid] *= s_scalar * float(L.q_norm[tid]);
+#endif
                             threadgroup_barrier(mem_flags::mem_threadgroup);
                         }
 #endif
@@ -1255,6 +1289,23 @@ kernel void moe_attn_prep_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #if MOE_HAS_QK_NORM
         if (args.has_bias != 0u) {
+#if MOE_QK_NORM_FULL
+            device const float* q_row = q_tmp + (ulong)b * MOE_Q_DIM;
+            float sq = 0.0f;
+            for (uint d = tid; d < MOE_Q_DIM; d += 256u) {
+                float v = q_row[d];
+                sq = fma(v, v, sq);
+            }
+            float ss = simd_sum(sq);
+            if (lane == 0u) s_aux[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                if (lane == 0u) s_scalar = rsqrt(t / float(MOE_Q_DIM) + args.eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < MOE_HD) buf[tid] *= s_scalar * float(q_norm[head_idx * MOE_HD + tid]);
+#else
             float sq = (tid < MOE_HD) ? (buf[tid] * buf[tid]) : 0.0f;
             float ss = simd_sum(sq);
             if (lane == 0u) s_aux[sg] = ss;
@@ -1265,6 +1316,7 @@ kernel void moe_attn_prep_batch(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < MOE_HD) buf[tid] *= s_scalar * float(q_norm[tid]);
+#endif
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 #endif
@@ -1284,6 +1336,23 @@ kernel void moe_attn_prep_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #if MOE_HAS_QK_NORM
         if (args.has_bias != 0u) {
+#if MOE_QK_NORM_FULL
+            device const float* k_row = k_tmp + (ulong)b * MOE_KV_DIM;
+            float sq = 0.0f;
+            for (uint d = tid; d < MOE_KV_DIM; d += 256u) {
+                float v = k_row[d];
+                sq = fma(v, v, sq);
+            }
+            float ss = simd_sum(sq);
+            if (lane == 0u) s_aux[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                if (lane == 0u) s_scalar = rsqrt(t / float(MOE_KV_DIM) + args.eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < MOE_HD) buf[tid] *= s_scalar * float(k_norm[kvh * MOE_HD + tid]);
+#else
             float sq = (tid < MOE_HD) ? (buf[tid] * buf[tid]) : 0.0f;
             float ss = simd_sum(sq);
             if (lane == 0u) s_aux[sg] = ss;
@@ -1294,6 +1363,7 @@ kernel void moe_attn_prep_batch(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < MOE_HD) buf[tid] *= s_scalar * float(k_norm[tid]);
+#endif
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 #endif

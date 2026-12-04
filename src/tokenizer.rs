@@ -65,6 +65,7 @@ fn render_content(content: &Option<Value>) -> String {
 pub enum ChatFormat {
     QwenChatMl,
     Llama3,
+    Tulu,
 }
 
 pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
@@ -81,6 +82,7 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
     };
     match val.get("model_type").and_then(|v| v.as_str()) {
         Some("llama") => ChatFormat::Llama3,
+        Some("olmoe") => ChatFormat::Tulu,
         _ => ChatFormat::QwenChatMl,
     }
 }
@@ -157,6 +159,46 @@ pub fn apply_llama3_chat_template(
     Ok(out)
 }
 
+pub fn apply_tulu_chat_template(
+    messages: &[ChatMessage],
+    opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+    let mut out = String::with_capacity(1024);
+    out.push_str("<|endoftext|>");
+    for msg in messages {
+        let content = render_content(&msg.content);
+        match msg.role.as_str() {
+            "system" => {
+                out.push_str("<|system|>\n");
+                out.push_str(content.trim());
+                out.push('\n');
+            }
+            "user" => {
+                out.push_str("<|user|>\n");
+                out.push_str(content.trim());
+                out.push('\n');
+            }
+            "assistant" => {
+                out.push_str("<|assistant|>\n");
+                out.push_str(content.trim());
+                out.push_str("<|endoftext|>\n");
+            }
+            _ => {
+                out.push_str("<|user|>\n");
+                out.push_str(content.trim());
+                out.push('\n');
+            }
+        }
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|assistant|>\n");
+    }
+    Ok(out)
+}
+
 pub fn apply_chat_template(
     format: ChatFormat,
     messages: &[ChatMessage],
@@ -166,6 +208,7 @@ pub fn apply_chat_template(
     match format {
         ChatFormat::QwenChatMl => apply_qwen36_chat_template(messages, tools, opts),
         ChatFormat::Llama3 => apply_llama3_chat_template(messages, opts),
+        ChatFormat::Tulu => apply_tulu_chat_template(messages, opts),
     }
 }
 

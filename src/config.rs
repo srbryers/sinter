@@ -538,6 +538,7 @@ impl StandardMoeConfig {
         &self,
         is_f16: bool,
         has_qk_norm: bool,
+        qk_norm_full: bool,
         has_qkv_bias: bool,
         has_shared_expert: bool,
         has_shared_gate: bool,
@@ -612,6 +613,7 @@ impl StandardMoeConfig {
              #define MOE_ROTARY_DIM {}u\n\
              #define MOE_ROPE_HALF {}u\n\
              #define MOE_HAS_QK_NORM {}\n\
+             #define MOE_QK_NORM_FULL {}\n\
              #define MOE_HAS_QKV_BIAS {}\n\
              #define MOE_USE_TG_X {}\n\
              #define MOE_USE_TG_Q {}\n\
@@ -641,6 +643,7 @@ impl StandardMoeConfig {
             rotary_dim,
             rope_half,
             if has_qk_norm { 1 } else { 0 },
+            if qk_norm_full { 1 } else { 0 },
             if has_qkv_bias { 1 } else { 0 },
             use_tg_x,
             use_tg_q,

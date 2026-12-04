@@ -171,6 +171,7 @@ pub struct MoeWeights {
     pub load_seconds: f64,
     pub is_f16: bool,
     pub has_qk_norm: bool,
+    pub qk_norm_full: bool,
     pub has_qkv_bias: bool,
     pub has_shared_expert: bool,
     pub has_shared_gate: bool,
@@ -1082,6 +1083,7 @@ impl MoeWeights {
             load_seconds: t0.elapsed().as_secs_f64(),
             is_f16,
             has_qk_norm,
+            qk_norm_full: false,
             has_qkv_bias,
             has_shared_expert,
             has_shared_gate,
@@ -1117,6 +1119,12 @@ impl MoeWeights {
         let unpermute_rope = gf.uses_interleaved_rope();
 
         let has_qk_norm = gf.tensors.contains_key("blk.0.attn_q_norm.weight");
+        let qk_norm_full = gf
+            .tensors
+            .get("blk.0.attn_q_norm.weight")
+            .is_some_and(|t| t.dims.iter().copied().product::<usize>() == q_dim && q_dim != hd);
+        let q_norm_len = if qk_norm_full { q_dim } else { hd };
+        let k_norm_len = if qk_norm_full { kv_dim } else { hd };
         let has_qkv_bias = gf.tensors.contains_key("blk.0.attn_q.bias");
         let has_shared_expert = sh_dim > 0 && gf.tensors.contains_key("blk.0.ffn_gate_shexp.weight");
         let has_shared_gate = has_shared_expert && gf.tensors.contains_key("blk.0.ffn_gate_inp_shexp.weight");
@@ -1395,8 +1403,8 @@ impl MoeWeights {
                 let q_bias = gf.tensors.contains_key(&format!("blk.{l}.attn_q.bias")).then(|| reserve(q_dim * 2));
                 let k_bias = gf.tensors.contains_key(&format!("blk.{l}.attn_k.bias")).then(|| reserve(kv_dim * 2));
                 let v_bias = gf.tensors.contains_key(&format!("blk.{l}.attn_v.bias")).then(|| reserve(kv_dim * 2));
-                let q_norm = has_qk_norm.then(|| reserve(hd * 2));
-                let k_norm = has_qk_norm.then(|| reserve(hd * 2));
+                let q_norm = has_qk_norm.then(|| reserve(q_norm_len * 2));
+                let k_norm = has_qk_norm.then(|| reserve(k_norm_len * 2));
                 let router = reserve(router_bytes);
                 let sw_gu = reserve(sw_gu_bytes);
                 let sw_dn = reserve(sw_dn_bytes);
@@ -1435,10 +1443,10 @@ impl MoeWeights {
                     write_1d_bf16(&mut sb[off..off + kv_dim * 2], &format!("blk.{l}.attn_v.bias"), kv_dim, false)?;
                 }
                 if let Some(off) = o.q_norm {
-                    write_1d_bf16(&mut sb[off..off + hd * 2], &format!("blk.{l}.attn_q_norm.weight"), hd, false)?;
+                    write_1d_bf16(&mut sb[off..off + q_norm_len * 2], &format!("blk.{l}.attn_q_norm.weight"), q_norm_len, false)?;
                 }
                 if let Some(off) = o.k_norm {
-                    write_1d_bf16(&mut sb[off..off + hd * 2], &format!("blk.{l}.attn_k_norm.weight"), hd, false)?;
+                    write_1d_bf16(&mut sb[off..off + k_norm_len * 2], &format!("blk.{l}.attn_k_norm.weight"), k_norm_len, false)?;
                 }
                 write_router_f16(&mut sb[o.router..o.router + router_bytes], l)?;
 
@@ -1530,6 +1538,7 @@ impl MoeWeights {
             load_seconds: t0.elapsed().as_secs_f64(),
             is_f16: false,
             has_qk_norm,
+            qk_norm_full,
             has_qkv_bias,
             has_shared_expert,
             has_shared_gate,
@@ -1678,6 +1687,7 @@ impl MoeEngine {
         let hdr = cfg.shader_header(
             weights.is_f16,
             weights.has_qk_norm,
+            weights.qk_norm_full,
             weights.has_qkv_bias,
             weights.has_shared_expert,
             weights.has_shared_gate,
@@ -2614,7 +2624,7 @@ mod tests {
                 quant_group_size: 64,
             };
             cfg.validate().expect("cfg.validate");
-            let hdr = cfg.shader_header(false, qkn, qkvb, has_sh, has_shg);
+            let hdr = cfg.shader_header(false, qkn, false, qkvb, has_sh, has_shg);
             let src = format!("{hdr}{MOE_SHADER}");
             let lib = ctx.compile_library(&src).unwrap_or_else(|err| panic!("Compile failed for {mt} H={h}: {err}"));
             let _ = ctx.make_pipeline(&lib, "moe_persistent_decode", true, None).expect("persistent pipeline");

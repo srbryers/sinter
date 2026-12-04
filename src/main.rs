@@ -125,6 +125,7 @@ fn print_usage() {
          \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
+         \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=4 (default: 4)\n\
          \t--idle-unload-secs <n>   Unload GPU weights after idle seconds; 0 disables (default: 300)\n\
          \t--lazy                   Defer weight load until first request\n\
          \t--no-mtp                 Disable MTP neural drafter\n\
@@ -200,6 +201,10 @@ fn main() {
         let max_seq: usize = flag_val(&args, "--max-seq")
             .and_then(|s| s.parse().ok())
             .unwrap_or(8192);
+        let max_batch: usize = flag_val(&args, "--max-batch")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(dense::DENSE_MAX_BATCH_SLOTS)
+            .clamp(1, dense::DENSE_MAX_BATCH_SLOTS);
         let idle_unload_secs: u64 = flag_val(&args, "--idle-unload-secs")
             .and_then(|s| s.parse().ok())
             .unwrap_or(300);
@@ -229,6 +234,7 @@ fn main() {
             mtp_explicit,
             model_id,
             max_seq,
+            max_batch,
             idle_unload_secs,
             lazy_load,
             speculative,

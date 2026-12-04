@@ -536,7 +536,7 @@ impl GgufFile {
         let tie_word_embeddings = !self.tensors.contains_key("output.weight");
         let norm_topk_prob = match self.metadata.get(&format!("{arch}.expert_weights_norm")) {
             Some(GgufValue::Bool(b)) => *b,
-            _ => arch != "qwen2moe",
+            _ => !matches!(arch, "qwen2moe" | "olmoe"),
         };
 
         let cfg = StandardMoeConfig {
@@ -823,12 +823,16 @@ impl GgufFile {
             if tpl.contains("<|start_header_id|>") {
                 return ChatFormat::Llama3;
             }
+            if tpl.contains("<|user|>") && tpl.contains("<|assistant|>") {
+                return ChatFormat::Tulu;
+            }
             if tpl.contains("<|im_start|>") {
                 return ChatFormat::QwenChatMl;
             }
         }
         match self.arch() {
             "llama" => ChatFormat::Llama3,
+            "olmoe" => ChatFormat::Tulu,
             _ => ChatFormat::QwenChatMl,
         }
     }
@@ -1745,6 +1749,95 @@ mod tests {
         assert!(val0.is_finite() && (tok0 as usize) < v, "bad hybrid prefill output: ({tok0}, {val0})");
         let (tok1, val1) = eng.step_decode(tok0).unwrap();
         assert!(val1.is_finite() && (tok1 as usize) < v, "bad hybrid decode output: ({tok1}, {val1})");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dense_multi_slot_decode_matches_sequential_b1() {
+        let path = std::env::temp_dir().join(format!("sinter_test_dense_multislot_{}.gguf", std::process::id()));
+        let mut w = MiniGgufWriter::new();
+        let (h, inter, nh, nkv, hd, v) = (128usize, 256usize, 2usize, 1usize, 64usize, 128usize);
+        w.push_str("general.architecture", "qwen3");
+        w.push_u32("qwen3.block_count", 2);
+        w.push_u32("qwen3.embedding_length", h as u32);
+        w.push_u32("qwen3.feed_forward_length", inter as u32);
+        w.push_u32("qwen3.attention.head_count", nh as u32);
+        w.push_u32("qwen3.attention.head_count_kv", nkv as u32);
+        w.push_u32("qwen3.attention.key_length", hd as u32);
+        w.push_f32("qwen3.rope.freq_base", 10_000.0);
+        w.push_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+        w.push_u32("tokenizer.ggml.eos_token_id", 2);
+        let toks: Vec<String> = (0..v).map(|i| format!("t{i}")).collect();
+        w.push_str_arr("tokenizer.ggml.tokens", &toks);
+
+        let make_q4_mat = |rows: usize, cols: usize, seed: u32| -> Vec<u8> {
+            let nb = (rows * cols) / 32;
+            let mut out = vec![0u8; nb * 18];
+            let mut s = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            for bi in 0..nb {
+                let d = f32_to_f16(0.05).to_le_bytes();
+                out[bi * 18] = d[0];
+                out[bi * 18 + 1] = d[1];
+                for j in 0..16 {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    out[bi * 18 + 2 + j] = ((s >> 24) & 0xFF) as u8;
+                }
+            }
+            out
+        };
+        let make_f32_bytes = |n: usize, val: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out
+        };
+
+        w.push_tensor("token_embd.weight", &[h, v], GGML_TYPE_Q4_0, make_q4_mat(v, h, 1));
+        w.push_tensor("output_norm.weight", &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+        w.push_tensor("output.weight", &[h, v], GGML_TYPE_Q4_0, make_q4_mat(v, h, 2));
+        for l in 0..2 {
+            let b = (l as u32 + 1) * 17;
+            w.push_tensor(&format!("blk.{l}.attn_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            w.push_tensor(&format!("blk.{l}.ffn_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_q.weight"), &[h, nh * hd], GGML_TYPE_Q4_0, make_q4_mat(nh * hd, h, b + 1));
+            w.push_tensor(&format!("blk.{l}.attn_k.weight"), &[h, nkv * hd], GGML_TYPE_Q4_0, make_q4_mat(nkv * hd, h, b + 2));
+            w.push_tensor(&format!("blk.{l}.attn_v.weight"), &[h, nkv * hd], GGML_TYPE_Q4_0, make_q4_mat(nkv * hd, h, b + 3));
+            w.push_tensor(&format!("blk.{l}.attn_q_norm.weight"), &[hd], GGML_TYPE_F32, make_f32_bytes(hd, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_k_norm.weight"), &[hd], GGML_TYPE_F32, make_f32_bytes(hd, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_output.weight"), &[nh * hd, h], GGML_TYPE_Q4_0, make_q4_mat(h, nh * hd, b + 4));
+            w.push_tensor(&format!("blk.{l}.ffn_gate.weight"), &[h, inter], GGML_TYPE_Q4_0, make_q4_mat(inter, h, b + 5));
+            w.push_tensor(&format!("blk.{l}.ffn_up.weight"), &[h, inter], GGML_TYPE_Q4_0, make_q4_mat(inter, h, b + 6));
+            w.push_tensor(&format!("blk.{l}.ffn_down.weight"), &[inter, h], GGML_TYPE_Q4_0, make_q4_mat(h, inter, b + 7));
+        }
+        w.write_to(&path);
+
+        let mut eng = crate::dense::DenseEngine::load(&path, 64).unwrap();
+        eng.reset_state();
+        let (a0, _) = eng.prefill_tokens(&[3, 7, 11], true).unwrap();
+        let (a1, _) = eng.step_decode(a0).unwrap();
+        let (a2, _) = eng.step_decode(a1).unwrap();
+
+        eng.reset_state();
+        let (b0, _) = eng.prefill_tokens(&[5, 9, 13, 17, 21], true).unwrap();
+        let (b1, _) = eng.step_decode(b0).unwrap();
+        let (b2, _) = eng.step_decode(b1).unwrap();
+
+        eng.reset_slot(0);
+        eng.reset_slot(1);
+        let (ma0, _) = eng.prefill_tokens_slot(0, &[3, 7, 11], true).unwrap();
+        let (mb0, _) = eng.prefill_tokens_slot(1, &[5, 9, 13, 17, 21], true).unwrap();
+        assert_eq!(ma0, a0);
+        assert_eq!(mb0, b0);
+
+        let r1 = eng.step_decode_multi_slot(&[(0, ma0), (1, mb0)]).unwrap();
+        assert_eq!(r1[0].0, a1, "slot 0 step 1 mismatch");
+        assert_eq!(r1[1].0, b1, "slot 1 step 1 mismatch");
+
+        let r2 = eng.step_decode_multi_slot(&[(0, r1[0].0), (1, r1[1].0)]).unwrap();
+        assert_eq!(r2[0].0, a2, "slot 0 step 2 mismatch");
+        assert_eq!(r2[1].0, b2, "slot 1 step 2 mismatch");
 
         let _ = std::fs::remove_file(&path);
     }

@@ -1,10 +1,18 @@
 # sinter
 
-A pure Rust + hand-fused **Metal 4** persistent LLM inference engine for Apple Silicon, supporting both the **Qwen3.5 / Qwen3.6 / Qwen3-Next MoE** family and **Dense GQA Transformers** (`Qwen3`, `Llama 3`, `Mistral`, `Qwen2`) with native speculative decoding and one-command Hugging Face downloads.
+A pure Rust + hand-fused **Metal 4** persistent LLM inference engine for Apple Silicon, supporting **Qwen4 (`qwen4_moe` with Hyper-Connections, zero-copy mmap PLE n-gram tables, QSA, and native MTP)**, **Qwen3.5 / Qwen3.6 / Qwen3-Next MoE**, **Standard MoE**, and **Dense GQA Transformers** (`Qwen3`, `Llama 3`, `Mistral`, `Qwen2`) with lossless speculative decoding and one-command Hugging Face downloads.
 
 `sinter` reads `config.json` at load time, injects model-specific constants into hand-tuned Metal 4 shaders, fuses all transformer layers into a single persistent GPU kernel, packs 4-bit weights into unified GPU-private buffers, and serves an OpenAI-compatible HTTP API with zero quality loss by default.
 
 ## Supported Models
+
+### Qwen4 Hybrid MoE (`qwen4_moe`)
+
+Native Metal 4 persistent kernels for Qwen4's 4-stream Hyper-Connections, zero-copy mmap PLE n-gram tables (saves ~12 GB GPU RAM), QSA sparse attention, and official MTP neural drafter with trimmed 65K draft vocabulary:
+
+| Model | Layers | Experts | Routing | Vocab | Status |
+|---|---|---|---|---|---|
+| `mlx-community/Qwen4-35B-A3B-4bit-text` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 | Top-8 | 248,320 | Verified M3 Ultra benchmarks + HTTP serve |
 
 ### Hybrid MoE Models (`qwen3_5_moe`, `qwen3_next`)
 
@@ -27,6 +35,22 @@ Any 4-bit MLX affine (`group_size=64`, `BF16` or `F16` scales/norms) dense check
 | `mlx-community/Llama-3.2-1B-Instruct-4bit` | 16L, H=2048, I=8192, GQA 32/8, Llama 3 RoPE (`F16`) | 218.5 tok/s | **320.9–383.9 tok/s** | **423.7 tok/s** (peak **449.4**, **417.5** live HTTP, **1.94x–2.06x**) | 778 tok/s | **32/32 exact** + live HTTP chat verified |
 
 ## Verified M3 Ultra Benchmarks
+
+### Qwen4-35B-A3B (`mlx-community/Qwen4-35B-A3B-4bit-text`)
+
+Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx-lm 0.32.3.dev26` on the same 4-bit checkpoint (speculative column uses the 484 MB 4-bit official Qwen4 MTP head extracted from `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` with trimmed 65K draft vocab):
+
+| Metric | Apple `mlx-lm 0.32.3.dev26` | `sinter` Base (`B=1`) | `sinter` MTP Speculative (Lossless) | Delta vs `mlx-lm` |
+|---|---|---|---|---|
+| **Decode (4-task avg / tg128)** | 21.88 tok/s | **83.62 tok/s** | **91.40 tok/s** (508 tok) | **3.82x raw / 4.18x spec** |
+| **Math (128 tok)** | 21.88 tok/s | 83.62 tok/s | **101.53 tok/s** (66.9% acc) | **4.64x** |
+| **JSON (128 tok)** | 21.88 tok/s | 83.62 tok/s | **98.00 tok/s** (64.6% acc) | **4.48x** |
+| **Code (128 tok)** | 21.88 tok/s | 83.62 tok/s | **88.72 tok/s** (67.4% acc) | **4.05x** |
+| **Prose (128 tok)** | 21.88 tok/s | 83.62 tok/s | **80.41 tok/s** (56.4% acc) | **3.68x** |
+| **Prompt prefill (`pp256`)** | 578.3 tok/s | **811.5–839.7 tok/s** | **811.5–839.7 tok/s** | **+40% to +45%** |
+| **GPU weight RAM** | 31.50 GB | **19.75 GB** | **20.23 GB** | **36% less RAM** |
+
+### Qwen3.6-35B-A3B (`mlx-community/Qwen3.6-35B-A3B-4bit`)
 
 Measured cold-first over live OpenAI-compatible HTTP streaming (`temperature=0`, default lossless 4-bit mode) on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx_lm` serving the exact same `mlx-community/Qwen3.6-35B-A3B-4bit` weights:
 
@@ -75,10 +99,16 @@ cargo build --release
 2. **Pull or serve any supported Hugging Face model in one command** (downloads into `$HF_HOME/hub` or `~/.cache/huggingface/hub` using `hf` if installed, or macOS built-in `curl` with resumable transfers):
 
 ```bash
-# Optional: pull the Qwen3.6 MTP draft head for 3-4x speculative decode speed
+# Serve Qwen4-35B-A3B (auto-downloads from Hugging Face if not cached)
+./target/release/sinter serve mlx-community/Qwen4-35B-A3B-4bit-text --port 8089
+
+# Or run the Qwen4 benchmark directly (pass --mtp <dir> for lossless MTP speculative decode)
+./target/release/sinter --bench-qwen4 --model mlx-community/Qwen4-35B-A3B-4bit-text
+
+# Optional: pull the Qwen3.6 MTP draft head for 3-4x speculative decode speed on Qwen3.6
 ./target/release/sinter pull mlx-community/Qwen3.6-35B-A3B-MTP-4bit
 
-# Start the OpenAI-compatible HTTP server (auto-downloads if not yet cached)
+# Start the OpenAI-compatible HTTP server for Qwen3.6 (auto-downloads if not yet cached)
 ./target/release/sinter serve mlx-community/Qwen3.6-35B-A3B-4bit \
   --host 127.0.0.1 \
   --port 8089 \

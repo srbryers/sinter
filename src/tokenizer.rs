@@ -68,6 +68,11 @@ pub enum ChatFormat {
 }
 
 pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
+    if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
+        if let Ok(gf) = crate::gguf::GgufFile::open(&gguf_path) {
+            return gf.detect_chat_format();
+        }
+    }
     let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) else {
         return ChatFormat::QwenChatMl;
     };
@@ -86,6 +91,11 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
 pub fn detect_thinking_default(model_dir: &Path, chat_format: ChatFormat) -> bool {
     if chat_format != ChatFormat::QwenChatMl {
         return false;
+    }
+    if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
+        if let Ok(gf) = crate::gguf::GgufFile::open(&gguf_path) {
+            return gf.detect_thinking_default(chat_format);
+        }
     }
     if let Ok(jinja) = std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
         if !jinja.trim().is_empty() {
@@ -328,6 +338,11 @@ pub struct QwenTokenizer {
 
 impl QwenTokenizer {
     pub fn load(model_dir: &Path) -> Result<Self, String> {
+        if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
+            let gf = crate::gguf::GgufFile::open(&gguf_path)?;
+            let inner = gf.build_tokenizer()?;
+            return Ok(Self { inner });
+        }
         let path = model_dir.join("tokenizer.json");
         let inner = Tokenizer::from_file(&path)
             .map_err(|e| format!("Failed to load tokenizer from {}: {e}", path.display()))?;

@@ -2,6 +2,7 @@ mod bench;
 mod config;
 mod dense;
 mod download;
+mod gguf;
 mod metal4;
 mod model;
 mod moe;

@@ -219,18 +219,67 @@ pub fn ensure_hf_repo(repo_id: &str) -> Result<PathBuf, String> {
     Ok(snap_dir)
 }
 
-/// Resolve a model argument that may be a local directory OR a Hugging Face repo ID (`org/repo`),
-/// downloading automatically if a repo ID is not yet cached.
+/// Download a single GGUF file from a Hugging Face repo (`org/repo:filename.gguf`) into `$HF_HOME/hub`.
+pub fn ensure_hf_gguf(repo_id: &str, filename: &str) -> Result<PathBuf, String> {
+    let hub_dir = hf_hub_dir().ok_or("Could not determine HF cache directory ($HOME / $HF_HOME)")?;
+    let snap_dir = hub_dir
+        .join(format!("models--{}", repo_id.replace('/', "--")))
+        .join("snapshots")
+        .join("gguf");
+    std::fs::create_dir_all(&snap_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", snap_dir.display()))?;
+    let safe_name = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("Invalid GGUF filename `{filename}`"))?;
+    let dst = snap_dir.join(safe_name);
+    if dst.is_file() && std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0) > 1024 {
+        return Ok(dst);
+    }
+    let tmp = snap_dir.join(format!("{safe_name}.part"));
+    let url = format!("https://huggingface.co/{repo_id}/resolve/main/{filename}");
+    eprintln!("[sinter] Downloading GGUF {repo_id}:{filename} -> {} ...", dst.display());
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fSL", "-C", "-", "--progress-bar", "-o"])
+        .arg(&tmp)
+        .arg(&url);
+    if let Ok(tok) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN")) {
+        if !tok.trim().is_empty() {
+            cmd.args(["-H", &format!("Authorization: Bearer {}", tok.trim())]);
+        }
+    }
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed running curl for {url}: {e}"))?;
+    if !status.success() {
+        return Err(format!("Failed downloading {url} (curl exit {status})"));
+    }
+    std::fs::rename(&tmp, &dst)
+        .map_err(|e| format!("Failed finalizing {}: {e}", dst.display()))?;
+    Ok(dst)
+}
+
+/// Resolve a model argument that may be a local directory, a local `.gguf` file,
+/// a Hugging Face GGUF spec (`org/repo:file.gguf`), OR a Hugging Face repo ID (`org/repo`),
+/// downloading automatically if not yet cached.
 pub fn resolve_or_download_model(spec: &str) -> Result<PathBuf, String> {
     let as_path = PathBuf::from(spec);
-    if as_path.is_dir() {
+    if as_path.is_dir() || crate::gguf::is_gguf_file(&as_path) {
         return Ok(as_path);
+    }
+    if let Some((repo, file)) = spec.split_once(':') {
+        if looks_like_repo_id(repo) && file.to_ascii_lowercase().ends_with(".gguf") {
+            return ensure_hf_gguf(repo, file);
+        }
     }
     if looks_like_repo_id(spec) {
         return ensure_hf_repo(spec);
     }
     Err(format!(
-        "Model path `{spec}` does not exist and is not a Hugging Face repo ID (`org/repo`)."
+        "Model path `{spec}` does not exist and is not a Hugging Face repo ID (`org/repo` or `org/repo:file.gguf`)."
     ))
 }
 

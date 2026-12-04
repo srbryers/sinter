@@ -25,9 +25,9 @@ Any 4-bit MLX affine (`group_size=64`) checkpoint with `H=2048`, `I=512`, 16/2 G
 | `lmstudio-community/Qwen3-Coder-Next-MLX-4bit` | 48 (36 DN + 12 FA) | 512 + 1 | Top-10 | 151,936 | Config-driven (`qwen3_next`) |
 | `mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit` | 48 (36 DN + 12 FA) | 512 + 1 | Top-10 | 151,936 | Config-driven (`qwen3_next`) |
 
-### Dense GQA Transformers (`qwen3`, `llama`, `mistral`, `qwen2`)
+### Dense GQA Transformers (`qwen3`, `llama`, `mistral`, `qwen2`) — MLX & GGUF
 
-Any 4-bit MLX affine (`group_size=64`, `BF16` or `F16` scales/norms) dense checkpoint with SwiGLU MLP, optional QK-norm, optional QKV biases, standard or Llama 3 RoPE scaling, and tied or untied embeddings:
+Supports both 4-bit MLX affine (`group_size=64`, `BF16` or `F16`) checkpoints **and single-file GGUF v2/v3 checkpoints** (`Q4_K_M`, `Q4_K_S`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q4_1`, `F16`, `BF16`, `F32`) with embedded GGUF tokenizer loading and automatic Llama/Mistral interleaved-RoPE conversion (GGUF weights are repacked in parallel at load time into `sinter`'s packed 4-bit Metal 4 arenas):
 
 | Model | Geometry | `mlx_lm` Decode | `sinter` 1-Step (`B=1`) | `sinter` GPU-Burst (Live Stream) | Prefill (`pp256`) | Parity vs `mlx_lm` |
 |---|---|---|---|---|---|---|
@@ -128,7 +128,13 @@ sinter serve mlx-community/Qwen3.6-35B-A3B-4bit \
   --lazy
 ```
 
-You can also serve other supported checkpoints directly by repo ID (for example `sinter serve mlx-community/Llama-3.2-1B-Instruct-4bit`, `sinter serve mlx-community/Qwen3-0.6B-4bit`, or `sinter serve lmstudio-community/Qwen3-Coder-Next-MLX-4bit`) or pass a local snapshot folder.
+You can also serve other supported checkpoints directly by repo ID (for example `sinter serve mlx-community/Llama-3.2-1B-Instruct-4bit`, `sinter serve mlx-community/Qwen3-0.6B-4bit`, or `sinter serve lmstudio-community/Qwen3-Coder-Next-MLX-4bit`), pass a local `.gguf` file (`sinter serve /path/to/model.gguf`), or pull-and-serve a single GGUF file directly from Hugging Face:
+
+```bash
+# Serve a Q4_K_M or Q8_0 GGUF directly from Hugging Face (no sidecar files needed)
+sinter serve unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-Q4_K_M.gguf --port 8089
+sinter serve bartowski/Llama-3.2-1B-Instruct-GGUF:Llama-3.2-1B-Instruct-Q8_0.gguf --port 8089
+```
 
 3. **Send a streaming chat completion request:**
 
@@ -146,7 +152,7 @@ curl http://127.0.0.1:8089/v1/chat/completions \
 
 ## Client Recipes
 
-`sinter serve` exposes a standard OpenAI-compatible API at `http://127.0.0.1:8089/v1` (any non-empty API key works). `GET /health` returns HTTP `503` (`{"status":"loading"}`) while initial weights load and HTTP `200` (`{"status":"ok","loaded":true}`) as soon as the server is ready.
+`sinter serve` exposes a standard OpenAI-compatible API at `http://127.0.0.1:8089/v1` (any non-empty API key works), including streaming and non-streaming OpenAI `tool_calls` (`finish_reason: "tool_calls"`). `GET /health` returns HTTP `503` (`{"status":"loading"}`) while initial weights load and HTTP `200` (`{"status":"ok","loaded":true}`) as soon as the server is ready.
 
 ### Python (`openai` SDK)
 
@@ -241,8 +247,8 @@ Run the direct engine 4-workload benchmark (with strict exact-match gate in loss
 
 ## Roadmap
 
-- **GGUF quantization support:** Load standard `Q4_K_M` / `Q8_0` GGUF files directly alongside 4-bit MLX checkpoints.
-- **Continuous batching & native tool-call parsing:** Serve concurrent HTTP requests and structured OpenAI `tool_calls` streaming.
+- **Native Q8_0 / Q4_K Metal 4 kernels & MoE GGUF support:** Keep `Q8_0` at full 8-bit precision on GPU without 4-bit repacking, and extend GGUF loading to MoE and Hybrid MoE checkpoints.
+- **Continuous batching:** Serve concurrent HTTP requests simultaneously on a shared KV cache pool.
 - **Apple M5 / Metal 4 TensorOps (`MTLTensor` / neural accelerators):** Add a TensorOps matmul path for prefill and `B >= 4` verification once M5 hardware is available.
 
 ## License

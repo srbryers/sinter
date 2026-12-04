@@ -42,6 +42,10 @@ pub struct DenseConfig {
 }
 
 pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
+    if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
+        let gf = crate::gguf::GgufFile::open(&gguf_path)?;
+        return Ok(ModelFamily::Dense(gf.to_dense_config()?));
+    }
     let cfg_path = model_dir.join("config.json");
     let text = std::fs::read_to_string(&cfg_path)
         .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;

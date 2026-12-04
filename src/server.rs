@@ -1598,6 +1598,13 @@ async fn handle_chat_completions(
         .and_then(|t| t.as_str())
         .is_some_and(|t| t == "json_object" || t == "json_schema");
 
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let tool_param_types = req
+        .tools
+        .as_deref()
+        .map(extract_tool_param_types)
+        .unwrap_or_default();
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
@@ -1621,35 +1628,81 @@ async fn handle_chat_completions(
     if req.stream {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
+            let mut tc_parser = if has_tools {
+                Some(ToolCallStreamParser::new(&req_id, tool_param_types))
+            } else {
+                None
+            };
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     GenEvent::Delta { reasoning, content } => {
-                        let mut delta = serde_json::Map::new();
-                        delta.insert("role".into(), json!("assistant"));
-                        if !reasoning.is_empty() {
-                            delta.insert("reasoning_content".into(), json!(reasoning));
+                        let (emit_content, emit_calls) = if let Some(parser) = tc_parser.as_mut() {
+                            if content.is_empty() {
+                                (String::new(), Vec::new())
+                            } else {
+                                parser.push(&content)
+                            }
+                        } else {
+                            (content, Vec::new())
+                        };
+
+                        if !reasoning.is_empty() || !emit_content.is_empty() {
+                            let mut delta = serde_json::Map::new();
+                            delta.insert("role".into(), json!("assistant"));
+                            if !reasoning.is_empty() {
+                                delta.insert("reasoning_content".into(), json!(reasoning));
+                            }
+                            if !emit_content.is_empty() {
+                                delta.insert("content".into(), json!(emit_content));
+                            }
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "system_fingerprint": "sinter-metal4-m3ultra",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": Value::Object(delta),
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                break;
+                            }
                         }
-                        if !content.is_empty() {
-                            delta.insert("content".into(), json!(content));
-                        }
-                        let chunk = json!({
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "system_fingerprint": "sinter-metal4-m3ultra",
-                            "choices": [{
-                                "index": 0,
-                                "delta": Value::Object(delta),
-                                "finish_reason": Value::Null
-                            }]
-                        });
-                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
-                            break;
+
+                        for tc in emit_calls {
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "system_fingerprint": "sinter-metal4-m3ultra",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "role": "assistant",
+                                        "tool_calls": [{
+                                            "index": tc.index,
+                                            "id": tc.id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": tc.name,
+                                                "arguments": tc.arguments
+                                            }
+                                        }]
+                                    },
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                break;
+                            }
                         }
                     }
                     GenEvent::Done {
-                        finish_reason,
+                        mut finish_reason,
                         prompt_tokens,
                         cached_tokens,
                         completion_tokens,
@@ -1658,6 +1711,56 @@ async fn handle_chat_completions(
                         spec_drafted,
                         spec_accepted,
                     } => {
+                        if let Some(parser) = tc_parser.as_mut() {
+                            let (tail_content, tail_calls) = parser.finish();
+                            if !tail_content.is_empty() {
+                                let chunk = json!({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_name,
+                                    "system_fingerprint": "sinter-metal4-m3ultra",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "content": tail_content
+                                        },
+                                        "finish_reason": Value::Null
+                                    }]
+                                });
+                                let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                            }
+                            for tc in tail_calls {
+                                let chunk = json!({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_name,
+                                    "system_fingerprint": "sinter-metal4-m3ultra",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "tool_calls": [{
+                                                "index": tc.index,
+                                                "id": tc.id,
+                                                "type": "function",
+                                                "function": {
+                                                    "name": tc.name,
+                                                    "arguments": tc.arguments
+                                                }
+                                            }]
+                                        },
+                                        "finish_reason": Value::Null
+                                    }]
+                                });
+                                let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                            }
+                            if parser.emitted_tool_calls() > 0 && finish_reason == "stop" {
+                                finish_reason = "tool_calls".to_string();
+                            }
+                        }
                         let final_chunk = json!({
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -1759,7 +1862,41 @@ async fn handle_chat_completions(
 
     let mut msg_obj = serde_json::Map::new();
     msg_obj.insert("role".into(), json!("assistant"));
-    msg_obj.insert("content".into(), json!(full_content));
+    if has_tools {
+        let mut parser = ToolCallStreamParser::new(&req_id, tool_param_types);
+        let (mut clean, mut calls) = parser.push(&full_content);
+        let (tail_c, tail_tc) = parser.finish();
+        clean.push_str(&tail_c);
+        calls.extend(tail_tc);
+        if !calls.is_empty() {
+            if clean.trim().is_empty() {
+                msg_obj.insert("content".into(), Value::Null);
+            } else {
+                msg_obj.insert("content".into(), json!(clean.trim()));
+            }
+            let tc_json: Vec<Value> = calls
+                .into_iter()
+                .map(|tc| {
+                    json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments
+                        }
+                    })
+                })
+                .collect();
+            msg_obj.insert("tool_calls".into(), Value::Array(tc_json));
+            if finish_reason == "stop" {
+                finish_reason = "tool_calls".to_string();
+            }
+        } else {
+            msg_obj.insert("content".into(), json!(clean));
+        }
+    } else {
+        msg_obj.insert("content".into(), json!(full_content));
+    }
     if !full_reasoning.is_empty() {
         msg_obj.insert("reasoning_content".into(), json!(full_reasoning));
     }
@@ -2012,4 +2149,434 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .await
             .map_err(|e| format!("HTTP server error: {e}"))
     })
+}
+
+// ============================================================================
+// OpenAI Tool-Call Streaming & Batch Parser (Qwen XML + JSON <tool_call>)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedToolCall {
+    index: usize,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+type ToolParamTypes = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
+
+fn extract_tool_param_types(tools: &[Value]) -> ToolParamTypes {
+    let mut out = ToolParamTypes::new();
+    for tool in tools {
+        let func = tool.get("function").unwrap_or(tool);
+        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut pmap = std::collections::HashMap::new();
+        if let Some(props) = func
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.as_object())
+        {
+            for (pname, pdef) in props {
+                if let Some(ty) = pdef.get("type").and_then(|t| t.as_str()) {
+                    pmap.insert(pname.clone(), ty.to_ascii_lowercase());
+                }
+            }
+        }
+        out.insert(name.to_string(), pmap);
+    }
+    out
+}
+
+fn strip_single_outer_newlines(s: &str) -> &str {
+    let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
+}
+
+fn coerce_param_value(raw: &str, schema_type: Option<&str>) -> Value {
+    let val = strip_single_outer_newlines(raw);
+    match schema_type {
+        Some("string") => Value::String(val.to_string()),
+        Some("integer") | Some("number") | Some("boolean") | Some("array") | Some("object") | Some("null") => {
+            serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| Value::String(val.to_string()))
+        }
+        _ => {
+            let trimmed = val.trim();
+            if trimmed == "true"
+                || trimmed == "false"
+                || trimmed == "null"
+                || trimmed.starts_with('{')
+                || trimmed.starts_with('[')
+                || trimmed.parse::<i64>().is_ok()
+                || trimmed.parse::<f64>().is_ok()
+            {
+                serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(val.to_string()))
+            } else {
+                Value::String(val.to_string())
+            }
+        }
+    }
+}
+
+fn parse_tool_call_body(body: &str, param_types: &ToolParamTypes) -> Option<(String, String)> {
+    let trimmed = body.trim();
+    if let Some(fn_start) = trimmed.find("<function=") {
+        let after_fn = &trimmed[fn_start + "<function=".len()..];
+        let gt_idx = after_fn.find('>')?;
+        let name = after_fn[..gt_idx].trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let rest = &after_fn[gt_idx + 1..];
+        let params_region = rest.find("</function>").map(|i| &rest[..i]).unwrap_or(rest);
+
+        let schema_map = param_types.get(&name);
+        let mut args_map = serde_json::Map::new();
+        let mut cursor = params_region;
+        while let Some(p_start) = cursor.find("<parameter=") {
+            let after_p = &cursor[p_start + "<parameter=".len()..];
+            let Some(p_gt) = after_p.find('>') else {
+                break;
+            };
+            let pname = after_p[..p_gt].trim().to_string();
+            let val_rest = &after_p[p_gt + 1..];
+            let (raw_val, next_cursor) = if let Some(p_end) = val_rest.find("</parameter>") {
+                (&val_rest[..p_end], &val_rest[p_end + "</parameter>".len()..])
+            } else {
+                (val_rest, "")
+            };
+            if !pname.is_empty() {
+                let stype = schema_map.and_then(|m| m.get(&pname)).map(|s| s.as_str());
+                args_map.insert(pname, coerce_param_value(raw_val, stype));
+            }
+            cursor = next_cursor;
+        }
+        let args_json = serde_json::to_string(&Value::Object(args_map)).ok()?;
+        return Some((name, args_json));
+    }
+
+    // Legacy Qwen2.5/Qwen3 JSON inside <tool_call>{"name": ..., "arguments": ...}</tool_call>
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            let name = obj.get("name").and_then(|v| v.as_str())?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let args_json = match obj.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => serde_json::to_string(v).ok()?,
+                None => "{}".to_string(),
+            };
+            return Some((name, args_json));
+        }
+    }
+
+    None
+}
+
+fn longest_tag_prefix_suffix(s: &str, tag: &str) -> usize {
+    let max_len = s.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if s.is_char_boundary(s.len() - len) && s.ends_with(&tag[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenCallKind {
+    ToolCall,
+    BareFunction,
+}
+
+struct ToolCallStreamParser {
+    pending: String,
+    in_call: Option<OpenCallKind>,
+    emitted_non_ws_content: bool,
+    next_index: usize,
+    call_prefix: String,
+    param_types: ToolParamTypes,
+}
+
+impl ToolCallStreamParser {
+    const OPEN_TAG: &'static str = "<tool_call>";
+    const CLOSE_TAG: &'static str = "</tool_call>";
+    const FN_OPEN_TAG: &'static str = "<function=";
+    const FN_CLOSE_TAG: &'static str = "</function>";
+
+    fn new(req_id: &str, param_types: ToolParamTypes) -> Self {
+        let short = req_id.trim_start_matches("chatcmpl-");
+        Self {
+            pending: String::new(),
+            in_call: None,
+            emitted_non_ws_content: false,
+            next_index: 0,
+            call_prefix: short.chars().take(12).collect(),
+            param_types,
+        }
+    }
+
+    fn emitted_tool_calls(&self) -> usize {
+        self.next_index
+    }
+
+    fn find_next_open(s: &str) -> Option<(usize, OpenCallKind)> {
+        match (s.find(Self::OPEN_TAG), s.find(Self::FN_OPEN_TAG)) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, OpenCallKind::ToolCall))
+                } else {
+                    Some((b, OpenCallKind::BareFunction))
+                }
+            }
+            (Some(a), None) => Some((a, OpenCallKind::ToolCall)),
+            (None, Some(b)) => Some((b, OpenCallKind::BareFunction)),
+            (None, None) => None,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> (String, Vec<ParsedToolCall>) {
+        self.pending.push_str(chunk);
+        let mut emit_content = String::new();
+        let mut emit_calls = Vec::new();
+
+        loop {
+            match self.in_call {
+                None => {
+                    if let Some((start, kind)) = Self::find_next_open(&self.pending) {
+                        let before = &self.pending[..start];
+                        if self.emitted_non_ws_content || !before.trim().is_empty() {
+                            let piece = before.trim_end_matches(['\n', '\r']);
+                            if !piece.is_empty() {
+                                emit_content.push_str(piece);
+                                if !piece.trim().is_empty() {
+                                    self.emitted_non_ws_content = true;
+                                }
+                            }
+                        }
+                        match kind {
+                            OpenCallKind::ToolCall => {
+                                self.pending.drain(..start + Self::OPEN_TAG.len());
+                            }
+                            OpenCallKind::BareFunction => {
+                                self.pending.drain(..start);
+                            }
+                        }
+                        self.in_call = Some(kind);
+                    } else {
+                        let hold = longest_tag_prefix_suffix(&self.pending, Self::OPEN_TAG)
+                            .max(longest_tag_prefix_suffix(&self.pending, Self::FN_OPEN_TAG));
+                        let safe_end = self.pending.len() - hold;
+                        if safe_end > 0 {
+                            let safe = &self.pending[..safe_end];
+                            if self.next_index > 0 && !self.emitted_non_ws_content && safe.trim().is_empty() {
+                                self.pending.drain(..safe_end);
+                            } else if !self.emitted_non_ws_content && self.next_index == 0 && safe.trim().is_empty() {
+                                break;
+                            } else {
+                                emit_content.push_str(safe);
+                                if !safe.trim().is_empty() {
+                                    self.emitted_non_ws_content = true;
+                                }
+                                self.pending.drain(..safe_end);
+                            }
+                        }
+                        break;
+                    }
+                }
+                Some(OpenCallKind::ToolCall) => {
+                    if let Some(end) = self.pending.find(Self::CLOSE_TAG) {
+                        let body = self.pending[..end].to_string();
+                        self.pending.drain(..end + Self::CLOSE_TAG.len());
+                        self.in_call = None;
+                        if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
+                            let idx = self.next_index;
+                            self.next_index += 1;
+                            emit_calls.push(ParsedToolCall {
+                                index: idx,
+                                id: format!("call_{}_{}", self.call_prefix, idx),
+                                name,
+                                arguments,
+                            });
+                        } else {
+                            emit_content.push_str(Self::OPEN_TAG);
+                            emit_content.push_str(&body);
+                            emit_content.push_str(Self::CLOSE_TAG);
+                            self.emitted_non_ws_content = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Some(OpenCallKind::BareFunction) => {
+                    if let Some(end) = self.pending.find(Self::FN_CLOSE_TAG) {
+                        let body = self.pending[..end + Self::FN_CLOSE_TAG.len()].to_string();
+                        self.pending.drain(..end + Self::FN_CLOSE_TAG.len());
+                        self.in_call = None;
+                        if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
+                            let idx = self.next_index;
+                            self.next_index += 1;
+                            emit_calls.push(ParsedToolCall {
+                                index: idx,
+                                id: format!("call_{}_{}", self.call_prefix, idx),
+                                name,
+                                arguments,
+                            });
+                        } else {
+                            emit_content.push_str(&body);
+                            self.emitted_non_ws_content = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        (emit_content, emit_calls)
+    }
+
+    fn finish(&mut self) -> (String, Vec<ParsedToolCall>) {
+        let mut emit_content = String::new();
+        let mut emit_calls = Vec::new();
+        if let Some(kind) = self.in_call.take() {
+            let body = std::mem::take(&mut self.pending);
+            if body.contains(Self::FN_CLOSE_TAG) {
+                if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
+                    let idx = self.next_index;
+                    self.next_index += 1;
+                    emit_calls.push(ParsedToolCall {
+                        index: idx,
+                        id: format!("call_{}_{}", self.call_prefix, idx),
+                        name,
+                        arguments,
+                    });
+                    return (emit_content, emit_calls);
+                }
+            }
+            if kind == OpenCallKind::ToolCall {
+                emit_content.push_str(Self::OPEN_TAG);
+            }
+            emit_content.push_str(&body);
+        } else if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            if self.next_index == 0 || !tail.trim().is_empty() {
+                emit_content.push_str(&tail);
+            }
+        }
+        (emit_content, emit_calls)
+    }
+}
+
+#[cfg(test)]
+mod tool_call_tests {
+    use super::*;
+
+    #[test]
+    fn parses_qwen_xml_tool_calls_streaming_char_by_char() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "zip": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        let ptypes = extract_tool_param_types(&tools);
+        let input = "\n<tool_call>\n<function=get_weather>\n<parameter=city>\nSan Francisco\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=zip>\n94107\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n5\n</parameter>\n</function>\n</tool_call>\n";
+
+        let mut parser = ToolCallStreamParser::new("chatcmpl-abc123", ptypes);
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ch in input.chars() {
+            let s = ch.to_string();
+            let (c, tcs) = parser.push(&s);
+            content.push_str(&c);
+            calls.extend(tcs);
+        }
+        let (tc, tcs) = parser.finish();
+        content.push_str(&tc);
+        calls.extend(tcs);
+
+        assert!(content.is_empty(), "expected no stray content, got {content:?}");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].index, 0);
+        assert_eq!(calls[0].name, "get_weather");
+        let a0: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a0["city"], json!("San Francisco"));
+        assert_eq!(a0["days"], json!(3));
+        assert_eq!(a0["zip"], json!("94107"));
+        assert_eq!(calls[1].index, 1);
+        let a1: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(a1["city"], json!("Tokyo"));
+        assert_eq!(a1["days"], json!(5));
+    }
+
+    #[test]
+    fn parses_legacy_json_tool_call_and_preserves_prefix_prose() {
+        let input = "Let me check that for you.\n<tool_call>\n{\"name\":\"search\",\"arguments\":{\"q\":\"metal 4\",\"limit\":5}}\n</tool_call>";
+        let mut parser = ToolCallStreamParser::new("chatcmpl-xyz", ToolParamTypes::new());
+        let (mut content, mut calls) = parser.push(input);
+        let (tc, tcs) = parser.finish();
+        content.push_str(&tc);
+        calls.extend(tcs);
+
+        assert_eq!(content.trim(), "Let me check that for you.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "search");
+        let a: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a["q"], json!("metal 4"));
+        assert_eq!(a["limit"], json!(5));
+    }
+
+    #[test]
+    fn parses_bare_function_when_special_tool_call_tokens_stripped() {
+        let input = "I'll check Tokyo.\n\n\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n";
+        let mut parser = ToolCallStreamParser::new("chatcmpl-bare", ToolParamTypes::new());
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ch in input.chars() {
+            let s = ch.to_string();
+            let (c, tcs) = parser.push(&s);
+            content.push_str(&c);
+            calls.extend(tcs);
+        }
+        let (tc, tcs) = parser.finish();
+        content.push_str(&tc);
+        calls.extend(tcs);
+
+        assert_eq!(content.trim(), "I'll check Tokyo.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        let a: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a["city"], json!("Tokyo"));
+        assert_eq!(a["unit"], json!("celsius"));
+    }
+
+    #[test]
+    fn preserves_plain_text_with_partial_angle_brackets() {
+        let input = "Compare x < y and <tool_name> without calling any tool.";
+        let mut parser = ToolCallStreamParser::new("chatcmpl-plain", ToolParamTypes::new());
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for chunk in ["Compare x < y and ", "<tool", "_name> without calling any tool."] {
+            let (c, tcs) = parser.push(chunk);
+            content.push_str(&c);
+            calls.extend(tcs);
+        }
+        let (tc, tcs) = parser.finish();
+        content.push_str(&tc);
+        calls.extend(tcs);
+
+        assert_eq!(content, input);
+        assert!(calls.is_empty());
+    }
 }

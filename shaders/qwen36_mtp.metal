@@ -876,6 +876,10 @@ struct MtpArgmaxArgs {
     uint  step_idx;       // 0 = first draft (never skips), >= 1 = checks abort_flag
     float min_cont_prob;  // stop further draft steps if cum_p < min_cont_prob (and no tree armed)
     float min_tree_sum;   // >= 1.5 disables tree arming; else arms tree if p1 < 0.72 && p2 >= 0.16 && p1+p2 >= min_tree_sum
+    uint  use_dvocab;     // 1 = gather lm_head rows via dvocab_ids[0..vocab_size] & remap argmax
+    uint  _pad0;
+    uint  _pad1;
+    uint  _pad2;
 };
 
 inline void insert_top2(
@@ -895,23 +899,28 @@ inline void insert_top2(
 
 // Specialized K=2048 half4 lm_head for MTP (0 TG SRAM, 4 rows/SG, 128 thr/TG, 2x native FP16 dot!)
 kernel void mtp_lm_head_h4(
-    device const uchar*     packed [[buffer(0)]],
-    device const half*      x_half [[buffer(1)]],
-    device const float*     x_gsum [[buffer(2)]],
-    device float*           y      [[buffer(3)]],
-    constant MtpArgmaxArgs& args   [[buffer(4)]],
-    uint tgid                      [[threadgroup_position_in_grid]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device const uchar*     packed     [[buffer(0)]],
+    device const half*      x_half     [[buffer(1)]],
+    device const float*     x_gsum     [[buffer(2)]],
+    device float*           y          [[buffer(3)]],
+    constant MtpArgmaxArgs& args       [[buffer(4)]],
+    device const uint*      dvocab_ids [[buffer(5)]],
+    uint tgid                          [[threadgroup_position_in_grid]],
+    uint sg                            [[simdgroup_index_in_threadgroup]],
+    uint lane                          [[thread_index_in_simdgroup]]
 ) {
     const uint row0 = (tgid * 4u + sg) * 4u;
     if (row0 >= args.vocab_size) return;
 
     const uint g = lane;
-    const ulong r0 = (ulong)row0;
-    const ulong r1 = (ulong)min(row0 + 1u, args.vocab_size - 1u);
-    const ulong r2 = (ulong)min(row0 + 2u, args.vocab_size - 1u);
-    const ulong r3 = (ulong)min(row0 + 3u, args.vocab_size - 1u);
+    const uint i0 = row0;
+    const uint i1 = min(row0 + 1u, args.vocab_size - 1u);
+    const uint i2 = min(row0 + 2u, args.vocab_size - 1u);
+    const uint i3 = min(row0 + 3u, args.vocab_size - 1u);
+    const ulong r0 = (args.use_dvocab != 0u) ? (ulong)dvocab_ids[i0] : (ulong)i0;
+    const ulong r1 = (args.use_dvocab != 0u) ? (ulong)dvocab_ids[i1] : (ulong)i1;
+    const ulong r2 = (args.use_dvocab != 0u) ? (ulong)dvocab_ids[i2] : (ulong)i2;
+    const ulong r3 = (args.use_dvocab != 0u) ? (ulong)dvocab_ids[i3] : (ulong)i3;
 
     device const uchar* p0 = packed + r0 * 1152u;
     device const uchar* p1 = packed + r1 * 1152u;
@@ -1065,6 +1074,7 @@ kernel void mtp_argmax_prob_final(
     constant MtpArgmaxArgs&  args          [[buffer(7)]],
     device MtpDraftState*    state         [[buffer(8)]],
     device uint*             indirect_args [[buffer(9)]], // 16 x 4 uints: slots 0..3 (d=1), 4..7 (d=2), 8..11 (d=3), 12..15 (d=4)
+    device const uint*       dvocab_ids    [[buffer(10)]],
     uint tid                               [[thread_index_in_threadgroup]]
 ) {
     threadgroup float vals[64];
@@ -1101,6 +1111,10 @@ kernel void mtp_argmax_prob_final(
         }
         float p1 = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
         float p2 = (gs > 0.0f && gv2 > -INFINITY) ? (exp(gv2 - gv) / gs) : 0.0f;
+        if (args.use_dvocab != 0u) {
+            gi  = dvocab_ids[gi];
+            gi2 = dvocab_ids[gi2];
+        }
         out_ids[0] = gi;
         out_ids[1] = gi2;
         out_probs[0] = p1;

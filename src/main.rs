@@ -6,6 +6,7 @@ mod metal4;
 mod model;
 mod moe;
 mod mtp;
+mod qwen4;
 mod sampler;
 mod server;
 mod speculate;
@@ -142,6 +143,7 @@ fn main() {
                 if let Ok(fam) = config::detect_model_family(&dir) {
                     match fam {
                         config::ModelFamily::HybridMoe(c) => println!("Config: {}", c.summary_line()),
+                        config::ModelFamily::Qwen4Moe(c) => println!("Config: {}", c.summary_line()),
                         config::ModelFamily::StandardMoe(c) => println!("Config: {}", c.summary_line()),
                         config::ModelFamily::Dense(c) => println!("Config: {}", c.summary_line()),
                     }
@@ -277,6 +279,31 @@ fn main() {
             pp_tps,
             burst_out == step_out
         );
+        return;
+    }
+
+    if args.iter().any(|a| a == "--bench-qwen4") {
+        let (model_dir, _model_id) = resolve_model_dir(&args, true);
+        let max_seq: usize = flag_val(&args, "--max-seq")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let ref_json = flag_val(&args, "--ref-json").map(PathBuf::from);
+        let cfg = config::Qwen4Config::from_dir(&model_dir).unwrap_or_else(|e| {
+            eprintln!("Qwen4Config error: {e}");
+            std::process::exit(1);
+        });
+        let ctx = metal4::Metal4Context::new().expect("Metal4Context");
+        let mut eng = qwen4::Qwen4Engine::new(ctx, &model_dir, cfg, max_seq).unwrap_or_else(|e| {
+            eprintln!("Qwen4Engine::new failed: {e}");
+            std::process::exit(1);
+        });
+        if let Some(tgs) = flag_val(&args, "--tgs").and_then(|s| s.parse::<usize>().ok()) {
+            eng.ctx.persistent_tgs = (tgs & !1).max(16);
+        }
+        if let Err(e) = eng.bench_qwen4(ref_json.as_deref()) {
+            eprintln!("bench_qwen4 failed: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 

@@ -18,8 +18,10 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_SPEC_B};
+use crate::metal4::Metal4Context;
 use crate::model::{Qwen36Engine, StateSnapshot};
 use crate::moe::{MoeEngine, MOE_MAX_SPEC_B};
+use crate::qwen4::Qwen4Engine;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculate::{RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
 use crate::tokenizer::{
@@ -29,6 +31,7 @@ use crate::tokenizer::{
 
 enum SinterEngine {
     Hybrid(Qwen36Engine),
+    Qwen4(Qwen4Engine),
     StandardMoe(MoeEngine),
     Dense(DenseEngine),
 }
@@ -37,6 +40,7 @@ impl SinterEngine {
     fn max_seq(&self) -> usize {
         match self {
             SinterEngine::Hybrid(e) => e.max_seq,
+            SinterEngine::Qwen4(e) => e.max_seq,
             SinterEngine::StandardMoe(e) => e.max_seq,
             SinterEngine::Dense(e) => e.max_seq,
         }
@@ -45,6 +49,7 @@ impl SinterEngine {
     fn pos(&self) -> u32 {
         match self {
             SinterEngine::Hybrid(e) => e.pos,
+            SinterEngine::Qwen4(e) => e.pos,
             SinterEngine::StandardMoe(e) => e.pos,
             SinterEngine::Dense(e) => e.pos,
         }
@@ -53,6 +58,7 @@ impl SinterEngine {
     fn eos_token_ids(&self) -> &[u32] {
         match self {
             SinterEngine::Hybrid(e) => &e.cfg.eos_token_ids,
+            SinterEngine::Qwen4(e) => &e.cfg.eos_token_ids,
             SinterEngine::StandardMoe(e) => &e.cfg.eos_token_ids,
             SinterEngine::Dense(e) => &e.cfg.eos_token_ids,
         }
@@ -61,6 +67,7 @@ impl SinterEngine {
     fn vocab_size(&self) -> usize {
         match self {
             SinterEngine::Hybrid(e) => e.cfg.vocab_size,
+            SinterEngine::Qwen4(e) => e.cfg.vocab_size,
             SinterEngine::StandardMoe(e) => e.cfg.vocab_size,
             SinterEngine::Dense(e) => e.cfg.vocab_size,
         }
@@ -69,6 +76,7 @@ impl SinterEngine {
     fn top_k(&self) -> usize {
         match self {
             SinterEngine::Hybrid(e) => e.cfg.top_k,
+            SinterEngine::Qwen4(e) => e.cfg.top_k,
             SinterEngine::StandardMoe(e) => e.cfg.top_k,
             SinterEngine::Dense(_) => 8,
         }
@@ -77,6 +85,7 @@ impl SinterEngine {
     fn max_spec_draft(&self) -> usize {
         match self {
             SinterEngine::Hybrid(_) => MAX_SPEC_DRAFT,
+            SinterEngine::Qwen4(_) => 0,
             SinterEngine::StandardMoe(_) => MOE_MAX_SPEC_B - 1,
             SinterEngine::Dense(_) => DENSE_MAX_SPEC_B - 1,
         }
@@ -85,13 +94,14 @@ impl SinterEngine {
     fn has_mtp(&self) -> bool {
         match self {
             SinterEngine::Hybrid(e) => e.mtp.is_some(),
-            SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) => false,
+            SinterEngine::Qwen4(_) | SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) => false,
         }
     }
 
     fn reset_state(&mut self) {
         match self {
             SinterEngine::Hybrid(e) => e.reset_state(),
+            SinterEngine::Qwen4(e) => e.reset_state(),
             SinterEngine::StandardMoe(e) => e.reset_state(),
             SinterEngine::Dense(e) => e.reset_state(),
         }
@@ -100,6 +110,7 @@ impl SinterEngine {
     fn snapshot_state(&mut self, tokens: Vec<u32>) -> StateSnapshot {
         match self {
             SinterEngine::Hybrid(e) => e.snapshot_state(tokens),
+            SinterEngine::Qwen4(e) => e.snapshot_state(tokens),
             SinterEngine::StandardMoe(e) => e.snapshot_state(tokens),
             SinterEngine::Dense(e) => e.snapshot_state(tokens),
         }
@@ -108,6 +119,7 @@ impl SinterEngine {
     fn restore_state(&mut self, snap: &StateSnapshot) {
         match self {
             SinterEngine::Hybrid(e) => e.restore_state(snap),
+            SinterEngine::Qwen4(e) => e.restore_state(snap),
             SinterEngine::StandardMoe(e) => e.restore_state(snap),
             SinterEngine::Dense(e) => e.restore_state(snap),
         }
@@ -116,6 +128,7 @@ impl SinterEngine {
     fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<(u32, f32), String> {
         match self {
             SinterEngine::Hybrid(e) => e.prefill_tokens(tokens, compute_logits),
+            SinterEngine::Qwen4(e) => e.prefill_tokens(tokens, compute_logits),
             SinterEngine::StandardMoe(e) => e.prefill_tokens(tokens, compute_logits),
             SinterEngine::Dense(e) => e.prefill_tokens(tokens, compute_logits),
         }
@@ -124,6 +137,7 @@ impl SinterEngine {
     fn step_decode(&mut self, token_id: u32) -> Result<(u32, f32), String> {
         match self {
             SinterEngine::Hybrid(e) => e.step_decode(token_id),
+            SinterEngine::Qwen4(e) => e.step_decode(token_id),
             SinterEngine::StandardMoe(e) => e.step_decode(token_id),
             SinterEngine::Dense(e) => e.step_decode(token_id),
         }
@@ -132,6 +146,7 @@ impl SinterEngine {
     fn logits_slice(&self) -> &[f32] {
         match self {
             SinterEngine::Hybrid(e) => e.logits_slice(),
+            SinterEngine::Qwen4(e) => e.logits_slice(),
             SinterEngine::StandardMoe(e) => e.logits_slice(),
             SinterEngine::Dense(e) => e.logits_slice(),
         }
@@ -140,6 +155,7 @@ impl SinterEngine {
     fn spec_logits_slice(&self, b_idx: usize) -> &[f32] {
         match self {
             SinterEngine::Hybrid(e) => e.spec_logits_slice(b_idx),
+            SinterEngine::Qwen4(e) => e.logits_slice(),
             SinterEngine::StandardMoe(e) => e.spec_logits_slice(b_idx),
             SinterEngine::Dense(e) => e.spec_logits_slice(b_idx),
         }
@@ -148,6 +164,7 @@ impl SinterEngine {
     fn verify_spec_tree(&mut self, batch: &[u32], tree_mode: u32) -> Result<Vec<(u32, f32)>, String> {
         match self {
             SinterEngine::Hybrid(e) => e.verify_spec_tree(batch, tree_mode),
+            SinterEngine::Qwen4(_) => Err("Qwen4 speculative batch not enabled".to_string()),
             SinterEngine::StandardMoe(e) => e.verify_spec_batch(batch),
             SinterEngine::Dense(e) => e.verify_spec_batch(batch),
         }
@@ -156,6 +173,7 @@ impl SinterEngine {
     fn commit_spec_path(&mut self, batch_len: usize, tree_mode: u32, path_slots: &[usize]) -> Result<(), String> {
         match self {
             SinterEngine::Hybrid(e) => e.commit_spec_path(batch_len, tree_mode, path_slots),
+            SinterEngine::Qwen4(_) => Ok(()),
             SinterEngine::StandardMoe(e) => {
                 e.commit_spec_batch(path_slots.len());
                 Ok(())
@@ -479,6 +497,19 @@ fn spawn_gpu_worker(
                             let mt = eng.ctx.mtp_persistent_tgs;
                             (SinterEngine::Hybrid(eng), wb, dev, gc, pt, mt)
                         }
+                        ModelFamily::Qwen4Moe(q4cfg) => {
+                            let ctx = Metal4Context::new()?;
+                            let mut eng = Qwen4Engine::new(ctx, &cfg.model_dir, q4cfg, cfg.max_seq)?;
+                            eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
+                            if let Some(tgs) = cfg.tgs_override {
+                                eng.ctx.persistent_tgs = (tgs & !1).max(16);
+                            }
+                            let wb = eng.total_weight_bytes();
+                            let dev = eng.ctx.summary().name;
+                            let gc = eng.ctx.gpu_cores;
+                            let pt = eng.ctx.persistent_tgs;
+                            (SinterEngine::Qwen4(eng), wb, dev, gc, pt, 0)
+                        }
                         ModelFamily::StandardMoe(_) => {
                             let mut eng = MoeEngine::load(&cfg.model_dir, cfg.max_seq)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
@@ -698,7 +729,10 @@ fn spawn_gpu_worker(
                         let mut spec_drafted = 0usize;
                         let mut spec_accepted = 0usize;
                         let mut eco = crate::mtp::EcoSpecEstimator::new(eng.top_k());
-                        let mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
+                        let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
+                        if let SinterEngine::Hybrid(hyb) = &mut *eng {
+                            mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
+                        }
                         let eos_ids = eng.eos_token_ids().to_vec();
 
                         let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &generated_ids);
@@ -867,7 +901,7 @@ fn spawn_gpu_worker(
                                                 moe_eng.truncate_to(target_pos);
                                             }
                                         }
-                                        SinterEngine::Hybrid(_) => {}
+                                        SinterEngine::Hybrid(_) | SinterEngine::Qwen4(_) => {}
                                     }
                                 }
                             }

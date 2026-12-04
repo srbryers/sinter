@@ -86,6 +86,10 @@ pub struct MtpArgmaxArgs {
     pub step_idx: u32,
     pub min_cont_prob: f32,
     pub min_tree_sum: f32,
+    pub use_dvocab: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,7 +213,10 @@ pub struct MtpState {
     pub argmax_part_idx2: Retained<ProtocolObject<dyn MTLBuffer>>, // 64 * 4 B
     pub draft_state: Retained<ProtocolObject<dyn MTLBuffer>>,      // 64 B (MtpDraftState)
     pub indirect_args: Retained<ProtocolObject<dyn MTLBuffer>>,    // 8 * 16 B (indirect dispatch args for d=1, d=2)
-    pub am_args_buf: Retained<ProtocolObject<dyn MTLBuffer>>, // 4 * 64 B (per-step MtpArgmaxArgs)
+    pub am_args_buf: Retained<ProtocolObject<dyn MTLBuffer>>, // 6 * 64 B (per-step MtpArgmaxArgs)
+    pub dvocab_ids: Retained<ProtocolObject<dyn MTLBuffer>>,  // MAX_DVOCAB_ENTRIES * 4 B
+    pub dvocab_len: u32,
+    pub dvocab_active: bool,
     pub grid_bars: Retained<ProtocolObject<dyn MTLBuffer>>,   // MAX_CHAIN_SLOTS * 64 B
     pub step_args: Retained<ProtocolObject<dyn MTLBuffer>>,   // MAX_CHAIN_SLOTS * 64 B
 
@@ -699,6 +706,7 @@ impl MtpState {
         let argmax_part_idx2 = ctx.alloc_shared_zeroed(64 * 4)?;
         let indirect_args = ctx.alloc_shared_zeroed(16 * 16)?;
         let am_args_buf = ctx.alloc_shared_zeroed(6 * 64)?;
+        let dvocab_ids = ctx.alloc_shared_zeroed(MAX_DVOCAB_ENTRIES * 4)?;
         let grid_bars = ctx.alloc_shared_zeroed(MAX_CHAIN_SLOTS * 64)?;
         let step_args = ctx.alloc_shared_zeroed(MAX_CHAIN_SLOTS * 64)?;
 
@@ -752,6 +760,9 @@ impl MtpState {
             draft_state,
             indirect_args,
             am_args_buf,
+            dvocab_ids,
+            dvocab_len: 0,
+            dvocab_active: false,
             grid_bars,
             step_args,
             pf_toks,
@@ -840,20 +851,82 @@ impl MtpState {
     }
 }
 
-/// Default pruned MTP vocabulary size for English/code/math prompts (exact lossless target still checks the full vocab!).
+/// Default trimmed MTP draft vocabulary size (empirically fastest on Qwen BPE: 65,536 base +
+/// special control tokens + prompt-specific rare tokens via `dvocab_ids` remap table; target
+/// model still verifies over the full 248K vocabulary with 100% lossless output).
 pub const DEFAULT_MTP_VOCAB_LIMIT: u32 = 65_536;
+pub const MAX_DVOCAB_ENTRIES: usize = 73_728;
 
 /// Automatically select pruned MTP vocabulary for Latin/English/code/math prompts,
-/// falling back to full `vocab_size` if the prompt contains CJK/non-Latin tokens (`>= 98_304` and `< 248_044`).
+/// falling back to full `vocab_size` if the prompt contains many CJK/non-Latin tokens (`>= 98_304` and `< 248_044`).
 pub fn choose_mtp_vocab_limit(prompt_tokens: &[u32], vocab_size: usize) -> u32 {
     let full = vocab_size as u32;
-    let has_non_latin = prompt_tokens
+    if let Ok(s) = std::env::var("SINTER_MTP_DVOCAB") {
+        if let Ok(v) = s.trim().parse::<u32>() {
+            return if v == 0 { full } else { v.min(full) };
+        }
+    }
+    let non_latin = prompt_tokens
         .iter()
-        .any(|&t| t >= 98_304 && t < 248_044);
-    if has_non_latin {
+        .filter(|&&t| t >= 98_304 && t < 248_044)
+        .count();
+    if non_latin > 8 {
         full
     } else {
         DEFAULT_MTP_VOCAB_LIMIT.min(full)
+    }
+}
+
+impl MtpState {
+    /// Populate the GPU `dvocab_ids` remap table with `[0..base_limit)` + essential special control
+    /// tokens (`eos_ids`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`) + any unique rare
+    /// tokens present in `prompt_tokens`. Sorted ascending so `lm_head` DRAM reads stay sequential.
+    pub fn prepare_dvocab(
+        &mut self,
+        prompt_tokens: &[u32],
+        eos_ids: &[u32],
+        vocab_size: usize,
+        requested_limit: u32,
+    ) -> u32 {
+        let full = vocab_size as u32;
+        if requested_limit == 0 || requested_limit >= full || requested_limit as usize >= MAX_DVOCAB_ENTRIES {
+            self.dvocab_active = false;
+            self.dvocab_len = full;
+            return full;
+        }
+        let mut extras: Vec<u32> = Vec::with_capacity(128);
+        for &e in eos_ids {
+            if e >= requested_limit && e < full {
+                extras.push(e);
+            }
+        }
+        // Include Qwen3/3.5/3.6/4 special chat & thinking control tokens (248044..=248070)
+        if full > 248_044 {
+            for t in 248_044u32..full.min(248_072) {
+                if t >= requested_limit {
+                    extras.push(t);
+                }
+            }
+        }
+        for &t in prompt_tokens {
+            if t >= requested_limit && t < full {
+                extras.push(t);
+            }
+        }
+        extras.sort_unstable();
+        extras.dedup();
+        let max_extras = MAX_DVOCAB_ENTRIES.saturating_sub(requested_limit as usize);
+        extras.truncate(max_extras);
+
+        let total = requested_limit as usize + extras.len();
+        let dst = buf_slice_mut::<u32>(&self.dvocab_ids, total);
+        for i in 0..(requested_limit as usize) {
+            dst[i] = i as u32;
+        }
+        dst[requested_limit as usize..total].copy_from_slice(&extras);
+        self.dvocab_len = total as u32;
+        self.dvocab_active = true;
+        self.dvocab_len
     }
 }
 

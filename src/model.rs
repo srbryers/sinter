@@ -61,6 +61,29 @@ impl StateSnapshot {
         }
     }
 
+    pub fn new_qwen4(
+        tokens: Vec<u32>,
+        kv_len: usize,
+        dn_conv: Vec<Vec<u8>>,
+        dn_rec: Vec<Vec<u8>>,
+        kv_k: Vec<Vec<u8>>,
+        kv_v: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            tokens,
+            dn_conv,
+            dn_rec,
+            kv_len,
+            kv_k,
+            kv_v,
+            mtp: None,
+        }
+    }
+
+    pub fn dn_slices(&self) -> (&[Vec<u8>], &[Vec<u8>]) {
+        (&self.dn_conv, &self.dn_rec)
+    }
+
     pub fn kv_len(&self) -> usize {
         self.kv_len
     }
@@ -2130,6 +2153,22 @@ impl Qwen36Engine {
         mtp.set_last_h_from_buf(&self.spec_scratch.hidden, last_slot * HIDDEN_SIZE);
     }
 
+    /// Prepare the trimmed MTP draft vocabulary remap table (`[0..requested_limit)` + special
+    /// control tokens + prompt-specific rare tokens) so MTP drafts at high speed without dropping
+    /// EOS / thinking / prompt tokens.
+    pub fn prepare_mtp_dvocab(&mut self, prompt_tokens: &[u32], requested_limit: u32) -> u32 {
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.prepare_dvocab(
+                prompt_tokens,
+                &self.cfg.eos_token_ids,
+                self.cfg.vocab_size,
+                requested_limit,
+            )
+        } else {
+            requested_limit.min(self.cfg.vocab_size as u32)
+        }
+    }
+
     /// Propose up to `k` (`1..=5`) Top-2 draft candidates AND their exact softmax probabilities
     /// in ONE Metal 4 CB with GPU-side confidence early stop!
     pub fn mtp_draft_top2_with_early_stop(
@@ -2141,7 +2180,6 @@ impl Qwen36Engine {
         min_tree_sum: f32,
     ) -> Result<Vec<crate::mtp::MtpDraftCand>, String> {
         let k = k.clamp(1, crate::speculate::MAX_SPEC_DRAFT);
-        let v_lim = vocab_limit.clamp(1024, self.cfg.vocab_size as u32);
         let need_batch_flush = match self.mtp.as_ref() {
             Some(m) => {
                 if !m.has_last_h {
@@ -2174,6 +2212,12 @@ impl Qwen36Engine {
             return Ok(Vec::new());
         }
 
+        let use_dvocab = mtp.dvocab_active && vocab_limit < self.cfg.vocab_size as u32;
+        let v_lim = if use_dvocab {
+            mtp.dvocab_len.clamp(1024, self.cfg.vocab_size as u32)
+        } else {
+            vocab_limit.clamp(1024, self.cfg.vocab_size as u32)
+        };
         let lm_tgs = (v_lim as usize + 15) / 16;
 
         // Initialize GPU early-stop draft state, per-step argmax args, and indirect dispatch args
@@ -2205,6 +2249,10 @@ impl Qwen36Engine {
                     step_idx: d as u32,
                     min_cont_prob: step_cut,
                     min_tree_sum,
+                    use_dvocab: if use_dvocab { 1 } else { 0 },
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 };
             }
         }
@@ -2292,6 +2340,7 @@ impl Qwen36Engine {
             self.ctx.bind_buf(&mtp.final_gsum, 0, 2);
             self.ctx.bind_buf(&self.scratch.logits, 0, 3);
             self.ctx.bind_buf(&mtp.am_args_buf, (d * 64) as u64, 4);
+            self.ctx.bind_buf(&mtp.dvocab_ids, 0, 5);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             if d == 0 {
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(lm_tgs, 1, 1), mtl_size(128, 1, 1));
@@ -2330,6 +2379,7 @@ impl Qwen36Engine {
             self.ctx.bind_buf(&mtp.am_args_buf, (d * 64) as u64, 7);
             self.ctx.bind_buf(&mtp.draft_state, 0, 8);
             self.ctx.bind_buf(&mtp.indirect_args, 0, 9);
+            self.ctx.bind_buf(&mtp.dvocab_ids, 0, 10);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             if d == 0 {
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(64, 1, 1));
@@ -2433,6 +2483,7 @@ impl Qwen36Engine {
 
             for (cname, v_lim, draft_k, use_opt_k) in configs {
                 self.reset_state();
+                let v_lim = self.prepare_mtp_dvocab(&prompt_ids, v_lim);
                 let (first_tok, _) = self.prefill_tokens(&prompt_ids, true)?;
                 let t_spec = Instant::now();
                 let mut spec_out = vec![first_tok];
@@ -2620,8 +2671,9 @@ impl Qwen36Engine {
 
         for pass in 0..2usize {
             for (idx, &(_, gen_len, require_exact, ref prompt_ids)) in encoded.iter().enumerate() {
-                let v_lim = crate::mtp::choose_mtp_vocab_limit(prompt_ids, self.cfg.vocab_size);
+                let req_v_lim = crate::mtp::choose_mtp_vocab_limit(prompt_ids, self.cfg.vocab_size);
                 self.reset_state();
+                let v_lim = self.prepare_mtp_dvocab(prompt_ids, req_v_lim);
                 let (first_tok, _) = self.prefill_tokens(prompt_ids, true)?;
                 let t_spec = Instant::now();
                 let mut spec_out = vec![first_tok];

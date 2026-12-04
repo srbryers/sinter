@@ -6,6 +6,7 @@ use serde_json::Value;
 #[derive(Debug, Clone)]
 pub enum ModelFamily {
     HybridMoe(ModelConfig),
+    Qwen4Moe(Qwen4Config),
     StandardMoe(StandardMoeConfig),
     Dense(DenseConfig),
 }
@@ -56,6 +57,9 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
         "qwen3" | "llama" | "mistral" | "qwen2" => Ok(ModelFamily::Dense(DenseConfig::from_dir(model_dir)?)),
         "qwen3_moe" | "qwen2_moe" | "mixtral" | "olmoe" | "phimoe" | "gpt_oss" => {
             Ok(ModelFamily::StandardMoe(StandardMoeConfig::from_dir(model_dir)?))
+        }
+        "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" => {
+            Ok(ModelFamily::Qwen4Moe(Qwen4Config::from_dir(model_dir)?))
         }
         _ => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
     }
@@ -194,6 +198,7 @@ impl DenseConfig {
         Ok(())
     }
 
+    #[allow(dead_code)]
     #[allow(dead_code)]
     pub fn is_eos(&self, tok: u32) -> bool {
         self.eos_token_ids.contains(&tok)
@@ -901,6 +906,7 @@ impl ModelConfig {
     }
 
     #[allow(dead_code)]
+    #[allow(dead_code)]
     pub fn is_eos(&self, tok: u32) -> bool {
         self.eos_token_ids.contains(&tok)
     }
@@ -967,6 +973,306 @@ impl ModelConfig {
             self.top_k,
             self.vocab_size,
             self.rope_theta,
+        )
+    }
+}
+
+/// Runtime model configuration for Qwen 4 hybrid Hyper-Connection + PLE + QSA Sparse MoE models.
+#[derive(Debug, Clone)]
+pub struct Qwen4Config {
+    pub model_type: String,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub num_layers: usize,
+    pub layer_is_linear: Vec<bool>,
+    pub num_linear_layers: usize,
+    pub num_full_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rope_theta: f64,
+    pub partial_rotary_factor: f64,
+    pub rms_norm_eps: f32,
+    pub eos_token_ids: Vec<u32>,
+    pub ple_eos_token_id: u32,
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub moe_intermediate_size: usize,
+    #[allow(dead_code)]
+    pub shared_expert_intermediate_size: usize,
+    pub linear_num_key_heads: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_value_head_dim: usize,
+    pub linear_conv_kernel_dim: usize,
+    pub output_gate_sigmoid: bool,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    #[allow(dead_code)]
+    pub indexer_n_heads: usize,
+    #[allow(dead_code)]
+    pub indexer_kv_heads: usize,
+    #[allow(dead_code)]
+    pub indexer_head_dim: usize,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub ngram_vocab_size_base: usize,
+    pub ple_embed_dim: usize,
+    /// 0-indexed layer indices that have a PLE layer (config `ple_layer_ids` is 1-indexed).
+    pub ple_layer_indices: Vec<usize>,
+    #[allow(dead_code)]
+    pub ple_conv_kernel_size: usize,
+    pub ple_seed: u64,
+    pub quant_bits: usize,
+    pub quant_group_size: usize,
+}
+
+impl Qwen4Config {
+    pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
+        let cfg_path = model_dir.join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
+        let tc = root.get("text_config").unwrap_or(&root);
+
+        let model_type = root
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| tc.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("qwen4_moe")
+            .to_string();
+
+        let vocab_size = read_usize(tc, "vocab_size", Some(248_320))?;
+        let hidden_size = read_usize(tc, "hidden_size", Some(2048))?;
+        let num_layers = read_usize(tc, "num_hidden_layers", Some(40))?;
+        let full_attn_interval = read_usize(tc, "full_attention_interval", Some(4))?;
+
+        let layer_is_linear: Vec<bool> = if let Some(arr) = tc.get("layer_types").and_then(|v| v.as_array()) {
+            arr.iter()
+                .map(|v| v.as_str().unwrap_or("linear_attention") == "linear_attention")
+                .collect()
+        } else {
+            (0..num_layers)
+                .map(|i| (i + 1) % full_attn_interval != 0)
+                .collect()
+        };
+        let num_linear_layers = layer_is_linear.iter().filter(|&&b| b).count();
+        let num_full_layers = layer_is_linear.len().saturating_sub(num_linear_layers);
+
+        let num_attention_heads = read_usize(tc, "num_attention_heads", Some(16))?;
+        let num_key_value_heads = read_usize(tc, "num_key_value_heads", Some(2))?;
+        let head_dim = read_usize(tc, "head_dim", Some(256))?;
+
+        let rope_params = tc.get("rope_parameters").or_else(|| root.get("rope_parameters"));
+        let rope_theta = rope_params
+            .and_then(|rp| rp.get("rope_theta").and_then(|v| v.as_f64()))
+            .or_else(|| tc.get("rope_theta").and_then(|v| v.as_f64()))
+            .unwrap_or(10_000_000.0);
+        let partial_rotary_factor = rope_params
+            .and_then(|rp| rp.get("partial_rotary_factor").and_then(|v| v.as_f64()))
+            .unwrap_or_else(|| read_f64(tc, "partial_rotary_factor", 0.25));
+        let rms_norm_eps = read_f64(tc, "rms_norm_eps", 1e-6) as f32;
+
+        let eos_token_ids = parse_eos_ids(model_dir, &root, tc);
+        // PLE n-gram hashing specifically uses `text_config.eos_token_id` (248044 on Qwen4-35B-A3B).
+        let ple_eos_token_id = tc
+            .get("eos_token_id")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_u64()))
+            })
+            .map(|x| x as u32)
+            .unwrap_or_else(|| *eos_token_ids.last().unwrap_or(&248_044));
+
+        let num_experts = read_usize(tc, "num_experts", Some(256))?;
+        let top_k = read_usize(tc, "num_experts_per_tok", Some(8))?;
+        let moe_intermediate_size = read_usize(tc, "moe_intermediate_size", Some(512))?;
+        let shared_expert_intermediate_size = read_usize(tc, "shared_expert_intermediate_size", Some(512))?;
+
+        let linear_num_key_heads = read_usize(tc, "linear_num_key_heads", Some(16))?;
+        let linear_num_value_heads = read_usize(tc, "linear_num_value_heads", Some(32))?;
+        let linear_key_head_dim = read_usize(tc, "linear_key_head_dim", Some(128))?;
+        let linear_value_head_dim = read_usize(tc, "linear_value_head_dim", Some(128))?;
+        let linear_conv_kernel_dim = read_usize(tc, "linear_conv_kernel_dim", Some(4))?;
+        let output_gate_sigmoid = tc
+            .get("output_gate_type")
+            .and_then(|v| v.as_str())
+            .map(|s| s == "sigmoid")
+            .unwrap_or(false);
+
+        let hc_count = read_usize(tc, "hc_count", Some(4))?;
+        let hc_lowrank = read_usize(tc, "hc_lowrank", Some(256))?;
+
+        let indexer_n_heads = read_usize(tc, "indexer_n_heads", Some(4))?;
+        let indexer_kv_heads = read_usize(tc, "indexer_kv_heads", Some(1))?;
+        let indexer_head_dim = read_usize(tc, "indexer_head_dim", Some(128))?;
+        let indexer_budget = read_usize(tc, "indexer_budget", Some(2048))?;
+        let indexer_compress_ratio = read_usize(tc, "indexer_compress_ratio", Some(4))?;
+
+        let ngram_size = read_usize(tc, "ngram_size", Some(3))?;
+        let heads_per_ngram = read_usize(tc, "heads_per_ngram", Some(8))?;
+        let ngram_vocab_size_base = read_usize(tc, "ngram_vocab_size_base", Some(10_000_000))?;
+        let ple_embed_dim = read_usize(tc, "ple_embed_dim", Some(2048))?;
+        let ple_layer_indices: Vec<usize> = tc
+            .get("ple_layer_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64())
+                    .filter(|&id| id >= 1)
+                    .map(|id| (id - 1) as usize)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![1]);
+        let ple_conv_kernel_size = read_usize(tc, "ple_conv_kernel_size", Some(4))?;
+        let ple_seed = tc.get("seed").and_then(|v| v.as_u64()).unwrap_or(1234);
+
+        let quant_obj = root.get("quantization").or_else(|| root.get("quantization_config"));
+        let quant_bits = quant_obj
+            .and_then(|q| q.get("bits").and_then(|v| v.as_u64()))
+            .unwrap_or(4) as usize;
+        let quant_group_size = quant_obj
+            .and_then(|q| q.get("group_size").and_then(|v| v.as_u64()))
+            .unwrap_or(64) as usize;
+
+        let cfg = Self {
+            model_type,
+            vocab_size,
+            hidden_size,
+            num_layers,
+            layer_is_linear,
+            num_linear_layers,
+            num_full_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            rope_theta,
+            partial_rotary_factor,
+            rms_norm_eps,
+            eos_token_ids,
+            ple_eos_token_id,
+            num_experts,
+            top_k,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            linear_num_key_heads,
+            linear_num_value_heads,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            linear_conv_kernel_dim,
+            output_gate_sigmoid,
+            hc_count,
+            hc_lowrank,
+            indexer_n_heads,
+            indexer_kv_heads,
+            indexer_head_dim,
+            indexer_budget,
+            indexer_compress_ratio,
+            ngram_size,
+            heads_per_ngram,
+            ngram_vocab_size_base,
+            ple_embed_dim,
+            ple_layer_indices,
+            ple_conv_kernel_size,
+            ple_seed,
+            quant_bits,
+            quant_group_size,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.quant_bits != 4 || self.quant_group_size != 64 {
+            return Err(format!(
+                "Unsupported Qwen4 quantization: {}-bit group_size={} (expected 4-bit group_size=64)",
+                self.quant_bits, self.quant_group_size
+            ));
+        }
+        if self.hidden_size != 2048 || self.hc_count != 4 || self.hc_lowrank != 256 {
+            return Err(format!(
+                "Unsupported Qwen4 dims: H={} hc_count={} hc_lowrank={} (expected 2048/4/256)",
+                self.hidden_size, self.hc_count, self.hc_lowrank
+            ));
+        }
+        if self.num_experts != 256 || self.top_k != 8 || self.moe_intermediate_size != 512 {
+            return Err(format!(
+                "Unsupported Qwen4 MoE: E={} top_k={} I={} (expected 256/8/512)",
+                self.num_experts, self.top_k, self.moe_intermediate_size
+            ));
+        }
+        if self.num_attention_heads != 16 || self.num_key_value_heads != 2 || self.head_dim != 256 {
+            return Err(format!(
+                "Unsupported Qwen4 attention: {}/{} hd={} (expected 16/2 hd=256)",
+                self.num_attention_heads, self.num_key_value_heads, self.head_dim
+            ));
+        }
+        if self.linear_num_key_heads != 16
+            || self.linear_num_value_heads != 32
+            || self.linear_key_head_dim != 128
+            || self.linear_value_head_dim != 128
+            || self.linear_conv_kernel_dim != 4
+        {
+            return Err("Unsupported Qwen4 DeltaNet geometry (expected 16/32 d=128 k=4)".to_string());
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn is_eos(&self, tok: u32) -> bool {
+        self.eos_token_ids.contains(&tok)
+    }
+
+    pub fn shader_header(&self) -> String {
+        let rotary_dim = ((self.head_dim as f64) * self.partial_rotary_factor).round() as usize;
+        let rope_half = (rotary_dim / 2).max(1);
+        let mut rope_vals = String::new();
+        for i in 0..rope_half {
+            let inv = 1.0f64 / self.rope_theta.powf((2 * i) as f64 / (rotary_dim as f64));
+            if i > 0 {
+                rope_vals.push_str(", ");
+            }
+            if i % 4 == 0 {
+                rope_vals.push('\n');
+                rope_vals.push_str("    ");
+            }
+            rope_vals.push_str(&format!("{inv:.16}f"));
+        }
+        format!(
+            "#define Q4_OUTPUT_GATE_SIGMOID {}\n\
+             #define Q4_ROTARY_DIM {}u\n\
+             #define Q4_ROPE_HALF {}u\n\
+             #define Q4_IDX_BUDGET {}u\n\
+             #define Q4_IDX_COMPRESS {}u\n\
+             #define Q4_IDX_TOPK {}u\n\
+             constant float Q4_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
+            if self.output_gate_sigmoid { 1 } else { 0 },
+            rotary_dim,
+            rope_half,
+            self.indexer_budget,
+            self.indexer_compress_ratio,
+            self.indexer_budget / self.indexer_compress_ratio,
+            rope_half,
+            rope_vals,
+        )
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} (Qwen4 HC+PLE+QSA) | {}L ({} DN + {} FA) | H={} (HCx{}) | E={} (top-{}+1) | PLE={:?} | V={}",
+            self.model_type,
+            self.num_layers,
+            self.num_linear_layers,
+            self.num_full_layers,
+            self.hidden_size,
+            self.hc_count,
+            self.num_experts,
+            self.top_k,
+            self.ple_layer_indices,
+            self.vocab_size,
         )
     }
 }
@@ -1147,5 +1453,71 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&q3_dir);
         let _ = std::fs::remove_dir_all(&l3_dir);
+    }
+
+    #[test]
+    fn parses_qwen4_moe_and_compiles_metal4_shader() {
+        let q4_dir = write_temp_config(
+            "qwen4_moe",
+            r#"{
+              "model_type": "qwen4_moe",
+              "eos_token_id": [248046, 248044],
+              "quantization": { "bits": 4, "group_size": 64 },
+              "text_config": {
+                "model_type": "qwen4_moe_text",
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "full_attention_interval": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "rms_norm_eps": 1e-6,
+                "eos_token_id": 248044,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "output_gate_type": "sigmoid",
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 8,
+                "ngram_vocab_size_base": 10000000,
+                "ple_embed_dim": 2048,
+                "ple_layer_ids": [2],
+                "ple_conv_kernel_size": 4,
+                "rope_parameters": { "rope_theta": 10000000, "partial_rotary_factor": 0.25 }
+              }
+            }"#,
+        );
+
+        let cfg = Qwen4Config::from_dir(&q4_dir).expect("parse qwen4_moe");
+        assert_eq!(cfg.num_layers, 40);
+        assert_eq!(cfg.num_linear_layers, 30);
+        assert_eq!(cfg.num_full_layers, 10);
+        assert_eq!(cfg.ple_layer_indices, vec![1]);
+        assert_eq!(cfg.ple_eos_token_id, 248_044);
+        assert!(cfg.output_gate_sigmoid);
+        assert!(cfg.is_eos(248_046));
+        assert!(cfg.is_eos(248_044));
+
+        let ctx = crate::metal4::Metal4Context::new().expect("Metal4Context");
+        let q4_src = include_str!("../shaders/qwen4.metal");
+        let full = format!("{}{}", cfg.shader_header(), q4_src);
+        ctx.compile_library(&full)
+            .expect("compile qwen4.metal for Qwen4-35B-A3B");
+
+        let _ = std::fs::remove_dir_all(&q4_dir);
     }
 }

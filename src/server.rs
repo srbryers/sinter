@@ -196,6 +196,7 @@ struct GenerateJob {
     stop_sequences: Vec<String>,
     started_in_thinking: bool,
     speculative: bool,
+    json_object: bool,
     event_tx: mpsc::UnboundedSender<GenEvent>,
 }
 
@@ -273,6 +274,127 @@ fn check_stop_suffix(text: &str, stops: &[String]) -> Option<usize> {
         }
     }
     earliest
+}
+
+/// Lightweight, zero-overhead JSON object syntax guard for `response_format: { "type": "json_object" }`.
+/// Tracks opening `{`, string/escape state, value-start expectations after `:`, and balanced closing `}`.
+#[derive(Debug, Clone, Default)]
+struct JsonObjectGuard {
+    started: bool,
+    depth: i32,
+    in_string: bool,
+    escape: bool,
+    expect_value: bool,
+    done: bool,
+}
+
+impl JsonObjectGuard {
+    fn is_json_value_starter(b: u8) -> bool {
+        matches!(b, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
+    }
+
+    fn needs_check(&self) -> bool {
+        !self.done && (!self.started || (!self.in_string && self.expect_value))
+    }
+
+    fn is_valid_next_text(&self, piece: &str) -> bool {
+        if self.done {
+            return false;
+        }
+        let trimmed = piece.trim_start();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let first = trimmed.as_bytes()[0];
+        if !self.started {
+            return first == b'{';
+        }
+        if !self.in_string && self.expect_value {
+            return Self::is_json_value_starter(first);
+        }
+        true
+    }
+
+    fn feed(&mut self, piece: &str) {
+        for b in piece.bytes() {
+            if self.done {
+                break;
+            }
+            if !self.started {
+                if b == b'{' {
+                    self.started = true;
+                    self.depth = 1;
+                }
+                continue;
+            }
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if self.expect_value {
+                self.expect_value = false;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' => self.depth += 1,
+                b'}' => {
+                    self.depth -= 1;
+                    if self.depth <= 0 {
+                        self.done = true;
+                    }
+                }
+                b':' => self.expect_value = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn constrain_token(&self, tok: u32, logits: &[f32], tokenizer: &QwenTokenizer) -> u32 {
+        if !self.needs_check() || logits.is_empty() {
+            return tok;
+        }
+        if let Ok(piece) = tokenizer.decode(&[tok], true) {
+            if self.is_valid_next_text(&piece) {
+                return tok;
+            }
+        }
+        // Scan top-64 logits for the highest-scoring syntactically valid JSON continuation.
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(65);
+        let mut min_val = f32::NEG_INFINITY;
+        for (i, &val) in logits.iter().enumerate() {
+            if top.len() < 64 || val > min_val {
+                top.push((i as u32, val));
+                if top.len() > 64 {
+                    if let Some((mi, _)) = top
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        top.swap_remove(mi);
+                    }
+                    min_val = top.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+                }
+            }
+        }
+        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (cand_id, _) in top {
+            if let Ok(piece) = tokenizer.decode(&[cand_id], true) {
+                if !piece.trim().is_empty() && self.is_valid_next_text(&piece) {
+                    return cand_id;
+                }
+            }
+        }
+        tok
+    }
 }
 
 fn spawn_gpu_worker(
@@ -536,6 +658,7 @@ fn spawn_gpu_worker(
                         let mut generated_ids: Vec<u32> = Vec::with_capacity(job.max_tokens.min(4096));
                         let mut splitter = StreamTextSplitter::new(job.started_in_thinking);
                         let mut full_content_so_far = String::new();
+                        let mut json_guard = JsonObjectGuard::default();
                         let mut drafter = RequestDrafter::new(&job.prompt_tokens);
                         let mut draft_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT);
                         let mut batch_buf: Vec<u32> = Vec::with_capacity(MAX_SPEC_DRAFT + 1);
@@ -546,6 +669,9 @@ fn spawn_gpu_worker(
                         let eos_ids = eng.eos_token_ids().to_vec();
 
                         let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &generated_ids);
+                        if job.json_object && !job.started_in_thinking {
+                            next_tok = json_guard.constrain_token(next_tok, eng.logits_slice(), &tokenizer);
+                        }
                         let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
                         let decode_t0 = Instant::now();
                         let mut finish_reason = "length".to_string();
@@ -560,6 +686,7 @@ fn spawn_gpu_worker(
                                                  drafter: &mut RequestDrafter,
                                                  splitter: &mut StreamTextSplitter,
                                                  full_content_so_far: &mut String,
+                                                 json_guard: &mut JsonObjectGuard,
                                                  finish_reason: &mut String,
                                                  client_disconnected: &mut bool|
                          -> bool {
@@ -573,6 +700,12 @@ fn spawn_gpu_worker(
                             let (r_delta, mut c_delta) = splitter.push(&tokenizer, tok);
 
                             let mut hit_stop = false;
+                            if job.json_object && !c_delta.is_empty() {
+                                json_guard.feed(&c_delta);
+                                if json_guard.done {
+                                    hit_stop = true;
+                                }
+                            }
                             if !job.stop_sequences.is_empty() && !c_delta.is_empty() {
                                 let prev_len = full_content_so_far.len();
                                 full_content_so_far.push_str(&c_delta);
@@ -610,7 +743,8 @@ fn spawn_gpu_worker(
                         // Fast GPU-resident streaming greedy burst for dense models (400-500+ tok/s live SSE!)
                         let use_dense_burst = matches!(eng, SinterEngine::Dense(_))
                             && job.sampling.temperature <= 0.0
-                            && !apply_rep;
+                            && !apply_rep
+                            && !job.json_object;
                         if use_dense_burst && generated_ids.len() < max_gen {
                             let stop_first = emit_verified(
                                 next_tok,
@@ -618,6 +752,7 @@ fn spawn_gpu_worker(
                                 &mut drafter,
                                 &mut splitter,
                                 &mut full_content_so_far,
+                                &mut json_guard,
                                 &mut finish_reason,
                                 &mut client_disconnected,
                             );
@@ -642,6 +777,7 @@ fn spawn_gpu_worker(
                                                     &mut drafter,
                                                     &mut splitter,
                                                     &mut full_content_so_far,
+                                                    &mut json_guard,
                                                     &mut finish_reason,
                                                     &mut client_disconnected,
                                                 ) {
@@ -671,6 +807,7 @@ fn spawn_gpu_worker(
                                 &mut drafter,
                                 &mut splitter,
                                 &mut full_content_so_far,
+                                &mut json_guard,
                                 &mut finish_reason,
                                 &mut client_disconnected,
                             ) {
@@ -679,7 +816,7 @@ fn spawn_gpu_worker(
 
                             let remaining = max_gen.saturating_sub(generated_ids.len());
                             let seq_room = eng.max_seq().saturating_sub(eng.pos() as usize + 1);
-                            let max_k = if job.speculative {
+                            let max_k = if job.speculative && !(job.json_object && json_guard.needs_check()) {
                                 remaining.saturating_sub(1).min(seq_room).min(eng.max_spec_draft())
                             } else {
                                 0
@@ -743,7 +880,33 @@ fn spawn_gpu_worker(
                                 crate::mtp::SpecPlan::Abort
                             };
 
-                            if plan == crate::mtp::SpecPlan::Abort {
+                            if job.json_object && plan != crate::mtp::SpecPlan::Abort {
+                                // Abort speculative draft if any drafted token could violate JSON value-start rules.
+                                let mut sim = json_guard.clone();
+                                let mut ok = true;
+                                for &dt in &draft_buf {
+                                    if let Ok(piece) = tokenizer.decode(&[dt], true) {
+                                        if sim.needs_check() && !sim.is_valid_next_text(&piece) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        sim.feed(&piece);
+                                    }
+                                }
+                                if sim.needs_check() {
+                                    ok = false;
+                                }
+                                if !ok {
+                                    if used_mtp {
+                                        mtp_aborted = true;
+                                        used_mtp = false;
+                                    }
+                                    // Fall through to exact single-token constrained decode below.
+                                    draft_buf.clear();
+                                }
+                            }
+
+                            if plan == crate::mtp::SpecPlan::Abort || draft_buf.is_empty() {
                                 // Zero-overhead B=1 persistent megakernel fallback (preserving exact MTP pos if aborted!)
                                 let step_res = match &mut *eng {
                                     SinterEngine::Hybrid(hyb) if mtp_aborted => hyb.step_decode_after_mtp_abort(next_tok),
@@ -752,6 +915,9 @@ fn spawn_gpu_worker(
                                 match step_res {
                                     Ok((argmax_id, _)) => {
                                         next_tok = sampler.sample(eng.logits_slice(), argmax_id, &generated_ids);
+                                        if job.json_object {
+                                            next_tok = json_guard.constrain_token(next_tok, eng.logits_slice(), &tokenizer);
+                                        }
                                     }
                                     Err(e) => {
                                         let _ = job.event_tx.send(GenEvent::Error(e));
@@ -908,6 +1074,7 @@ fn spawn_gpu_worker(
                                     &mut drafter,
                                     &mut splitter,
                                     &mut full_content_so_far,
+                                    &mut json_guard,
                                     &mut finish_reason,
                                     &mut client_disconnected,
                                 ) {
@@ -1061,6 +1228,8 @@ struct ChatCompletionRequest {
     chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default)]
     speculative: Option<bool>,
+    #[serde(default)]
+    response_format: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1233,6 +1402,13 @@ async fn handle_chat_completions(
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
 
+    let json_object = req
+        .response_format
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t == "json_object" || t == "json_schema");
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
@@ -1242,6 +1418,7 @@ async fn handle_chat_completions(
         stop_sequences,
         started_in_thinking,
         speculative: req.speculative.unwrap_or(st.default_speculative),
+        json_object,
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
@@ -1457,6 +1634,7 @@ async fn handle_completions(
         stop_sequences,
         started_in_thinking: false,
         speculative: req.speculative.unwrap_or(st.default_speculative),
+        json_object: false,
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {

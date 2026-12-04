@@ -216,6 +216,8 @@ pub struct ServerConfig {
 }
 
 struct StatusMetrics {
+    initializing: AtomicBool,
+    load_failed: AtomicBool,
     loaded: AtomicBool,
     weight_bytes: AtomicU64,
     prefix_cache_entries: AtomicUsize,
@@ -637,7 +639,9 @@ fn spawn_gpu_worker(
             if !cfg.lazy_load {
                 if let Err(e) = load_model(&mut engine, &metrics) {
                     eprintln!("[sinter] Initial model load failed: {e}");
+                    metrics.load_failed.store(true, Ordering::Release);
                 }
+                metrics.initializing.store(false, Ordering::Release);
             } else {
                 eprintln!("[sinter] Started in lazy mode (0 GB RAM held until first request).");
             }
@@ -1447,7 +1451,7 @@ struct HealthResponse {
     requests_served: u64,
 }
 
-async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
+async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
     let last_ms = st.metrics.last_activity_epoch_ms.load(Ordering::Relaxed);
     let now_ms = now_unix_ms();
     let idle_secs = if last_ms == 0 {
@@ -1455,19 +1459,31 @@ async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
     } else {
         now_ms.saturating_sub(last_ms) / 1000
     };
-    Json(HealthResponse {
-        status: "ok",
-        engine: "sinter-metal4",
-        model: st.model_id.clone(),
-        loaded: st.metrics.loaded.load(Ordering::Relaxed),
-        weight_bytes: st.metrics.weight_bytes.load(Ordering::Relaxed),
-        phys_footprint_bytes: current_phys_footprint_bytes(),
-        prefix_cache_entries: st.metrics.prefix_cache_entries.load(Ordering::Relaxed),
-        prefix_cache_bytes: st.metrics.prefix_cache_bytes.load(Ordering::Relaxed),
-        idle_unload_secs: st.metrics.idle_unload_secs,
-        idle_secs,
-        requests_served: st.metrics.requests_served.load(Ordering::Relaxed),
-    })
+    let initializing = st.metrics.initializing.load(Ordering::Acquire);
+    let load_failed = st.metrics.load_failed.load(Ordering::Acquire);
+    let (code, status) = if initializing {
+        (StatusCode::SERVICE_UNAVAILABLE, "loading")
+    } else if load_failed {
+        (StatusCode::SERVICE_UNAVAILABLE, "error")
+    } else {
+        (StatusCode::OK, "ok")
+    };
+    (
+        code,
+        Json(HealthResponse {
+            status,
+            engine: "sinter-metal4",
+            model: st.model_id.clone(),
+            loaded: st.metrics.loaded.load(Ordering::Relaxed),
+            weight_bytes: st.metrics.weight_bytes.load(Ordering::Relaxed),
+            phys_footprint_bytes: current_phys_footprint_bytes(),
+            prefix_cache_entries: st.metrics.prefix_cache_entries.load(Ordering::Relaxed),
+            prefix_cache_bytes: st.metrics.prefix_cache_bytes.load(Ordering::Relaxed),
+            idle_unload_secs: st.metrics.idle_unload_secs,
+            idle_secs,
+            requests_served: st.metrics.requests_served.load(Ordering::Relaxed),
+        }),
+    )
 }
 
 async fn handle_models(State(st): State<AppState>) -> Json<Value> {
@@ -1929,7 +1945,10 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let tokenizer = Arc::new(QwenTokenizer::load(&cfg.model_dir)?);
     let chat_format = detect_chat_format(&cfg.model_dir);
     let thinking_default = detect_thinking_default(&cfg.model_dir, chat_format);
+    let lazy_load = cfg.lazy_load;
     let metrics = Arc::new(StatusMetrics {
+        initializing: AtomicBool::new(!lazy_load),
+        load_failed: AtomicBool::new(false),
         loaded: AtomicBool::new(false),
         weight_bytes: AtomicU64::new(0),
         prefix_cache_entries: AtomicUsize::new(0),
@@ -1973,10 +1992,17 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .await
             .map_err(|e| format!("Failed to bind {bind_addr}: {e}"))?;
 
-        eprintln!(
-            "[sinter] Listening on http://{bind_addr} | model={model_id} | idle_unload={}s",
-            idle_secs
-        );
+        if lazy_load {
+            eprintln!(
+                "[sinter] Listening on http://{bind_addr} | model={model_id} | lazy mode | idle_unload={}s",
+                idle_secs
+            );
+        } else {
+            eprintln!(
+                "[sinter] Listening on http://{bind_addr} | model={model_id} | loading weights (/health returns 503 until ready) | idle_unload={}s",
+                idle_secs
+            );
+        }
 
         axum::serve(listener, app)
             .with_graceful_shutdown(async {

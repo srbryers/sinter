@@ -89,9 +89,13 @@ Measured cold-first over live OpenAI-compatible HTTP streaming (`temperature=0`,
 
 ## Quick Start
 
-1. **Install prebuilt Apple Silicon binary (10 seconds, zero dependencies):**
+1. **Install prebuilt Apple Silicon binary (zero dependencies):**
 
 ```bash
+# Homebrew
+brew install srbryers/tap/sinter
+
+# Or one-line installer
 curl -fsSL https://raw.githubusercontent.com/srbryers/sinter/main/scripts/install.sh | sh
 ```
 
@@ -132,13 +136,60 @@ You can also serve other supported checkpoints directly by repo ID (for example 
 curl http://127.0.0.1:8089/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+    "model": "mlx-community/Qwen4-35B-A3B-4bit-text",
     "messages": [{"role": "user", "content": "Explain why ocean tides happen twice a day."}],
     "temperature": 0.0,
     "max_tokens": 128,
     "stream": true
   }'
 ```
+
+## Client Recipes
+
+`sinter serve` exposes a standard OpenAI-compatible API at `http://127.0.0.1:8089/v1` (any non-empty API key works). `GET /health` returns HTTP `503` (`{"status":"loading"}`) while initial weights load and HTTP `200` (`{"status":"ok","loaded":true}`) as soon as the server is ready.
+
+### Python (`openai` SDK)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8089/v1", api_key="sinter")
+stream = client.chat.completions.create(
+    model="mlx-community/Qwen4-35B-A3B-4bit-text",
+    messages=[{"role": "user", "content": "Write a haiku about unified memory."}],
+    extra_body={"enable_thinking": False},  # omit to keep reasoning traces
+    stream=True,
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta.content
+    if delta:
+        print(delta, end="", flush=True)
+```
+
+### Continue (`~/.continue/config.yaml`)
+
+```yaml
+models:
+  - name: Qwen4-35B-A3B (sinter)
+    provider: openai
+    model: mlx-community/Qwen4-35B-A3B-4bit-text
+    apiBase: http://127.0.0.1:8089/v1
+    apiKey: sinter
+```
+
+### Cline / Roo Code (VS Code)
+
+- **API Provider:** `OpenAI Compatible`
+- **Base URL:** `http://127.0.0.1:8089/v1`
+- **API Key:** `sinter`
+- **Model ID:** `mlx-community/Qwen4-35B-A3B-4bit-text`
+
+### Open WebUI
+
+In **Settings -> Connections -> OpenAI API**:
+
+- **URL:** `http://127.0.0.1:8089/v1` (or `http://host.docker.internal:8089/v1` when running Open WebUI in Docker with `sinter serve --host 0.0.0.0`)
+- **API Key:** `sinter`
 
 ## CLI Options
 

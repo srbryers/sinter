@@ -101,15 +101,10 @@ pub struct Qwen36Weights {
 
 struct TensorEntry {
     gpu_addr: u64,
+    cpu_ptr: *const u8,
     dtype: String,
     shape: Vec<usize>,
     byte_len: usize,
-}
-
-struct RawCopyJob {
-    file_offset: u64,
-    dst_offset: usize,
-    len: usize,
 }
 
 struct SendPtr(*mut u8);
@@ -225,6 +220,7 @@ fn find_q8(
     })
 }
 
+#[allow(dead_code)]
 enum PackJob {
     Q4 {
         w: u64,
@@ -463,16 +459,19 @@ impl Qwen36Weights {
         };
 
         let mut detected_lm_prefix = has_lm_prefix;
-        struct ShardPlan {
-            path: std::path::PathBuf,
-            total_bytes: usize,
-            jobs: Vec<RawCopyJob>,
-            entries: Vec<(String, usize, String, Vec<usize>, usize)>,
+        struct TensorLoc {
+            shard_idx: usize,
+            file_offset: u64,
+            byte_len: usize,
+            dtype: String,
+            shape: Vec<usize>,
         }
 
-        let mut plans = Vec::with_capacity(shard_names.len());
+        let mut shard_paths: Vec<std::path::PathBuf> = Vec::with_capacity(shard_names.len());
+        let mut tensor_locs: HashMap<String, TensorLoc> = HashMap::with_capacity(2048);
 
         for shard_name in shard_names {
+            let shard_idx = shard_paths.len();
             let path = model_dir.join(&shard_name);
             let mut file = File::open(&path)
                 .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -495,7 +494,6 @@ impl Qwen36Weights {
                 detected_lm_prefix = true;
             }
 
-            let mut lm_items: Vec<(u64, u64, String, String, Vec<usize>)> = Vec::new();
             for (name, meta) in obj {
                 if name == "__metadata__" {
                     continue;
@@ -523,110 +521,291 @@ impl Qwen36Weights {
                     .ok_or_else(|| format!("Missing data_offsets for {name}"))?;
                 let start = offs[0].as_u64().unwrap_or(0);
                 let end = offs[1].as_u64().unwrap_or(0);
-                lm_items.push((start, end, name.clone(), dtype, shape));
-            }
-            lm_items.sort_by_key(|x| x.0);
-
-            let mut cur_off = 0usize;
-            let mut jobs = Vec::with_capacity(lm_items.len());
-            let mut entries = Vec::with_capacity(lm_items.len());
-            for (start, end, name, dtype, shape) in lm_items {
-                let len = (end - start) as usize;
-                let dst_off = align64(cur_off);
-                jobs.push(RawCopyJob {
-                    file_offset: data_start + start,
-                    dst_offset: dst_off,
-                    len,
-                });
-                entries.push((name, dst_off, dtype, shape, len));
-                cur_off = dst_off + len;
-            }
-            let total_bytes = align64(cur_off).max(64);
-            plans.push(ShardPlan {
-                path,
-                total_bytes,
-                jobs,
-                entries,
-            });
-        }
-
-        // 1. Load safetensors shards into temporary untracked StorageModeShared staging buffers
-        let staging_rs = ctx.new_residency_set(plans.len() + 4)?;
-        let mut staging_buffers = Vec::with_capacity(plans.len());
-        let mut tensor_map: HashMap<String, TensorEntry> = HashMap::with_capacity(1800);
-        let mut copy_tasks: Vec<(&ShardPlan, SendPtr)> = Vec::with_capacity(plans.len());
-
-        for plan in &plans {
-            let buf = ctx.alloc_shared_untracked(plan.total_bytes)?;
-            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*buf);
-            staging_rs.addAllocation(alloc);
-            let base_gpu = buf.gpuAddress();
-            let base_ptr = buf.contents().as_ptr() as *mut u8;
-            for (name, dst_off, dtype, shape, len) in &plan.entries {
-                tensor_map.insert(
+                tensor_locs.insert(
                     name.clone(),
-                    TensorEntry {
-                        gpu_addr: base_gpu + (*dst_off as u64),
-                        dtype: dtype.clone(),
-                        shape: shape.clone(),
-                        byte_len: *len,
+                    TensorLoc {
+                        shard_idx,
+                        file_offset: data_start + start,
+                        byte_len: (end - start) as usize,
+                        dtype,
+                        shape,
                     },
                 );
             }
-            copy_tasks.push((plan, SendPtr(base_ptr)));
-            staging_buffers.push(buf);
+            shard_paths.push(path);
         }
 
-        let load_err: Result<(), String> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(copy_tasks.len());
-            for (plan, ptr) in copy_tasks {
-                handles.push(scope.spawn(move || -> Result<(), String> {
-                    let ptr = ptr;
-                    let file = File::open(&plan.path)
-                        .map_err(|e| format!("Open failed for {}: {e}", plan.path.display()))?;
-                    let base = ptr.0;
-                    for job in &plan.jobs {
-                        let slice = unsafe {
-                            std::slice::from_raw_parts_mut(base.add(job.dst_offset), job.len)
-                        };
-                        file.read_exact_at(slice, job.file_offset).map_err(|e| {
-                            format!(
-                                "pread failed on {} @ {}: {e}",
-                                plan.path.display(),
-                                job.file_offset
-                            )
-                        })?;
-                    }
-                    Ok(())
-                }));
-            }
-            for h in handles {
-                h.join().map_err(|_| "Shard loader thread panicked".to_string())??;
-            }
-            Ok(())
-        });
-        load_err?;
+        // Compile GPU pack pipelines once, then stream-load + pack one small arena at a time
+        // (keeps peak RAM during load to ~model_size + ~4 GB instead of 2x model_size!).
+        let pack_lib = ctx.compile_library(PACK_SHADER)?;
+        let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
+        let p_pack_q3 = ctx.make_pipeline(&pack_lib, "pack_q4_to_q3_rows", false, None)?;
+        let p_pack_gu = ctx.make_pipeline(&pack_lib, "pack_q4_gate_up_rows", false, None)?;
+        let p_pack_gu3 = ctx.make_pipeline(&pack_lib, "pack_q4_to_q3_gate_up_rows", false, None)?;
+        let p_pack_q8 = ctx.make_pipeline(&pack_lib, "pack_q8_router_rows", false, None)?;
+        let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
 
-        // 2. Plan StorageModePrivate 1-buffer packed arenas (Arena 0 = embed/lm_head/aux, Arenas 1.. = 8 layers each)
+        let stage_batch = |ctx: &Metal4Context,
+                           names: &[String]|
+         -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, HashMap<String, TensorEntry>), String> {
+            let mut per_shard: HashMap<usize, Vec<(u64, usize, usize)>> = HashMap::new();
+            let mut layout: Vec<(&String, &TensorLoc, usize)> = Vec::with_capacity(names.len());
+            let mut cur_off = 0usize;
+            for name in names {
+                if let Some(loc) = tensor_locs.get(name) {
+                    let dst_off = align64(cur_off);
+                    per_shard
+                        .entry(loc.shard_idx)
+                        .or_default()
+                        .push((loc.file_offset, dst_off, loc.byte_len));
+                    layout.push((name, loc, dst_off));
+                    cur_off = dst_off + loc.byte_len;
+                }
+            }
+            let total_bytes = align64(cur_off).max(64);
+            let buf = ctx.alloc_shared_untracked(total_bytes)?;
+            let base_gpu = buf.gpuAddress();
+            let base_ptr = buf.contents().as_ptr() as *mut u8;
+
+            let mut shard_tasks: Vec<(&std::path::PathBuf, Vec<(u64, usize, usize)>, SendPtr)> =
+                Vec::with_capacity(per_shard.len());
+            for (shard_idx, mut jobs) in per_shard {
+                jobs.sort_by_key(|x| x.0);
+                shard_tasks.push((&shard_paths[shard_idx], jobs, SendPtr(base_ptr)));
+            }
+
+            let load_err: Result<(), String> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(shard_tasks.len());
+                for (path, jobs, ptr) in shard_tasks {
+                    handles.push(scope.spawn(move || -> Result<(), String> {
+                        let ptr = ptr;
+                        let file = File::open(path)
+                            .map_err(|e| format!("Open failed for {}: {e}", path.display()))?;
+                        let base = ptr.0;
+                        for (file_offset, dst_offset, len) in jobs {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(base.add(dst_offset), len)
+                            };
+                            file.read_exact_at(slice, file_offset).map_err(|e| {
+                                format!("pread failed on {} @ {file_offset}: {e}", path.display())
+                            })?;
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join().map_err(|_| "Shard loader thread panicked".to_string())??;
+                }
+                Ok(())
+            });
+            load_err?;
+
+            let mut tensor_map = HashMap::with_capacity(layout.len() * 2);
+            for (name, loc, dst_off) in layout {
+                tensor_map.insert(
+                    name.clone(),
+                    TensorEntry {
+                        gpu_addr: base_gpu + dst_off as u64,
+                        cpu_ptr: unsafe { base_ptr.add(dst_off) },
+                        dtype: loc.dtype.clone(),
+                        shape: loc.shape.clone(),
+                        byte_len: loc.byte_len,
+                    },
+                );
+            }
+            Ok((buf, tensor_map))
+        };
+
+        let execute_pack_arena = |ctx: &mut Metal4Context,
+                                  planner: &ArenaPlanner,
+                                  staging_bufs: &[&Retained<ProtocolObject<dyn MTLBuffer>>]|
+         -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64), String> {
+            let alloc_sz = align256(planner.sizes[0]).max(256);
+            let priv_buf = ctx.alloc_private(alloc_sz)?;
+            let priv_addr = priv_buf.gpuAddress();
+
+            let staging_rs = ctx.new_residency_set(staging_bufs.len() + 2)?;
+            for b in staging_bufs {
+                let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&***b);
+                staging_rs.addAllocation(alloc);
+            }
+            let args_buf = ctx.alloc_shared_untracked((planner.jobs.len() * 16).max(256))?;
+            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
+            staging_rs.addAllocation(args_alloc);
+            staging_rs.commit();
+            staging_rs.requestResidency();
+            ctx.commit_residency();
+
+            {
+                let args_ptr = args_buf.contents().as_ptr() as *mut u8;
+                let cb = ctx.new_command_buffer4_with_extra_residency(&staging_rs)?;
+                let enc = cb.computeCommandEncoder().ok_or("pack computeCommandEncoder failed")?;
+
+                for (job_idx, job) in planner.jobs.iter().enumerate() {
+                    let arg_off = (job_idx * 16) as u64;
+                    match *job {
+                        PackJob::Q4 { w, s, b, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
+                                    PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_q4);
+                            ctx.bind_addr(w, 0);
+                            ctx.bind_addr(s, 1);
+                            ctx.bind_addr(b, 2);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 3);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 4);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::Q3 { w, s, b, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
+                                    PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_q3);
+                            ctx.bind_addr(w, 0);
+                            ctx.bind_addr(s, 1);
+                            ctx.bind_addr(b, 2);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 3);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 4);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::Q4GateUp { gw, gs, gb, uw, us, ub, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
+                                    PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_gu);
+                            ctx.bind_addr(gw, 0);
+                            ctx.bind_addr(gs, 1);
+                            ctx.bind_addr(gb, 2);
+                            ctx.bind_addr(uw, 3);
+                            ctx.bind_addr(us, 4);
+                            ctx.bind_addr(ub, 5);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 6);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::Q3GateUp { gw, gs, gb, uw, us, ub, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
+                                    PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_gu3);
+                            ctx.bind_addr(gw, 0);
+                            ctx.bind_addr(gs, 1);
+                            ctx.bind_addr(gb, 2);
+                            ctx.bind_addr(uw, 3);
+                            ctx.bind_addr(us, 4);
+                            ctx.bind_addr(ub, 5);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 6);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::Q8Router { gw, gs, gb, shw, shs, shb, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
+                                    PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_q8);
+                            ctx.bind_addr(gw, 0);
+                            ctx.bind_addr(gs, 1);
+                            ctx.bind_addr(gb, 2);
+                            ctx.bind_addr(shw, 3);
+                            ctx.bind_addr(shs, 4);
+                            ctx.bind_addr(shb, 5);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 6);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::RawCopy { src, dst_off, count_u32, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut u32) = count_u32;
+                            }
+                            enc.setComputePipelineState(&p_copy_u32);
+                            ctx.bind_addr(src, 0);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 1);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 2);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((count_u32 as usize + 255) / 256, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                    }
+                }
+                enc.endEncoding();
+                ctx.submit_and_wait4(&cb)?;
+            }
+
+            staging_rs.removeAllAllocations();
+            staging_rs.commit();
+            drop(args_buf);
+            drop(staging_rs);
+            Ok((priv_buf, priv_addr, alloc_sz as u64))
+        };
+
         let vocab = cfg.vocab_size;
         let h = cfg.hidden_size;
         let inter = cfg.moe_intermediate_size;
         let num_exp = cfg.num_experts;
         let num_layers = cfg.num_layers;
-        let num_arenas = 1 + (num_layers + 7) / 8;
         let root_pfx = if detected_lm_prefix { "language_model." } else { "" };
 
-        let mut planner = ArenaPlanner::new(num_arenas);
+        let layers_per_arena = 4usize;
+        let num_layer_arenas = (num_layers + layers_per_arena - 1) / layers_per_arena;
+        let mut private_buffers = Vec::with_capacity(1 + num_layer_arenas);
+        let mut total_weight_bytes = 0u64;
 
-        let embed_ref = planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}model.embed_tokens"), vocab, h)?);
-        let final_norm_ref = planner.plan_raw(
-            0,
-            require_tensor(&tensor_map, &format!("{root_pfx}model.norm.weight"), "BF16", &[h])?,
-        );
-        let lm_head_ref = if cfg.tie_word_embeddings && !tensor_map.contains_key(&format!("{root_pfx}lm_head.weight")) {
-            embed_ref
-        } else {
-            planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}lm_head"), vocab, h)?)
+        // Pass 0: embed_tokens, final_norm, lm_head
+        let (embed_tokens, final_norm, lm_head) = {
+            let top_names: Vec<String> = tensor_locs
+                .keys()
+                .filter(|k| !k.contains(".layers."))
+                .cloned()
+                .collect();
+            let (stage_buf, tensor_map) = stage_batch(ctx, &top_names)?;
+            let mut planner = ArenaPlanner::new(1);
+            let embed_ref = planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}model.embed_tokens"), vocab, h)?);
+            let final_norm_ref = planner.plan_raw(
+                0,
+                require_tensor(&tensor_map, &format!("{root_pfx}model.norm.weight"), "BF16", &[h])?,
+            );
+            let lm_head_ref = if cfg.tie_word_embeddings && !tensor_map.contains_key(&format!("{root_pfx}lm_head.weight")) {
+                embed_ref
+            } else {
+                planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}lm_head"), vocab, h)?)
+            };
+            let (priv_buf, base_addr, sz) = execute_pack_arena(ctx, &planner, &[&stage_buf])?;
+            total_weight_bytes += sz;
+            private_buffers.push(priv_buf);
+            drop(stage_buf);
+            let resolve_q = |(_, off, m, k): (usize, usize, u32, u32)| QWeight {
+                packed: base_addr + off as u64,
+                m,
+                k,
+            };
+            (resolve_q(embed_ref), base_addr + final_norm_ref.1 as u64, resolve_q(lm_head_ref))
         };
 
         enum PlannedAttn {
@@ -662,327 +841,313 @@ impl Qwen36Weights {
             sh_dn: (usize, usize, u32, u32),
         }
 
-        let mut planned_layers = Vec::with_capacity(num_layers);
-        for l in 0..num_layers {
-            let arena = 1 + (l / 8);
-            let p = format!("{root_pfx}model.layers.{l}");
-            let input_layernorm = planner.plan_raw(
-                0,
-                require_tensor(&tensor_map, &format!("{p}.input_layernorm.weight"), "BF16", &[h])?,
-            );
-            let post_attention_layernorm = planner.plan_raw(
-                0,
-                require_tensor(&tensor_map, &format!("{p}.post_attention_layernorm.weight"), "BF16", &[h])?,
-            );
-
-            let is_linear = cfg.layer_is_linear[l];
-            let attn = if is_linear {
-                let lp = format!("{p}.linear_attn");
-                PlannedAttn::Linear {
-                    qkv: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{lp}.in_proj_qkv"), 8192, h)?),
-                    z: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{lp}.in_proj_z"), 4096, h)?),
-                    a: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{lp}.in_proj_a"), 32, h)?),
-                    b: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{lp}.in_proj_b"), 32, h)?),
-                    conv1d_w: planner.plan_raw(
-                        0,
-                        require_tensor(&tensor_map, &format!("{lp}.conv1d.weight"), "BF16", &[8192, 4, 1])?,
-                    ),
-                    a_log: planner.plan_raw(
-                        0,
-                        require_tensor(&tensor_map, &format!("{lp}.A_log"), "BF16", &[32])?,
-                    ),
-                    dt_bias: planner.plan_raw(
-                        0,
-                        require_tensor(&tensor_map, &format!("{lp}.dt_bias"), "BF16", &[32])?,
-                    ),
-                    norm_w: planner.plan_raw(
-                        0,
-                        require_tensor(&tensor_map, &format!("{lp}.norm.weight"), "BF16", &[128])?,
-                    ),
-                    out_proj: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{lp}.out_proj"), h, 4096)?),
-                }
-            } else {
-                let ap = format!("{p}.self_attn");
-                PlannedAttn::Full {
-                    q: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{ap}.q_proj"), 8192, h)?),
-                    k: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{ap}.k_proj"), 512, h)?),
-                    v: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{ap}.v_proj"), 512, h)?),
-                    q_norm: planner.plan_raw(
-                        0,
-                        require_tensor(&tensor_map, &format!("{ap}.q_norm.weight"), "BF16", &[256])?,
-                    ),
-                    k_norm: planner.plan_raw(
-                        0,
-                        require_tensor(&tensor_map, &format!("{ap}.k_norm.weight"), "BF16", &[256])?,
-                    ),
-                    o_proj: planner.plan_q4(arena, find_q4(&tensor_map, &format!("{ap}.o_proj"), h, 4096)?),
-                }
-            };
-
-            let mp = format!("{p}.mlp");
-            let router = planner.plan_q8_router(
-                arena,
-                find_q8(&tensor_map, &format!("{mp}.gate"), num_exp, h)?,
-                find_q8(&tensor_map, &format!("{mp}.shared_expert_gate"), 1, h)?,
-                num_exp,
-                h,
-            );
-            let sw_gu = if moe_3bit {
-                planner.plan_q3_gate_up(
-                    arena,
-                    find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h)?,
-                    find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h)?,
-                )
-            } else {
-                planner.plan_q4_gate_up(
-                    arena,
-                    find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h)?,
-                    find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h)?,
-                )
-            };
-            let sw_dn = if moe_3bit {
-                planner.plan_q3(
-                    arena,
-                    find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter)?,
-                )
-            } else {
-                planner.plan_q4(
-                    arena,
-                    find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter)?,
-                )
-            };
-            let sh_gu = planner.plan_q4_gate_up(
-                arena,
-                find_q4(&tensor_map, &format!("{mp}.shared_expert.gate_proj"), inter, h)?,
-                find_q4(&tensor_map, &format!("{mp}.shared_expert.up_proj"), inter, h)?,
-            );
-            let sh_dn = planner.plan_q4(
-                arena,
-                find_q4(&tensor_map, &format!("{mp}.shared_expert.down_proj"), h, inter)?,
-            );
-
-            planned_layers.push(PlannedLayer {
-                input_layernorm,
-                post_attention_layernorm,
-                attn,
-                router,
-                sw_gu,
-                sw_dn,
-                sh_gu,
-                sh_dn,
-            });
+        struct DeinterleaveBump {
+            base_ptr: *mut u8,
+            base_gpu: u64,
+            off: usize,
+            cap: usize,
         }
-
-        // 3. Allocate StorageModePrivate arena buffers and pack all weights on GPU in 1 CB!
-        let mut private_buffers = Vec::with_capacity(num_arenas);
-        let mut arena_addrs = vec![0u64; num_arenas];
-        let mut total_weight_bytes = 0u64;
-        for (idx, &sz) in planner.sizes.iter().enumerate() {
-            let alloc_sz = align256(sz).max(256);
-            let buf = ctx.alloc_private(alloc_sz)?;
-            arena_addrs[idx] = buf.gpuAddress();
-            total_weight_bytes += alloc_sz as u64;
-            private_buffers.push(buf);
-        }
-
-        // Staging args buffer for pack dispatches (16-byte slots, untracked)
-        let args_buf = ctx.alloc_shared_untracked((planner.jobs.len() * 16).max(256))?;
-        let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-        staging_rs.addAllocation(args_alloc);
-        staging_rs.commit();
-        staging_rs.requestResidency();
-        ctx.commit_residency();
-
-        let pack_lib = ctx.compile_library(PACK_SHADER)?;
-        let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
-        let p_pack_q3 = ctx.make_pipeline(&pack_lib, "pack_q4_to_q3_rows", false, None)?;
-        let p_pack_gu = ctx.make_pipeline(&pack_lib, "pack_q4_gate_up_rows", false, None)?;
-        let p_pack_gu3 = ctx.make_pipeline(&pack_lib, "pack_q4_to_q3_gate_up_rows", false, None)?;
-        let p_pack_q8 = ctx.make_pipeline(&pack_lib, "pack_q8_router_rows", false, None)?;
-        let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
-
-        {
-            let args_ptr = args_buf.contents().as_ptr() as *mut u8;
-            let cb = ctx.new_command_buffer4_with_extra_residency(&staging_rs)?;
-            let enc = cb.computeCommandEncoder().ok_or("pack computeCommandEncoder failed")?;
-
-            for (job_idx, job) in planner.jobs.iter().enumerate() {
-                let arg_off = (job_idx * 16) as u64;
-                match *job {
-                    PackJob::Q4 { w, s, b, dst_arena, dst_off, total_rows, k } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
-                                PackQ4Args { total_rows, k };
-                        }
-                        enc.setComputePipelineState(&p_pack_q4);
-                        ctx.bind_addr(w, 0);
-                        ctx.bind_addr(s, 1);
-                        ctx.bind_addr(b, 2);
-                        ctx.bind_addr(arena_addrs[dst_arena] + dst_off as u64, 3);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 4);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((total_rows as usize + 7) / 8, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                    PackJob::Q3 { w, s, b, dst_arena, dst_off, total_rows, k } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
-                                PackQ4Args { total_rows, k };
-                        }
-                        enc.setComputePipelineState(&p_pack_q3);
-                        ctx.bind_addr(w, 0);
-                        ctx.bind_addr(s, 1);
-                        ctx.bind_addr(b, 2);
-                        ctx.bind_addr(arena_addrs[dst_arena] + dst_off as u64, 3);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 4);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((total_rows as usize + 7) / 8, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                    PackJob::Q4GateUp { gw, gs, gb, uw, us, ub, dst_arena, dst_off, total_rows, k } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
-                                PackQ4Args { total_rows, k };
-                        }
-                        enc.setComputePipelineState(&p_pack_gu);
-                        ctx.bind_addr(gw, 0);
-                        ctx.bind_addr(gs, 1);
-                        ctx.bind_addr(gb, 2);
-                        ctx.bind_addr(uw, 3);
-                        ctx.bind_addr(us, 4);
-                        ctx.bind_addr(ub, 5);
-                        ctx.bind_addr(arena_addrs[dst_arena] + dst_off as u64, 6);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((total_rows as usize + 7) / 8, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                    PackJob::Q3GateUp { gw, gs, gb, uw, us, ub, dst_arena, dst_off, total_rows, k } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
-                                PackQ4Args { total_rows, k };
-                        }
-                        enc.setComputePipelineState(&p_pack_gu3);
-                        ctx.bind_addr(gw, 0);
-                        ctx.bind_addr(gs, 1);
-                        ctx.bind_addr(gb, 2);
-                        ctx.bind_addr(uw, 3);
-                        ctx.bind_addr(us, 4);
-                        ctx.bind_addr(ub, 5);
-                        ctx.bind_addr(arena_addrs[dst_arena] + dst_off as u64, 6);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((total_rows as usize + 7) / 8, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                    PackJob::Q8Router { gw, gs, gb, shw, shs, shb, dst_arena, dst_off, total_rows, k } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
-                                PackQ4Args { total_rows, k };
-                        }
-                        enc.setComputePipelineState(&p_pack_q8);
-                        ctx.bind_addr(gw, 0);
-                        ctx.bind_addr(gs, 1);
-                        ctx.bind_addr(gb, 2);
-                        ctx.bind_addr(shw, 3);
-                        ctx.bind_addr(shs, 4);
-                        ctx.bind_addr(shb, 5);
-                        ctx.bind_addr(arena_addrs[dst_arena] + dst_off as u64, 6);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((total_rows as usize + 7) / 8, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                    PackJob::RawCopy { src, dst_arena, dst_off, count_u32 } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut u32) = count_u32;
-                        }
-                        enc.setComputePipelineState(&p_copy_u32);
-                        ctx.bind_addr(src, 0);
-                        ctx.bind_addr(arena_addrs[dst_arena] + dst_off as u64, 1);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 2);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((count_u32 as usize + 255) / 256, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
+        impl DeinterleaveBump {
+            fn alloc(&mut self, bytes: usize) -> Result<(*mut u8, u64), String> {
+                let start = align64(self.off);
+                let end = start + bytes;
+                if end > self.cap {
+                    return Err(format!("Deinterleave staging overflow: {end} > {}", self.cap));
                 }
+                self.off = end;
+                Ok((unsafe { self.base_ptr.add(start) }, self.base_gpu + start as u64))
             }
-            enc.endEncoding();
-            ctx.submit_and_wait4(&cb)?;
         }
 
-        // Release all staging shards immediately!
-        staging_rs.removeAllAllocations();
-        staging_rs.commit();
-        drop(args_buf);
-        drop(staging_buffers);
-        drop(staging_rs);
-        let _ = buf_slice_mut::<u8>;
-
-        let resolve_q = |(a, off, m, k): (usize, usize, u32, u32)| QWeight {
-            packed: arena_addrs[a] + off as u64,
-            m,
-            k,
+        let copy_rows = |src: *const u8, dst: *mut u8, src_row: usize, dst_row: usize, count: usize, row_bytes: usize| {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(src_row * row_bytes),
+                    dst.add(dst_row * row_bytes),
+                    count * row_bytes,
+                );
+            }
         };
-        let resolve_raw = |(a, off): (usize, usize)| arena_addrs[a] + off as u64;
 
-        let embed_tokens = resolve_q(embed_ref);
-        let final_norm = resolve_raw(final_norm_ref);
-        let lm_head = resolve_q(lm_head_ref);
-
+        // Pass 1..N: stream 4 layers at a time into private arenas
         let mut layers = Vec::with_capacity(num_layers);
-        for pl in planned_layers {
-            let attn = match pl.attn {
-                PlannedAttn::Linear {
-                    qkv, z, a, b, conv1d_w, a_log, dt_bias, norm_w, out_proj,
-                } => AttnWeights::Linear(DeltaNetWeights {
-                    in_proj_qkv: resolve_q(qkv),
-                    in_proj_z: resolve_q(z),
-                    in_proj_a: resolve_q(a),
-                    in_proj_b: resolve_q(b),
-                    conv1d_w: resolve_raw(conv1d_w),
-                    a_log: resolve_raw(a_log),
-                    dt_bias: resolve_raw(dt_bias),
-                    norm_w: resolve_raw(norm_w),
-                    out_proj: resolve_q(out_proj),
-                }),
-                PlannedAttn::Full { q, k, v, q_norm, k_norm, o_proj } => {
-                    AttnWeights::Full(FullAttnWeights {
-                        q_proj: resolve_q(q),
-                        k_proj: resolve_q(k),
-                        v_proj: resolve_q(v),
-                        q_norm: resolve_raw(q_norm),
-                        k_norm: resolve_raw(k_norm),
-                        o_proj: resolve_q(o_proj),
-                    })
-                }
+        for chunk_start in (0..num_layers).step_by(layers_per_arena) {
+            let chunk_end = (chunk_start + layers_per_arena).min(num_layers);
+            let prefixes: Vec<String> = (chunk_start..chunk_end)
+                .map(|l| format!("{root_pfx}model.layers.{l}."))
+                .collect();
+            let batch_names: Vec<String> = tensor_locs
+                .keys()
+                .filter(|k| prefixes.iter().any(|pfx| k.starts_with(pfx)))
+                .cloned()
+                .collect();
+            let (stage_buf, tensor_map) = stage_batch(ctx, &batch_names)?;
+
+            let num_fused_qkvz_layers = (chunk_start..chunk_end)
+                .filter(|&l| {
+                    cfg.layer_is_linear[l]
+                        && !tensor_map.contains_key(&format!("{root_pfx}model.layers.{l}.linear_attn.in_proj_qkv.weight"))
+                        && tensor_map.contains_key(&format!("{root_pfx}model.layers.{l}.linear_attn.in_proj_qkvz.weight"))
+                })
+                .count();
+
+            let mut deint_buf_opt: Option<Retained<ProtocolObject<dyn MTLBuffer>>> = None;
+            let mut deint_bump: Option<DeinterleaveBump> = if num_fused_qkvz_layers > 0 {
+                let w_row_bytes = (h / 8) * 4;
+                let sb_row_bytes = (h / 64) * 2;
+                let per_layer_bytes = align64(8192 * w_row_bytes)
+                    + 2 * align64(8192 * sb_row_bytes)
+                    + align64(4096 * w_row_bytes)
+                    + 2 * align64(4096 * sb_row_bytes)
+                    + 2 * (align64(32 * w_row_bytes) + 2 * align64(32 * sb_row_bytes))
+                    + 4096;
+                let cap = per_layer_bytes * num_fused_qkvz_layers;
+                let buf = ctx.alloc_shared_untracked(cap)?;
+                let base_gpu = buf.gpuAddress();
+                let base_ptr = buf.contents().as_ptr() as *mut u8;
+                deint_buf_opt = Some(buf);
+                Some(DeinterleaveBump {
+                    base_ptr,
+                    base_gpu,
+                    off: 0,
+                    cap,
+                })
+            } else {
+                None
             };
-            layers.push(LayerWeights {
-                input_layernorm: resolve_raw(pl.input_layernorm),
-                post_attention_layernorm: resolve_raw(pl.post_attention_layernorm),
-                attn,
-                mlp: MoeWeights {
-                    router_p: resolve_raw(pl.router),
-                    switch_gate_up: resolve_q(pl.sw_gu),
-                    switch_down: resolve_q(pl.sw_dn),
-                    shared_gate_up: resolve_q(pl.sh_gu),
-                    shared_down: resolve_q(pl.sh_dn),
-                },
-            });
+
+            let mut planner = ArenaPlanner::new(1);
+            let mut planned_chunk = Vec::with_capacity(chunk_end - chunk_start);
+            for l in chunk_start..chunk_end {
+                let p = format!("{root_pfx}model.layers.{l}");
+                let input_layernorm = planner.plan_raw(
+                    0,
+                    require_tensor(&tensor_map, &format!("{p}.input_layernorm.weight"), "BF16", &[h])?,
+                );
+                let post_attention_layernorm = planner.plan_raw(
+                    0,
+                    require_tensor(&tensor_map, &format!("{p}.post_attention_layernorm.weight"), "BF16", &[h])?,
+                );
+
+                let is_linear = cfg.layer_is_linear[l];
+                let attn = if is_linear {
+                    let lp = format!("{p}.linear_attn");
+                    let (raw_qkv, raw_z, raw_a, raw_b) = if tensor_map.contains_key(&format!("{lp}.in_proj_qkv.weight")) {
+                        (
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_qkv"), 8192, h)?,
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_z"), 4096, h)?,
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_a"), 32, h)?,
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_b"), 32, h)?,
+                        )
+                    } else {
+                        let qkvz_w = require_tensor(&tensor_map, &format!("{lp}.in_proj_qkvz.weight"), "U32", &[12288, h / 8])?;
+                        let qkvz_s = require_tensor(&tensor_map, &format!("{lp}.in_proj_qkvz.scales"), "BF16", &[12288, h / 64])?;
+                        let qkvz_b = require_tensor(&tensor_map, &format!("{lp}.in_proj_qkvz.biases"), "BF16", &[12288, h / 64])?;
+                        let ba_w = require_tensor(&tensor_map, &format!("{lp}.in_proj_ba.weight"), "U32", &[64, h / 8])?;
+                        let ba_s = require_tensor(&tensor_map, &format!("{lp}.in_proj_ba.scales"), "BF16", &[64, h / 64])?;
+                        let ba_b = require_tensor(&tensor_map, &format!("{lp}.in_proj_ba.biases"), "BF16", &[64, h / 64])?;
+
+                        let bump = deint_bump.as_mut().ok_or("Missing deinterleave staging buffer")?;
+                        let w_row = (h / 8) * 4;
+                        let sb_row = (h / 64) * 2;
+
+                        let (qkv_w_ptr, qkv_w_gpu) = bump.alloc(8192 * w_row)?;
+                        let (qkv_s_ptr, qkv_s_gpu) = bump.alloc(8192 * sb_row)?;
+                        let (qkv_b_ptr, qkv_b_gpu) = bump.alloc(8192 * sb_row)?;
+                        let (z_w_ptr, z_w_gpu) = bump.alloc(4096 * w_row)?;
+                        let (z_s_ptr, z_s_gpu) = bump.alloc(4096 * sb_row)?;
+                        let (z_b_ptr, z_b_gpu) = bump.alloc(4096 * sb_row)?;
+                        let (a_w_ptr, a_w_gpu) = bump.alloc(32 * w_row)?;
+                        let (a_s_ptr, a_s_gpu) = bump.alloc(32 * sb_row)?;
+                        let (a_b_ptr, a_b_gpu) = bump.alloc(32 * sb_row)?;
+                        let (b_w_ptr, b_w_gpu) = bump.alloc(32 * w_row)?;
+                        let (b_s_ptr, b_s_gpu) = bump.alloc(32 * sb_row)?;
+                        let (b_b_ptr, b_b_gpu) = bump.alloc(32 * sb_row)?;
+
+                        for g in 0..16usize {
+                            let base = g * 768;
+                            copy_rows(qkvz_w.cpu_ptr, qkv_w_ptr, base, g * 128, 128, w_row);
+                            copy_rows(qkvz_s.cpu_ptr, qkv_s_ptr, base, g * 128, 128, sb_row);
+                            copy_rows(qkvz_b.cpu_ptr, qkv_b_ptr, base, g * 128, 128, sb_row);
+                            copy_rows(qkvz_w.cpu_ptr, qkv_w_ptr, base + 128, 2048 + g * 128, 128, w_row);
+                            copy_rows(qkvz_s.cpu_ptr, qkv_s_ptr, base + 128, 2048 + g * 128, 128, sb_row);
+                            copy_rows(qkvz_b.cpu_ptr, qkv_b_ptr, base + 128, 2048 + g * 128, 128, sb_row);
+                            copy_rows(qkvz_w.cpu_ptr, qkv_w_ptr, base + 256, 4096 + g * 256, 256, w_row);
+                            copy_rows(qkvz_s.cpu_ptr, qkv_s_ptr, base + 256, 4096 + g * 256, 256, sb_row);
+                            copy_rows(qkvz_b.cpu_ptr, qkv_b_ptr, base + 256, 4096 + g * 256, 256, sb_row);
+                            copy_rows(qkvz_w.cpu_ptr, z_w_ptr, base + 512, g * 256, 256, w_row);
+                            copy_rows(qkvz_s.cpu_ptr, z_s_ptr, base + 512, g * 256, 256, sb_row);
+                            copy_rows(qkvz_b.cpu_ptr, z_b_ptr, base + 512, g * 256, 256, sb_row);
+                            let ba_base = g * 4;
+                            copy_rows(ba_w.cpu_ptr, b_w_ptr, ba_base, g * 2, 2, w_row);
+                            copy_rows(ba_s.cpu_ptr, b_s_ptr, ba_base, g * 2, 2, sb_row);
+                            copy_rows(ba_b.cpu_ptr, b_b_ptr, ba_base, g * 2, 2, sb_row);
+                            copy_rows(ba_w.cpu_ptr, a_w_ptr, ba_base + 2, g * 2, 2, w_row);
+                            copy_rows(ba_s.cpu_ptr, a_s_ptr, ba_base + 2, g * 2, 2, sb_row);
+                            copy_rows(ba_b.cpu_ptr, a_b_ptr, ba_base + 2, g * 2, 2, sb_row);
+                        }
+
+                        (
+                            RawQ4 { w: qkv_w_gpu, s: qkv_s_gpu, b: qkv_b_gpu, total_rows: 8192, m: 8192, k: h as u32 },
+                            RawQ4 { w: z_w_gpu, s: z_s_gpu, b: z_b_gpu, total_rows: 4096, m: 4096, k: h as u32 },
+                            RawQ4 { w: a_w_gpu, s: a_s_gpu, b: a_b_gpu, total_rows: 32, m: 32, k: h as u32 },
+                            RawQ4 { w: b_w_gpu, s: b_s_gpu, b: b_b_gpu, total_rows: 32, m: 32, k: h as u32 },
+                        )
+                    };
+                    PlannedAttn::Linear {
+                        qkv: planner.plan_q4(0, raw_qkv),
+                        z: planner.plan_q4(0, raw_z),
+                        a: planner.plan_q4(0, raw_a),
+                        b: planner.plan_q4(0, raw_b),
+                        conv1d_w: planner.plan_raw(
+                            0,
+                            require_tensor(&tensor_map, &format!("{lp}.conv1d.weight"), "BF16", &[8192, 4, 1])?,
+                        ),
+                        a_log: planner.plan_raw(
+                            0,
+                            require_tensor(&tensor_map, &format!("{lp}.A_log"), "BF16", &[32])?,
+                        ),
+                        dt_bias: planner.plan_raw(
+                            0,
+                            require_tensor(&tensor_map, &format!("{lp}.dt_bias"), "BF16", &[32])?,
+                        ),
+                        norm_w: planner.plan_raw(
+                            0,
+                            require_tensor(&tensor_map, &format!("{lp}.norm.weight"), "BF16", &[128])?,
+                        ),
+                        out_proj: planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.out_proj"), h, 4096)?),
+                    }
+                } else {
+                    let ap = format!("{p}.self_attn");
+                    PlannedAttn::Full {
+                        q: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.q_proj"), 8192, h)?),
+                        k: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.k_proj"), 512, h)?),
+                        v: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.v_proj"), 512, h)?),
+                        q_norm: planner.plan_raw(
+                            0,
+                            require_tensor(&tensor_map, &format!("{ap}.q_norm.weight"), "BF16", &[256])?,
+                        ),
+                        k_norm: planner.plan_raw(
+                            0,
+                            require_tensor(&tensor_map, &format!("{ap}.k_norm.weight"), "BF16", &[256])?,
+                        ),
+                        o_proj: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.o_proj"), h, 4096)?),
+                    }
+                };
+
+                let mp = format!("{p}.mlp");
+                let router = planner.plan_q8_router(
+                    0,
+                    find_q8(&tensor_map, &format!("{mp}.gate"), num_exp, h)?,
+                    find_q8(&tensor_map, &format!("{mp}.shared_expert_gate"), 1, h)?,
+                    num_exp,
+                    h,
+                );
+                let sw_gu = if moe_3bit {
+                    planner.plan_q3_gate_up(
+                        0,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h)?,
+                    )
+                } else {
+                    planner.plan_q4_gate_up(
+                        0,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h)?,
+                    )
+                };
+                let sw_dn = if moe_3bit {
+                    planner.plan_q3(
+                        0,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter)?,
+                    )
+                } else {
+                    planner.plan_q4(
+                        0,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter)?,
+                    )
+                };
+                let sh_gu = planner.plan_q4_gate_up(
+                    0,
+                    find_q4(&tensor_map, &format!("{mp}.shared_expert.gate_proj"), inter, h)?,
+                    find_q4(&tensor_map, &format!("{mp}.shared_expert.up_proj"), inter, h)?,
+                );
+                let sh_dn = planner.plan_q4(
+                    0,
+                    find_q4(&tensor_map, &format!("{mp}.shared_expert.down_proj"), h, inter)?,
+                );
+
+                planned_chunk.push(PlannedLayer {
+                    input_layernorm,
+                    post_attention_layernorm,
+                    attn,
+                    router,
+                    sw_gu,
+                    sw_dn,
+                    sh_gu,
+                    sh_dn,
+                });
+            }
+
+            let mut bufs: Vec<&Retained<ProtocolObject<dyn MTLBuffer>>> = vec![&stage_buf];
+            if let Some(ref db) = deint_buf_opt {
+                bufs.push(db);
+            }
+            let (priv_buf, base_addr, sz) = execute_pack_arena(ctx, &planner, &bufs)?;
+            total_weight_bytes += sz;
+            private_buffers.push(priv_buf);
+            drop(deint_buf_opt);
+            drop(stage_buf);
+
+            let resolve_q = |(_, off, m, k): (usize, usize, u32, u32)| QWeight {
+                packed: base_addr + off as u64,
+                m,
+                k,
+            };
+            let resolve_raw = |(_, off): (usize, usize)| base_addr + off as u64;
+
+            for pl in planned_chunk {
+                let attn = match pl.attn {
+                    PlannedAttn::Linear {
+                        qkv, z, a, b, conv1d_w, a_log, dt_bias, norm_w, out_proj,
+                    } => AttnWeights::Linear(DeltaNetWeights {
+                        in_proj_qkv: resolve_q(qkv),
+                        in_proj_z: resolve_q(z),
+                        in_proj_a: resolve_q(a),
+                        in_proj_b: resolve_q(b),
+                        conv1d_w: resolve_raw(conv1d_w),
+                        a_log: resolve_raw(a_log),
+                        dt_bias: resolve_raw(dt_bias),
+                        norm_w: resolve_raw(norm_w),
+                        out_proj: resolve_q(out_proj),
+                    }),
+                    PlannedAttn::Full { q, k, v, q_norm, k_norm, o_proj } => {
+                        AttnWeights::Full(FullAttnWeights {
+                            q_proj: resolve_q(q),
+                            k_proj: resolve_q(k),
+                            v_proj: resolve_q(v),
+                            q_norm: resolve_raw(q_norm),
+                            k_norm: resolve_raw(k_norm),
+                            o_proj: resolve_q(o_proj),
+                        })
+                    }
+                };
+                layers.push(LayerWeights {
+                    input_layernorm: resolve_raw(pl.input_layernorm),
+                    post_attention_layernorm: resolve_raw(pl.post_attention_layernorm),
+                    attn,
+                    mlp: MoeWeights {
+                        router_p: resolve_raw(pl.router),
+                        switch_gate_up: resolve_q(pl.sw_gu),
+                        switch_down: resolve_q(pl.sw_dn),
+                        shared_gate_up: resolve_q(pl.sh_gu),
+                        shared_down: resolve_q(pl.sh_dn),
+                    },
+                });
+            }
         }
 
+        let _ = buf_slice_mut::<u8>;
         let load_seconds = t0.elapsed().as_secs_f64();
         Ok(Self {
             private_buffers,

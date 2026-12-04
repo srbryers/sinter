@@ -50,6 +50,8 @@ Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `m
 | **Prompt prefill (`pp256`)** | 578.3 tok/s | **811.5–879.2 tok/s** | **811.5–879.2 tok/s** | **+40% to +52%** |
 | **GPU weight RAM** | 31.50 GB | **19.75 GB** | **20.23 GB** | **36% less RAM** |
 
+> **Live streaming comparison (`stream_generate`):** On the exact same 114-token structured JSON prompt (`temperature=0`, uncontended sequential runs, zero prefix cache), `sinter serve` completes 367 tokens in **4.40s (96.8 tok/s decode, 20.2 GB GPU RAM)** vs Apple `mlx-lm 0.32.3.dev26` `stream_generate` at **12.28s (31.2 tok/s decode, 31.3 GB active / 31.6 GB peak GPU RAM)** — **3.1x faster decode, 2.8x faster wall-clock, 35% less GPU RAM**. ([1x real-time 60 FPS video](https://x.com/srbryers/status/2128926575663972442))
+
 ### Qwen3.6-35B-A3B (`mlx-community/Qwen3.6-35B-A3B-4bit`)
 
 Measured cold-first over live OpenAI-compatible HTTP streaming (`temperature=0`, default lossless 4-bit mode) on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx_lm` serving the exact same `mlx-community/Qwen3.6-35B-A3B-4bit` weights:
@@ -82,15 +84,18 @@ Measured cold-first over live OpenAI-compatible HTTP streaming (`temperature=0`,
 ## Requirements
 
 - Apple Silicon Mac with **Metal 4** support (macOS 26 / Metal 4 runtime).
-- Rust toolchain (`rustup` / `cargo`, Rust 2024 edition).
-- At least **32 GB unified memory** (48 GB+ recommended for comfortable headroom).
-- Model weights from Hugging Face:
-  - Base model: `mlx-community/Qwen3.6-35B-A3B-4bit`
-  - Optional (recommended) neural drafter: `mlx-community/Qwen3.6-35B-A3B-MTP-4bit`
+- At least **32 GB unified memory** for 35B MoE models (48 GB+ recommended; 0.6B–1B dense models run on any 8 GB+ Apple Silicon Mac).
+- Building from source only: Rust toolchain (`rustup` / `cargo`, Rust 2024 edition). Prebuilt binaries need zero dependencies.
 
 ## Quick Start
 
-1. **Build the release binary:**
+1. **Install prebuilt Apple Silicon binary (10 seconds, zero dependencies):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/srbryers/sinter/main/scripts/install.sh | sh
+```
+
+Or build from source:
 
 ```bash
 cargo build --release
@@ -100,19 +105,19 @@ cargo build --release
 
 ```bash
 # Serve Qwen4-35B-A3B with one-command MTP (auto-extracts ONLY the 484 MB MTP head via HTTP Range!)
-./target/release/sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
+sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
   --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
   --port 8089
 
 # Or pre-pull just the 484 MB Qwen4 MTP head once (auto-discovered on future Qwen4 runs)
-./target/release/sinter pull --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp
-./target/release/sinter --bench-qwen4 --model mlx-community/Qwen4-35B-A3B-4bit-text
+sinter pull --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp
+sinter --bench-qwen4 --model mlx-community/Qwen4-35B-A3B-4bit-text
 
 # Optional: pull the Qwen3.6 MTP draft head for 3-4x speculative decode speed on Qwen3.6
-./target/release/sinter pull mlx-community/Qwen3.6-35B-A3B-MTP-4bit
+sinter pull mlx-community/Qwen3.6-35B-A3B-MTP-4bit
 
 # Start the OpenAI-compatible HTTP server for Qwen3.6 (auto-downloads if not yet cached)
-./target/release/sinter serve mlx-community/Qwen3.6-35B-A3B-4bit \
+sinter serve mlx-community/Qwen3.6-35B-A3B-4bit \
   --host 127.0.0.1 \
   --port 8089 \
   --idle-unload-secs 300 \

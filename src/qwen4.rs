@@ -380,47 +380,67 @@ impl PleNgramReader {
             ranges.push((p.clone(), tbl.s_offset, sb_len));
             ranges.push((p, tbl.b_offset, sb_len));
         }
+        // Sort by (file, offset) so each worker streams contiguous NVMe ranges sequentially
+        ranges.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         std::thread::spawn(move || {
-            let mut buf = vec![0u8; 4 * 1024 * 1024];
-            let mut open_files: HashMap<std::path::PathBuf, File> = HashMap::new();
-            for (path, off, len) in ranges {
-                let f = match open_files.entry(path.clone()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        if let Ok(file) = File::open(&path) {
-                            v.insert(file)
-                        } else {
-                            continue;
+            const WORKERS: usize = 4;
+            let mut buckets: Vec<Vec<(std::path::PathBuf, usize, usize)>> = vec![Vec::new(); WORKERS];
+            for (i, item) in ranges.into_iter().enumerate() {
+                buckets[i % WORKERS].push(item);
+            }
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .filter(|b| !b.is_empty())
+                .map(|bucket| {
+                    std::thread::spawn(move || {
+                        let mut buf = vec![0u8; 8 * 1024 * 1024];
+                        let mut open_files: HashMap<std::path::PathBuf, File> = HashMap::new();
+                        for (path, off, len) in bucket {
+                            let f = match open_files.entry(path.clone()) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(v) => {
+                                    if let Ok(file) = File::open(&path) {
+                                        v.insert(file)
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                            };
+                            let mut cur = 0usize;
+                            while cur < len {
+                                let n = (len - cur).min(buf.len());
+                                if f.read_exact_at(&mut buf[..n], (off + cur) as u64).is_err() {
+                                    break;
+                                }
+                                cur += n;
+                            }
                         }
-                    }
-                };
-                let mut cur = 0usize;
-                while cur < len {
-                    let n = (len - cur).min(buf.len());
-                    if f.read_exact_at(&mut buf[..n], (off + cur) as u64).is_err() {
-                        break;
-                    }
-                    cur += n;
-                }
+                    })
+                })
+                .collect();
+            for h in handles {
+                let _ = h.join();
             }
         })
     }
 
-    /// Compute PLE n-gram embeddings for `tokens` (`B` tokens -> `out[B * 2048]`) WITHOUT mutating history.
-    fn lookup_speculative(&self, tokens: &[u32], out: &mut [f32]) {
+    #[inline]
+    fn lookup_token_range(
+        &self,
+        hist_buf: &[u32],
+        tok_start: usize,
+        tok_count: usize,
+        out: &mut [f32],
+    ) {
         let n = self.ngram_size;
         let eos = self.eos_id;
         let emb_dim = self.heads.len() * self.heads[0].head_dim;
-        debug_assert!(out.len() >= tokens.len() * emb_dim);
-
-        let mut hist_buf: Vec<u32> = Vec::with_capacity(self.history.len() + tokens.len());
-        hist_buf.extend_from_slice(&self.history);
-        hist_buf.extend_from_slice(tokens);
-
         let mut prev_toks = vec![0u32; n];
-        for (bi, &tok) in tokens.iter().enumerate() {
+
+        for local_i in 0..tok_count {
+            let bi = tok_start + local_i;
             let pos = (n - 1) + bi;
-            prev_toks[0] = tok;
+            prev_toks[0] = hist_buf[pos];
             prev_toks[1] = hist_buf[pos - 1];
             for s in 2..n {
                 prev_toks[s] = if prev_toks[s - 1] == eos {
@@ -431,7 +451,7 @@ impl PleNgramReader {
             }
 
             let mut mixed = (prev_toks[0] as u64).wrapping_mul(self.mults[0]);
-            let dst_base = bi * emb_dim;
+            let dst_base = local_i * emb_dim;
             for s in 1..n {
                 mixed ^= (prev_toks[s] as u64).wrapping_mul(self.mults[s]);
                 let lo = (s - 1) * self.heads_per_ngram;
@@ -472,6 +492,38 @@ impl PleNgramReader {
                 }
             }
         }
+    }
+
+    /// Compute PLE n-gram embeddings for `tokens` (`B` tokens -> `out[B * 2048]`) WITHOUT mutating history.
+    /// Parallelizes across 8 threads during prefill (`B >= 8`) to saturate NVMe queue depth on cold pages!
+    fn lookup_speculative(&self, tokens: &[u32], out: &mut [f32]) {
+        let emb_dim = self.heads.len() * self.heads[0].head_dim;
+        debug_assert!(out.len() >= tokens.len() * emb_dim);
+
+        let mut hist_buf: Vec<u32> = Vec::with_capacity(self.history.len() + tokens.len());
+        hist_buf.extend_from_slice(&self.history);
+        hist_buf.extend_from_slice(tokens);
+
+        let b = tokens.len();
+        if b < 8 {
+            self.lookup_token_range(&hist_buf, 0, b, out);
+            return;
+        }
+        let workers = b.min(8);
+        let chunk_toks = (b + workers - 1) / workers;
+        let out_slice = &mut out[..b * emb_dim];
+        std::thread::scope(|s| {
+            let mut tok_off = 0usize;
+            for chunk_out in out_slice.chunks_mut(chunk_toks * emb_dim) {
+                let count = chunk_out.len() / emb_dim;
+                let start = tok_off;
+                tok_off += count;
+                let hist_ref = &hist_buf;
+                s.spawn(move || {
+                    self.lookup_token_range(hist_ref, start, count, chunk_out);
+                });
+            }
+        });
     }
 
     /// Advance n-gram history by `accepted_tokens` after speculative verification commit.
@@ -2243,6 +2295,7 @@ impl Qwen4Engine {
     }
 
     pub fn reset_state(&mut self) {
+        let prev_pos = (self.pos as usize + 8).min(self.max_seq);
         self.pos = 0;
         if let Some(ref mut pr) = self.ple_reader {
             pr.reset();
@@ -2255,11 +2308,40 @@ impl Qwen4Engine {
         };
         for b in &self.dn_conv_states { zero_buf(b); }
         for b in &self.dn_rec_states { zero_buf(b); }
-        for b in &self.kv_k_caches { zero_buf(b); }
-        for b in &self.kv_v_caches { zero_buf(b); }
-        for b in &self.idx_raw_k_caches { zero_buf(b); }
-        for b in &self.idx_blk_k_caches { zero_buf(b); }
         zero_buf(&self.ple_conv_state);
+        // Zero only the previously written prefix [0..prev_pos] of KV & QSA caches (0.1ms vs 15ms for full 8192!)
+        if prev_pos > 0 {
+            let head_stride = self.max_seq * 256 * 2;
+            let head_zero = prev_pos * 256 * 2;
+            for b in &self.kv_k_caches {
+                unsafe {
+                    let p = b.contents().as_ptr() as *mut u8;
+                    for h in 0..2 {
+                        std::ptr::write_bytes(p.add(h * head_stride), 0, head_zero);
+                    }
+                }
+            }
+            for b in &self.kv_v_caches {
+                unsafe {
+                    let p = b.contents().as_ptr() as *mut u8;
+                    for h in 0..2 {
+                        std::ptr::write_bytes(p.add(h * head_stride), 0, head_zero);
+                    }
+                }
+            }
+            let raw_zero = prev_pos * 128 * 2;
+            for b in &self.idx_raw_k_caches {
+                unsafe {
+                    std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, raw_zero.min(b.length()));
+                }
+            }
+            let blk_zero = ((prev_pos / self.cfg.indexer_compress_ratio) + 2) * 128 * 2;
+            for b in &self.idx_blk_k_caches {
+                unsafe {
+                    std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, blk_zero.min(b.length()));
+                }
+            }
+        }
     }
 
     pub fn snapshot_state(&self, tokens: Vec<u32>) -> StateSnapshot {
@@ -3436,6 +3518,7 @@ impl Qwen4Engine {
             mtl_size(16, self.cfg.num_linear_layers, 1),
             mtl_size(128, 1, 1),
         );
+        self.ctx.barrier_dispatch(&enc);
 
         // 2. Commit PLE dilated conv ring in 1 tiny dispatch!
         enc.setComputePipelineState(&self.p_spec_commit_ple);

@@ -76,8 +76,8 @@ inline void grid_barrier(
         } else {
             while (atomic_load_explicit(&bar->epoch, memory_order_relaxed) < expected_epoch) {
             }
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         }
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     expected_epoch += 1u;
@@ -342,14 +342,14 @@ kernel void qwen4_persistent_step(
                     float tk = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
                     float tq = simd_sum((lane < 8u) ? s_gsum[lane] : 0.0f);
                     if (lane == 0u) {
-                        s_aux[0] = rsqrt(tk / 2048.0f + args.eps);
-                        s_aux[1] = rsqrt(tq / 2048.0f + args.eps);
+                        s_gsum[8] = rsqrt(tk / 2048.0f + args.eps);
+                        s_gsum[9] = rsqrt(tq / 2048.0f + args.eps);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                float inv_k = s_aux[0];
-                float inv_q = s_aux[1];
+                float inv_k = s_gsum[8];
+                float inv_q = s_gsum[9];
                 device const float4* nkp = (device const float4*)(L.ple_norm_key + base);
                 device const float4* nqp = (device const float4*)(L.ple_norm_qry + base);
                 float4 kn0 = k0 * inv_k * nkp[0], kn1 = k1 * inv_k * nkp[1];
@@ -364,12 +364,12 @@ kernel void qwen4_persistent_step(
                         float g_raw = td * rsqrt(2048.0f);
                         float sgn = (g_raw > 0.0f) ? 1.0f : ((g_raw < 0.0f) ? -1.0f : 0.0f);
                         float g_sq = sqrt(max(fabs(g_raw), 1e-6f)) * sgn;
-                        s_aux[0] = sigmoid_f(g_sq);
+                        s_gsum[10] = sigmoid_f(g_sq);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                float gate_val = s_aux[0];
+                float gate_val = s_gsum[10];
                 device const coherent(device) float4* vp = (device const coherent(device) float4*)(sc.ple_val + off);
                 float4 g0 = vp[0] * gate_val;
                 float4 g1 = vp[1] * gate_val;
@@ -379,11 +379,11 @@ kernel void qwen4_persistent_step(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (sg == 0u) {
                     float tg = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
-                    if (lane == 0u) s_aux[0] = rsqrt(tg / 2048.0f + args.eps);
+                    if (lane == 0u) s_gsum[11] = rsqrt(tg / 2048.0f + args.eps);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                float inv_c = s_aux[0];
+                float inv_c = s_gsum[11];
                 device const float4* ncp = (device const float4*)(L.ple_norm_conv + base);
                 float4 c0 = g0 * inv_c * ncp[0];
                 float4 c1 = g1 * inv_c * ncp[1];
@@ -1860,6 +1860,7 @@ kernel void q4_ple_apply_batch(
     if (tgid >= 4u) return;
     threadgroup float s_aux[8];
     threadgroup float s_aux2[8];
+    threadgroup float s_sc[4];
     const uint s = tgid;
     const uint off = tid * 8u;
     const uint wbase = s * 2048u + off;
@@ -1883,14 +1884,14 @@ kernel void q4_ple_apply_batch(
             float tk = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
             float tq = simd_sum((lane < 8u) ? s_aux2[lane] : 0.0f);
             if (lane == 0u) {
-                s_aux[0] = rsqrt(tk / 2048.0f + args.eps);
-                s_aux[1] = rsqrt(tq / 2048.0f + args.eps);
+                s_sc[0] = rsqrt(tk / 2048.0f + args.eps);
+                s_sc[1] = rsqrt(tq / 2048.0f + args.eps);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float4 kn0 = k0 * s_aux[0] * nkp[0], kn1 = k1 * s_aux[0] * nkp[1];
-        float4 qn0 = q0 * s_aux[1] * nqp[0], qn1 = q1 * s_aux[1] * nqp[1];
+        float4 kn0 = k0 * s_sc[0] * nkp[0], kn1 = k1 * s_sc[0] * nkp[1];
+        float4 qn0 = q0 * s_sc[1] * nqp[0], qn1 = q1 * s_sc[1] * nqp[1];
         float dp = simd_sum(dot(kn0, qn0) + dot(kn1, qn1));
         if (lane == 0u) s_aux[sg] = dp;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1899,12 +1900,12 @@ kernel void q4_ple_apply_batch(
             if (lane == 0u) {
                 float g_raw = td * rsqrt(2048.0f);
                 float sgn = (g_raw > 0.0f) ? 1.0f : ((g_raw < 0.0f) ? -1.0f : 0.0f);
-                s_aux[0] = sigmoid_f(sqrt(max(fabs(g_raw), 1e-6f)) * sgn);
+                s_sc[2] = sigmoid_f(sqrt(max(fabs(g_raw), 1e-6f)) * sgn);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float gate_val = s_aux[0];
+        float gate_val = s_sc[2];
         device const float4* vp = (device const float4*)(ple_val + (ulong)b * 2048ul + (ulong)off);
         float4 g0 = vp[0] * gate_val, g1 = vp[1] * gate_val;
 
@@ -1913,11 +1914,11 @@ kernel void q4_ple_apply_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tg = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
-            if (lane == 0u) s_aux[0] = rsqrt(tg / 2048.0f + args.eps);
+            if (lane == 0u) s_sc[3] = rsqrt(tg / 2048.0f + args.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float4 c0 = g0 * s_aux[0] * ncp[0], c1 = g1 * s_aux[0] * ncp[1];
+        float4 c0 = g0 * s_sc[3] * ncp[0], c1 = g1 * s_sc[3] * ncp[1];
         const uint r0 = pos % 9u;
         const uint r1 = (pos + 3u) % 9u;
         const uint r2 = (pos + 6u) % 9u;

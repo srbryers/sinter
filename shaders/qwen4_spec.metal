@@ -434,14 +434,14 @@ kernel void qwen4_persistent_verify_b5(
                         float tk = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
                         float tq = simd_sum((lane < 8u) ? s_aux[8u + lane] : 0.0f);
                         if (lane == 0u) {
-                            s_aux[0] = rsqrt(tk / 2048.0f + args.eps);
-                            s_aux[1] = rsqrt(tq / 2048.0f + args.eps);
+                            s_aux[16] = rsqrt(tk / 2048.0f + args.eps);
+                            s_aux[17] = rsqrt(tq / 2048.0f + args.eps);
                         }
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                    float4 kn0 = k0 * s_aux[0] * nkp[0], kn1 = k1 * s_aux[0] * nkp[1];
-                    float4 qn0 = q0 * s_aux[1] * nqp[0], qn1 = q1 * s_aux[1] * nqp[1];
+                    float4 kn0 = k0 * s_aux[16] * nkp[0], kn1 = k1 * s_aux[16] * nkp[1];
+                    float4 qn0 = q0 * s_aux[17] * nqp[0], qn1 = q1 * s_aux[17] * nqp[1];
                     float dp = simd_sum(dot(kn0, qn0) + dot(kn1, qn1));
                     if (lane == 0u) s_aux[sg] = dp;
                     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -450,12 +450,12 @@ kernel void qwen4_persistent_verify_b5(
                         if (lane == 0u) {
                             float g_raw = td * rsqrt(2048.0f);
                             float sgn = (g_raw > 0.0f) ? 1.0f : ((g_raw < 0.0f) ? -1.0f : 0.0f);
-                            s_aux[0] = sigmoid_f(sqrt(max(fabs(g_raw), 1e-6f)) * sgn);
+                            s_aux[18] = sigmoid_f(sqrt(max(fabs(g_raw), 1e-6f)) * sgn);
                         }
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                    float gate_val = s_aux[0];
+                    float gate_val = s_aux[18];
                     device const coherent(device) float4* vp = (device const coherent(device) float4*)(sc.ple_val + (ulong)b * 2048ul + off);
                     float4 g0 = vp[0] * gate_val, g1 = vp[1] * gate_val;
 
@@ -464,11 +464,11 @@ kernel void qwen4_persistent_verify_b5(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (sg == 0u) {
                         float tg = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
-                        if (lane == 0u) s_aux[0] = rsqrt(tg / 2048.0f + args.eps);
+                        if (lane == 0u) s_aux[19] = rsqrt(tg / 2048.0f + args.eps);
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                    float4 c0 = g0 * s_aux[0] * ncp[0], c1 = g1 * s_aux[0] * ncp[1];
+                    float4 c0 = g0 * s_aux[19] * ncp[0], c1 = g1 * s_aux[19] * ncp[1];
                     const uint r0 = pos % 9u;
                     const uint r1 = (pos + 3u) % 9u;
                     const uint r2 = (pos + 6u) % 9u;

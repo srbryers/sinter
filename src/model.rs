@@ -68,6 +68,7 @@ impl StateSnapshot {
         dn_rec: Vec<Vec<u8>>,
         kv_k: Vec<Vec<u8>>,
         kv_v: Vec<Vec<u8>>,
+        mtp: Option<MtpSnapshot>,
     ) -> Self {
         Self {
             tokens,
@@ -76,8 +77,12 @@ impl StateSnapshot {
             kv_len,
             kv_k,
             kv_v,
-            mtp: None,
+            mtp,
         }
+    }
+
+    pub fn mtp_snapshot(&self) -> Option<&MtpSnapshot> {
+        self.mtp.as_ref()
     }
 
     pub fn dn_slices(&self) -> (&[Vec<u8>], &[Vec<u8>]) {

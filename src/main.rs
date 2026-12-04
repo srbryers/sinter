@@ -7,6 +7,7 @@ mod model;
 mod moe;
 mod mtp;
 mod qwen4;
+mod qwen4_mtp;
 mod sampler;
 mod server;
 mod speculate;
@@ -300,7 +301,20 @@ fn main() {
         if let Some(tgs) = flag_val(&args, "--tgs").and_then(|s| s.parse::<usize>().ok()) {
             eng.ctx.persistent_tgs = (tgs & !1).max(16);
         }
-        if let Err(e) = eng.bench_qwen4(ref_json.as_deref()) {
+        if let Some(mtp_p) = flag_val(&args, "--mtp").map(PathBuf::from) {
+            if let Err(e) = eng.attach_mtp(&mtp_p) {
+                eprintln!("Qwen4 attach_mtp failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        if args.iter().any(|a| a == "--xray") {
+            if let Err(e) = eng.xray_qwen4() {
+                eprintln!("xray_qwen4 failed: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if let Err(e) = eng.bench_qwen4(&model_dir, ref_json.as_deref()) {
             eprintln!("bench_qwen4 failed: {e}");
             std::process::exit(1);
         }

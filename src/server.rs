@@ -21,7 +21,7 @@ use crate::dense::{DenseEngine, DENSE_MAX_SPEC_B};
 use crate::metal4::Metal4Context;
 use crate::model::{Qwen36Engine, StateSnapshot};
 use crate::moe::{MoeEngine, MOE_MAX_SPEC_B};
-use crate::qwen4::Qwen4Engine;
+use crate::qwen4::{Qwen4Engine, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculate::{RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
 use crate::tokenizer::{
@@ -85,7 +85,7 @@ impl SinterEngine {
     fn max_spec_draft(&self) -> usize {
         match self {
             SinterEngine::Hybrid(_) => MAX_SPEC_DRAFT,
-            SinterEngine::Qwen4(_) => 0,
+            SinterEngine::Qwen4(_) => QWEN4_MAX_SPEC_B - 1,
             SinterEngine::StandardMoe(_) => MOE_MAX_SPEC_B - 1,
             SinterEngine::Dense(_) => DENSE_MAX_SPEC_B - 1,
         }
@@ -94,7 +94,8 @@ impl SinterEngine {
     fn has_mtp(&self) -> bool {
         match self {
             SinterEngine::Hybrid(e) => e.mtp.is_some(),
-            SinterEngine::Qwen4(_) | SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) => false,
+            SinterEngine::Qwen4(e) => e.mtp.is_some(),
+            SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) => false,
         }
     }
 
@@ -155,7 +156,7 @@ impl SinterEngine {
     fn spec_logits_slice(&self, b_idx: usize) -> &[f32] {
         match self {
             SinterEngine::Hybrid(e) => e.spec_logits_slice(b_idx),
-            SinterEngine::Qwen4(e) => e.logits_slice(),
+            SinterEngine::Qwen4(e) => e.spec_logits_row(b_idx),
             SinterEngine::StandardMoe(e) => e.spec_logits_slice(b_idx),
             SinterEngine::Dense(e) => e.spec_logits_slice(b_idx),
         }
@@ -164,16 +165,24 @@ impl SinterEngine {
     fn verify_spec_tree(&mut self, batch: &[u32], tree_mode: u32) -> Result<Vec<(u32, f32)>, String> {
         match self {
             SinterEngine::Hybrid(e) => e.verify_spec_tree(batch, tree_mode),
-            SinterEngine::Qwen4(_) => Err("Qwen4 speculative batch not enabled".to_string()),
+            SinterEngine::Qwen4(e) => e
+                .verify_spec_batch(batch)
+                .map(|(ids, vals)| ids.into_iter().zip(vals).collect()),
             SinterEngine::StandardMoe(e) => e.verify_spec_batch(batch),
             SinterEngine::Dense(e) => e.verify_spec_batch(batch),
         }
     }
 
-    fn commit_spec_path(&mut self, batch_len: usize, tree_mode: u32, path_slots: &[usize]) -> Result<(), String> {
+    fn commit_spec_path(
+        &mut self,
+        batch_tokens: &[u32],
+        tree_mode: u32,
+        path_slots: &[usize],
+        used_mtp: bool,
+    ) -> Result<(), String> {
         match self {
-            SinterEngine::Hybrid(e) => e.commit_spec_path(batch_len, tree_mode, path_slots),
-            SinterEngine::Qwen4(_) => Ok(()),
+            SinterEngine::Hybrid(e) => e.commit_spec_path(batch_tokens.len(), tree_mode, path_slots),
+            SinterEngine::Qwen4(e) => e.commit_spec_batch(batch_tokens, path_slots.len(), used_mtp),
             SinterEngine::StandardMoe(e) => {
                 e.commit_spec_batch(path_slots.len());
                 Ok(())
@@ -502,13 +511,30 @@ fn spawn_gpu_worker(
                             let mut eng = Qwen4Engine::new(ctx, &cfg.model_dir, q4cfg, cfg.max_seq)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
-                                eng.ctx.persistent_tgs = (tgs & !1).max(16);
+                                eng.ctx.persistent_tgs = (tgs & !3).max(16);
+                            }
+                            if let Some(mtp_dir) = &cfg.mtp_dir {
+                                match eng.attach_mtp(mtp_dir) {
+                                    Ok(()) => {
+                                        let m = eng.mtp.as_ref().unwrap();
+                                        eprintln!(
+                                            "[sinter] Loaded official Qwen4 MTP draft head: {:.1} MB in {:.2}s",
+                                            m.weights.total_weight_bytes as f64 / 1e6,
+                                            m.weights.load_seconds
+                                        );
+                                    }
+                                    Err(e) if !cfg.mtp_explicit => {
+                                        eprintln!("[sinter] Skipping auto-discovered MTP draft head: {e}");
+                                    }
+                                    Err(e) => return Err(e),
+                                }
                             }
                             let wb = eng.total_weight_bytes();
                             let dev = eng.ctx.summary().name;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
-                            (SinterEngine::Qwen4(eng), wb, dev, gc, pt, 0)
+                            let mt = if eng.mtp.is_some() { eng.ctx.mtp_persistent_tgs } else { 0 };
+                            (SinterEngine::Qwen4(eng), wb, dev, gc, pt, mt)
                         }
                         ModelFamily::StandardMoe(_) => {
                             let mut eng = MoeEngine::load(&cfg.model_dir, cfg.max_seq)?;
@@ -729,11 +755,17 @@ fn spawn_gpu_worker(
                         let mut spec_drafted = 0usize;
                         let mut spec_accepted = 0usize;
                         let mut eco = crate::mtp::EcoSpecEstimator::new(eng.top_k());
-                        let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
-                        if let SinterEngine::Hybrid(hyb) = &mut *eng {
-                            mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
-                        }
                         let eos_ids = eng.eos_token_ids().to_vec();
+                        let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
+                        match &mut *eng {
+                            SinterEngine::Hybrid(hyb) => {
+                                mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
+                            }
+                            SinterEngine::Qwen4(q4) => {
+                                let _ = q4.prepare_mtp_dvocab(&job.prompt_tokens, &eos_ids);
+                            }
+                            _ => {}
+                        }
 
                         let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &generated_ids);
                         if job.json_object && !job.started_in_thinking {
@@ -979,6 +1011,40 @@ fn spawn_gpu_worker(
                                     } else {
                                         crate::mtp::SpecPlan::Abort
                                     }
+                                } else if let SinterEngine::Qwen4(q4) = eng {
+                                    if q4.mtp.is_some() {
+                                        let td = Instant::now();
+                                        let ask_k = max_k.min(4);
+                                        const Q4_MIN_CONT: [f32; 5] = [0.22, 0.16, 0.14, 0.12, 0.10];
+                                        match q4.mtp_draft_chain(next_tok, ask_k, &Q4_MIN_CONT) {
+                                            Ok(cands) if !cands.is_empty() => {
+                                                let d_ms = td.elapsed().as_secs_f64() * 1000.0;
+                                                let k_m = Qwen4Engine::pick_qwen4_draft_k(&cands, d_ms, max_k);
+                                                if k_m == 0 {
+                                                    mtp_aborted = true;
+                                                    crate::mtp::SpecPlan::Abort
+                                                } else {
+                                                    draft_buf.clear();
+                                                    for c in &cands[..k_m] {
+                                                        draft_buf.push(c.tok1);
+                                                    }
+                                                    used_mtp = true;
+                                                    crate::mtp::SpecPlan::Linear(k_m)
+                                                }
+                                            }
+                                            Ok(_) => {
+                                                mtp_aborted = true;
+                                                crate::mtp::SpecPlan::Abort
+                                            }
+                                            Err(e) => {
+                                                let _ = job.event_tx.send(GenEvent::Error(e));
+                                                client_disconnected = true;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        crate::mtp::SpecPlan::Abort
+                                    }
                                 } else {
                                     crate::mtp::SpecPlan::Abort
                                 }
@@ -1016,6 +1082,7 @@ fn spawn_gpu_worker(
                                 // Zero-overhead B=1 persistent megakernel fallback (preserving exact MTP pos if aborted!)
                                 let step_res = match &mut *eng {
                                     SinterEngine::Hybrid(hyb) if mtp_aborted => hyb.step_decode_after_mtp_abort(next_tok),
+                                    SinterEngine::Qwen4(q4) if mtp_aborted => q4.step_decode_inner(next_tok, false),
                                     other => other.step_decode(next_tok),
                                 };
                                 match step_res {
@@ -1155,7 +1222,7 @@ fn spawn_gpu_worker(
                             }
 
                             let accepted_drafts = accepted_toks.len();
-                            if let Err(e) = eng.commit_spec_path(batch_buf.len(), tree_mode, &path_slots) {
+                            if let Err(e) = eng.commit_spec_path(&batch_buf, tree_mode, &path_slots, used_mtp) {
                                 let _ = job.event_tx.send(GenEvent::Error(e));
                                 client_disconnected = true;
                                 break;

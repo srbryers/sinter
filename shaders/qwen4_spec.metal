@@ -761,9 +761,11 @@ kernel void qwen4_persistent_verify_b5(
             // ----------------------------------------------------------------
             if ((args.stage_mask & 8u) != 0u) {
             if (L.is_linear) {
-                const bool dn_active = (tgid < 32u) || (tgid >= half_grid && tgid < half_grid + 32u);
-                if (dn_active) {
-                    const uint slot = (tgid < 32u) ? tgid : (32u + (tgid - half_grid));
+                const uint slot_start = (num_tgs >= 64u)
+                    ? ((tgid < 32u) ? tgid : ((tgid >= half_grid && tgid < half_grid + 32u) ? (32u + (tgid - half_grid)) : 64u))
+                    : tgid;
+                const uint slot_step = (num_tgs >= 64u) ? 64u : num_tgs;
+                for (uint slot = slot_start; slot < 64u; slot += slot_step) {
                     const uint hv = slot >> 1;
                     const uint dv_half = slot & 1u;
                     const uint dv_base = dv_half * 64u;
@@ -900,10 +902,11 @@ kernel void qwen4_persistent_verify_b5(
                 device coherent(device) half* idx_blk_k = (device coherent(device) half*)L.state3;
                 threadgroup float* sf = (threadgroup float*)s_xh;
 
-                // Stage B1: Q/K norm + RoPE(64) + KV cache write across ALL B tokens (18*B <= 90 TGs -> 1 wave!)
-                if (tgid < 18u * B) {
-                    const uint b = tgid / 18u;
-                    const uint local_id = tgid % 18u;
+                // Stage B1: Q/K norm + RoPE(64) + KV cache write across ALL B tokens + QSA indexer (strided for <92 TGs!)
+                for (uint work = tgid; work < 18u * B + 2u; work += num_tgs) {
+                if (work < 18u * B) {
+                    const uint b = work / 18u;
+                    const uint local_id = work % 18u;
                     const uint pos = args.pos0 + b;
                     const bool is_q = (local_id < 16u);
                     const uint h = is_q ? local_id : (local_id - 16u);
@@ -937,7 +940,7 @@ kernel void qwen4_persistent_verify_b5(
                         k_cache[coff] = half(out_v);
                         v_cache[coff] = half(sc.v_tmp[(ulong)b * 512ul + h * 256u + tid]);
                     }
-                } else if (tgid == 18u * B) {
+                } else if (work == 18u * B) {
                     // Sequential QSA idx_raw_k + idx_blk_k update for b=0..B-1 (safe across block boundaries!)
                     for (uint b = 0u; b < B; ++b) {
                         const uint pos = args.pos0 + b;
@@ -983,7 +986,7 @@ kernel void qwen4_persistent_verify_b5(
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                     }
-                } else if (tgid == 18u * B + 1u && (args.pos0 + B) > Q4_IDX_TOPK * Q4_IDX_COMPRESS) {
+                } else if (work == 18u * B + 1u && (args.pos0 + B) > Q4_IDX_TOPK * Q4_IDX_COMPRESS) {
                     for (uint b = 0u; b < B; ++b) {
                         const uint pos = args.pos0 + b;
                         for (uint h = 0u; h < 4u; ++h) {
@@ -1013,6 +1016,8 @@ kernel void qwen4_persistent_verify_b5(
                             threadgroup_barrier(mem_flags::mem_threadgroup);
                         }
                     }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
                 grid_barrier(bar, tid, num_tgs, expected_epoch);
 
@@ -1080,10 +1085,10 @@ kernel void qwen4_persistent_verify_b5(
                     grid_barrier(bar, tid, num_tgs, expected_epoch);
                 }
 
-                // Stage B2: 16*B TGs (up to 80 <= 112 TGs!) compute all B tokens' GQA heads in ONE WAVE!
-                if (tgid < 16u * B) {
-                    const uint b = tgid >> 4;
-                    const uint hq = tgid & 15u;
+                // Stage B2: 16*B GQA heads (1 wave on Ultra, strided loop on Pro/Max/Base Macs!)
+                for (uint work = tgid; work < 16u * B; work += num_tgs) {
+                    const uint b = work >> 4;
+                    const uint hq = work & 15u;
                     const uint hkv = hq >> 3;
                     const float scale = 0.0625f;
                     const uint seq_len = args.pos0 + b + 1u;
@@ -1155,6 +1160,7 @@ kernel void qwen4_persistent_verify_b5(
                     if (lane == 0u) s_aux[sg] = s32;
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (tid < 4u) sc.attn_gsum[(ulong)b * 64ul + hq * 4u + tid] = s_aux[tid * 2u] + s_aux[tid * 2u + 1u];
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
                 grid_barrier(bar, tid, num_tgs, expected_epoch);
             }

@@ -610,9 +610,11 @@ kernel void qwen36_persistent_verify_tpl(
         // --------------------------------------------------------------------
         if (L.is_linear) {
             if (args.stage_mask & 2u) {
-            const bool dn_active = (tgid < 16u) || (tgid >= half_grid && tgid < half_grid + 16u);
-            if (dn_active) {
-                const uint hv = (tgid < 16u) ? tgid : (16u + (tgid - half_grid));
+            const uint hv_start = (num_tgs >= 32u)
+                ? ((tgid < 16u) ? tgid : ((tgid >= half_grid && tgid < half_grid + 16u) ? (16u + (tgid - half_grid)) : 32u))
+                : tgid;
+            const uint hv_step = (num_tgs >= 32u) ? 32u : num_tgs;
+            for (uint hv = hv_start; hv < 32u; hv += hv_step) {
                 const uint hk = hv >> 1;
 
                 threadgroup float* s_flt  = (threadgroup float*)s_xh;
@@ -1646,9 +1648,11 @@ kernel void qwen36_persistent_verify_b6_tpl(
         // --------------------------------------------------------------------
         if (L.is_linear) {
             if (args.stage_mask & 2u) {
-            const bool dn_active = (tgid < 16u) || (tgid >= half_grid && tgid < half_grid + 16u);
-            if (dn_active) {
-                const uint hv = (tgid < 16u) ? tgid : (16u + (tgid - half_grid));
+            const uint hv_start = (num_tgs >= 32u)
+                ? ((tgid < 16u) ? tgid : ((tgid >= half_grid && tgid < half_grid + 16u) ? (16u + (tgid - half_grid)) : 32u))
+                : tgid;
+            const uint hv_step = (num_tgs >= 32u) ? 32u : num_tgs;
+            for (uint hv = hv_start; hv < 32u; hv += hv_step) {
                 const uint hk = hv >> 1;
 
                 threadgroup float* s_flt  = (threadgroup float*)s_xh; // 3072 floats = 12 KB exact!

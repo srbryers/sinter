@@ -575,10 +575,11 @@ kernel void q4_mtp_step_persistent(
             // STAGE B1: Q/K RMSNorm + Partial RoPE(64) + KV Write + QSA Indexer
             // ----------------------------------------------------------------
             const uint seq_len = args.pos + 1u;
-            if (tgid < 18u) {
-                const bool is_q = (tgid < 16u);
+            for (uint work = tgid; work < 20u; work += num_tgs) {
+            if (work < 18u) {
+                const bool is_q = (work < 16u);
                 if (!is_q || args.write_final_norm != 0u) {
-                    const uint h = is_q ? tgid : (tgid - 16u);
+                    const uint h = is_q ? work : (work - 16u);
                     float v = is_q ? M.qkv[h * 512u + tid] : M.k_tmp[h * 256u + tid];
                     float s_sq = simd_sum(v * v);
                     if (lane == 0u) s_aux[sg] = s_sq;
@@ -610,7 +611,7 @@ kernel void q4_mtp_step_persistent(
                         M.v_cache[coff] = half(M.v_tmp[h * 256u + tid]);
                     }
                 }
-            } else if (tgid == 18u) {
+            } else if (work == 18u) {
                 if (tid < 128u) {
                     float rk = M.idx_qk[512u + tid];
                     M.idx_raw_k[(ulong)args.pos * 128ul + (ulong)tid] = half(rk);
@@ -652,7 +653,7 @@ kernel void q4_mtp_step_persistent(
                         M.idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
                     }
                 }
-            } else if (tgid == 19u && args.write_final_norm != 0u && seq_len > Q4_IDX_TOPK * Q4_IDX_COMPRESS) {
+            } else if (work == 19u && args.write_final_norm != 0u && seq_len > Q4_IDX_TOPK * Q4_IDX_COMPRESS) {
                 for (uint h = 0u; h < 4u; ++h) {
                     float qv = (tid < 128u) ? M.idx_qk[h * 128u + tid] : 0.0f;
                     float s_sq = simd_sum(qv * qv);
@@ -679,6 +680,8 @@ kernel void q4_mtp_step_persistent(
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             if (args.write_final_norm == 0u) return;
             grid_barrier(bar, tid, num_tgs, expected_epoch);

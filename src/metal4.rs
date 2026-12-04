@@ -160,7 +160,14 @@ impl Metal4Context {
         let persistent_api_supported = has_persist.as_bool() && has_fp.as_bool();
         let dev_name = device.name().to_string();
         let gpu_cores = detect_apple_gpu_cores(&dev_name);
-        let (persistent_tgs, mtp_persistent_tgs) = recommended_persistent_tgs(gpu_cores);
+        let (mut persistent_tgs, mut mtp_persistent_tgs) = recommended_persistent_tgs(gpu_cores);
+        if let Ok(val) = std::env::var("SINTER_PERSISTENT_TGS") {
+            if let Ok(n) = val.trim().parse::<usize>() {
+                let clamped = (n & !1).max(16);
+                persistent_tgs = clamped;
+                mtp_persistent_tgs = clamped.saturating_sub(4).max(16);
+            }
+        }
 
         Ok(Self {
             device,

@@ -1620,9 +1620,11 @@ kernel void qwen36_persistent_40layers(
         const uint half_grid = num_tgs >> 1;
         if (L.is_linear) {
             if (args.stage_mask & 2u) {
-            const bool dn_active = (tgid < 32u) || (tgid >= half_grid && tgid < half_grid + 32u);
-            if (dn_active) {
-                const uint slot = (tgid < 32u) ? tgid : (32u + (tgid - half_grid));
+            const uint slot_start = (num_tgs >= 64u)
+                ? ((tgid < 32u) ? tgid : ((tgid >= half_grid && tgid < half_grid + 32u) ? (32u + (tgid - half_grid)) : 64u))
+                : tgid;
+            const uint slot_step = (num_tgs >= 64u) ? 64u : num_tgs;
+            for (uint slot = slot_start; slot < 64u; slot += slot_step) {
                 const uint hv = slot >> 1;
                 const uint dv_half = slot & 1u;
                 const uint dv_base = dv_half * 64u;
@@ -1724,6 +1726,7 @@ kernel void qwen36_persistent_40layers(
                 if (tid == 0u) {
                     sc.head_sq4[hv * 2u + dv_half] = s_aux[0] + s_aux[1];
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             }
             grid_barrier(bar, tid, num_tgs, expected_epoch);
@@ -1732,9 +1735,9 @@ kernel void qwen36_persistent_40layers(
             device coherent(device) half* k_cache = (device coherent(device) half*)L.state0;
             device coherent(device) half* v_cache = (device coherent(device) half*)L.state1;
 
-            if ((args.stage_mask & 2u) && tgid < 18u) {
-                const bool is_q = (tgid < 16u);
-                const uint h = is_q ? tgid : (tgid - 16u);
+            if (args.stage_mask & 2u) for (uint work = tgid; work < 18u; work += num_tgs) {
+                const bool is_q = (work < 16u);
+                const uint h = is_q ? work : (work - 16u);
                 float v = is_q ? sc.qkv[h * 512 + tid] : sc.k_tmp[h * 256 + tid];
                 float s_sq = simd_sum(v * v);
                 if (lane == 0) s_aux[sg] = s_sq;
@@ -1765,6 +1768,7 @@ kernel void qwen36_persistent_40layers(
                     k_cache[coff] = half(out_v);
                     v_cache[coff] = half(sc.v_tmp[h * 256 + tid]);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             grid_barrier(bar, tid, num_tgs, expected_epoch);
 

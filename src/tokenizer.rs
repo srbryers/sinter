@@ -80,6 +80,50 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
     }
 }
 
+/// Detect whether the checkpoint's chat template enables `<think>` reasoning by default.
+/// Returns `false` for Llama 3 and non-thinking Qwen3-Coder / Qwen3-Next checkpoints whose
+/// template does not contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6 models.
+pub fn detect_thinking_default(model_dir: &Path, chat_format: ChatFormat) -> bool {
+    if chat_format != ChatFormat::QwenChatMl {
+        return false;
+    }
+    if let Ok(jinja) = std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
+        if !jinja.trim().is_empty() {
+            return jinja.contains("<think>");
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            if let Some(tpl) = val.get("chat_template").and_then(|v| v.as_str()) {
+                if !tpl.trim().is_empty() {
+                    return tpl.contains("<think>");
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod thinking_default_tests {
+        use super::*;
+        #[test]
+        fn detects_non_thinking_qwen_coder_vs_thinking_qwen3() {
+            let base = std::env::temp_dir().join(format!("sinter_think_test_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let coder = base.join("coder");
+            let think = base.join("think");
+            std::fs::create_dir_all(&coder).unwrap();
+            std::fs::create_dir_all(&think).unwrap();
+            std::fs::write(coder.join("tokenizer_config.json"), r#"{"chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>{% endfor %}"}"#).unwrap();
+            std::fs::write(think.join("tokenizer_config.json"), r#"{"chat_template": "{% if enable_thinking %}<think>\n{% endif %}"}"#).unwrap();
+            assert!(!detect_thinking_default(&coder, ChatFormat::QwenChatMl));
+            assert!(detect_thinking_default(&think, ChatFormat::QwenChatMl));
+            assert!(!detect_thinking_default(&think, ChatFormat::Llama3));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
 pub fn apply_llama3_chat_template(
     messages: &[ChatMessage],
     opts: &ChatTemplateOptions,

@@ -19,15 +19,17 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_SPEC_B};
 use crate::model::{Qwen36Engine, StateSnapshot};
+use crate::moe::{MoeEngine, MOE_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculate::{RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
 use crate::tokenizer::{
-    apply_chat_template, detect_chat_format, ChatFormat, ChatMessage, ChatTemplateOptions,
-    QwenTokenizer, StreamTextSplitter,
+    apply_chat_template, detect_chat_format, detect_thinking_default, ChatFormat, ChatMessage,
+    ChatTemplateOptions, QwenTokenizer, StreamTextSplitter,
 };
 
 enum SinterEngine {
     Hybrid(Qwen36Engine),
+    StandardMoe(MoeEngine),
     Dense(DenseEngine),
 }
 
@@ -35,6 +37,7 @@ impl SinterEngine {
     fn max_seq(&self) -> usize {
         match self {
             SinterEngine::Hybrid(e) => e.max_seq,
+            SinterEngine::StandardMoe(e) => e.max_seq,
             SinterEngine::Dense(e) => e.max_seq,
         }
     }
@@ -42,6 +45,7 @@ impl SinterEngine {
     fn pos(&self) -> u32 {
         match self {
             SinterEngine::Hybrid(e) => e.pos,
+            SinterEngine::StandardMoe(e) => e.pos,
             SinterEngine::Dense(e) => e.pos,
         }
     }
@@ -49,6 +53,7 @@ impl SinterEngine {
     fn eos_token_ids(&self) -> &[u32] {
         match self {
             SinterEngine::Hybrid(e) => &e.cfg.eos_token_ids,
+            SinterEngine::StandardMoe(e) => &e.cfg.eos_token_ids,
             SinterEngine::Dense(e) => &e.cfg.eos_token_ids,
         }
     }
@@ -56,6 +61,7 @@ impl SinterEngine {
     fn vocab_size(&self) -> usize {
         match self {
             SinterEngine::Hybrid(e) => e.cfg.vocab_size,
+            SinterEngine::StandardMoe(e) => e.cfg.vocab_size,
             SinterEngine::Dense(e) => e.cfg.vocab_size,
         }
     }
@@ -63,6 +69,7 @@ impl SinterEngine {
     fn top_k(&self) -> usize {
         match self {
             SinterEngine::Hybrid(e) => e.cfg.top_k,
+            SinterEngine::StandardMoe(e) => e.cfg.top_k,
             SinterEngine::Dense(_) => 8,
         }
     }
@@ -70,6 +77,7 @@ impl SinterEngine {
     fn max_spec_draft(&self) -> usize {
         match self {
             SinterEngine::Hybrid(_) => MAX_SPEC_DRAFT,
+            SinterEngine::StandardMoe(_) => MOE_MAX_SPEC_B - 1,
             SinterEngine::Dense(_) => DENSE_MAX_SPEC_B - 1,
         }
     }
@@ -77,13 +85,14 @@ impl SinterEngine {
     fn has_mtp(&self) -> bool {
         match self {
             SinterEngine::Hybrid(e) => e.mtp.is_some(),
-            SinterEngine::Dense(_) => false,
+            SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) => false,
         }
     }
 
     fn reset_state(&mut self) {
         match self {
             SinterEngine::Hybrid(e) => e.reset_state(),
+            SinterEngine::StandardMoe(e) => e.reset_state(),
             SinterEngine::Dense(e) => e.reset_state(),
         }
     }
@@ -91,6 +100,7 @@ impl SinterEngine {
     fn snapshot_state(&mut self, tokens: Vec<u32>) -> StateSnapshot {
         match self {
             SinterEngine::Hybrid(e) => e.snapshot_state(tokens),
+            SinterEngine::StandardMoe(e) => e.snapshot_state(tokens),
             SinterEngine::Dense(e) => e.snapshot_state(tokens),
         }
     }
@@ -98,6 +108,7 @@ impl SinterEngine {
     fn restore_state(&mut self, snap: &StateSnapshot) {
         match self {
             SinterEngine::Hybrid(e) => e.restore_state(snap),
+            SinterEngine::StandardMoe(e) => e.restore_state(snap),
             SinterEngine::Dense(e) => e.restore_state(snap),
         }
     }
@@ -105,6 +116,7 @@ impl SinterEngine {
     fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<(u32, f32), String> {
         match self {
             SinterEngine::Hybrid(e) => e.prefill_tokens(tokens, compute_logits),
+            SinterEngine::StandardMoe(e) => e.prefill_tokens(tokens, compute_logits),
             SinterEngine::Dense(e) => e.prefill_tokens(tokens, compute_logits),
         }
     }
@@ -112,6 +124,7 @@ impl SinterEngine {
     fn step_decode(&mut self, token_id: u32) -> Result<(u32, f32), String> {
         match self {
             SinterEngine::Hybrid(e) => e.step_decode(token_id),
+            SinterEngine::StandardMoe(e) => e.step_decode(token_id),
             SinterEngine::Dense(e) => e.step_decode(token_id),
         }
     }
@@ -119,6 +132,7 @@ impl SinterEngine {
     fn logits_slice(&self) -> &[f32] {
         match self {
             SinterEngine::Hybrid(e) => e.logits_slice(),
+            SinterEngine::StandardMoe(e) => e.logits_slice(),
             SinterEngine::Dense(e) => e.logits_slice(),
         }
     }
@@ -126,6 +140,7 @@ impl SinterEngine {
     fn spec_logits_slice(&self, b_idx: usize) -> &[f32] {
         match self {
             SinterEngine::Hybrid(e) => e.spec_logits_slice(b_idx),
+            SinterEngine::StandardMoe(e) => e.spec_logits_slice(b_idx),
             SinterEngine::Dense(e) => e.spec_logits_slice(b_idx),
         }
     }
@@ -133,6 +148,7 @@ impl SinterEngine {
     fn verify_spec_tree(&mut self, batch: &[u32], tree_mode: u32) -> Result<Vec<(u32, f32)>, String> {
         match self {
             SinterEngine::Hybrid(e) => e.verify_spec_tree(batch, tree_mode),
+            SinterEngine::StandardMoe(e) => e.verify_spec_batch(batch),
             SinterEngine::Dense(e) => e.verify_spec_batch(batch),
         }
     }
@@ -140,6 +156,10 @@ impl SinterEngine {
     fn commit_spec_path(&mut self, batch_len: usize, tree_mode: u32, path_slots: &[usize]) -> Result<(), String> {
         match self {
             SinterEngine::Hybrid(e) => e.commit_spec_path(batch_len, tree_mode, path_slots),
+            SinterEngine::StandardMoe(e) => {
+                e.commit_spec_batch(path_slots.len());
+                Ok(())
+            }
             SinterEngine::Dense(e) => {
                 e.commit_spec_batch(path_slots.len());
                 Ok(())
@@ -182,6 +202,7 @@ struct StatusMetrics {
 struct AppState {
     model_id: String,
     chat_format: ChatFormat,
+    thinking_default: bool,
     default_speculative: bool,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -457,6 +478,18 @@ fn spawn_gpu_worker(
                             let pt = eng.ctx.persistent_tgs;
                             let mt = eng.ctx.mtp_persistent_tgs;
                             (SinterEngine::Hybrid(eng), wb, dev, gc, pt, mt)
+                        }
+                        ModelFamily::StandardMoe(_) => {
+                            let mut eng = MoeEngine::load(&cfg.model_dir, cfg.max_seq)?;
+                            eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
+                            if let Some(tgs) = cfg.tgs_override {
+                                eng.ctx.persistent_tgs = (tgs & !1).max(16);
+                            }
+                            let wb = eng.total_weight_bytes();
+                            let dev = eng.ctx.summary().name;
+                            let gc = eng.ctx.gpu_cores;
+                            let pt = eng.ctx.persistent_tgs;
+                            (SinterEngine::StandardMoe(eng), wb, dev, gc, pt, 0)
                         }
                         ModelFamily::Dense(_) => {
                             let mut eng = DenseEngine::load(&cfg.model_dir, cfg.max_seq)?;
@@ -740,8 +773,8 @@ fn spawn_gpu_worker(
                             generated_ids.len() >= max_gen
                         };
 
-                        // Fast GPU-resident streaming greedy burst for dense models (400-500+ tok/s live SSE!)
-                        let use_dense_burst = matches!(eng, SinterEngine::Dense(_))
+                        // Fast GPU-resident streaming greedy burst for dense & standard MoE models!
+                        let use_dense_burst = matches!(eng, SinterEngine::Dense(_) | SinterEngine::StandardMoe(_))
                             && job.sampling.temperature <= 0.0
                             && !apply_rep
                             && !job.json_object;
@@ -759,43 +792,82 @@ fn spawn_gpu_worker(
                             if !stop_first {
                                 let remaining = max_gen.saturating_sub(generated_ids.len());
                                 if remaining > 0 {
-                                    if let SinterEngine::Dense(dense_eng) = eng {
-                                        let pos_before = dense_eng.pos;
-                                        let gen_before = generated_ids.len();
-                                        let mut stopped = false;
-                                        if let Err(e) = dense_eng.step_decode_greedy_burst(
-                                            next_tok,
-                                            remaining,
-                                            &eos_ids,
-                                            |tok| {
-                                                if stopped {
-                                                    return false;
-                                                }
-                                                if emit_verified(
-                                                    tok,
-                                                    &mut generated_ids,
-                                                    &mut drafter,
-                                                    &mut splitter,
-                                                    &mut full_content_so_far,
-                                                    &mut json_guard,
-                                                    &mut finish_reason,
-                                                    &mut client_disconnected,
-                                                ) {
-                                                    stopped = true;
-                                                    return false;
-                                                }
-                                                true
-                                            },
-                                        ) {
-                                            let _ = job.event_tx.send(GenEvent::Error(e));
-                                            client_disconnected = true;
+                                    match eng {
+                                        SinterEngine::Dense(dense_eng) => {
+                                            let pos_before = dense_eng.pos;
+                                            let gen_before = generated_ids.len();
+                                            let mut stopped = false;
+                                            if let Err(e) = dense_eng.step_decode_greedy_burst(
+                                                next_tok,
+                                                remaining,
+                                                &eos_ids,
+                                                |tok| {
+                                                    if stopped {
+                                                        return false;
+                                                    }
+                                                    if emit_verified(
+                                                        tok,
+                                                        &mut generated_ids,
+                                                        &mut drafter,
+                                                        &mut splitter,
+                                                        &mut full_content_so_far,
+                                                        &mut json_guard,
+                                                        &mut finish_reason,
+                                                        &mut client_disconnected,
+                                                    ) {
+                                                        stopped = true;
+                                                        return false;
+                                                    }
+                                                    true
+                                                },
+                                            ) {
+                                                let _ = job.event_tx.send(GenEvent::Error(e));
+                                                client_disconnected = true;
+                                            }
+                                            let kept = generated_ids.len().saturating_sub(gen_before) as u32;
+                                            let target_pos = pos_before + kept;
+                                            if dense_eng.pos > target_pos {
+                                                dense_eng.pos = target_pos;
+                                            }
                                         }
-                                        // Trim any trailing burst KV slots if stopped early on stop_sequence/disconnect
-                                        let kept = generated_ids.len().saturating_sub(gen_before) as u32;
-                                        let target_pos = pos_before + kept;
-                                        if dense_eng.pos > target_pos {
-                                            dense_eng.pos = target_pos;
+                                        SinterEngine::StandardMoe(moe_eng) => {
+                                            let pos_before = moe_eng.pos;
+                                            let gen_before = generated_ids.len();
+                                            let mut stopped = false;
+                                            if let Err(e) = moe_eng.step_persistent_burst(
+                                                next_tok,
+                                                remaining,
+                                                &eos_ids,
+                                                |tok| {
+                                                    if stopped {
+                                                        return false;
+                                                    }
+                                                    if emit_verified(
+                                                        tok,
+                                                        &mut generated_ids,
+                                                        &mut drafter,
+                                                        &mut splitter,
+                                                        &mut full_content_so_far,
+                                                        &mut json_guard,
+                                                        &mut finish_reason,
+                                                        &mut client_disconnected,
+                                                    ) {
+                                                        stopped = true;
+                                                        return false;
+                                                    }
+                                                    true
+                                                },
+                                            ) {
+                                                let _ = job.event_tx.send(GenEvent::Error(e));
+                                                client_disconnected = true;
+                                            }
+                                            let kept = generated_ids.len().saturating_sub(gen_before) as u32;
+                                            let target_pos = pos_before + kept;
+                                            if moe_eng.pos > target_pos {
+                                                moe_eng.truncate_to(target_pos);
+                                            }
                                         }
+                                        SinterEngine::Hybrid(_) => {}
                                     }
                                 }
                             }
@@ -1334,7 +1406,7 @@ async fn handle_chat_completions(
         .as_ref()
         .and_then(|k| k.enable_thinking)
         .or(req.enable_thinking)
-        .unwrap_or(true);
+        .unwrap_or(st.thinking_default);
     let preserve_thinking = req
         .chat_template_kwargs
         .as_ref()
@@ -1755,6 +1827,7 @@ async fn handle_completions(
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let tokenizer = Arc::new(QwenTokenizer::load(&cfg.model_dir)?);
     let chat_format = detect_chat_format(&cfg.model_dir);
+    let thinking_default = detect_thinking_default(&cfg.model_dir, chat_format);
     let metrics = Arc::new(StatusMetrics {
         loaded: AtomicBool::new(false),
         weight_bytes: AtomicU64::new(0),
@@ -1774,6 +1847,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let state = AppState {
         model_id: model_id.clone(),
         chat_format,
+        thinking_default,
         default_speculative,
         tokenizer,
         worker_tx,

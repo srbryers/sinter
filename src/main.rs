@@ -4,6 +4,7 @@ mod dense;
 mod download;
 mod metal4;
 mod model;
+mod moe;
 mod mtp;
 mod sampler;
 mod server;
@@ -91,11 +92,12 @@ fn resolve_mtp_dir(args: &[String]) -> (Option<PathBuf>, bool) {
 fn print_usage() {
     println!(
         "sinter — Metal 4 persistent LLM inference engine for Apple Silicon\n\
-         Supports 4-bit MLX Qwen3.5 / Qwen3.6 / Qwen3-Next MoE AND Dense Qwen3 / Llama 3 / Mistral models.\n\n\
+         Supports 4-bit MLX Qwen3.5 / Qwen3.6 / Qwen3-Next Hybrid MoE, Standard MoE (Qwen3-MoE / Mixtral / Qwen2-MoE / OLMoE), AND Dense Qwen3 / Llama 3 / Mistral models.\n\n\
          USAGE:\n\
          \tsinter pull <org/repo>                   Download a Hugging Face model into the local HF cache\n\
          \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)\n\
          \tsinter --bench-dense --model <repo>      Verify & benchmark a dense model (persistent B=1 + prefill + spec)\n\
+         \tsinter --bench-moe --model <repo>        Verify & benchmark a standard MoE model (persistent B=1 + prefill)\n\
          \tsinter --bench-autoresearch              Run 4-workload speculative benchmark\n\
          \tsinter --xray                            Stage-by-stage GPU timing X-ray\n\
          \tsinter --ref <dir> [--out <path>]        Run MLX layer/token parity & latency suite\n\
@@ -140,6 +142,7 @@ fn main() {
                 if let Ok(fam) = config::detect_model_family(&dir) {
                     match fam {
                         config::ModelFamily::HybridMoe(c) => println!("Config: {}", c.summary_line()),
+                        config::ModelFamily::StandardMoe(c) => println!("Config: {}", c.summary_line()),
                         config::ModelFamily::Dense(c) => println!("Config: {}", c.summary_line()),
                     }
                 }
@@ -206,6 +209,76 @@ fn main() {
     let mode_test_mtp = args.iter().any(|a| a == "--test-mtp");
     let mode_bench_auto = args.iter().any(|a| a == "--bench-autoresearch");
     let mode_bench_dense = args.iter().any(|a| a == "--bench-dense");
+    let mode_bench_moe = args.iter().any(|a| a == "--bench-moe");
+
+    if mode_bench_moe {
+        let (model_dir, model_id) = resolve_model_dir(&args, true);
+        let gen_len: usize = flag_val(&args, "--gen")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let prompt_str = flag_val(&args, "--prompt")
+            .unwrap_or_else(|| "The capital of France is".to_string());
+        let tok = tokenizer::QwenTokenizer::load(&model_dir).expect("load tokenizer");
+        let prompt_ids: Vec<u32> = tok.encode(&prompt_str).expect("encode prompt");
+
+        let mut engine = moe::MoeEngine::load(&model_dir, 2048).expect("MoeEngine::load failed");
+        println!(
+            "Model={} | {} | weights={:.3} GB ({:.2}s) | {} GPU cores ({} TGs)",
+            model_id,
+            engine.cfg.summary_line(),
+            engine.total_weight_bytes() as f64 / 1e9,
+            engine.weights.load_seconds,
+            engine.ctx.gpu_cores,
+            engine.ctx.persistent_tgs,
+        );
+        engine.reset_state();
+        for i in 0..8usize {
+            let _ = engine.step_persistent_greedy(prompt_ids[i % prompt_ids.len()]).expect("warmup");
+        }
+        engine.reset_state();
+        let mut step_first = 0u32;
+        for &pid in &prompt_ids {
+            step_first = engine.step_persistent_greedy(pid).expect("step").0;
+        }
+        let mut step_out = vec![step_first];
+        let t_step = std::time::Instant::now();
+        for _ in 1..gen_len {
+            let nxt = engine.step_persistent_greedy(*step_out.last().unwrap()).expect("step").0;
+            step_out.push(nxt);
+        }
+        let step_tps = (gen_len.saturating_sub(1).max(1)) as f64 / t_step.elapsed().as_secs_f64();
+
+        engine.reset_state();
+        let pf_first = engine.prefill_tokens(&prompt_ids, true).expect("prefill").0;
+        let mut burst_out = vec![pf_first];
+        let t_burst = std::time::Instant::now();
+        let _ = engine
+            .step_persistent_burst(pf_first, gen_len.saturating_sub(1), &[], |t| {
+                burst_out.push(t);
+                true
+            })
+            .expect("burst");
+        let burst_tps = (burst_out.len().saturating_sub(1).max(1)) as f64 / t_burst.elapsed().as_secs_f64();
+
+        let dummy_256: Vec<u32> = (0..256).map(|i| prompt_ids[i % prompt_ids.len()]).collect();
+        engine.reset_state();
+        let _ = engine.prefill_tokens(&dummy_256[..64], false).expect("warmup pp");
+        engine.reset_state();
+        let t_pp = std::time::Instant::now();
+        let _ = engine.prefill_tokens(&dummy_256, true).expect("pp256");
+        let pp_tps = 256.0 / t_pp.elapsed().as_secs_f64();
+
+        let decoded = tok.decode(&step_out, true).unwrap_or_default();
+        println!("decoded={decoded:?}");
+        println!(
+            "B=1 persistent: {:.1} tok/s | GPU-burst: {:.1} tok/s | pp256: {:.1} tok/s | burst_exact={}",
+            step_tps,
+            burst_tps,
+            pp_tps,
+            burst_out == step_out
+        );
+        return;
+    }
 
     if mode_bench_dense {
         let (model_dir, model_id) = resolve_model_dir(&args, true);

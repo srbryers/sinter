@@ -6,6 +6,7 @@ use serde_json::Value;
 #[derive(Debug, Clone)]
 pub enum ModelFamily {
     HybridMoe(ModelConfig),
+    StandardMoe(StandardMoeConfig),
     Dense(DenseConfig),
 }
 
@@ -53,6 +54,9 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
         .unwrap_or("qwen3_5_moe");
     match mt {
         "qwen3" | "llama" | "mistral" | "qwen2" => Ok(ModelFamily::Dense(DenseConfig::from_dir(model_dir)?)),
+        "qwen3_moe" | "qwen2_moe" | "mixtral" | "olmoe" | "phimoe" | "gpt_oss" => {
+            Ok(ModelFamily::StandardMoe(StandardMoeConfig::from_dir(model_dir)?))
+        }
         _ => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
     }
 }
@@ -313,6 +317,346 @@ impl DenseConfig {
             self.vocab_size,
             self.rope_theta,
             if self.llama3_rope.is_some() { " (llama3)" } else { "" },
+        )
+    }
+}
+
+/// Runtime model configuration for universal Standard GQA + Sparse MoE Transformers
+/// (`qwen3_moe`, `qwen2_moe`, `mixtral`, `olmoe`, `phimoe`, `gpt_oss`).
+#[derive(Debug, Clone)]
+pub struct StandardMoeConfig {
+    pub model_type: String,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub moe_intermediate_size: usize,
+    pub shared_expert_intermediate_size: usize,
+    pub num_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub norm_topk_prob: bool,
+    pub rope_theta: f64,
+    pub partial_rotary_factor: f64,
+    pub llama3_rope: Option<Llama3RopeScaling>,
+    pub rms_norm_eps: f32,
+    pub tie_word_embeddings: bool,
+    pub eos_token_ids: Vec<u32>,
+    pub quant_bits: usize,
+    pub quant_group_size: usize,
+}
+
+impl StandardMoeConfig {
+    pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
+        let cfg_path = model_dir.join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
+        let tc = root.get("text_config").unwrap_or(&root);
+
+        let model_type = root
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| tc.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("qwen3_moe")
+            .to_string();
+
+        let vocab_size = read_usize(tc, "vocab_size", None)?;
+        let hidden_size = read_usize(tc, "hidden_size", None)?;
+        let num_layers = read_usize(tc, "num_hidden_layers", None)?;
+        let num_attention_heads = read_usize(tc, "num_attention_heads", None)?;
+        let num_key_value_heads = read_usize(tc, "num_key_value_heads", Some(num_attention_heads))?;
+        let head_dim = read_usize(tc, "head_dim", Some(hidden_size / num_attention_heads.max(1)))?;
+
+        let num_experts = tc
+            .get("num_experts")
+            .or_else(|| tc.get("num_local_experts"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .ok_or_else(|| "Missing `num_experts` / `num_local_experts` in MoE config.json".to_string())?;
+        let top_k = read_usize(tc, "num_experts_per_tok", Some(2))?;
+        let moe_intermediate_size = tc
+            .get("moe_intermediate_size")
+            .or_else(|| tc.get("intermediate_size"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .ok_or_else(|| "Missing `moe_intermediate_size` / `intermediate_size` in MoE config.json".to_string())?;
+        let shared_expert_intermediate_size = read_usize(tc, "shared_expert_intermediate_size", Some(0))?;
+        let norm_topk_prob = tc
+            .get("norm_topk_prob")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let rope_params = tc.get("rope_parameters").or_else(|| root.get("rope_parameters"));
+        let rope_theta = rope_params
+            .and_then(|rp| rp.get("rope_theta").and_then(|v| v.as_f64()))
+            .or_else(|| tc.get("rope_theta").and_then(|v| v.as_f64()))
+            .unwrap_or(1_000_000.0);
+        let partial_rotary_factor = rope_params
+            .and_then(|rp| rp.get("partial_rotary_factor").and_then(|v| v.as_f64()))
+            .unwrap_or_else(|| read_f64(tc, "partial_rotary_factor", 1.0));
+
+        let llama3_rope = tc
+            .get("rope_scaling")
+            .and_then(|rs| rs.as_object())
+            .and_then(|rs| {
+                let rtype = rs
+                    .get("rope_type")
+                    .or_else(|| rs.get("type"))
+                    .and_then(|v| v.as_str())?;
+                if rtype == "llama3" {
+                    Some(Llama3RopeScaling {
+                        factor: rs.get("factor").and_then(|v| v.as_f64()).unwrap_or(8.0),
+                        low_freq_factor: rs.get("low_freq_factor").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                        high_freq_factor: rs.get("high_freq_factor").and_then(|v| v.as_f64()).unwrap_or(4.0),
+                        original_max_position_embeddings: rs
+                            .get("original_max_position_embeddings")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(8192.0),
+                    })
+                } else {
+                    None
+                }
+            });
+
+        let rms_norm_eps = read_f64(tc, "rms_norm_eps", 1e-6) as f32;
+        let tie_word_embeddings = tc
+            .get("tie_word_embeddings")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let eos_token_ids = parse_eos_ids(model_dir, &root, tc);
+
+        let quant_obj = root.get("quantization").or_else(|| root.get("quantization_config"));
+        let quant_bits = quant_obj
+            .and_then(|q| q.get("bits").and_then(|v| v.as_u64()))
+            .unwrap_or(4) as usize;
+        let quant_group_size = quant_obj
+            .and_then(|q| q.get("group_size").and_then(|v| v.as_u64()))
+            .unwrap_or(64) as usize;
+
+        let cfg = Self {
+            model_type,
+            vocab_size,
+            hidden_size,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            num_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            num_experts,
+            top_k,
+            norm_topk_prob,
+            rope_theta,
+            partial_rotary_factor,
+            llama3_rope,
+            rms_norm_eps,
+            tie_word_embeddings,
+            eos_token_ids,
+            quant_bits,
+            quant_group_size,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.num_attention_heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.num_key_value_heads * self.head_dim
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.quant_bits != 4 || self.quant_group_size != 64 {
+            return Err(format!(
+                "Unsupported quantization for `{}`: {}-bit group_size={} (sinter requires 4-bit MLX affine group_size=64)",
+                self.model_type, self.quant_bits, self.quant_group_size
+            ));
+        }
+        if self.hidden_size == 0 || self.hidden_size % 64 != 0 {
+            return Err(format!("MoE model hidden_size={} must be a positive multiple of 64", self.hidden_size));
+        }
+        if self.moe_intermediate_size == 0 || self.moe_intermediate_size % 64 != 0 {
+            return Err(format!(
+                "MoE model moe_intermediate_size={} must be a positive multiple of 64",
+                self.moe_intermediate_size
+            ));
+        }
+        if self.shared_expert_intermediate_size % 64 != 0 {
+            return Err(format!(
+                "MoE model shared_expert_intermediate_size={} must be a multiple of 64",
+                self.shared_expert_intermediate_size
+            ));
+        }
+        if self.head_dim == 0 || self.head_dim % 32 != 0 || self.head_dim > 256 {
+            return Err(format!("MoE model head_dim={} must be a multiple of 32 up to 256", self.head_dim));
+        }
+        if self.num_key_value_heads == 0 || self.num_attention_heads % self.num_key_value_heads != 0 {
+            return Err(format!(
+                "MoE model num_attention_heads={} must be divisible by num_key_value_heads={}",
+                self.num_attention_heads, self.num_key_value_heads
+            ));
+        }
+        if self.q_dim() % 64 != 0 || self.kv_dim() % 64 != 0 {
+            return Err(format!(
+                "MoE model q_dim={} and kv_dim={} must be multiples of 64",
+                self.q_dim(),
+                self.kv_dim()
+            ));
+        }
+        if self.num_experts < 2 || self.num_experts > 512 {
+            return Err(format!(
+                "MoE model num_experts={} must be in 2..=512",
+                self.num_experts
+            ));
+        }
+        if self.top_k == 0 || self.top_k > 16 || self.top_k > self.num_experts {
+            return Err(format!(
+                "MoE model top_k={} must be in 1..=min(16, num_experts={})",
+                self.top_k, self.num_experts
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn shader_header(
+        &self,
+        is_f16: bool,
+        has_qk_norm: bool,
+        has_qkv_bias: bool,
+        has_shared_expert: bool,
+        has_shared_gate: bool,
+    ) -> String {
+        let rotary_dim = ((self.head_dim as f64) * self.partial_rotary_factor).round() as usize;
+        let rope_half = (rotary_dim / 2).max(1);
+        let mut rope_vals = String::new();
+        for i in 0..rope_half {
+            let mut inv = 1.0f64 / self.rope_theta.powf((2 * i) as f64 / (rotary_dim as f64));
+            if let Some(l3) = self.llama3_rope {
+                let wavelen = 2.0 * std::f64::consts::PI / inv;
+                let low_wavelen = l3.original_max_position_embeddings / l3.low_freq_factor;
+                let high_wavelen = l3.original_max_position_embeddings / l3.high_freq_factor;
+                if wavelen > low_wavelen {
+                    inv /= l3.factor;
+                } else if wavelen >= high_wavelen {
+                    let smooth = (l3.original_max_position_embeddings / wavelen - l3.low_freq_factor)
+                        / (l3.high_freq_factor - l3.low_freq_factor);
+                    inv = (1.0 - smooth) * (inv / l3.factor) + smooth * inv;
+                }
+            }
+            if i > 0 {
+                rope_vals.push_str(", ");
+            }
+            if i % 4 == 0 {
+                rope_vals.push('\n');
+                rope_vals.push_str("    ");
+            }
+            rope_vals.push_str(&format!("{inv:.16}f"));
+        }
+
+        let sb_type = if is_f16 { "half" } else { "bfloat" };
+        let sb2_type = if is_f16 { "half2" } else { "bfloat2" };
+        let shared_inter = if has_shared_expert {
+            self.shared_expert_intermediate_size.max(64)
+        } else {
+            0
+        };
+        let use_tg_x = if self.hidden_size <= 8192 { 1 } else { 0 };
+        let use_tg_q = if self.q_dim() <= 8192 { 1 } else { 0 };
+        let h_groups = self.hidden_size / 64;
+        let q_groups = self.q_dim() / 64;
+        let mut tg_xh_len = 68usize;
+        if use_tg_x == 1 {
+            tg_xh_len = tg_xh_len.max(h_groups * 68);
+        }
+        if use_tg_q == 1 {
+            tg_xh_len = tg_xh_len.max(q_groups * 68);
+        }
+        tg_xh_len = tg_xh_len.max(22 * self.head_dim);
+        let tg_gsum_len = h_groups.max(q_groups).max(32);
+
+        format!(
+            "#define MOE_H {}u\n\
+             #define MOE_H_GROUPS {}u\n\
+             #define MOE_INTER {}u\n\
+             #define MOE_I_GROUPS {}u\n\
+             #define MOE_SHARED_INTER {}u\n\
+             #define MOE_SH_GROUPS {}u\n\
+             #define MOE_NH {}u\n\
+             #define MOE_NKV {}u\n\
+             #define MOE_HD {}u\n\
+             #define MOE_Q_DIM {}u\n\
+             #define MOE_Q_GROUPS {}u\n\
+             #define MOE_KV_DIM {}u\n\
+             #define MOE_GQA_RATIO {}u\n\
+             #define MOE_NUM_EXPERTS {}u\n\
+             #define MOE_TOP_K {}u\n\
+             #define MOE_NORM_TOPK {}\n\
+             #define MOE_HAS_SHARED {}\n\
+             #define MOE_HAS_SHARED_GATE {}\n\
+             #define MOE_ROTARY_DIM {}u\n\
+             #define MOE_ROPE_HALF {}u\n\
+             #define MOE_HAS_QK_NORM {}\n\
+             #define MOE_HAS_QKV_BIAS {}\n\
+             #define MOE_USE_TG_X {}\n\
+             #define MOE_USE_TG_Q {}\n\
+             #define MOE_TG_XH_LEN {}u\n\
+             #define MOE_TG_GSUM_LEN {}u\n\
+             #define SB_TYPE {}\n\
+             #define SB2_TYPE {}\n\
+             constant float MOE_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
+            self.hidden_size,
+            h_groups,
+            self.moe_intermediate_size,
+            self.moe_intermediate_size / 64,
+            shared_inter,
+            shared_inter / 64,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+            self.q_dim(),
+            q_groups,
+            self.kv_dim(),
+            self.num_attention_heads / self.num_key_value_heads,
+            self.num_experts,
+            self.top_k,
+            if self.norm_topk_prob { 1 } else { 0 },
+            if has_shared_expert { 1 } else { 0 },
+            if has_shared_expert && has_shared_gate { 1 } else { 0 },
+            rotary_dim,
+            rope_half,
+            if has_qk_norm { 1 } else { 0 },
+            if has_qkv_bias { 1 } else { 0 },
+            use_tg_x,
+            use_tg_q,
+            tg_xh_len,
+            tg_gsum_len,
+            sb_type,
+            sb2_type,
+            rope_half,
+            rope_vals,
+        )
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} (moe) | {}L | H={} | I={} | E={} (top-{}{}) | GQA {}/{} (hd={}) | V={} | rope_theta={:.0}",
+            self.model_type,
+            self.num_layers,
+            self.hidden_size,
+            self.moe_intermediate_size,
+            self.num_experts,
+            self.top_k,
+            if self.shared_expert_intermediate_size > 0 { "+shared" } else { "" },
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+            self.vocab_size,
+            self.rope_theta,
         )
     }
 }

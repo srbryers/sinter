@@ -21,7 +21,7 @@ use crate::weights::QWeight;
 const PACK_SHADER: &str = include_str!("../shaders/pack.metal");
 const DENSE_SHADER: &str = include_str!("../shaders/dense.metal");
 
-pub const DENSE_PREFILL_CHUNK: usize = 64;
+pub const DENSE_PREFILL_CHUNK: usize = 128;
 pub const DENSE_MAX_SPEC_B: usize = 4;
 pub const DENSE_BURST_CHUNK: usize = 32;
 
@@ -192,6 +192,7 @@ struct RawQ4 {
     k: u32,
 }
 
+#[allow(dead_code)]
 enum PackJob {
     Q4 {
         w: u64,
@@ -354,11 +355,21 @@ impl DenseWeights {
             return Err(format!("No safetensors weights found in {}", model_dir.display()));
         };
 
-        let staging_rs = ctx.new_residency_set((shard_files.len() + 2).max(8))?;
-        let mut staging_bufs: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::with_capacity(shard_files.len());
-        let mut tensor_map: HashMap<String, TensorEntry> = HashMap::with_capacity(512);
+        struct TensorLoc {
+            shard_idx: usize,
+            file_offset: u64,
+            byte_len: usize,
+            dtype: String,
+            shape: Vec<usize>,
+        }
+        struct SendPtr(*mut u8);
+        unsafe impl Send for SendPtr {}
+
+        let mut shard_paths: Vec<std::path::PathBuf> = Vec::with_capacity(shard_files.len());
+        let mut tensor_locs: HashMap<String, TensorLoc> = HashMap::with_capacity(1024);
 
         for fname in &shard_files {
+            let shard_idx = shard_paths.len();
             let path = model_dir.join(fname);
             let mut file = File::open(&path)
                 .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
@@ -374,7 +385,6 @@ impl DenseWeights {
                 .map_err(|e| format!("Header JSON parse failed for {fname}: {e}"))?;
             let obj = hdr.as_object().ok_or("Safetensors header is not an object")?;
 
-            let mut items: Vec<(u64, u64, String, String, Vec<usize>)> = Vec::with_capacity(obj.len());
             for (name, meta) in obj {
                 if name == "__metadata__" {
                     continue;
@@ -387,66 +397,196 @@ impl DenseWeights {
                     .map(|x| x.as_u64().unwrap_or(0) as usize)
                     .collect();
                 let offs = meta["data_offsets"].as_array().ok_or("Missing data_offsets")?;
-                items.push((
-                    offs[0].as_u64().unwrap_or(0),
-                    offs[1].as_u64().unwrap_or(0),
+                let start = offs[0].as_u64().unwrap_or(0);
+                let end = offs[1].as_u64().unwrap_or(0);
+                tensor_locs.insert(
                     name.clone(),
-                    dtype,
-                    shape,
-                ));
-            }
-            items.sort_by_key(|x| x.0);
-
-            let mut cur_off = 0usize;
-            let mut copy_jobs = Vec::with_capacity(items.len());
-            let mut entry_meta = Vec::with_capacity(items.len());
-            for (start, end, name, dtype, shape) in items {
-                let len = (end - start) as usize;
-                let dst_off = align64(cur_off);
-                copy_jobs.push((data_start + start, dst_off, len));
-                entry_meta.push((name, dst_off, dtype, shape, len));
-                cur_off = dst_off + len;
-            }
-            let staging_bytes = align64(cur_off).max(64);
-            let buf = ctx.alloc_shared_untracked(staging_bytes)?;
-            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*buf);
-            staging_rs.addAllocation(alloc);
-
-            let base_gpu = buf.gpuAddress();
-            let base_ptr = buf.contents().as_ptr() as *mut u8;
-            for (file_off, dst_off, len) in copy_jobs {
-                let slice = unsafe { std::slice::from_raw_parts_mut(base_ptr.add(dst_off), len) };
-                file.read_exact_at(slice, file_off)
-                    .map_err(|e| format!("pread failed on {fname} @ {file_off}: {e}"))?;
-            }
-            for (name, dst_off, dtype, shape, len) in entry_meta {
-                tensor_map.insert(
-                    name,
-                    TensorEntry {
-                        gpu_addr: base_gpu + dst_off as u64,
+                    TensorLoc {
+                        shard_idx,
+                        file_offset: data_start + start,
+                        byte_len: (end - start) as usize,
                         dtype,
                         shape,
-                        byte_len: len,
                     },
                 );
             }
-            staging_bufs.push(buf);
+            shard_paths.push(path);
         }
 
-        let norm_entry = tensor_map
+        let norm_loc = tensor_locs
             .get("model.norm.weight")
             .ok_or("Missing `model.norm.weight` in dense checkpoint")?;
-        let sb_dtype = norm_entry.dtype.clone();
+        let sb_dtype = norm_loc.dtype.clone();
         if sb_dtype != "BF16" && sb_dtype != "F16" {
             return Err(format!("Unsupported scale/norm dtype `{sb_dtype}` (expected BF16 or F16)"));
         }
         let is_f16 = sb_dtype == "F16";
 
-        let has_qk_norm = tensor_map.contains_key("model.layers.0.self_attn.q_norm.weight")
-            && tensor_map.contains_key("model.layers.0.self_attn.k_norm.weight");
-        let has_qkv_bias = tensor_map.contains_key("model.layers.0.self_attn.q_proj.bias")
-            || tensor_map.contains_key("model.layers.0.self_attn.k_proj.bias")
-            || tensor_map.contains_key("model.layers.0.self_attn.v_proj.bias");
+        let has_qk_norm = tensor_locs.contains_key("model.layers.0.self_attn.q_norm.weight")
+            && tensor_locs.contains_key("model.layers.0.self_attn.k_norm.weight");
+        let has_qkv_bias = tensor_locs.contains_key("model.layers.0.self_attn.q_proj.bias")
+            || tensor_locs.contains_key("model.layers.0.self_attn.k_proj.bias")
+            || tensor_locs.contains_key("model.layers.0.self_attn.v_proj.bias");
+
+        let pack_lib = ctx.compile_library(PACK_SHADER)?;
+        let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
+        let p_pack_gu = ctx.make_pipeline(&pack_lib, "pack_q4_gate_up_rows", false, None)?;
+        let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
+
+        let stage_batch = |ctx: &Metal4Context,
+                           names: &[String]|
+         -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, HashMap<String, TensorEntry>), String> {
+            let mut per_shard: HashMap<usize, Vec<(u64, usize, usize)>> = HashMap::new();
+            let mut layout: Vec<(&String, &TensorLoc, usize)> = Vec::with_capacity(names.len());
+            let mut cur_off = 0usize;
+            for name in names {
+                if let Some(loc) = tensor_locs.get(name) {
+                    let dst_off = align64(cur_off);
+                    per_shard
+                        .entry(loc.shard_idx)
+                        .or_default()
+                        .push((loc.file_offset, dst_off, loc.byte_len));
+                    layout.push((name, loc, dst_off));
+                    cur_off = dst_off + loc.byte_len;
+                }
+            }
+            let staging_bytes = align64(cur_off).max(64);
+            let buf = ctx.alloc_shared_untracked(staging_bytes)?;
+            let base_gpu = buf.gpuAddress();
+            let base_ptr = buf.contents().as_ptr() as *mut u8;
+
+            let mut shard_tasks: Vec<(&std::path::PathBuf, Vec<(u64, usize, usize)>, SendPtr)> =
+                Vec::with_capacity(per_shard.len());
+            for (shard_idx, mut jobs) in per_shard {
+                jobs.sort_by_key(|x| x.0);
+                shard_tasks.push((&shard_paths[shard_idx], jobs, SendPtr(base_ptr)));
+            }
+
+            let load_err: Result<(), String> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(shard_tasks.len());
+                for (path, jobs, ptr) in shard_tasks {
+                    handles.push(scope.spawn(move || -> Result<(), String> {
+                        let ptr = ptr;
+                        let file = File::open(path)
+                            .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+                        let base = ptr.0;
+                        for (file_off, dst_off, len) in jobs {
+                            let slice = unsafe { std::slice::from_raw_parts_mut(base.add(dst_off), len) };
+                            file.read_exact_at(slice, file_off)
+                                .map_err(|e| format!("pread failed on {} @ {file_off}: {e}", path.display()))?;
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join().map_err(|_| "Dense shard loader thread panicked".to_string())??;
+                }
+                Ok(())
+            });
+            load_err?;
+
+            let mut tensor_map = HashMap::with_capacity(layout.len() * 2);
+            for (name, loc, dst_off) in layout {
+                tensor_map.insert(
+                    name.clone(),
+                    TensorEntry {
+                        gpu_addr: base_gpu + dst_off as u64,
+                        dtype: loc.dtype.clone(),
+                        shape: loc.shape.clone(),
+                        byte_len: loc.byte_len,
+                    },
+                );
+            }
+            Ok((buf, tensor_map))
+        };
+
+        let execute_pack_arena = |ctx: &mut Metal4Context,
+                                  planner: &ArenaPlanner,
+                                  stage_buf: &Retained<ProtocolObject<dyn MTLBuffer>>|
+         -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64), String> {
+            let alloc_sz = align256(planner.sizes[0]).max(256);
+            let priv_buf = ctx.alloc_private(alloc_sz)?;
+            let priv_addr = priv_buf.gpuAddress();
+
+            let staging_rs = ctx.new_residency_set(4)?;
+            let stage_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**stage_buf);
+            staging_rs.addAllocation(stage_alloc);
+            let args_buf = ctx.alloc_shared_untracked((planner.jobs.len() * 16).max(256))?;
+            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
+            staging_rs.addAllocation(args_alloc);
+            staging_rs.commit();
+            staging_rs.requestResidency();
+            ctx.commit_residency();
+
+            {
+                let args_ptr = args_buf.contents().as_ptr() as *mut u8;
+                let cb = ctx.new_command_buffer4_with_extra_residency(&staging_rs)?;
+                let enc = cb.computeCommandEncoder().ok_or("Dense pack encoder failed")?;
+
+                for (idx, job) in planner.jobs.iter().enumerate() {
+                    let arg_off = (idx * 16) as u64;
+                    match *job {
+                        PackJob::Q4 { w, s, b, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) = PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_q4);
+                            ctx.bind_addr(w, 0);
+                            ctx.bind_addr(s, 1);
+                            ctx.bind_addr(b, 2);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 3);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 4);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::Q4GateUp { gw, gs, gb, uw, us, ub, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) = PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_gu);
+                            ctx.bind_addr(gw, 0);
+                            ctx.bind_addr(gs, 1);
+                            ctx.bind_addr(gb, 2);
+                            ctx.bind_addr(uw, 3);
+                            ctx.bind_addr(us, 4);
+                            ctx.bind_addr(ub, 5);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 6);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::RawCopy { src, dst_off, count_u32, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut u32) = count_u32;
+                            }
+                            enc.setComputePipelineState(&p_copy_u32);
+                            ctx.bind_addr(src, 0);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 1);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 2);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((count_u32 as usize + 255) / 256, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                    }
+                }
+                enc.endEncoding();
+                ctx.submit_and_wait4(&cb)?;
+            }
+
+            staging_rs.removeAllAllocations();
+            staging_rs.commit();
+            drop(args_buf);
+            drop(staging_rs);
+            Ok((priv_buf, priv_addr, alloc_sz as u64))
+        };
 
         let h = cfg.hidden_size;
         let i_dim = cfg.intermediate_size;
@@ -455,233 +595,148 @@ impl DenseWeights {
         let hd = cfg.head_dim;
         let v = cfg.vocab_size;
 
-        // Use 1 arena per 8 layers + 1 globals arena so each buffer stays comfortably under Metal limits
-        let num_layer_arenas = (cfg.num_layers + 7) / 8;
-        let global_arena = num_layer_arenas;
-        let mut planner = ArenaPlanner::new(num_layer_arenas + 1);
+        let layers_per_arena = 4usize;
+        let mut private_arenas = Vec::with_capacity(1 + (cfg.num_layers + layers_per_arena - 1) / layers_per_arena);
+        let mut total_weight_bytes = 0u64;
 
-        let embed_ref = planner.plan_q4(
-            global_arena,
-            find_q4(&tensor_map, "model.embed_tokens", &sb_dtype, v, h)?,
-        );
-        let final_norm_off = planner.plan_raw(
-            global_arena,
-            require_tensor(&tensor_map, "model.norm.weight", &sb_dtype, &[h])?,
-        );
-        let lm_head_ref = if !cfg.tie_word_embeddings && tensor_map.contains_key("lm_head.weight") {
-            planner.plan_q4(global_arena, find_q4(&tensor_map, "lm_head", &sb_dtype, v, h)?)
-        } else {
-            embed_ref
+        // Pass 0: embed_tokens, model.norm.weight, lm_head
+        let (embed_tokens, final_norm, lm_head) = {
+            let top_names: Vec<String> = tensor_locs
+                .keys()
+                .filter(|k| !k.contains(".layers."))
+                .cloned()
+                .collect();
+            let (stage_buf, tensor_map) = stage_batch(ctx, &top_names)?;
+            let mut planner = ArenaPlanner::new(1);
+            let embed_ref = planner.plan_q4(0, find_q4(&tensor_map, "model.embed_tokens", &sb_dtype, v, h)?);
+            let final_norm_off = planner.plan_raw(0, require_tensor(&tensor_map, "model.norm.weight", &sb_dtype, &[h])?);
+            let lm_head_ref = if !cfg.tie_word_embeddings && tensor_map.contains_key("lm_head.weight") {
+                planner.plan_q4(0, find_q4(&tensor_map, "lm_head", &sb_dtype, v, h)?)
+            } else {
+                embed_ref
+            };
+            let (priv_buf, base_addr, sz) = execute_pack_arena(ctx, &planner, &stage_buf)?;
+            total_weight_bytes += sz;
+            private_arenas.push(priv_buf);
+            drop(stage_buf);
+            let resolve_q4 = |(_, off, m, k): (usize, usize, u32, u32)| QWeight {
+                packed: base_addr + off as u64,
+                m,
+                k,
+            };
+            (resolve_q4(embed_ref), base_addr + final_norm_off as u64, resolve_q4(lm_head_ref))
         };
 
         struct LayerPlan {
-            in_ln: (usize, usize),
-            post_ln: (usize, usize),
+            in_ln: usize,
+            post_ln: usize,
             q: (usize, usize, u32, u32),
             k: (usize, usize, u32, u32),
             v: (usize, usize, u32, u32),
-            q_bias: Option<(usize, usize)>,
-            k_bias: Option<(usize, usize)>,
-            v_bias: Option<(usize, usize)>,
-            q_norm: Option<(usize, usize)>,
-            k_norm: Option<(usize, usize)>,
+            q_bias: Option<usize>,
+            k_bias: Option<usize>,
+            v_bias: Option<usize>,
+            q_norm: Option<usize>,
+            k_norm: Option<usize>,
             o: (usize, usize, u32, u32),
             gu: (usize, usize, u32, u32),
             dn: (usize, usize, u32, u32),
         }
 
-        let mut layer_plans = Vec::with_capacity(cfg.num_layers);
-        for l in 0..cfg.num_layers {
-            let a = l / 8;
-            let lp = format!("model.layers.{l}");
-            let in_ln = (
-                a,
-                planner.plan_raw(a, require_tensor(&tensor_map, &format!("{lp}.input_layernorm.weight"), &sb_dtype, &[h])?),
-            );
-            let post_ln = (
-                a,
-                planner.plan_raw(a, require_tensor(&tensor_map, &format!("{lp}.post_attention_layernorm.weight"), &sb_dtype, &[h])?),
-            );
-            let q = planner.plan_q4(a, find_q4(&tensor_map, &format!("{lp}.self_attn.q_proj"), &sb_dtype, q_dim, h)?);
-            let k = planner.plan_q4(a, find_q4(&tensor_map, &format!("{lp}.self_attn.k_proj"), &sb_dtype, kv_dim, h)?);
-            let vp = planner.plan_q4(a, find_q4(&tensor_map, &format!("{lp}.self_attn.v_proj"), &sb_dtype, kv_dim, h)?);
-            let o = planner.plan_q4(a, find_q4(&tensor_map, &format!("{lp}.self_attn.o_proj"), &sb_dtype, h, q_dim)?);
+        // Pass 1..N: stream 4 layers at a time into private arenas (keeps peak load RAM low for 32B/70B!)
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        for chunk_start in (0..cfg.num_layers).step_by(layers_per_arena) {
+            let chunk_end = (chunk_start + layers_per_arena).min(cfg.num_layers);
+            let prefixes: Vec<String> = (chunk_start..chunk_end)
+                .map(|l| format!("model.layers.{l}."))
+                .collect();
+            let batch_names: Vec<String> = tensor_locs
+                .keys()
+                .filter(|k| prefixes.iter().any(|pfx| k.starts_with(pfx)))
+                .cloned()
+                .collect();
+            let (stage_buf, tensor_map) = stage_batch(ctx, &batch_names)?;
 
-            let q_bias = if let Some(t) = tensor_map.get(&format!("{lp}.self_attn.q_proj.bias")) {
-                Some((a, planner.plan_raw(a, t)))
-            } else {
-                None
-            };
-            let k_bias = if let Some(t) = tensor_map.get(&format!("{lp}.self_attn.k_proj.bias")) {
-                Some((a, planner.plan_raw(a, t)))
-            } else {
-                None
-            };
-            let v_bias = if let Some(t) = tensor_map.get(&format!("{lp}.self_attn.v_proj.bias")) {
-                Some((a, planner.plan_raw(a, t)))
-            } else {
-                None
-            };
-            let q_norm = if has_qk_norm {
-                Some((
-                    a,
-                    planner.plan_raw(a, require_tensor(&tensor_map, &format!("{lp}.self_attn.q_norm.weight"), &sb_dtype, &[hd])?),
-                ))
-            } else {
-                None
-            };
-            let k_norm = if has_qk_norm {
-                Some((
-                    a,
-                    planner.plan_raw(a, require_tensor(&tensor_map, &format!("{lp}.self_attn.k_norm.weight"), &sb_dtype, &[hd])?),
-                ))
-            } else {
-                None
-            };
+            let mut planner = ArenaPlanner::new(1);
+            let mut layer_plans = Vec::with_capacity(chunk_end - chunk_start);
+            for l in chunk_start..chunk_end {
+                let lp = format!("model.layers.{l}");
+                let in_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.input_layernorm.weight"), &sb_dtype, &[h])?);
+                let post_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.post_attention_layernorm.weight"), &sb_dtype, &[h])?);
+                let q = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.q_proj"), &sb_dtype, q_dim, h)?);
+                let k = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.k_proj"), &sb_dtype, kv_dim, h)?);
+                let vp = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.v_proj"), &sb_dtype, kv_dim, h)?);
+                let o = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.o_proj"), &sb_dtype, h, q_dim)?);
 
-            let gu = planner.plan_q4_gate_up(
-                a,
-                find_q4(&tensor_map, &format!("{lp}.mlp.gate_proj"), &sb_dtype, i_dim, h)?,
-                find_q4(&tensor_map, &format!("{lp}.mlp.up_proj"), &sb_dtype, i_dim, h)?,
-            );
-            let dn = planner.plan_q4(a, find_q4(&tensor_map, &format!("{lp}.mlp.down_proj"), &sb_dtype, h, i_dim)?);
+                let q_bias = tensor_map.get(&format!("{lp}.self_attn.q_proj.bias")).map(|t| planner.plan_raw(0, t));
+                let k_bias = tensor_map.get(&format!("{lp}.self_attn.k_proj.bias")).map(|t| planner.plan_raw(0, t));
+                let v_bias = tensor_map.get(&format!("{lp}.self_attn.v_proj.bias")).map(|t| planner.plan_raw(0, t));
+                let q_norm = if has_qk_norm {
+                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.self_attn.q_norm.weight"), &sb_dtype, &[hd])?))
+                } else {
+                    None
+                };
+                let k_norm = if has_qk_norm {
+                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.self_attn.k_norm.weight"), &sb_dtype, &[hd])?))
+                } else {
+                    None
+                };
 
-            layer_plans.push(LayerPlan {
-                in_ln,
-                post_ln,
-                q,
-                k,
-                v: vp,
-                q_bias,
-                k_bias,
-                v_bias,
-                q_norm,
-                k_norm,
-                o,
-                gu,
-                dn,
-            });
-        }
+                let gu = planner.plan_q4_gate_up(
+                    0,
+                    find_q4(&tensor_map, &format!("{lp}.mlp.gate_proj"), &sb_dtype, i_dim, h)?,
+                    find_q4(&tensor_map, &format!("{lp}.mlp.up_proj"), &sb_dtype, i_dim, h)?,
+                );
+                let dn = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.mlp.down_proj"), &sb_dtype, h, i_dim)?);
 
-        let jobs = planner.jobs;
-        let mut private_arenas = Vec::with_capacity(planner.sizes.len());
-        let mut arena_addrs = Vec::with_capacity(planner.sizes.len());
-        let mut total_weight_bytes = 0u64;
-        for &sz in &planner.sizes {
-            let alloc_sz = align256(sz).max(256);
-            let buf = ctx.alloc_private(alloc_sz)?;
-            arena_addrs.push(buf.gpuAddress());
-            private_arenas.push(buf);
-            total_weight_bytes += alloc_sz as u64;
-        }
-
-        let args_buf = ctx.alloc_shared_untracked((jobs.len() * 16).max(256))?;
-        let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-        staging_rs.addAllocation(args_alloc);
-        staging_rs.commit();
-        staging_rs.requestResidency();
-        ctx.commit_residency();
-
-        let pack_lib = ctx.compile_library(PACK_SHADER)?;
-        let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
-        let p_pack_gu = ctx.make_pipeline(&pack_lib, "pack_q4_gate_up_rows", false, None)?;
-        let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
-
-        {
-            let args_ptr = args_buf.contents().as_ptr() as *mut u8;
-            let cb = ctx.new_command_buffer4_with_extra_residency(&staging_rs)?;
-            let enc = cb.computeCommandEncoder().ok_or("Dense pack encoder failed")?;
-
-            for (idx, job) in jobs.iter().enumerate() {
-                let arg_off = (idx * 16) as u64;
-                match *job {
-                    PackJob::Q4 { w, s, b, arena, dst_off, total_rows, k } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) = PackQ4Args { total_rows, k };
-                        }
-                        enc.setComputePipelineState(&p_pack_q4);
-                        ctx.bind_addr(w, 0);
-                        ctx.bind_addr(s, 1);
-                        ctx.bind_addr(b, 2);
-                        ctx.bind_addr(arena_addrs[arena] + dst_off as u64, 3);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 4);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((total_rows as usize + 7) / 8, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                    PackJob::Q4GateUp { gw, gs, gb, uw, us, ub, arena, dst_off, total_rows, k } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) = PackQ4Args { total_rows, k };
-                        }
-                        enc.setComputePipelineState(&p_pack_gu);
-                        ctx.bind_addr(gw, 0);
-                        ctx.bind_addr(gs, 1);
-                        ctx.bind_addr(gb, 2);
-                        ctx.bind_addr(uw, 3);
-                        ctx.bind_addr(us, 4);
-                        ctx.bind_addr(ub, 5);
-                        ctx.bind_addr(arena_addrs[arena] + dst_off as u64, 6);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((total_rows as usize + 7) / 8, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                    PackJob::RawCopy { src, arena, dst_off, count_u32 } => {
-                        unsafe {
-                            *(args_ptr.add(arg_off as usize) as *mut u32) = count_u32;
-                        }
-                        enc.setComputePipelineState(&p_copy_u32);
-                        ctx.bind_addr(src, 0);
-                        ctx.bind_addr(arena_addrs[arena] + dst_off as u64, 1);
-                        ctx.bind_addr(args_buf.gpuAddress() + arg_off, 2);
-                        enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size((count_u32 as usize + 255) / 256, 1, 1),
-                            mtl_size(256, 1, 1),
-                        );
-                    }
-                }
+                layer_plans.push(LayerPlan {
+                    in_ln,
+                    post_ln,
+                    q,
+                    k,
+                    v: vp,
+                    q_bias,
+                    k_bias,
+                    v_bias,
+                    q_norm,
+                    k_norm,
+                    o,
+                    gu,
+                    dn,
+                });
             }
-            enc.endEncoding();
-            ctx.submit_and_wait4(&cb)?;
+
+            let (priv_buf, base_addr, sz) = execute_pack_arena(ctx, &planner, &stage_buf)?;
+            total_weight_bytes += sz;
+            private_arenas.push(priv_buf);
+            drop(stage_buf);
+
+            let resolve_addr = |off: usize| base_addr + off as u64;
+            let resolve_opt = |opt: Option<usize>| opt.map(resolve_addr).unwrap_or(0);
+            let resolve_q4 = |(_, off, m, k): (usize, usize, u32, u32)| QWeight {
+                packed: base_addr + off as u64,
+                m,
+                k,
+            };
+
+            for p in layer_plans {
+                layers.push(DenseLayerWeights {
+                    input_layernorm: resolve_addr(p.in_ln),
+                    post_attention_layernorm: resolve_addr(p.post_ln),
+                    q_proj: resolve_q4(p.q),
+                    k_proj: resolve_q4(p.k),
+                    v_proj: resolve_q4(p.v),
+                    q_bias: resolve_opt(p.q_bias),
+                    k_bias: resolve_opt(p.k_bias),
+                    v_bias: resolve_opt(p.v_bias),
+                    q_norm: resolve_opt(p.q_norm),
+                    k_norm: resolve_opt(p.k_norm),
+                    o_proj: resolve_q4(p.o),
+                    gate_up: resolve_q4(p.gu),
+                    down_proj: resolve_q4(p.dn),
+                });
+            }
         }
-
-        staging_rs.removeAllAllocations();
-        staging_rs.commit();
-        drop(args_buf);
-        drop(staging_bufs);
-        drop(staging_rs);
-
-        let resolve_addr = |(a, off): (usize, usize)| arena_addrs[a] + off as u64;
-        let resolve_opt = |opt: Option<(usize, usize)>| opt.map(resolve_addr).unwrap_or(0);
-        let resolve_q4 = |(a, off, m, k): (usize, usize, u32, u32)| QWeight {
-            packed: arena_addrs[a] + off as u64,
-            m,
-            k,
-        };
-
-        let layers = layer_plans
-            .into_iter()
-            .map(|p| DenseLayerWeights {
-                input_layernorm: resolve_addr(p.in_ln),
-                post_attention_layernorm: resolve_addr(p.post_ln),
-                q_proj: resolve_q4(p.q),
-                k_proj: resolve_q4(p.k),
-                v_proj: resolve_q4(p.v),
-                q_bias: resolve_opt(p.q_bias),
-                k_bias: resolve_opt(p.k_bias),
-                v_bias: resolve_opt(p.v_bias),
-                q_norm: resolve_opt(p.q_norm),
-                k_norm: resolve_opt(p.k_norm),
-                o_proj: resolve_q4(p.o),
-                gate_up: resolve_q4(p.gu),
-                down_proj: resolve_q4(p.dn),
-            })
-            .collect();
 
         Ok(Self {
             private_arenas,
@@ -690,10 +745,10 @@ impl DenseWeights {
             is_f16,
             has_qk_norm,
             has_qkv_bias,
-            embed_tokens: resolve_q4(embed_ref),
+            embed_tokens,
             layers,
-            final_norm: arena_addrs[global_arena] + final_norm_off as u64,
-            lm_head: resolve_q4(lm_head_ref),
+            final_norm,
+            lm_head,
         })
     }
 }
@@ -720,7 +775,9 @@ pub struct DenseEngine {
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_rmsnorm_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q4_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_q4_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gate_up_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gate_up_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_prescale_inter: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_attn_prep_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gqa_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -784,6 +841,7 @@ pub struct DenseEngine {
     b_inter_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_logits: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_base: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_args_raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_q: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_k: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_v: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -818,7 +876,9 @@ impl DenseEngine {
         let p_embed_batch = ctx.make_pipeline(&lib, "dense_embed_batch", false, None)?;
         let p_rmsnorm_batch = ctx.make_pipeline(&lib, "dense_rmsnorm_batch", false, None)?;
         let p_q4_matmul = ctx.make_pipeline(&lib, "dense_q4_matmul_batch", false, None)?;
+        let p_q4_gemm_mma = ctx.make_pipeline(&lib, "dense_q4_gemm_mma", false, None)?;
         let p_gate_up_batch = ctx.make_pipeline(&lib, "dense_gate_up_batch", false, None)?;
+        let p_gate_up_mma = ctx.make_pipeline(&lib, "dense_gate_up_mma", false, None)?;
         let p_prescale_inter = ctx.make_pipeline(&lib, "dense_prescale_inter_batch", false, None)?;
         let p_attn_prep_batch = ctx.make_pipeline(&lib, "dense_attn_prep_batch", false, None)?;
         let p_gqa_batch = ctx.make_pipeline(&lib, "dense_gqa_batch", false, None)?;
@@ -930,6 +990,7 @@ impl DenseEngine {
         let b_inter_gsum = ctx.alloc_shared_zeroed(c * (i_dim / 64) * 4)?;
         let b_logits = ctx.alloc_shared_zeroed(sb * v * 4)?;
         let b_args_base = ctx.alloc_shared_zeroed(64)?;
+        let b_args_raw = ctx.alloc_shared_zeroed(64)?;
         let b_args_q = ctx.alloc_shared_zeroed(64)?;
         let b_args_k = ctx.alloc_shared_zeroed(64)?;
         let b_args_v = ctx.alloc_shared_zeroed(64)?;
@@ -965,7 +1026,9 @@ impl DenseEngine {
             p_embed_batch,
             p_rmsnorm_batch,
             p_q4_matmul,
+            p_q4_gemm_mma,
             p_gate_up_batch,
+            p_gate_up_mma,
             p_prescale_inter,
             p_attn_prep_batch,
             p_gqa_batch,
@@ -1014,6 +1077,7 @@ impl DenseEngine {
             b_inter_gsum,
             b_logits,
             b_args_base,
+            b_args_raw,
             b_args_q,
             b_args_k,
             b_args_v,
@@ -1283,7 +1347,9 @@ impl DenseEngine {
         let q_dim = self.cfg.q_dim();
         let kv_dim = self.cfg.kv_dim();
         let i_dim = self.cfg.intermediate_size;
+        let use_mma = b > 4;
         let tgs_b = (b + 7) / 8;
+        let tgs_b_mma = (b + 63) / 64;
 
         buf_slice_mut::<u32>(&self.b_token_ids, b).copy_from_slice(tokens);
         let mk = |m: usize, k: usize, add_res: u32, has_bias: u32| DenseBatchArgs {
@@ -1297,6 +1363,7 @@ impl DenseEngine {
             eps: self.cfg.rms_norm_eps,
         };
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_base, 1)[0] = mk(h, h, 0, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_raw, 1)[0] = mk(h, h, 1, 0);
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_q, 1)[0] = mk(q_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].q_bias != 0 { 1 } else { 0 });
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_k, 1)[0] = mk(kv_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].k_bias != 0 { 1 } else { 0 });
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_v, 1)[0] = mk(kv_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].v_bias != 0 { 1 } else { 0 });
@@ -1318,6 +1385,7 @@ impl DenseEngine {
         self.ctx.barrier_dispatch(&enc);
 
         let dummy_addr = self.dummy_bias.gpuAddress();
+        let norm_args = if use_mma { &self.b_args_raw } else { &self.b_args_base };
         for l in 0..self.cfg.num_layers {
             let lw = &self.weights.layers[l];
             let kv = &self.kv_caches[l];
@@ -1328,39 +1396,66 @@ impl DenseEngine {
             self.ctx.bind_addr(lw.input_layernorm, 1);
             self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
             self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
-            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            self.ctx.bind_buf(norm_args, 0, 4);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             self.ctx.barrier_dispatch(&enc);
 
             // 2. Q, K, V projections
-            enc.setComputePipelineState(&self.p_q4_matmul);
-            self.ctx.bind_addr(lw.q_proj.packed, 0);
-            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
-            self.ctx.bind_addr(if lw.q_bias != 0 { lw.q_bias } else { dummy_addr }, 3);
-            self.ctx.bind_buf(&self.b_q_tmp, 0, 4);
-            self.ctx.bind_buf(&self.b_args_q, 0, 5);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            if use_mma {
+                enc.setComputePipelineState(&self.p_q4_gemm_mma);
+                self.ctx.bind_addr(lw.q_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_addr(if lw.q_bias != 0 { lw.q_bias } else { dummy_addr }, 2);
+                self.ctx.bind_buf(&self.b_q_tmp, 0, 3);
+                self.ctx.bind_buf(&self.b_args_q, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
 
-            self.ctx.bind_addr(lw.k_proj.packed, 0);
-            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
-            self.ctx.bind_addr(if lw.k_bias != 0 { lw.k_bias } else { dummy_addr }, 3);
-            self.ctx.bind_buf(&self.b_k_tmp, 0, 4);
-            self.ctx.bind_buf(&self.b_args_k, 0, 5);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+                self.ctx.bind_addr(lw.k_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_addr(if lw.k_bias != 0 { lw.k_bias } else { dummy_addr }, 2);
+                self.ctx.bind_buf(&self.b_k_tmp, 0, 3);
+                self.ctx.bind_buf(&self.b_args_k, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
 
-            self.ctx.bind_addr(lw.v_proj.packed, 0);
-            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
-            self.ctx.bind_addr(if lw.v_bias != 0 { lw.v_bias } else { dummy_addr }, 3);
-            self.ctx.bind_buf(&self.b_v_tmp, 0, 4);
-            self.ctx.bind_buf(&self.b_args_v, 0, 5);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+                self.ctx.bind_addr(lw.v_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_addr(if lw.v_bias != 0 { lw.v_bias } else { dummy_addr }, 2);
+                self.ctx.bind_buf(&self.b_v_tmp, 0, 3);
+                self.ctx.bind_buf(&self.b_args_v, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
+            } else {
+                enc.setComputePipelineState(&self.p_q4_matmul);
+                self.ctx.bind_addr(lw.q_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+                self.ctx.bind_addr(if lw.q_bias != 0 { lw.q_bias } else { dummy_addr }, 3);
+                self.ctx.bind_buf(&self.b_q_tmp, 0, 4);
+                self.ctx.bind_buf(&self.b_args_q, 0, 5);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+
+                self.ctx.bind_addr(lw.k_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+                self.ctx.bind_addr(if lw.k_bias != 0 { lw.k_bias } else { dummy_addr }, 3);
+                self.ctx.bind_buf(&self.b_k_tmp, 0, 4);
+                self.ctx.bind_buf(&self.b_args_k, 0, 5);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+
+                self.ctx.bind_addr(lw.v_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+                self.ctx.bind_addr(if lw.v_bias != 0 { lw.v_bias } else { dummy_addr }, 3);
+                self.ctx.bind_buf(&self.b_v_tmp, 0, 4);
+                self.ctx.bind_buf(&self.b_args_v, 0, 5);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            }
             self.ctx.barrier_dispatch(&enc);
 
             // 3. QK-Norm + RoPE + KV Cache write
@@ -1388,7 +1483,7 @@ impl DenseEngine {
             self.ctx.bind_buf(&kv.v_cache, 0, 2);
             self.ctx.bind_buf(&self.b_attn_scaled, 0, 3);
             self.ctx.bind_buf(&self.b_attn_gsum, 0, 4);
-            self.ctx.bind_buf(&self.b_args_base, 0, 5);
+            self.ctx.bind_buf(norm_args, 0, 5);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
                 mtl_size(self.cfg.num_attention_heads, b, 1),
@@ -1397,15 +1492,26 @@ impl DenseEngine {
             self.ctx.barrier_dispatch(&enc);
 
             // 5. O-proj + residual
-            enc.setComputePipelineState(&self.p_q4_matmul);
-            self.ctx.bind_addr(lw.o_proj.packed, 0);
-            self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_attn_gsum, 0, 2);
-            self.ctx.bind_addr(dummy_addr, 3);
-            self.ctx.bind_buf(&self.b_hidden, 0, 4);
-            self.ctx.bind_buf(&self.b_args_o, 0, 5);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            if use_mma {
+                enc.setComputePipelineState(&self.p_q4_gemm_mma);
+                self.ctx.bind_addr(lw.o_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
+                self.ctx.bind_addr(dummy_addr, 2);
+                self.ctx.bind_buf(&self.b_hidden, 0, 3);
+                self.ctx.bind_buf(&self.b_args_o, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
+            } else {
+                enc.setComputePipelineState(&self.p_q4_matmul);
+                self.ctx.bind_addr(lw.o_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_attn_gsum, 0, 2);
+                self.ctx.bind_addr(dummy_addr, 3);
+                self.ctx.bind_buf(&self.b_hidden, 0, 4);
+                self.ctx.bind_buf(&self.b_args_o, 0, 5);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            }
             self.ctx.barrier_dispatch(&enc);
 
             // 6. Post-attention RMSNorm
@@ -1414,41 +1520,61 @@ impl DenseEngine {
             self.ctx.bind_addr(lw.post_attention_layernorm, 1);
             self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
             self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
-            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            self.ctx.bind_buf(norm_args, 0, 4);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             self.ctx.barrier_dispatch(&enc);
 
-            // 7. Fused Gate+Up+SwiGLU
-            enc.setComputePipelineState(&self.p_gate_up_batch);
-            self.ctx.bind_addr(lw.gate_up.packed, 0);
-            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
-            self.ctx.bind_buf(&self.b_inter, 0, 3);
-            self.ctx.bind_buf(&self.b_args_base, 0, 4);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((i_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
-            self.ctx.barrier_dispatch(&enc);
+            // 7. Fused Gate+Up+SwiGLU + 8. Down-proj + residual
+            if use_mma {
+                enc.setComputePipelineState(&self.p_gate_up_mma);
+                self.ctx.bind_addr(lw.gate_up.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_inter, 0, 2);
+                self.ctx.bind_buf(&self.b_args_base, 0, 3);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((i_dim + 31) / 32, tgs_b_mma, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(&enc);
 
-            // 8. Pre-scale inter -> down_proj + residual
-            enc.setComputePipelineState(&self.p_prescale_inter);
-            self.ctx.bind_buf(&self.b_inter, 0, 0);
-            self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
-            self.ctx.bind_buf(&self.b_args_base, 0, 3);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
-            self.ctx.barrier_dispatch(&enc);
+                enc.setComputePipelineState(&self.p_q4_gemm_mma);
+                self.ctx.bind_addr(lw.down_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_inter, 0, 1);
+                self.ctx.bind_addr(dummy_addr, 2);
+                self.ctx.bind_buf(&self.b_hidden, 0, 3);
+                self.ctx.bind_buf(&self.b_args_dn, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
+            } else {
+                enc.setComputePipelineState(&self.p_gate_up_batch);
+                self.ctx.bind_addr(lw.gate_up.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+                self.ctx.bind_buf(&self.b_inter, 0, 3);
+                self.ctx.bind_buf(&self.b_args_base, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((i_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(&enc);
 
-            enc.setComputePipelineState(&self.p_q4_matmul);
-            self.ctx.bind_addr(lw.down_proj.packed, 0);
-            self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
-            self.ctx.bind_addr(dummy_addr, 3);
-            self.ctx.bind_buf(&self.b_hidden, 0, 4);
-            self.ctx.bind_buf(&self.b_args_dn, 0, 5);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+                // 8. Pre-scale inter -> down_proj + residual
+                enc.setComputePipelineState(&self.p_prescale_inter);
+                self.ctx.bind_buf(&self.b_inter, 0, 0);
+                self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
+                self.ctx.bind_buf(&self.b_args_base, 0, 3);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(&enc);
+
+                enc.setComputePipelineState(&self.p_q4_matmul);
+                self.ctx.bind_addr(lw.down_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
+                self.ctx.bind_addr(dummy_addr, 3);
+                self.ctx.bind_buf(&self.b_hidden, 0, 4);
+                self.ctx.bind_buf(&self.b_args_dn, 0, 5);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            }
             self.ctx.barrier_dispatch(&enc);
         }
 

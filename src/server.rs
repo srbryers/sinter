@@ -19,9 +19,9 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
 use crate::metal4::Metal4Context;
-use crate::model::{Qwen36Engine, StateSnapshot};
-use crate::moe::{MoeEngine, MOE_MAX_SPEC_B};
-use crate::qwen4::{Qwen4Engine, QWEN4_MAX_SPEC_B};
+use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
+use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
+use crate::qwen4::{Qwen4Engine, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculate::{RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
 use crate::tokenizer::{
@@ -99,39 +99,88 @@ impl SinterEngine {
         }
     }
 
-    fn reset_state(&mut self) {
+    fn ensure_slot(&mut self, slot: usize) -> Result<(), String> {
         match self {
-            SinterEngine::Hybrid(e) => e.reset_state(),
-            SinterEngine::Qwen4(e) => e.reset_state(),
-            SinterEngine::StandardMoe(e) => e.reset_state(),
-            SinterEngine::Dense(e) => e.reset_state(),
+            SinterEngine::Hybrid(e) => e.ensure_slot(slot),
+            SinterEngine::Qwen4(e) => e.ensure_slot(slot),
+            SinterEngine::StandardMoe(e) => e.ensure_slot(slot),
+            SinterEngine::Dense(e) => e.ensure_slot(slot),
         }
     }
 
-    fn snapshot_state(&mut self, tokens: Vec<u32>) -> StateSnapshot {
+    fn slot_pos(&self, slot: usize) -> u32 {
         match self {
-            SinterEngine::Hybrid(e) => e.snapshot_state(tokens),
-            SinterEngine::Qwen4(e) => e.snapshot_state(tokens),
-            SinterEngine::StandardMoe(e) => e.snapshot_state(tokens),
-            SinterEngine::Dense(e) => e.snapshot_state(tokens),
+            SinterEngine::Hybrid(e) => e.slot_pos(slot),
+            SinterEngine::Qwen4(e) => e.slot_pos(slot),
+            SinterEngine::StandardMoe(e) => e.slot_pos(slot),
+            SinterEngine::Dense(e) => e.slot_pos(slot),
         }
     }
 
-    fn restore_state(&mut self, snap: &StateSnapshot) {
+    fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
         match self {
-            SinterEngine::Hybrid(e) => e.restore_state(snap),
-            SinterEngine::Qwen4(e) => e.restore_state(snap),
-            SinterEngine::StandardMoe(e) => e.restore_state(snap),
-            SinterEngine::Dense(e) => e.restore_state(snap),
+            SinterEngine::Hybrid(e) => e.reset_slot(slot),
+            SinterEngine::Qwen4(e) => e.reset_slot(slot),
+            SinterEngine::StandardMoe(e) => {
+                e.ensure_slot(slot)?;
+                e.reset_slot(slot);
+                Ok(())
+            }
+            SinterEngine::Dense(e) => {
+                e.ensure_slot(slot)?;
+                e.reset_slot(slot);
+                Ok(())
+            }
         }
     }
 
-    fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<(u32, f32), String> {
+    fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> Result<StateSnapshot, String> {
         match self {
-            SinterEngine::Hybrid(e) => e.prefill_tokens(tokens, compute_logits),
-            SinterEngine::Qwen4(e) => e.prefill_tokens(tokens, compute_logits),
-            SinterEngine::StandardMoe(e) => e.prefill_tokens(tokens, compute_logits),
-            SinterEngine::Dense(e) => e.prefill_tokens(tokens, compute_logits),
+            SinterEngine::Hybrid(e) => Ok(e.snapshot_slot(slot, tokens)),
+            SinterEngine::Qwen4(e) => e.snapshot_slot(slot, tokens),
+            SinterEngine::StandardMoe(e) => Ok(e.snapshot_slot(slot, tokens)),
+            SinterEngine::Dense(e) => Ok(e.snapshot_slot(slot, tokens)),
+        }
+    }
+
+    fn restore_slot(&mut self, slot: usize, snap: &StateSnapshot) -> Result<(), String> {
+        match self {
+            SinterEngine::Hybrid(e) => e.restore_slot(slot, snap),
+            SinterEngine::Qwen4(e) => e.restore_slot(slot, snap),
+            SinterEngine::StandardMoe(e) => e.restore_slot(slot, snap),
+            SinterEngine::Dense(e) => e.restore_slot(slot, snap),
+        }
+    }
+
+    fn prefill_tokens_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
+        match self {
+            SinterEngine::Hybrid(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
+            SinterEngine::Qwen4(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
+            SinterEngine::StandardMoe(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
+            SinterEngine::Dense(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
+        }
+    }
+
+    fn step_decode_multi_slot(&mut self, active: &[(usize, u32)]) -> Result<Vec<(u32, f32)>, String> {
+        match self {
+            SinterEngine::Hybrid(e) => e.step_decode_multi_slot(active),
+            SinterEngine::Qwen4(e) => e.step_decode_multi_slot(active),
+            SinterEngine::StandardMoe(e) => e.step_decode_multi_slot(active),
+            SinterEngine::Dense(e) => e.step_decode_multi_slot(active),
+        }
+    }
+
+    fn batch_logits_slice(&self, b_idx: usize) -> &[f32] {
+        match self {
+            SinterEngine::Hybrid(e) => e.batch_logits_slice(b_idx),
+            SinterEngine::Qwen4(e) => e.batch_logits_slice(b_idx),
+            SinterEngine::StandardMoe(e) => e.batch_logits_slice(b_idx),
+            SinterEngine::Dense(e) => e.batch_logits_slice(b_idx),
         }
     }
 
@@ -476,8 +525,6 @@ struct ActiveSlot {
     spec_drafted: usize,
     spec_accepted: usize,
     done: bool,
-    /// Saved KV/SSM state when swapped out on single-slot engines (Qwen4 / Hybrid / StandardMoe).
-    saved_state: Option<StateSnapshot>,
 }
 
 impl ActiveSlot {
@@ -578,7 +625,6 @@ fn push_prefix_snapshot(
 fn finalize_active_slot(
     mut slot: ActiveSlot,
     eng: &mut SinterEngine,
-    loaded_slot_id: &mut Option<usize>,
     prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
     session_bank: &mut SessionNgramBank,
     metrics: &StatusMetrics,
@@ -595,33 +641,14 @@ fn finalize_active_slot(
             });
         }
 
-        // Cache post-turn state for fast multi-turn conversations
+        // Cache post-turn state from this request's GPU slot for fast multi-turn conversations
         if !slot.generated_ids.is_empty() {
-            match eng {
-                SinterEngine::Dense(dense_eng) => {
-                    let cur_pos = dense_eng.slot_pos(slot.slot_id) as usize;
-                    if cur_pos < dense_eng.max_seq.saturating_sub(16) {
-                        let all_toks = slot.processed_tokens(cur_pos);
-                        if all_toks.len() == cur_pos && all_toks.len() >= 8 {
-                            let snap = dense_eng.snapshot_slot(slot.slot_id, all_toks);
-                            push_prefix_snapshot(prefix_cache, snap, false, metrics);
-                        }
-                    }
-                }
-                _ => {
-                    if *loaded_slot_id == Some(slot.slot_id) {
-                        let cur_pos = eng.pos() as usize;
-                        if cur_pos < eng.max_seq().saturating_sub(16) {
-                            let all_toks = slot.processed_tokens(cur_pos);
-                            if all_toks.len() == cur_pos && all_toks.len() >= 8 {
-                                let snap = eng.snapshot_state(all_toks);
-                                push_prefix_snapshot(prefix_cache, snap, false, metrics);
-                            }
-                        }
-                    } else if let Some(snap) = slot.saved_state.take() {
-                        if snap.tokens.len() >= 8 && snap.tokens.len() < eng.max_seq().saturating_sub(16) {
-                            push_prefix_snapshot(prefix_cache, snap, false, metrics);
-                        }
+            let cur_pos = eng.slot_pos(slot.slot_id) as usize;
+            if cur_pos < eng.max_seq().saturating_sub(16) {
+                let all_toks = slot.processed_tokens(cur_pos);
+                if all_toks.len() == cur_pos && all_toks.len() >= 8 {
+                    if let Ok(snap) = eng.snapshot_slot(slot.slot_id, all_toks) {
+                        push_prefix_snapshot(prefix_cache, snap, false, metrics);
                     }
                 }
             }
@@ -646,28 +673,7 @@ fn finalize_active_slot(
         });
     }
 
-    if *loaded_slot_id == Some(slot.slot_id) {
-        *loaded_slot_id = None;
-    }
     metrics.requests_served.fetch_add(1, Ordering::Relaxed);
-}
-
-fn save_resident_slot_if_needed(
-    eng: &mut SinterEngine,
-    active: &mut [ActiveSlot],
-    loaded_slot_id: &mut Option<usize>,
-) {
-    if matches!(eng, SinterEngine::Dense(_)) {
-        return;
-    }
-    if let Some(res_id) = *loaded_slot_id {
-        if let Some(prev) = active.iter_mut().find(|s| s.slot_id == res_id && !s.done) {
-            let cur_pos = eng.pos() as usize;
-            let all_toks = prev.processed_tokens(cur_pos);
-            prev.saved_state = Some(eng.snapshot_state(all_toks));
-        }
-        *loaded_slot_id = None;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,8 +681,6 @@ fn admit_job_into_slot(
     slot_id: usize,
     job: GenerateJob,
     eng: &mut SinterEngine,
-    active: &mut [ActiveSlot],
-    loaded_slot_id: &mut Option<usize>,
     prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
     session_bank: &mut SessionNgramBank,
     tokenizer: &QwenTokenizer,
@@ -697,8 +701,10 @@ fn admit_job_into_slot(
         return None;
     }
 
-    // If a single-slot engine currently holds another active request, save its KV/SSM state first.
-    save_resident_slot_if_needed(eng, active, loaded_slot_id);
+    if let Err(e) = eng.ensure_slot(slot_id) {
+        let _ = job.event_tx.send(GenEvent::Error(e));
+        return None;
+    }
 
     // 1. Find longest strict prefix match in LRU cache (strict so final token runs fresh -> logits!)
     let mut best_idx: Option<usize> = None;
@@ -716,13 +722,7 @@ fn admit_job_into_slot(
     let cached_tokens = if let Some(idx) = best_idx {
         let (snap, pinned) = prefix_cache.remove(idx).unwrap();
         let n = snap.tokens.len();
-        let restore_res = match eng {
-            SinterEngine::Dense(dense_eng) => dense_eng.restore_slot(slot_id, &snap),
-            _ => {
-                eng.restore_state(&snap);
-                Ok(())
-            }
-        };
+        let restore_res = eng.restore_slot(slot_id, &snap);
         prefix_cache.push_back((snap, pinned));
         if let Err(e) = restore_res {
             let _ = job.event_tx.send(GenEvent::Error(e));
@@ -730,15 +730,9 @@ fn admit_job_into_slot(
         }
         n
     } else {
-        match eng {
-            SinterEngine::Dense(dense_eng) => {
-                if let Err(e) = dense_eng.ensure_slot(slot_id) {
-                    let _ = job.event_tx.send(GenEvent::Error(e));
-                    return None;
-                }
-                dense_eng.reset_slot(slot_id);
-            }
-            _ => eng.reset_state(),
+        if let Err(e) = eng.reset_slot(slot_id) {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return None;
         }
         0
     };
@@ -748,21 +742,11 @@ fn admit_job_into_slot(
     let mut sys_err: Option<String> = None;
     if let Some(sys_len) = job.system_prefix_len {
         if sys_len > cursor && sys_len < prompt_len - 1 {
-            let res = match eng {
-                SinterEngine::Dense(dense_eng) => {
-                    dense_eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..sys_len], false)
-                }
-                _ => eng.prefill_tokens(&job.prompt_tokens[cursor..sys_len], false),
-            };
-            match res {
+            match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..sys_len], false) {
                 Ok(_) => {
-                    let snap = match eng {
-                        SinterEngine::Dense(dense_eng) => {
-                            dense_eng.snapshot_slot(slot_id, job.prompt_tokens[..sys_len].to_vec())
-                        }
-                        _ => eng.snapshot_state(job.prompt_tokens[..sys_len].to_vec()),
-                    };
-                    push_prefix_snapshot(prefix_cache, snap, true, metrics);
+                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..sys_len].to_vec()) {
+                        push_prefix_snapshot(prefix_cache, snap, true, metrics);
+                    }
                     cursor = sys_len;
                 }
                 Err(e) => {
@@ -778,38 +762,19 @@ fn admit_job_into_slot(
     } else if suffix.len() >= 2 && prompt_len >= 8 {
         let body = &suffix[..suffix.len() - 1];
         let last_tok = *suffix.last().unwrap();
-        let body_res = match eng {
-            SinterEngine::Dense(dense_eng) => dense_eng.prefill_tokens_slot(slot_id, body, false),
-            _ => eng.prefill_tokens(body, false),
-        };
-        match body_res {
+        match eng.prefill_tokens_slot(slot_id, body, false) {
             Ok(_) => {
-                let snap = match eng {
-                    SinterEngine::Dense(dense_eng) => {
-                        dense_eng.snapshot_slot(slot_id, job.prompt_tokens[..prompt_len - 1].to_vec())
-                    }
-                    _ => eng.snapshot_state(job.prompt_tokens[..prompt_len - 1].to_vec()),
-                };
-                push_prefix_snapshot(prefix_cache, snap, false, metrics);
-                match eng {
-                    SinterEngine::Dense(dense_eng) => {
-                        dense_eng.prefill_tokens_slot(slot_id, &[last_tok], true)
-                    }
-                    _ => eng.step_decode(last_tok),
+                if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..prompt_len - 1].to_vec()) {
+                    push_prefix_snapshot(prefix_cache, snap, false, metrics);
                 }
+                eng.prefill_tokens_slot(slot_id, &[last_tok], true)
             }
             Err(e) => Err(e),
         }
     } else if suffix.len() == 1 {
-        match eng {
-            SinterEngine::Dense(dense_eng) => dense_eng.prefill_tokens_slot(slot_id, &[suffix[0]], true),
-            _ => eng.step_decode(suffix[0]),
-        }
+        eng.prefill_tokens_slot(slot_id, &[suffix[0]], true)
     } else {
-        match eng {
-            SinterEngine::Dense(dense_eng) => dense_eng.prefill_tokens_slot(slot_id, suffix, true),
-            _ => eng.prefill_tokens(suffix, true),
-        }
+        eng.prefill_tokens_slot(slot_id, suffix, true)
     };
 
     let (first_argmax, _) = match prefill_res {
@@ -820,20 +785,18 @@ fn admit_job_into_slot(
         }
     };
 
-    if !matches!(eng, SinterEngine::Dense(_)) {
-        *loaded_slot_id = Some(slot_id);
-    }
-
     let eos_ids = eng.eos_token_ids().to_vec();
     let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
-    match &mut *eng {
-        SinterEngine::Hybrid(hyb) => {
-            mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
+    if slot_id == 0 {
+        match &mut *eng {
+            SinterEngine::Hybrid(hyb) => {
+                mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
+            }
+            SinterEngine::Qwen4(q4) => {
+                let _ = q4.prepare_mtp_dvocab(&job.prompt_tokens, &eos_ids);
+            }
+            _ => {}
         }
-        SinterEngine::Qwen4(q4) => {
-            let _ = q4.prepare_mtp_dvocab(&job.prompt_tokens, &eos_ids);
-        }
-        _ => {}
     }
 
     let mut sampler = Sampler::new(job.sampling.clone());
@@ -872,18 +835,17 @@ fn admit_job_into_slot(
         spec_drafted: 0,
         spec_accepted: 0,
         done: false,
-        saved_state: None,
     };
 
     if max_gen == 0 {
         slot.done = true;
-        finalize_active_slot(slot, eng, loaded_slot_id, prefix_cache, session_bank, metrics);
+        finalize_active_slot(slot, eng, prefix_cache, session_bank, metrics);
         return None;
     }
 
     // Immediately stream token 0 so concurrent requests achieve instant TTFT!
     if slot.emit_verified(next_tok, &eos_ids, tokenizer) {
-        finalize_active_slot(slot, eng, loaded_slot_id, prefix_cache, session_bank, metrics);
+        finalize_active_slot(slot, eng, prefix_cache, session_bank, metrics);
         return None;
     }
 
@@ -1514,12 +1476,14 @@ fn spawn_gpu_worker(
                 }
             };
 
-            let max_batch = cfg.max_batch.clamp(1, DENSE_MAX_BATCH_SLOTS);
+            let max_supported = DENSE_MAX_BATCH_SLOTS
+                .min(MOE_MAX_BATCH_SLOTS)
+                .min(QWEN36_MAX_BATCH_SLOTS)
+                .min(QWEN4_MAX_BATCH_SLOTS);
+            let max_batch = cfg.max_batch.clamp(1, max_supported);
             let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_batch);
             let mut pending_jobs: VecDeque<GenerateJob> = VecDeque::new();
             let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
-            let mut loaded_slot_id: Option<usize> = None;
-            let mut rr_cursor: usize = 0;
             let mut rx_disconnected = false;
 
             let pick_free_slot = |active: &[ActiveSlot], max_batch: usize| -> Option<usize> {
@@ -1541,7 +1505,6 @@ fn spawn_gpu_worker(
                 if active.is_empty() && pending_jobs.is_empty() {
                     if !pending_unloads.is_empty() {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                        loaded_slot_id = None;
                         let rss = current_phys_footprint_bytes();
                         for reply in pending_unloads.drain(..) {
                             let _ = reply.send(rss);
@@ -1555,7 +1518,6 @@ fn spawn_gpu_worker(
                     match rx.recv_timeout(poll) {
                         Ok(WorkerCmd::Unload(reply)) => {
                             unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                            loaded_slot_id = None;
                             let _ = reply.send(current_phys_footprint_bytes());
                             continue;
                         }
@@ -1573,7 +1535,6 @@ fn spawn_gpu_worker(
                                     cfg.idle_unload_secs
                                 );
                                 unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                                loaded_slot_id = None;
                             }
                             continue;
                         }
@@ -1620,8 +1581,6 @@ fn spawn_gpu_worker(
                             slot_id,
                             job,
                             eng,
-                            &mut active,
-                            &mut loaded_slot_id,
                             &mut prefix_cache,
                             &mut session_bank,
                             &tokenizer,
@@ -1640,45 +1599,17 @@ fn spawn_gpu_worker(
                     let eos_ids = eng.eos_token_ids().to_vec();
 
                     // 3. Advance active requests!
-                    match eng {
-                        SinterEngine::Dense(dense_eng) if active.len() >= 2 => {
-                            // True single-pass GPU-batched continuous decode across B = 2..=4 sequences!
-                            let pairs: Vec<(usize, u32)> =
-                                active.iter().map(|s| (s.slot_id, s.next_tok)).collect();
-                            match dense_eng.step_decode_multi_slot(&pairs) {
-                                Ok(results) => {
-                                    for (bi, slot) in active.iter_mut().enumerate() {
-                                        let (argmax_id, _) = results[bi];
-                                        let logits = dense_eng.batch_logits_slice(bi);
-                                        let mut new_tok =
-                                            slot.sampler.sample(logits, argmax_id, &slot.generated_ids);
-                                        if slot.job.json_object {
-                                            new_tok = slot
-                                                .json_guard
-                                                .constrain_token(new_tok, logits, &tokenizer);
-                                        }
-                                        if !slot.emit_verified(new_tok, &eos_ids, &tokenizer) {
-                                            slot.next_tok = new_tok;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    for slot in active.iter_mut() {
-                                        let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
-                                        slot.client_disconnected = true;
-                                        slot.done = true;
-                                    }
-                                }
-                            }
-                        }
-                        SinterEngine::Dense(dense_eng) if active[0].slot_id != 0 => {
-                            // Single surviving request on non-zero KV slot: decode 1 step via multi-slot kernel
-                            let pair = [(active[0].slot_id, active[0].next_tok)];
-                            match dense_eng.step_decode_multi_slot(&pair) {
-                                Ok(results) => {
-                                    let (argmax_id, _) = results[0];
-                                    let logits = dense_eng.batch_logits_slice(0);
-                                    let slot = &mut active[0];
+                    //    - Solo request on slot 0: zero-overhead solo fast path (MTP / N-gram speculative decode & GPU greedy burst)
+                    //    - Concurrent requests (B = 2..=4) or surviving non-zero slot: true single-pass GPU-batched multi-slot decode
+                    //      across ALL 4 engine families (Dense, StandardMoE, Qwen3.6/Hybrid, and Qwen4)!
+                    if active.len() >= 2 || active[0].slot_id != 0 {
+                        let pairs: Vec<(usize, u32)> =
+                            active.iter().map(|s| (s.slot_id, s.next_tok)).collect();
+                        match eng.step_decode_multi_slot(&pairs) {
+                            Ok(results) => {
+                                for (bi, slot) in active.iter_mut().enumerate() {
+                                    let (argmax_id, _) = results[bi];
+                                    let logits = eng.batch_logits_slice(bi);
                                     let mut new_tok =
                                         slot.sampler.sample(logits, argmax_id, &slot.generated_ids);
                                     if slot.job.json_object {
@@ -1690,38 +1621,24 @@ fn spawn_gpu_worker(
                                         slot.next_tok = new_tok;
                                     }
                                 }
-                                Err(e) => {
-                                    let slot = &mut active[0];
-                                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                            }
+                            Err(e) => {
+                                for slot in active.iter_mut() {
+                                    let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
                                     slot.client_disconnected = true;
                                     slot.done = true;
                                 }
                             }
                         }
-                        _ => {
-                            // Single-request fast path (slot 0 on Dense, or round-robin interleaved micro-quanta on Qwen4/Hybrid/MoE)
-                            let idx = rr_cursor % active.len();
-                            rr_cursor = idx + 1;
-                            let target_slot_id = active[idx].slot_id;
-                            let allow_mtp = active.len() == 1;
-
-                            if !matches!(eng, SinterEngine::Dense(_)) && loaded_slot_id != Some(target_slot_id) {
-                                save_resident_slot_if_needed(eng, &mut active, &mut loaded_slot_id);
-                                if let Some(snap) = active[idx].saved_state.take() {
-                                    eng.restore_state(&snap);
-                                }
-                                loaded_slot_id = Some(target_slot_id);
-                            }
-
-                            step_single_slot_quantum(
-                                &mut active[idx],
-                                eng,
-                                &session_bank,
-                                &tokenizer,
-                                INTERLEAVE_QUANTUM,
-                                allow_mtp,
-                            );
-                        }
+                    } else {
+                        step_single_slot_quantum(
+                            &mut active[0],
+                            eng,
+                            &session_bank,
+                            &tokenizer,
+                            INTERLEAVE_QUANTUM,
+                            true,
+                        );
                     }
 
                     // 4. Retire finished slots immediately so waiting requests enter on the next tick.
@@ -1732,14 +1649,10 @@ fn spawn_gpu_worker(
                             finalize_active_slot(
                                 finished,
                                 eng,
-                                &mut loaded_slot_id,
                                 &mut prefix_cache,
                                 &mut session_bank,
                                 &metrics,
                             );
-                            if rr_cursor > i {
-                                rr_cursor -= 1;
-                            }
                         } else {
                             i += 1;
                         }

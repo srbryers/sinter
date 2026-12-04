@@ -27,7 +27,7 @@ Any 4-bit MLX affine (`group_size=64`) checkpoint with `H=2048`, `I=512`, 16/2 G
 
 ### Dense GQA Transformers (`qwen3`, `llama`, `mistral`, `qwen2`) — MLX & GGUF
 
-Supports both 4-bit MLX affine (`group_size=64`, `BF16` or `F16`) checkpoints **and single-file GGUF v2/v3 checkpoints** (`Q4_K_M`, `Q4_K_S`, `Q5_K`, `Q6_K`, **native 8-bit `Q8_0`**, `Q4_0`, `Q4_1`, `F16`, `BF16`, `F32`) with embedded GGUF tokenizer loading and automatic Llama/Mistral interleaved-RoPE conversion. `Q8_0` / `F16` / `BF16` / `F32` dense GGUFs run on a **native 8-bit Metal 4 kernel** (`68 B / 64 weights`, no 4-bit down-quantization); `Q4_K_M` / `Q5_K` / `Q6_K` and MoE GGUFs (`qwen3moe`, `qwen2moe`, `mixtral`, `olmoe`, `qwen35moe`, `qwen3next`) pack in parallel into 4-bit Metal 4 arenas (including full-projection QK-norm and Tulu chat templates for `OLMoE-1B-7B`):
+Supports both 4-bit MLX affine (`group_size=64`, `BF16` or `F16`) checkpoints **and single-file GGUF v2/v3 checkpoints** (`Q4_K_M`, `Q4_K_S`, `Q5_K`, `Q6_K`, **native 8-bit `Q8_0`**, `Q4_0`, `Q4_1`, `F16`, `BF16`, `F32`) with embedded GGUF tokenizer loading and automatic Llama/Mistral interleaved-RoPE conversion. `Q8_0` / `F16` / `BF16` / `F32` dense **and Standard MoE** GGUFs (`qwen3moe`, `qwen2moe`, `mixtral`, `olmoe`) run on **native 8-bit Metal 4 kernels** (`68 B / 64 weights`, zero 4-bit down-quantization); `Q4_K_M` / `Q5_K` / `Q6_K` and Hybrid MoE GGUFs (`qwen35moe`, `qwen3next`) pack in parallel into 4-bit Metal 4 arenas (including full-projection QK-norm and Tulu chat templates for `OLMoE-1B-7B`):
 
 | Model | Geometry | `mlx_lm` Decode | `sinter` 1-Step (`B=1`) | `sinter` GPU-Burst (Live Stream) | Prefill (`pp256`) | Parity / Live Notes |
 |---|---|---|---|---|---|---|
@@ -80,7 +80,7 @@ Measured cold-first over live OpenAI-compatible HTTP streaming (`temperature=0`,
   - Supports linear chains (`B = 2..6`), Root-Split (`[0 -> {1 -> 2, 3}]`), and Depth-1-Split (`[0 -> 1 -> {2, 3}]`) trees compiled via `template<bool>` + `if constexpr` pipelines for zero runtime overhead on linear paths.
   - Zero-copy DeltaNet double-buffered state swap on full accept, and deferred single-CB GPU DeltaNet replay commit (`deltanet_commit_all30`) on partial or tree accept.
 - **EcoSpec Online Expert-Overlap Feedback:** Accumulates active unique switch experts across all 40 layers on GPU and feeds a rolling overlap estimate into the expected-throughput planner so batch depth adapts automatically to MoE routing density.
-- **Continuous Batching (`--max-batch 1..4`, default 4):** Serves up to 4 concurrent HTTP streams simultaneously without head-of-line blocking. Dense models run a true single-pass GPU-batched multi-slot kernel (`B = 1..4` independent KV caches allocated lazily, reading every weight matrix once per step; verified bit-exact parity vs `B = 1` and **1.41x** aggregate scaling on `Llama-3.2-1B-Q8_0`). Qwen4, Qwen3.6, and Standard MoE models run non-blocking 16-token interleaved quanta across active slots (verified on `Qwen4-35B-A3B`: a short request arriving mid-generation starts in 437 ms and finishes 2.7s ahead of a concurrent 180-token stream) while preserving the zero-overhead single-request fast path when 1 client is connected.
+- **Single-Pass GPU-Batched Continuous Batching (`--max-batch 1..4`, default 4):** Serves up to 4 concurrent HTTP streams simultaneously in **one GPU weight-read pass per step across all 4 engine families** (`Dense`, `StandardMoE`, `Qwen3.6 / Hybrid`, and `Qwen4`), with independent per-slot KV, DeltaNet, QSA, and PLE caches allocated lazily on demand (zero extra RAM when running solo) and zero state-snapshot/restore thrashing. Dense models fuse Embedding + all layers + Final RMSNorm + Batched LM Head + Per-Slot Argmax into one persistent Metal 4 megakernel with TG-SRAM activation caching (**1.52x** wall / **1.63x** decode scaling on `Llama-3.2-1B-Q8_0`, **1.30x** on `Qwen3-0.6B-Q4_K_M`, bit-exact parity vs `B = 1`). Qwen4 and Qwen3.6 run 40-layer persistent multi-slot kernels with expert deduplication and parallel per-slot PLE/DeltaNet/GQA updates (**1.69x–1.71x** wall on `Qwen4-35B-A3B`, **1.49x–1.67x** wall / **1.90x–1.95x** pure decode on `Qwen3.6-35B-A3B`) while keeping the zero-overhead solo fast path (MTP / N-gram speculative decode and GPU greedy burst) when 1 request is active.
 - **FP16 KV Cache + Prefix Snapshot Cache:** Compact FP16 KV caches across all 10 Full Attention layers and the MTP layer, plus LRU prefix snapshots for instant multi-turn TTFT.
 
 ## Requirements
@@ -263,8 +263,8 @@ Run the direct engine 4-workload benchmark (with strict exact-match gate in loss
 
 ## Roadmap
 
-- **Single-pass GPU-batched MoE continuous batching:** Extend dense multi-slot single-pass GPU batching to Qwen4, Qwen3.6, and Standard MoE persistent kernels.
-- **Native 8-bit MoE kernels & Qwen4 GGUF support:** Keep `Q8_0` at full 8-bit precision on MoE models and add GGUF loading once Qwen4 GGUF exports stabilize.
+- **Qwen4 GGUF support & native 8-bit Hybrid MoE kernels:** Add GGUF loading for `qwen4_moe` once upstream Qwen4 GGUF exports stabilize, and extend native 8-bit (`Q8_0`) kernels to Hybrid MoE (`qwen3_5_moe` / `qwen3_next`).
+- **Higher-concurrency batching (`B = 8..16`) & paged KV caches:** Scale continuous batching past 4 concurrent slots with paged block tables for multi-agent coding workloads.
 - **Apple M5 / Metal 4 TensorOps (`MTLTensor` / neural accelerators):** Add a TensorOps matmul path for prefill and `B >= 4` verification once M5 hardware is available.
 
 ## License

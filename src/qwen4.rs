@@ -25,6 +25,7 @@ const PACK_SHADER: &str = include_str!("../shaders/pack.metal");
 const QWEN4_SHADER: &str = include_str!("../shaders/qwen4.metal");
 const QWEN4_SPEC_SHADER: &str = include_str!("../shaders/qwen4_spec.metal");
 pub const QWEN4_MAX_SPEC_B: usize = 5;
+pub const QWEN4_MAX_BATCH_SLOTS: usize = 4;
 
 pub const QWEN4_PREFILL_CHUNK: usize = 256;
 const HIDDEN_SIZE: usize = 2048;
@@ -543,6 +544,18 @@ impl PleNgramReader {
     fn lookup_and_advance(&mut self, tokens: &[u32], out: &mut [f32]) {
         self.lookup_speculative(tokens, out);
         self.advance_history(tokens);
+    }
+
+    /// Compute PLE n-gram embeddings for a single token using an external per-slot history buffer,
+    /// and advance that history in-place (used by multi-slot concurrent decoding).
+    fn lookup_and_advance_with_history(&self, history: &mut [u32], token: u32, out: &mut [f32]) {
+        let n = self.ngram_size;
+        let mut hist_buf: Vec<u32> = Vec::with_capacity(n);
+        hist_buf.extend_from_slice(history);
+        hist_buf.push(token);
+        self.lookup_token_range(&hist_buf, 0, 1, out);
+        let total = hist_buf.len();
+        history.copy_from_slice(&hist_buf[total - (n - 1)..total]);
     }
 }
 
@@ -1656,6 +1669,28 @@ struct Q4CommitLinearDesc {
     replay_ab: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Qwen4MultiSlotMeta {
+    state0: [u64; 4],
+    state1: [u64; 4],
+    state2: [u64; 4],
+    state3: [u64; 4],
+    slot_pos: [u32; 4],
+}
+
+struct Qwen4ExtraSlot {
+    dn_conv_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    dn_rec_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    kv_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    kv_v_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    idx_raw_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    idx_blk_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    ple_conv_state: Retained<ProtocolObject<dyn MTLBuffer>>,
+    ple_history: Vec<u32>,
+    pos: u32,
+}
+
 struct SpecBufs {
     hidden_hc: Retained<ProtocolObject<dyn MTLBuffer>>,
     #[allow(dead_code)]
@@ -1726,6 +1761,7 @@ struct SpecBufs {
     lm_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     commit_descs: Retained<ProtocolObject<dyn MTLBuffer>>,
     commit_args: Retained<ProtocolObject<dyn MTLBuffer>>,
+    multi_slot_meta: Retained<ProtocolObject<dyn MTLBuffer>>,
     max_blocks: usize,
 }
 
@@ -1750,6 +1786,7 @@ pub struct Qwen4Engine {
     idx_raw_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>, // 10 x [max_seq * 128] f16
     idx_blk_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>, // 10 x [(max_seq/4) * 128] f16
     ple_conv_state: Retained<ProtocolObject<dyn MTLBuffer>>,      // [8192 * 9] f32
+    extra_slots: Vec<Option<Qwen4ExtraSlot>>,                     // lazy slots 1..QWEN4_MAX_BATCH_SLOTS
 
     sc: PersistentBufs,
     pf: PrefillBufs,
@@ -1760,6 +1797,7 @@ pub struct Qwen4Engine {
     p_lm_head: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_verify: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_lm_head: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_argmax_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_dn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1807,6 +1845,7 @@ impl Qwen4Engine {
         let p_lm_head = ctx.make_pipeline(&lib, "q4_lm_head_argmax", false, None)?;
         let p_argmax = ctx.make_pipeline(&lib, "q4_argmax_final_256", false, None)?;
         let p_spec_verify = ctx.make_pipeline(&spec_lib, "qwen4_persistent_verify_b5", true, Some(256))?;
+        let p_multi_slot = ctx.make_pipeline(&spec_lib, "qwen4_persistent_multi_slot", true, Some(256))?;
         let p_spec_lm_head = ctx.make_pipeline(&spec_lib, "q4_spec_lm_head_b5", false, None)?;
         let p_spec_argmax_final = ctx.make_pipeline(&spec_lib, "q4_spec_argmax_final_b", false, None)?;
         let p_spec_commit_dn = ctx.make_pipeline(&spec_lib, "q4_spec_commit_dn_all30", false, None)?;
@@ -1977,6 +2016,7 @@ impl Qwen4Engine {
             lm_args: ctx.alloc_shared(64)?,
             commit_descs: ctx.alloc_shared(n_lin * std::mem::size_of::<Q4CommitLinearDesc>())?,
             commit_args: ctx.alloc_shared(64)?,
+            multi_slot_meta: ctx.alloc_shared(cfg.num_layers * std::mem::size_of::<Qwen4MultiSlotMeta>())?,
             max_blocks,
         };
 
@@ -2214,6 +2254,7 @@ impl Qwen4Engine {
             idx_raw_k_caches,
             idx_blk_k_caches,
             ple_conv_state,
+            extra_slots: (1..QWEN4_MAX_BATCH_SLOTS).map(|_| None).collect(),
             sc,
             pf,
             spec,
@@ -2221,6 +2262,7 @@ impl Qwen4Engine {
             p_lm_head,
             p_argmax,
             p_spec_verify,
+            p_multi_slot,
             p_spec_lm_head,
             p_spec_argmax_final,
             p_spec_commit_dn,
@@ -3440,6 +3482,7 @@ impl Qwen4Engine {
         self.ctx.bind_buf(&self.spec.scratch_desc, 0, 1);
         self.ctx.bind_buf(&self.sc.grid_bar, 0, 2);
         self.ctx.bind_buf(&self.spec.run_args, 0, 3);
+        self.ctx.bind_buf(&self.spec.multi_slot_meta, 0, 4);
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dispatch_tgs, 1, 1), mtl_size(256, 1, 1));
         self.ctx.barrier_dispatch(&enc);
@@ -3480,6 +3523,344 @@ impl Qwen4Engine {
         let v = self.cfg.vocab_size;
         let all = buf_slice::<f32>(&self.spec.logits, (slot + 1) * v);
         &all[slot * v..(slot + 1) * v]
+    }
+
+    pub fn batch_logits_slice(&self, b_idx: usize) -> &[f32] {
+        self.spec_logits_row(b_idx)
+    }
+
+    /// Lazily allocate independent DeltaNet, KV, QSA, and PLE caches for `slot` (`0..QWEN4_MAX_BATCH_SLOTS`).
+    pub fn ensure_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot == 0 {
+            return Ok(());
+        }
+        if slot >= QWEN4_MAX_BATCH_SLOTS {
+            return Err(format!(
+                "Qwen4 slot {slot} exceeds QWEN4_MAX_BATCH_SLOTS={QWEN4_MAX_BATCH_SLOTS}"
+            ));
+        }
+        let idx = slot - 1;
+        if self.extra_slots[idx].is_some() {
+            return Ok(());
+        }
+        let n_lin = self.cfg.num_linear_layers;
+        let n_full = self.cfg.num_full_layers;
+        let mut dn_conv_states = Vec::with_capacity(n_lin);
+        let mut dn_rec_states = Vec::with_capacity(n_lin);
+        let mut kv_k_caches = Vec::with_capacity(n_full);
+        let mut kv_v_caches = Vec::with_capacity(n_full);
+        let mut idx_raw_k_caches = Vec::with_capacity(n_full);
+        let mut idx_blk_k_caches = Vec::with_capacity(n_full);
+        for _ in 0..n_lin {
+            dn_conv_states.push(self.ctx.alloc_shared(8192 * 4 * 4)?);
+            dn_rec_states.push(self.ctx.alloc_shared(32 * 128 * 128 * 4)?);
+        }
+        for _ in 0..n_full {
+            kv_k_caches.push(self.ctx.alloc_shared(2 * self.max_seq * 256 * 2)?);
+            kv_v_caches.push(self.ctx.alloc_shared(2 * self.max_seq * 256 * 2)?);
+            idx_raw_k_caches.push(self.ctx.alloc_shared(self.max_seq * 128 * 2)?);
+            idx_blk_k_caches.push(self.ctx.alloc_shared((self.max_seq / 4) * 128 * 2)?);
+        }
+        let ple_conv_state = self.ctx.alloc_shared(HC_DIM * 9 * 4)?;
+        self.ctx.commit_residency();
+
+        let zero_buf = |b: &Retained<ProtocolObject<dyn MTLBuffer>>| unsafe {
+            std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, b.length());
+        };
+        for b in &dn_conv_states { zero_buf(b); }
+        for b in &dn_rec_states { zero_buf(b); }
+        for b in &kv_k_caches { zero_buf(b); }
+        for b in &kv_v_caches { zero_buf(b); }
+        for b in &idx_raw_k_caches { zero_buf(b); }
+        for b in &idx_blk_k_caches { zero_buf(b); }
+        zero_buf(&ple_conv_state);
+
+        let ple_history = vec![self.cfg.ple_eos_token_id; self.cfg.ngram_size.saturating_sub(1)];
+        self.extra_slots[idx] = Some(Qwen4ExtraSlot {
+            dn_conv_states,
+            dn_rec_states,
+            kv_k_caches,
+            kv_v_caches,
+            idx_raw_k_caches,
+            idx_blk_k_caches,
+            ple_conv_state,
+            ple_history,
+            pos: 0,
+        });
+        Ok(())
+    }
+
+    pub fn slot_pos(&self, slot: usize) -> u32 {
+        if slot == 0 {
+            self.pos
+        } else {
+            self.extra_slots
+                .get(slot - 1)
+                .and_then(|s| s.as_ref())
+                .map_or(0, |s| s.pos)
+        }
+    }
+
+    fn swap_extra_slot(&mut self, slot: usize) {
+        debug_assert!(slot > 0 && slot < QWEN4_MAX_BATCH_SLOTS);
+        let extra = self.extra_slots[slot - 1]
+            .as_mut()
+            .expect("swap_extra_slot called before ensure_slot");
+        std::mem::swap(&mut self.dn_conv_states, &mut extra.dn_conv_states);
+        std::mem::swap(&mut self.dn_rec_states, &mut extra.dn_rec_states);
+        std::mem::swap(&mut self.kv_k_caches, &mut extra.kv_k_caches);
+        std::mem::swap(&mut self.kv_v_caches, &mut extra.kv_v_caches);
+        std::mem::swap(&mut self.idx_raw_k_caches, &mut extra.idx_raw_k_caches);
+        std::mem::swap(&mut self.idx_blk_k_caches, &mut extra.idx_blk_k_caches);
+        std::mem::swap(&mut self.ple_conv_state, &mut extra.ple_conv_state);
+        if let Some(ref mut pr) = self.ple_reader {
+            std::mem::swap(&mut pr.history, &mut extra.ple_history);
+        }
+        std::mem::swap(&mut self.pos, &mut extra.pos);
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.ensure_slot(slot)?;
+        if slot == 0 {
+            self.reset_state();
+            return Ok(());
+        }
+        let saved_mtp = self.mtp.take();
+        self.swap_extra_slot(slot);
+        self.reset_state();
+        self.swap_extra_slot(slot);
+        self.mtp = saved_mtp;
+        Ok(())
+    }
+
+    pub fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> Result<StateSnapshot, String> {
+        self.ensure_slot(slot)?;
+        if slot == 0 {
+            return Ok(self.snapshot_state(tokens));
+        }
+        let saved_mtp = self.mtp.take();
+        self.swap_extra_slot(slot);
+        let snap = self.snapshot_state(tokens);
+        self.swap_extra_slot(slot);
+        self.mtp = saved_mtp;
+        Ok(snap)
+    }
+
+    pub fn restore_slot(&mut self, slot: usize, snap: &StateSnapshot) -> Result<(), String> {
+        self.ensure_slot(slot)?;
+        if slot == 0 {
+            self.restore_state(snap);
+            return Ok(());
+        }
+        let saved_mtp = self.mtp.take();
+        self.swap_extra_slot(slot);
+        self.restore_state(snap);
+        self.swap_extra_slot(slot);
+        self.mtp = saved_mtp;
+        Ok(())
+    }
+
+    pub fn prefill_tokens_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
+        self.ensure_slot(slot)?;
+        if slot == 0 {
+            return self.prefill_tokens(tokens, compute_logits);
+        }
+        if tokens.len() == 1 && compute_logits {
+            let res = self.step_decode_multi_slot(&[(slot, tokens[0])])?;
+            let v = self.cfg.vocab_size;
+            let src = buf_slice::<f32>(&self.spec.logits, v).to_vec();
+            buf_slice_mut::<f32>(&self.sc.logits, v).copy_from_slice(&src);
+            return Ok(res[0]);
+        }
+        let saved_mtp = self.mtp.take();
+        self.swap_extra_slot(slot);
+        let res = self.prefill_tokens(tokens, compute_logits);
+        self.swap_extra_slot(slot);
+        self.mtp = saved_mtp;
+        res
+    }
+
+    /// True single-pass GPU-batched multi-slot decode (`B = 1..=QWEN4_MAX_BATCH_SLOTS`).
+    /// Runs ALL 40 layers (PLE + 81x HC + 30x DeltaNet + 10x QSA FA + Deduplicated MoE) + LM head
+    /// ONCE across independent sequences, updating each slot's DeltaNet/KV/QSA/PLE state in-place.
+    pub fn step_decode_multi_slot(
+        &mut self,
+        active: &[(usize, u32)],
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let b = active.len();
+        if b == 0 || b > QWEN4_MAX_BATCH_SLOTS {
+            return Err(format!(
+                "Qwen4 step_decode_multi_slot invalid batch size {b} (max {QWEN4_MAX_BATCH_SLOTS})"
+            ));
+        }
+        for &(slot, _) in active {
+            self.ensure_slot(slot)?;
+            let pos = self.slot_pos(slot);
+            if pos as usize >= self.max_seq {
+                return Err(format!("Qwen4 slot {slot} max_seq {} exceeded", self.max_seq));
+            }
+        }
+
+        // 1. Zero-copy mmap PLE n-gram lookup + advance per independent slot!
+        let t_ple = Instant::now();
+        if let Some(ref mut pr) = self.ple_reader {
+            let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, b * HIDDEN_SIZE);
+            for (bi, &(slot, tok)) in active.iter().enumerate() {
+                let row = &mut dst[bi * HIDDEN_SIZE..(bi + 1) * HIDDEN_SIZE];
+                if slot == 0 {
+                    pr.lookup_and_advance(&[tok], row);
+                } else {
+                    let extra = self.extra_slots[slot - 1].as_mut().unwrap();
+                    pr.lookup_and_advance_with_history(&mut extra.ple_history, tok, row);
+                }
+            }
+        }
+        self.last_ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
+        let t_gpu = Instant::now();
+
+        // 2. Populate per-layer Qwen4MultiSlotMeta pointers & slot_pos
+        {
+            let metas = buf_slice_mut::<Qwen4MultiSlotMeta>(
+                &self.spec.multi_slot_meta,
+                self.cfg.num_layers,
+            );
+            let mut lin_i = 0usize;
+            let mut full_i = 0usize;
+            for (l_idx, lw) in self.weights.layers.iter().enumerate() {
+                let mut m = Qwen4MultiSlotMeta::default();
+                match lw.attn {
+                    Qwen4AttnWeights::Linear { .. } => {
+                        let li = lin_i;
+                        lin_i += 1;
+                        for (bi, &(slot, _)) in active.iter().enumerate() {
+                            if slot == 0 {
+                                m.state0[bi] = self.dn_conv_states[li].gpuAddress();
+                                m.state1[bi] = self.dn_rec_states[li].gpuAddress();
+                                if lw.ple.is_some() {
+                                    m.state2[bi] = self.ple_conv_state.gpuAddress();
+                                }
+                                m.slot_pos[bi] = self.pos;
+                            } else {
+                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                m.state0[bi] = ex.dn_conv_states[li].gpuAddress();
+                                m.state1[bi] = ex.dn_rec_states[li].gpuAddress();
+                                if lw.ple.is_some() {
+                                    m.state2[bi] = ex.ple_conv_state.gpuAddress();
+                                }
+                                m.slot_pos[bi] = ex.pos;
+                            }
+                        }
+                    }
+                    Qwen4AttnWeights::Full { .. } => {
+                        let fi = full_i;
+                        full_i += 1;
+                        for (bi, &(slot, _)) in active.iter().enumerate() {
+                            if slot == 0 {
+                                m.state0[bi] = self.kv_k_caches[fi].gpuAddress();
+                                m.state1[bi] = self.kv_v_caches[fi].gpuAddress();
+                                m.state2[bi] = self.idx_raw_k_caches[fi].gpuAddress();
+                                m.state3[bi] = self.idx_blk_k_caches[fi].gpuAddress();
+                                m.slot_pos[bi] = self.pos;
+                            } else {
+                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                m.state0[bi] = ex.kv_k_caches[fi].gpuAddress();
+                                m.state1[bi] = ex.kv_v_caches[fi].gpuAddress();
+                                m.state2[bi] = ex.idx_raw_k_caches[fi].gpuAddress();
+                                m.state3[bi] = ex.idx_blk_k_caches[fi].gpuAddress();
+                                m.slot_pos[bi] = ex.pos;
+                            }
+                        }
+                    }
+                }
+                metas[l_idx] = m;
+            }
+        }
+
+        let mut tok_arr = [0u32; QWEN4_MAX_SPEC_B];
+        for (bi, &(_, tok)) in active.iter().enumerate() {
+            tok_arr[bi] = tok;
+        }
+        unsafe {
+            std::ptr::write_bytes(self.sc.grid_bar.contents().as_ptr() as *mut u8, 0, 256);
+        }
+        buf_slice_mut::<Qwen4SpecRunArgs>(&self.spec.run_args, 1)[0] = Qwen4SpecRunArgs {
+            tokens: tok_arr,
+            b: b as u32,
+            pos0: 0,
+            max_seq: self.max_seq as u32,
+            num_layers: self.cfg.num_layers as u32,
+            eps: self.cfg.rms_norm_eps,
+            max_blocks: self.spec.max_blocks as u32,
+            stage_mask: 0x1FF,
+        };
+        buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
+            vocab_size: self.cfg.vocab_size as u32,
+            b: b as u32,
+        };
+
+        let dispatch_tgs = (self.ctx.persistent_tgs & !3).max(16);
+        let cb = self.ctx.new_command_buffer4()?;
+        let enc = cb.computeCommandEncoder().ok_or("qwen4 multi-slot encoder failed")?;
+
+        // Dispatch 1: ALL 40 layers persistent multi-slot decode!
+        enc.setComputePipelineState(&self.p_multi_slot);
+        self.ctx.bind_buf(&self.sc.layer_descs, 0, 0);
+        self.ctx.bind_buf(&self.spec.scratch_desc, 0, 1);
+        self.ctx.bind_buf(&self.sc.grid_bar, 0, 2);
+        self.ctx.bind_buf(&self.spec.run_args, 0, 3);
+        self.ctx.bind_buf(&self.spec.multi_slot_meta, 0, 4);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dispatch_tgs, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        // Dispatch 2: Fused TG-SRAM Multi-Token LM Head + Partial Argmax (reads 248K weights ONCE!)
+        enc.setComputePipelineState(&self.p_spec_lm_head);
+        self.ctx.bind_addr(self.weights.lm_head.packed, 0);
+        self.ctx.bind_buf(&self.spec.final_half, 0, 1);
+        self.ctx.bind_buf(&self.spec.final_gsum, 0, 2);
+        self.ctx.bind_buf(&self.spec.logits, 0, 3);
+        self.ctx.bind_buf(&self.spec.part_val, 0, 4);
+        self.ctx.bind_buf(&self.spec.part_idx, 0, 5);
+        self.ctx.bind_buf(&self.spec.lm_args, 0, 6);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        // Dispatch 3: Final argmax per slot
+        enc.setComputePipelineState(&self.p_spec_argmax_final);
+        self.ctx.bind_buf(&self.spec.part_val, 0, 0);
+        self.ctx.bind_buf(&self.spec.part_idx, 0, 1);
+        self.ctx.bind_buf(&self.spec.out_id, 0, 2);
+        self.ctx.bind_buf(&self.spec.out_val, 0, 3);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, b, 1), mtl_size(256, 1, 1));
+
+        enc.endEncoding();
+        self.ctx.submit_and_wait4(&cb)?;
+        self.last_gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+
+        for (bi, &(slot, tok)) in active.iter().enumerate() {
+            if slot == 0 {
+                self.pos += 1;
+                if let Some(ref mut m) = self.mtp {
+                    if m.has_last_h {
+                        m.pending_sync.push((tok, m.last_h_cpu.clone()));
+                    }
+                    m.set_last_h_from_buf(&self.spec.hidden_hc, bi * HC_DIM);
+                }
+            } else {
+                self.extra_slots[slot - 1].as_mut().unwrap().pos += 1;
+            }
+        }
+
+        let ids = buf_slice::<u32>(&self.spec.out_id, b);
+        let vals = buf_slice::<f32>(&self.spec.out_val, b);
+        Ok((0..b).map(|i| (ids[i], vals[i])).collect())
     }
 
     /// Commit `num_accept` (`1..=B`) accepted tokens into DeltaNet, PLE, FullAttn pos, and MTP sync state!
@@ -3819,6 +4200,7 @@ impl Qwen4Engine {
                     eng.ctx.bind_buf(&eng.spec.scratch_desc, 0, 1);
                     eng.ctx.bind_buf(&eng.sc.grid_bar, 0, 2);
                     eng.ctx.bind_buf(&eng.spec.run_args, 0, 3);
+                    eng.ctx.bind_buf(&eng.spec.multi_slot_meta, 0, 4);
                     enc.setArgumentTable(Some(&eng.ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dispatch_tgs, 1, 1), mtl_size(256, 1, 1));
                     if run_lm {
@@ -4158,6 +4540,7 @@ mod tests {
             .expect("compile qwen4_spec.metal");
         for (name, persistent) in [
             ("qwen4_persistent_verify_b5", true),
+            ("qwen4_persistent_multi_slot", true),
             ("q4_spec_lm_head_b5", false),
             ("q4_spec_argmax_final_b", false),
             ("q4_spec_commit_dn_all30", false),

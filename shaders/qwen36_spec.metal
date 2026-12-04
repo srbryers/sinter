@@ -445,13 +445,20 @@ struct SpecRunArgs {
 // 1. Persistent 40-Layer Speculative Verification Megakernel v4 (B = 1..5)
 //    ALL inner matvec loops (A, C, D, F, G) read 100% from zero-latency TG SRAM!
 // ============================================================================
-template<bool IS_TREE, bool USE_BUDGET>
+struct Qwen36MultiSlotMeta {
+    ulong state0[4];   // conv_state (linear) or k_cache (full attn)
+    ulong state1[4];   // rec_state  (linear) or v_cache (full attn)
+    uint  slot_pos[4]; // current position for each active sequence b=0..B-1
+};
+
+template<bool IS_TREE, bool USE_BUDGET, bool MULTI_SLOT = false>
 kernel void qwen36_persistent_verify_tpl(
     device const SpecLayerDesc*          layers [[buffer(0)]],
     device const SpecScratchDesc*        sc_ptr [[buffer(1)]],
     device coherent(device) GridBarrier* bar    [[buffer(2)]],
-    constant SpecRunArgs&                args   [[buffer(3)]],
-    uint tgid                                   [[threadgroup_position_in_grid]],
+    constant SpecRunArgs&                args       [[buffer(3)]],
+    device const Qwen36MultiSlotMeta*    slot_metas [[buffer(4)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
     uint num_tgs                                [[threadgroups_per_grid]],
     uint tid                                    [[thread_index_in_threadgroup]],
     uint sg                                     [[simdgroup_index_in_threadgroup]],
@@ -610,6 +617,119 @@ kernel void qwen36_persistent_verify_tpl(
         // --------------------------------------------------------------------
         if (L.is_linear) {
             if (args.stage_mask & 2u) {
+            if constexpr (MULTI_SLOT) {
+                const Qwen36MultiSlotMeta M = slot_metas[layer];
+                threadgroup float* s_flt = (threadgroup float*)s_xh;
+                threadgroup float* q_s   = s_flt;          // [128]
+                threadgroup float* k_s   = s_flt + 128;    // [128]
+                threadgroup float* v_s   = s_flt + 256;    // [128]
+                threadgroup float* out_s = s_flt + 384;    // [128]
+
+                for (uint work = tgid; work < B * 32u; work += num_tgs) {
+                    const uint b = work >> 5;
+                    const uint hv = work & 31u;
+                    const uint hk = hv >> 1;
+                    const uint pos = M.slot_pos[b];
+                    device coherent(device) float* conv_state = (device coherent(device) float*)M.state0[b];
+                    device coherent(device) float* rec_state  = (device coherent(device) float*)M.state1[b];
+
+                    if (tid < 128u) {
+                        const uint q_idx = hk * 128u + tid;
+                        const uint k_idx = 2048u + hk * 128u + tid;
+                        const uint v_idx = 4096u + hv * 128u + tid;
+                        const uint s0 = pos & 3u, s1 = (pos + 1u) & 3u, s2 = (pos + 2u) & 3u, sw = (pos + 3u) & 3u;
+
+                        device coherent(device) float* q_hist = conv_state + q_idx * 4u;
+                        device const bfloat* qw = L.aux0 + q_idx * 4u;
+                        float q_new = sc.qkv[(ulong)b * 8192u + q_idx];
+                        q_s[tid] = silu_f(fma(q_hist[s0], float(qw[0]), fma(q_hist[s1], float(qw[1]), fma(q_hist[s2], float(qw[2]), q_new * float(qw[3])))));
+                        if ((hv & 1u) == 0u) q_hist[sw] = q_new;
+
+                        device coherent(device) float* k_hist = conv_state + k_idx * 4u;
+                        device const bfloat* kw = L.aux0 + k_idx * 4u;
+                        float k_new = sc.qkv[(ulong)b * 8192u + k_idx];
+                        k_s[tid] = silu_f(fma(k_hist[s0], float(kw[0]), fma(k_hist[s1], float(kw[1]), fma(k_hist[s2], float(kw[2]), k_new * float(kw[3])))));
+                        if ((hv & 1u) == 0u) k_hist[sw] = k_new;
+
+                        device coherent(device) float* v_hist = conv_state + v_idx * 4u;
+                        device const bfloat* vw = L.aux0 + v_idx * 4u;
+                        float v_new = sc.qkv[(ulong)b * 8192u + v_idx];
+                        v_s[tid] = silu_f(fma(v_hist[s0], float(vw[0]), fma(v_hist[s1], float(vw[1]), fma(v_hist[s2], float(vw[2]), v_new * float(vw[3])))));
+                        v_hist[sw] = v_new;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (sg < 4u) {
+                        float qv = q_s[tid], kv = k_s[tid];
+                        float qsq = simd_sum(qv * qv);
+                        float ksq = simd_sum(kv * kv);
+                        if (lane == 0u) { s_aux[sg] = qsq; s_aux[sg + 4u] = ksq; }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        float tq = (s_aux[0] + s_aux[1]) + (s_aux[2] + s_aux[3]);
+                        float tk = (s_aux[4] + s_aux[5]) + (s_aux[6] + s_aux[7]);
+                        s_aux[0] = rsqrt(tq / 128.0f + 1e-6f) * (1.0f / 128.0f);
+                        s_aux[1] = rsqrt(tk / 128.0f + 1e-6f) * rsqrt(128.0f);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid < 128u) {
+                        q_s[tid] *= s_aux[0];
+                        k_s[tid] *= s_aux[1];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    const float a_val = sc.a_in[b * 32u + hv];
+                    const float b_val = sc.b_in[b * 32u + hv];
+                    const float g = exp(-exp(float(L.aux1[hv])) * softplus_f(a_val + float(L.aux2[hv])));
+                    const float beta = sigmoid_f(b_val);
+                    const float4 q4 = ((threadgroup const float4*)q_s)[lane];
+                    const float4 k4 = ((threadgroup const float4*)k_s)[lane];
+
+                    device coherent(device) float4* S_head = (device coherent(device) float4*)(rec_state + (ulong)hv * (128u * 128u));
+                    for (uint blk = 0u; blk < 8u; ++blk) {
+                        const uint dv0 = blk * 16u + sg;
+                        const uint dv1 = blk * 16u + 8u + sg;
+                        float4 sv0 = S_head[dv0 * 32u + lane] * g;
+                        sv0 = fma(k4, float4((v_s[dv0] - simd_sum(dot(sv0, k4))) * beta), sv0);
+                        float o0 = simd_sum(dot(sv0, q4));
+                        S_head[dv0 * 32u + lane] = sv0;
+
+                        float4 sv1 = S_head[dv1 * 32u + lane] * g;
+                        sv1 = fma(k4, float4((v_s[dv1] - simd_sum(dot(sv1, k4))) * beta), sv1);
+                        float o1 = simd_sum(dot(sv1, q4));
+                        S_head[dv1 * 32u + lane] = sv1;
+
+                        if (lane == 0u) { out_s[dv0] = o0; out_s[dv1] = o1; }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    const float nw_tid = (tid < 128u) ? float(L.aux3[tid]) : 0.0f;
+                    if (sg < 4u) {
+                        float ov = out_s[tid];
+                        float sg_sq = simd_sum(ov * ov);
+                        if (lane == 0u) s_aux[sg] = sg_sq;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        float tot = (s_aux[0] + s_aux[1]) + (s_aux[2] + s_aux[3]);
+                        s_scalar = rsqrt(tot / 128.0f + args.eps);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg < 4u) {
+                        const ulong idx = (ulong)b * 4096u + hv * 128u + tid;
+                        half hv_out = half(out_s[tid] * s_scalar * nw_tid * silu_f(sc.z[idx]));
+                        sc.attn_half[idx] = hv_out;
+                        float s32 = simd_sum(float(hv_out));
+                        if (lane == 0u) s_aux[4u + sg] = s32;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid < 2u) {
+                        sc.attn_gsum[b * 64u + hv * 2u + tid] = s_aux[4u + tid * 2u] + s_aux[4u + tid * 2u + 1u];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            } else {
             const uint hv_start = (num_tgs >= 32u)
                 ? ((tgid < 16u) ? tgid : ((tgid >= half_grid && tgid < half_grid + 16u) ? (16u + (tgid - half_grid)) : 32u))
                 : tgid;
@@ -804,10 +924,11 @@ kernel void qwen36_persistent_verify_tpl(
                 }
             }
             }
+            }
             grid_barrier(bar, tid, num_tgs, expected_epoch);
         } else {
-            device coherent(device) half* k_cache = (device coherent(device) half*)L.state0;
-            device coherent(device) half* v_cache = (device coherent(device) half*)L.state1;
+            device coherent(device) half* k_cache_0 = (device coherent(device) half*)L.state0;
+            device coherent(device) half* v_cache_0 = (device coherent(device) half*)L.state1;
             threadgroup float* s_flt = (threadgroup float*)s_xh;
 
             if (args.stage_mask & 2u) for (uint work = tgid; work < 18u * B; work += num_tgs) {
@@ -818,8 +939,10 @@ kernel void qwen36_persistent_verify_tpl(
                 const uint depth = IS_TREE
                     ? ((b == 3u && args.tree_mode == 1u) ? 1u : ((b == 3u && args.tree_mode == 2u) ? 2u : b))
                     : b;
-                const uint rope_pos = args.start_pos + depth;
-                const uint cache_pos = args.start_pos + b;
+                const uint rope_pos  = MULTI_SLOT ? slot_metas[layer].slot_pos[b] : (args.start_pos + depth);
+                const uint cache_pos = MULTI_SLOT ? slot_metas[layer].slot_pos[b] : (args.start_pos + b);
+                device coherent(device) half* k_cache = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state0[b] : k_cache_0;
+                device coherent(device) half* v_cache = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state1[b] : v_cache_0;
 
                 float v = is_q ? sc.qkv[(ulong)b * 8192u + h * 512u + tid] : sc.k_tmp[(ulong)b * 512u + h * 256u + tid];
                 float s_sq = simd_sum(v * v);
@@ -860,7 +983,9 @@ kernel void qwen36_persistent_verify_tpl(
                 const uint hq = work & 15u;
                 const uint hkv = hq >> 3;
                 const float scale = 0.0625f;
-                const uint seq_len = args.start_pos + b + 1u;
+                const uint seq_len = MULTI_SLOT ? (slot_metas[layer].slot_pos[b] + 1u) : (args.start_pos + b + 1u);
+                device coherent(device) half* k_cache = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state0[b] : k_cache_0;
+                device coherent(device) half* v_cache = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state1[b] : v_cache_0;
 
                 device const coherent(device) float4* qp = (device const coherent(device) float4*)(sc.q_rope + (ulong)b * 4096u + hq * 256u + lane * 8u);
                 const float4 q0 = qp[0], q1 = qp[1];
@@ -1433,55 +1558,73 @@ kernel void qwen36_persistent_verify_tpl(
 }
 
 template [[host_name("qwen36_persistent_verify_b")]]
-kernel void qwen36_persistent_verify_tpl<false, false>(
-    device const SpecLayerDesc*          layers [[buffer(0)]],
-    device const SpecScratchDesc*        sc_ptr [[buffer(1)]],
-    device coherent(device) GridBarrier* bar    [[buffer(2)]],
-    constant SpecRunArgs&                args   [[buffer(3)]],
-    uint tgid                                   [[threadgroup_position_in_grid]],
-    uint num_tgs                                [[threadgroups_per_grid]],
-    uint tid                                    [[thread_index_in_threadgroup]],
-    uint sg                                     [[simdgroup_index_in_threadgroup]],
-    uint lane                                   [[thread_index_in_simdgroup]]
+kernel void qwen36_persistent_verify_tpl<false, false, false>(
+    device const SpecLayerDesc*          layers     [[buffer(0)]],
+    device const SpecScratchDesc*        sc_ptr     [[buffer(1)]],
+    device coherent(device) GridBarrier* bar        [[buffer(2)]],
+    constant SpecRunArgs&                args       [[buffer(3)]],
+    device const Qwen36MultiSlotMeta*    slot_metas [[buffer(4)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
+    uint num_tgs                                    [[threadgroups_per_grid]],
+    uint tid                                        [[thread_index_in_threadgroup]],
+    uint sg                                         [[simdgroup_index_in_threadgroup]],
+    uint lane                                       [[thread_index_in_simdgroup]]
 );
 
 template [[host_name("qwen36_persistent_verify_tree_b")]]
-kernel void qwen36_persistent_verify_tpl<true, false>(
-    device const SpecLayerDesc*          layers [[buffer(0)]],
-    device const SpecScratchDesc*        sc_ptr [[buffer(1)]],
-    device coherent(device) GridBarrier* bar    [[buffer(2)]],
-    constant SpecRunArgs&                args   [[buffer(3)]],
-    uint tgid                                   [[threadgroup_position_in_grid]],
-    uint num_tgs                                [[threadgroups_per_grid]],
-    uint tid                                    [[thread_index_in_threadgroup]],
-    uint sg                                     [[simdgroup_index_in_threadgroup]],
-    uint lane                                   [[thread_index_in_simdgroup]]
+kernel void qwen36_persistent_verify_tpl<true, false, false>(
+    device const SpecLayerDesc*          layers     [[buffer(0)]],
+    device const SpecScratchDesc*        sc_ptr     [[buffer(1)]],
+    device coherent(device) GridBarrier* bar        [[buffer(2)]],
+    constant SpecRunArgs&                args       [[buffer(3)]],
+    device const Qwen36MultiSlotMeta*    slot_metas [[buffer(4)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
+    uint num_tgs                                    [[threadgroups_per_grid]],
+    uint tid                                        [[thread_index_in_threadgroup]],
+    uint sg                                         [[simdgroup_index_in_threadgroup]],
+    uint lane                                       [[thread_index_in_simdgroup]]
 );
 
 template [[host_name("qwen36_persistent_verify_b_budget")]]
-kernel void qwen36_persistent_verify_tpl<false, true>(
-    device const SpecLayerDesc*          layers [[buffer(0)]],
-    device const SpecScratchDesc*        sc_ptr [[buffer(1)]],
-    device coherent(device) GridBarrier* bar    [[buffer(2)]],
-    constant SpecRunArgs&                args   [[buffer(3)]],
-    uint tgid                                   [[threadgroup_position_in_grid]],
-    uint num_tgs                                [[threadgroups_per_grid]],
-    uint tid                                    [[thread_index_in_threadgroup]],
-    uint sg                                     [[simdgroup_index_in_threadgroup]],
-    uint lane                                   [[thread_index_in_simdgroup]]
+kernel void qwen36_persistent_verify_tpl<false, true, false>(
+    device const SpecLayerDesc*          layers     [[buffer(0)]],
+    device const SpecScratchDesc*        sc_ptr     [[buffer(1)]],
+    device coherent(device) GridBarrier* bar        [[buffer(2)]],
+    constant SpecRunArgs&                args       [[buffer(3)]],
+    device const Qwen36MultiSlotMeta*    slot_metas [[buffer(4)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
+    uint num_tgs                                    [[threadgroups_per_grid]],
+    uint tid                                        [[thread_index_in_threadgroup]],
+    uint sg                                         [[simdgroup_index_in_threadgroup]],
+    uint lane                                       [[thread_index_in_simdgroup]]
 );
 
 template [[host_name("qwen36_persistent_verify_tree_b_budget")]]
-kernel void qwen36_persistent_verify_tpl<true, true>(
-    device const SpecLayerDesc*          layers [[buffer(0)]],
-    device const SpecScratchDesc*        sc_ptr [[buffer(1)]],
-    device coherent(device) GridBarrier* bar    [[buffer(2)]],
-    constant SpecRunArgs&                args   [[buffer(3)]],
-    uint tgid                                   [[threadgroup_position_in_grid]],
-    uint num_tgs                                [[threadgroups_per_grid]],
-    uint tid                                    [[thread_index_in_threadgroup]],
-    uint sg                                     [[simdgroup_index_in_threadgroup]],
-    uint lane                                   [[thread_index_in_simdgroup]]
+kernel void qwen36_persistent_verify_tpl<true, true, false>(
+    device const SpecLayerDesc*          layers     [[buffer(0)]],
+    device const SpecScratchDesc*        sc_ptr     [[buffer(1)]],
+    device coherent(device) GridBarrier* bar        [[buffer(2)]],
+    constant SpecRunArgs&                args       [[buffer(3)]],
+    device const Qwen36MultiSlotMeta*    slot_metas [[buffer(4)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
+    uint num_tgs                                    [[threadgroups_per_grid]],
+    uint tid                                        [[thread_index_in_threadgroup]],
+    uint sg                                         [[simdgroup_index_in_threadgroup]],
+    uint lane                                       [[thread_index_in_simdgroup]]
+);
+
+template [[host_name("qwen36_persistent_multi_slot")]]
+kernel void qwen36_persistent_verify_tpl<false, false, true>(
+    device const SpecLayerDesc*          layers     [[buffer(0)]],
+    device const SpecScratchDesc*        sc_ptr     [[buffer(1)]],
+    device coherent(device) GridBarrier* bar        [[buffer(2)]],
+    constant SpecRunArgs&                args       [[buffer(3)]],
+    device const Qwen36MultiSlotMeta*    slot_metas [[buffer(4)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
+    uint num_tgs                                    [[threadgroups_per_grid]],
+    uint tid                                        [[thread_index_in_threadgroup]],
+    uint sg                                         [[simdgroup_index_in_threadgroup]],
+    uint lane                                       [[thread_index_in_simdgroup]]
 );
 
 // ============================================================================

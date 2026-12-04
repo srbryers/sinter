@@ -539,6 +539,17 @@ impl GgufFile {
             _ => !matches!(arch, "qwen2moe" | "olmoe"),
         };
 
+        let quant_bits = match self
+            .tensors
+            .get("blk.0.ffn_gate_exps.weight")
+            .or_else(|| self.tensors.get("blk.0.ffn_gate.0.weight"))
+            .or_else(|| self.tensors.get("blk.0.attn_q.weight"))
+            .map(|t| t.ggml_type)
+        {
+            Some(GGML_TYPE_Q8_0 | GGML_TYPE_F16 | GGML_TYPE_BF16 | GGML_TYPE_F32) => 8,
+            _ => 4,
+        };
+
         let cfg = StandardMoeConfig {
             model_type,
             vocab_size,
@@ -558,7 +569,7 @@ impl GgufFile {
             rms_norm_eps,
             tie_word_embeddings,
             eos_token_ids: self.collect_eos_ids(),
-            quant_bits: 4,
+            quant_bits,
             quant_group_size: 64,
         };
         cfg.validate()?;
@@ -1749,6 +1760,28 @@ mod tests {
         assert!(val0.is_finite() && (tok0 as usize) < v, "bad hybrid prefill output: ({tok0}, {val0})");
         let (tok1, val1) = eng.step_decode(tok0).unwrap();
         assert!(val1.is_finite() && (tok1 as usize) < v, "bad hybrid decode output: ({tok1}, {val1})");
+        let (tok2, val2) = eng.step_decode(tok1).unwrap();
+        assert!(val2.is_finite() && (tok2 as usize) < v, "bad hybrid decode step 2: ({tok2}, {val2})");
+
+        // Second independent sequence baseline
+        eng.reset_state();
+        let (b0, _) = eng.prefill_tokens(&[2, 4, 6, 8, 10], true).unwrap();
+        let (b1, _) = eng.step_decode(b0).unwrap();
+        let (b2, _) = eng.step_decode(b1).unwrap();
+
+        // Single-pass GPU-batched multi-slot parity across both independent sequences!
+        eng.reset_slot(0).unwrap();
+        eng.reset_slot(1).unwrap();
+        let (ma0, _) = eng.prefill_tokens_slot(0, &[1, 3, 5], true).unwrap();
+        let (mb0, _) = eng.prefill_tokens_slot(1, &[2, 4, 6, 8, 10], true).unwrap();
+        assert_eq!(ma0, tok0);
+        assert_eq!(mb0, b0);
+        let r1 = eng.step_decode_multi_slot(&[(0, ma0), (1, mb0)]).unwrap();
+        assert_eq!(r1[0].0, tok1, "Qwen3.6 multi-slot 0 step 1 mismatch");
+        assert_eq!(r1[1].0, b1, "Qwen3.6 multi-slot 1 step 1 mismatch");
+        let r2 = eng.step_decode_multi_slot(&[(0, r1[0].0), (1, r1[1].0)]).unwrap();
+        assert_eq!(r2[0].0, tok2, "Qwen3.6 multi-slot 0 step 2 mismatch");
+        assert_eq!(r2[1].0, b2, "Qwen3.6 multi-slot 1 step 2 mismatch");
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1838,6 +1871,102 @@ mod tests {
         let r2 = eng.step_decode_multi_slot(&[(0, r1[0].0), (1, r1[1].0)]).unwrap();
         assert_eq!(r2[0].0, a2, "slot 0 step 2 mismatch");
         assert_eq!(r2[1].0, b2, "slot 1 step 2 mismatch");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loads_and_runs_q8_standard_moe_gguf_and_multi_slot_on_metal4_gpu() {
+        let path = std::env::temp_dir().join(format!("sinter_test_q8_moe_ms_{}.gguf", std::process::id()));
+        let mut w = MiniGgufWriter::new();
+        let (h, inter, nh, nkv, hd, e, v) = (128usize, 64usize, 2usize, 1usize, 64usize, 4usize, 128usize);
+        w.push_str("general.architecture", "qwen3moe");
+        w.push_u32("qwen3moe.block_count", 2);
+        w.push_u32("qwen3moe.embedding_length", h as u32);
+        w.push_u32("qwen3moe.expert_feed_forward_length", inter as u32);
+        w.push_u32("qwen3moe.attention.head_count", nh as u32);
+        w.push_u32("qwen3moe.attention.head_count_kv", nkv as u32);
+        w.push_u32("qwen3moe.attention.key_length", hd as u32);
+        w.push_u32("qwen3moe.expert_count", e as u32);
+        w.push_u32("qwen3moe.expert_used_count", 2);
+        w.push_f32("qwen3moe.rope.freq_base", 10_000.0);
+        w.push_f32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6);
+        w.push_u32("tokenizer.ggml.eos_token_id", 2);
+        let toks: Vec<String> = (0..v).map(|i| format!("t{i}")).collect();
+        w.push_str_arr("tokenizer.ggml.tokens", &toks);
+
+        let make_q8_mat = |rows: usize, cols: usize, seed: u32| -> Vec<u8> {
+            let nb = (rows * cols) / 32;
+            let mut out = vec![0u8; nb * 34];
+            let mut s = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            for bi in 0..nb {
+                let d = f32_to_f16(0.015).to_le_bytes();
+                out[bi * 34] = d[0];
+                out[bi * 34 + 1] = d[1];
+                for j in 0..32 {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    out[bi * 34 + 2 + j] = ((s >> 24) as i8 / 2) as u8;
+                }
+            }
+            out
+        };
+        let make_f32_bytes = |n: usize, val: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out
+        };
+
+        w.push_tensor("token_embd.weight", &[h, v], GGML_TYPE_Q8_0, make_q8_mat(v, h, 1));
+        w.push_tensor("output_norm.weight", &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+        w.push_tensor("output.weight", &[h, v], GGML_TYPE_Q8_0, make_q8_mat(v, h, 2));
+        for l in 0..2 {
+            let b = (l as u32 + 1) * 31;
+            w.push_tensor(&format!("blk.{l}.attn_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            w.push_tensor(&format!("blk.{l}.ffn_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_q.weight"), &[h, nh * hd], GGML_TYPE_Q8_0, make_q8_mat(nh * hd, h, b + 1));
+            w.push_tensor(&format!("blk.{l}.attn_k.weight"), &[h, nkv * hd], GGML_TYPE_Q8_0, make_q8_mat(nkv * hd, h, b + 2));
+            w.push_tensor(&format!("blk.{l}.attn_v.weight"), &[h, nkv * hd], GGML_TYPE_Q8_0, make_q8_mat(nkv * hd, h, b + 3));
+            w.push_tensor(&format!("blk.{l}.attn_q_norm.weight"), &[hd], GGML_TYPE_F32, make_f32_bytes(hd, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_k_norm.weight"), &[hd], GGML_TYPE_F32, make_f32_bytes(hd, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_output.weight"), &[nh * hd, h], GGML_TYPE_Q8_0, make_q8_mat(h, nh * hd, b + 4));
+            w.push_tensor(&format!("blk.{l}.ffn_gate_inp.weight"), &[h, e], GGML_TYPE_F32, make_f32_bytes(e * h, 0.02));
+            w.push_tensor(&format!("blk.{l}.ffn_gate_exps.weight"), &[h, inter, e], GGML_TYPE_Q8_0, make_q8_mat(e * inter, h, b + 5));
+            w.push_tensor(&format!("blk.{l}.ffn_up_exps.weight"), &[h, inter, e], GGML_TYPE_Q8_0, make_q8_mat(e * inter, h, b + 6));
+            w.push_tensor(&format!("blk.{l}.ffn_down_exps.weight"), &[inter, h, e], GGML_TYPE_Q8_0, make_q8_mat(e * h, inter, b + 7));
+        }
+        w.write_to(&path);
+
+        let gf = GgufFile::open(&path).unwrap();
+        let cfg = gf.to_standard_moe_config().unwrap();
+        assert_eq!(cfg.quant_bits, 8, "Q8_0 MoE GGUF must select native 8-bit kernel");
+
+        let mut eng = crate::moe::MoeEngine::load(&path, 64).unwrap();
+        eng.reset_state();
+        let (a0, _) = eng.prefill_tokens(&[3, 7, 11], true).unwrap();
+        let (a1, _) = eng.step_decode(a0).unwrap();
+        let (a2, _) = eng.step_decode(a1).unwrap();
+
+        eng.reset_state();
+        let (b0, _) = eng.prefill_tokens(&[5, 9, 13, 17, 21], true).unwrap();
+        let (b1, _) = eng.step_decode(b0).unwrap();
+        let (b2, _) = eng.step_decode(b1).unwrap();
+
+        eng.reset_slot(0);
+        eng.reset_slot(1);
+        let (ma0, _) = eng.prefill_tokens_slot(0, &[3, 7, 11], true).unwrap();
+        let (mb0, _) = eng.prefill_tokens_slot(1, &[5, 9, 13, 17, 21], true).unwrap();
+        assert_eq!(ma0, a0);
+        assert_eq!(mb0, b0);
+
+        let r1 = eng.step_decode_multi_slot(&[(0, ma0), (1, mb0)]).unwrap();
+        assert_eq!(r1[0].0, a1, "MoE Q8 slot 0 step 1 mismatch");
+        assert_eq!(r1[1].0, b1, "MoE Q8 slot 1 step 1 mismatch");
+
+        let r2 = eng.step_decode_multi_slot(&[(0, r1[0].0), (1, r1[1].0)]).unwrap();
+        assert_eq!(r2[0].0, a2, "MoE Q8 slot 0 step 2 mismatch");
+        assert_eq!(r2[1].0, b2, "MoE Q8 slot 1 step 2 mismatch");
 
         let _ = std::fs::remove_file(&path);
     }

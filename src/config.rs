@@ -619,6 +619,14 @@ impl StandardMoeConfig {
              #define MOE_USE_TG_Q {}\n\
              #define MOE_TG_XH_LEN {}u\n\
              #define MOE_TG_GSUM_LEN {}u\n\
+             #define MOE_QUANT_BITS {}\n\
+             #if MOE_QUANT_BITS == 8\n\
+             #define MOE_GROUP_BYTES 68ul\n\
+             #define MOE_W_STRIDE 64ul\n\
+             #else\n\
+             #define MOE_GROUP_BYTES 36ul\n\
+             #define MOE_W_STRIDE 32ul\n\
+             #endif\n\
              #define SB_TYPE {}\n\
              #define SB2_TYPE {}\n\
              constant float MOE_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
@@ -649,6 +657,7 @@ impl StandardMoeConfig {
             use_tg_q,
             tg_xh_len,
             tg_gsum_len,
+            self.quant_bits,
             sb_type,
             sb2_type,
             rope_half,

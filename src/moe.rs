@@ -24,6 +24,16 @@ const MOE_SHADER: &str = include_str!("../shaders/moe.metal");
 pub const MOE_PREFILL_CHUNK: usize = 128;
 pub const MOE_MAX_SPEC_B: usize = 4;
 pub const MOE_BURST_CHUNK: usize = 32;
+pub const MOE_MAX_BATCH_SLOTS: usize = 4;
+const MOE_MULTI_SLOT_META_STRIDE: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeMultiSlotMeta {
+    k_caches: [u64; MOE_MAX_BATCH_SLOTS],
+    v_caches: [u64; MOE_MAX_BATCH_SLOTS],
+    slot_pos: [u32; MOE_MAX_BATCH_SLOTS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1099,7 +1109,7 @@ impl MoeWeights {
     pub fn load_gguf(ctx: &mut Metal4Context, gguf_path: &Path, cfg: &StandardMoeConfig) -> Result<Self, String> {
         use crate::gguf::{
             dequant_row_f32, f32_to_bf16 as g_f32_to_bf16, f32_to_f16 as g_f32_to_f16,
-            ggml_row_bytes, ggml_type_name, interleaved_rope_src_row, quantize_row_to_packed_q4_bf16,
+            ggml_row_bytes, ggml_type_name, interleaved_rope_src_row, quantize_row_to_packed_q4_bf16, quantize_row_to_packed_q8_bf16,
             GgufFile,
         };
 
@@ -1137,13 +1147,14 @@ impl MoeWeights {
             .map(|t| ggml_type_name(t.ggml_type))
             .unwrap_or("GGUF");
         eprintln!(
-            "[sinter] Loading MoE GGUF v{} ({}, {}, E={} top-{}) from {} -> packed Metal 4 Q4 ...",
+            "[sinter] Loading MoE GGUF v{} ({}, {}, E={} top-{}) from {} -> packed Metal 4 Q{} ...",
             gf.version,
             gf.arch(),
             sample_type,
             num_exp,
             cfg.top_k,
-            gguf_path.display()
+            gguf_path.display(),
+            cfg.quant_bits
         );
 
         let pack_lib = ctx.compile_library(PACK_SHADER)?;
@@ -1241,7 +1252,8 @@ impl MoeWeights {
                 ));
             }
             let raw_rb = ggml_row_bytes(info.ggml_type, k)?;
-            let dst_rb = (k / 64) * 36;
+            let use_q8 = cfg.quant_bits == 8;
+            let dst_rb = (k / 64) * if use_q8 { 68 } else { 36 };
             let ggml_type = info.ggml_type;
             let rows_per_t = total_rows.div_ceil(n_threads).max(1);
             std::thread::scope(|s| -> Result<(), String> {
@@ -1260,7 +1272,11 @@ impl MoeWeights {
                             let dr = r0 + lr;
                             let sr = if unperm { interleaved_rope_src_row(dr, hd) } else { dr };
                             dequant_row_f32(ggml_type, &raw_ref[sr * raw_rb..(sr + 1) * raw_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut chunk[lr * dst_rb..(lr + 1) * dst_rb]);
+                            if use_q8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut chunk[lr * dst_rb..(lr + 1) * dst_rb]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut chunk[lr * dst_rb..(lr + 1) * dst_rb]);
+                            }
                         }
                         Ok(())
                     }));
@@ -1278,7 +1294,8 @@ impl MoeWeights {
             let (u_info, u_raw) = gf.read_tensor_bytes(&file, u_name)?;
             let g_rb = ggml_row_bytes(g_info.ggml_type, k)?;
             let u_rb = ggml_row_bytes(u_info.ggml_type, k)?;
-            let half_rb = (k / 64) * 36;
+            let use_q8 = cfg.quant_bits == 8;
+            let half_rb = (k / 64) * if use_q8 { 68 } else { 36 };
             let full_rb = half_rb * 2;
             let g_ty = g_info.ggml_type;
             let u_ty = u_info.ggml_type;
@@ -1300,9 +1317,17 @@ impl MoeWeights {
                             let r = r0 + lr;
                             let out = &mut chunk[lr * full_rb..(lr + 1) * full_rb];
                             dequant_row_f32(g_ty, &g_ref[r * g_rb..(r + 1) * g_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut out[..half_rb]);
+                            if use_q8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut out[..half_rb]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut out[..half_rb]);
+                            }
                             dequant_row_f32(u_ty, &u_ref[r * u_rb..(r + 1) * u_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut out[half_rb..]);
+                            if use_q8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut out[half_rb..]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut out[half_rb..]);
+                            }
                         }
                         Ok(())
                     }));
@@ -1315,6 +1340,8 @@ impl MoeWeights {
             })
         };
 
+        let group_bytes = if cfg.quant_bits == 8 { 68usize } else { 36usize };
+        let packed_q_bytes = |rows: usize, k: usize| -> usize { rows * (k / 64) * group_bytes };
         let layers_per_arena = 2usize; // 2 MoE layers/arena keeps peak staging RAM low on 30B–128E MoEs
         let mut private_arenas = Vec::with_capacity(1 + cfg.num_layers.div_ceil(layers_per_arena));
         let mut total_weight_bytes = 0u64;
@@ -1327,7 +1354,7 @@ impl MoeWeights {
                 cur = off + bytes;
                 off
             };
-            let embed_bytes = packed_q4_bytes(v, h);
+            let embed_bytes = packed_q_bytes(v, h);
             let embed_off = reserve(embed_bytes);
             let fn_bytes = h * 2;
             let fn_off = reserve(fn_bytes);
@@ -1373,14 +1400,14 @@ impl MoeWeights {
             sh_dn: Option<usize>,
         }
 
-        let q_bytes = packed_q4_bytes(q_dim, h);
-        let kv_bytes = packed_q4_bytes(kv_dim, h);
-        let o_bytes = packed_q4_bytes(h, q_dim);
+        let q_bytes = packed_q_bytes(q_dim, h);
+        let kv_bytes = packed_q_bytes(kv_dim, h);
+        let o_bytes = packed_q_bytes(h, q_dim);
         let router_bytes = router_rows * h * 2;
-        let sw_gu_bytes = packed_q4_bytes(num_exp * i_dim, h) * 2;
-        let sw_dn_bytes = packed_q4_bytes(num_exp * h, i_dim);
-        let sh_gu_bytes = packed_q4_bytes(sh_dim, h) * 2;
-        let sh_dn_bytes = packed_q4_bytes(h, sh_dim);
+        let sw_gu_bytes = packed_q_bytes(num_exp * i_dim, h) * 2;
+        let sw_dn_bytes = packed_q_bytes(num_exp * h, i_dim);
+        let sh_gu_bytes = packed_q_bytes(sh_dim, h) * 2;
+        let sh_dn_bytes = packed_q_bytes(h, sh_dim);
         let h_bf16 = h * 2;
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
@@ -1467,8 +1494,8 @@ impl MoeWeights {
                     )?;
                 } else {
                     // Legacy per-expert GGUF layout: blk.{l}.ffn_gate.{e}.weight, ffn_up.{e}.weight, ffn_down.{e}.weight
-                    let per_e_gu = packed_q4_bytes(i_dim, h) * 2;
-                    let per_e_dn = packed_q4_bytes(h, i_dim);
+                    let per_e_gu = packed_q_bytes(i_dim, h) * 2;
+                    let per_e_dn = packed_q_bytes(h, i_dim);
                     for e in 0..num_exp {
                         write_gate_up_rows_q4(
                             &mut sb[o.sw_gu + e * per_e_gu..o.sw_gu + (e + 1) * per_e_gu],
@@ -1569,6 +1596,8 @@ pub struct MoeEngine {
     p_q4_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_attn_prep_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gqa_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_attn_prep_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gqa_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_router_topk_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gate_up_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_prescale_inter: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1579,6 +1608,8 @@ pub struct MoeEngine {
     p_argmax_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 
     kv_caches: Vec<MoeKvCache>,
+    extra_kv_slots: Vec<Option<Vec<MoeKvCache>>>,
+    extra_slot_pos: [u32; MOE_MAX_BATCH_SLOTS],
 
     #[allow(dead_code)]
     hidden: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -1662,6 +1693,7 @@ pub struct MoeEngine {
     b_args_v: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_o: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_attn: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_multi_slot_meta: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
 impl Drop for MoeEngine {
@@ -1702,6 +1734,8 @@ impl MoeEngine {
         let p_q4_matmul = ctx.make_pipeline(&lib, "moe_q4_matmul_batch", false, None)?;
         let p_attn_prep_batch = ctx.make_pipeline(&lib, "moe_attn_prep_batch", false, None)?;
         let p_gqa_batch = ctx.make_pipeline(&lib, "moe_gqa_batch", false, None)?;
+        let p_attn_prep_multi_slot = ctx.make_pipeline(&lib, "moe_attn_prep_multi_slot", false, None)?;
+        let p_gqa_multi_slot = ctx.make_pipeline(&lib, "moe_gqa_multi_slot", false, None)?;
         let p_router_topk_batch = ctx.make_pipeline(&lib, "moe_router_topk_batch", false, None)?;
         let p_gate_up_batch = ctx.make_pipeline(&lib, "moe_gate_up_batch", false, None)?;
         let p_prescale_inter = ctx.make_pipeline(&lib, "moe_prescale_inter_batch", false, None)?;
@@ -1847,6 +1881,7 @@ impl MoeEngine {
         let b_args_v = ctx.alloc_shared_zeroed(64)?;
         let b_args_o = ctx.alloc_shared_zeroed(64)?;
         let b_args_attn = ctx.alloc_shared_zeroed(64)?;
+        let b_multi_slot_meta = ctx.alloc_shared_zeroed(cfg.num_layers * MOE_MULTI_SLOT_META_STRIDE)?;
 
         ctx.commit_residency();
 
@@ -1873,6 +1908,8 @@ impl MoeEngine {
             p_q4_matmul,
             p_attn_prep_batch,
             p_gqa_batch,
+            p_attn_prep_multi_slot,
+            p_gqa_multi_slot,
             p_router_topk_batch,
             p_gate_up_batch,
             p_prescale_inter,
@@ -1882,6 +1919,8 @@ impl MoeEngine {
             p_argmax_part,
             p_argmax_final,
             kv_caches,
+            extra_kv_slots: (0..MOE_MAX_BATCH_SLOTS - 1).map(|_| None).collect(),
+            extra_slot_pos: [0; MOE_MAX_BATCH_SLOTS],
             hidden,
             x_raw,
             x_scaled,
@@ -1942,6 +1981,7 @@ impl MoeEngine {
             b_args_v,
             b_args_o,
             b_args_attn,
+            b_multi_slot_meta,
         })
     }
 
@@ -2540,6 +2580,351 @@ impl MoeEngine {
 
     pub fn verify_spec_batch(&mut self, tokens: &[u32]) -> Result<Vec<(u32, f32)>, String> {
         self.run_batch_forward(tokens, 2)
+    }
+
+    pub fn ensure_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= MOE_MAX_BATCH_SLOTS {
+            return Err(format!("MoE batch slot {slot} exceeds max {MOE_MAX_BATCH_SLOTS}"));
+        }
+        if slot == 0 {
+            return Ok(());
+        }
+        let idx = slot - 1;
+        if self.extra_kv_slots[idx].is_some() {
+            return Ok(());
+        }
+        let kv_bytes = self.cfg.num_key_value_heads * self.max_seq * self.cfg.head_dim * 2;
+        let mut caches = Vec::with_capacity(self.cfg.num_layers);
+        for _ in 0..self.cfg.num_layers {
+            caches.push(MoeKvCache {
+                k_cache: self.ctx.alloc_shared_zeroed(kv_bytes)?,
+                v_cache: self.ctx.alloc_shared_zeroed(kv_bytes)?,
+            });
+        }
+        self.ctx.commit_residency();
+        self.extra_kv_slots[idx] = Some(caches);
+        self.extra_slot_pos[slot] = 0;
+        Ok(())
+    }
+
+    pub fn slot_pos(&self, slot: usize) -> u32 {
+        if slot == 0 { self.pos } else { self.extra_slot_pos[slot] }
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot == 0 { self.pos = 0; } else if slot < MOE_MAX_BATCH_SLOTS { self.extra_slot_pos[slot] = 0; }
+    }
+
+    fn swap_extra_slot(&mut self, slot: usize) {
+        debug_assert!(slot > 0 && slot < MOE_MAX_BATCH_SLOTS);
+        let extra = self.extra_kv_slots[slot - 1].as_mut().expect("extra MoE slot must be allocated");
+        std::mem::swap(&mut self.kv_caches, extra);
+        std::mem::swap(&mut self.pos, &mut self.extra_slot_pos[slot]);
+    }
+
+    pub fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> StateSnapshot {
+        if slot == 0 { return self.snapshot_state(tokens); }
+        self.swap_extra_slot(slot);
+        let snap = self.snapshot_state(tokens);
+        self.swap_extra_slot(slot);
+        snap
+    }
+
+    pub fn restore_slot(&mut self, slot: usize, snap: &StateSnapshot) -> Result<(), String> {
+        self.ensure_slot(slot)?;
+        if slot == 0 { self.restore_state(snap); return Ok(()); }
+        self.swap_extra_slot(slot);
+        self.restore_state(snap);
+        self.swap_extra_slot(slot);
+        Ok(())
+    }
+
+    pub fn prefill_tokens_slot(&mut self, slot: usize, tokens: &[u32], need_logits: bool) -> Result<(u32, f32), String> {
+        if tokens.is_empty() { return Ok((0, 0.0)); }
+        self.ensure_slot(slot)?;
+        if slot == 0 { return self.prefill_tokens(tokens, need_logits); }
+        self.swap_extra_slot(slot);
+        let res = self.prefill_tokens(tokens, need_logits);
+        self.swap_extra_slot(slot);
+        res
+    }
+
+    /// True single-pass GPU-batched continuous decode across `1..=4` independent Standard MoE sequences.
+    /// Reads all attention projections, routers, shared experts, and LM head ONCE per step!
+    pub fn step_decode_multi_slot(&mut self, active: &[(usize, u32)]) -> Result<Vec<(u32, f32)>, String> {
+        let b = active.len();
+        if b == 0 || b > MOE_MAX_BATCH_SLOTS {
+            return Err(format!("MoE step_decode_multi_slot batch size {b} must be in 1..={MOE_MAX_BATCH_SLOTS}"));
+        }
+        for &(slot, _) in active {
+            self.ensure_slot(slot)?;
+            if (self.slot_pos(slot) as usize) >= self.max_seq {
+                return Err(format!("MoE slot {slot} exceeded max_seq={}", self.max_seq));
+            }
+        }
+
+        let h = self.cfg.hidden_size;
+        let q_dim = self.cfg.q_dim();
+        let kv_dim = self.cfg.kv_dim();
+        let i_dim = self.cfg.moe_intermediate_size;
+        let sh_dim = if self.weights.has_shared_expert { self.cfg.shared_expert_intermediate_size } else { 0 };
+        let total_inter = self.cfg.top_k * i_dim + sh_dim;
+        let tgs_b = (b + 7) / 8;
+
+        {
+            let tids = buf_slice_mut::<u32>(&self.b_token_ids, b);
+            for (i, &(_, tok)) in active.iter().enumerate() {
+                tids[i] = tok;
+            }
+        }
+
+        let meta_base = self.b_multi_slot_meta.contents().as_ptr() as *mut u8;
+        for l in 0..self.cfg.num_layers {
+            let mut meta = MoeMultiSlotMeta {
+                k_caches: [0; MOE_MAX_BATCH_SLOTS],
+                v_caches: [0; MOE_MAX_BATCH_SLOTS],
+                slot_pos: [0; MOE_MAX_BATCH_SLOTS],
+            };
+            for (bi, &(slot, _)) in active.iter().enumerate() {
+                let kv = if slot == 0 {
+                    &self.kv_caches[l]
+                } else {
+                    &self.extra_kv_slots[slot - 1].as_ref().unwrap()[l]
+                };
+                meta.k_caches[bi] = kv.k_cache.gpuAddress();
+                meta.v_caches[bi] = kv.v_cache.gpuAddress();
+                meta.slot_pos[bi] = self.slot_pos(slot);
+            }
+            unsafe {
+                std::ptr::write(meta_base.add(l * MOE_MULTI_SLOT_META_STRIDE) as *mut MoeMultiSlotMeta, meta);
+            }
+        }
+
+        let mk = |m: usize, k: usize, add_res: u32, has_bias: u32| MoeBatchArgs {
+            b: b as u32,
+            start_pos: 0,
+            max_seq: self.max_seq as u32,
+            m: m as u32,
+            k: k as u32,
+            add_residual: add_res,
+            has_bias,
+            eps: self.cfg.rms_norm_eps,
+        };
+        buf_slice_mut::<MoeBatchArgs>(&self.b_args_base, 1)[0] = mk(h, h, 0, 0);
+        buf_slice_mut::<MoeBatchArgs>(&self.b_args_q, 1)[0] = mk(q_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].q_bias != 0 { 1 } else { 0 });
+        buf_slice_mut::<MoeBatchArgs>(&self.b_args_k, 1)[0] = mk(kv_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].k_bias != 0 { 1 } else { 0 });
+        buf_slice_mut::<MoeBatchArgs>(&self.b_args_v, 1)[0] = mk(kv_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].v_bias != 0 { 1 } else { 0 });
+        buf_slice_mut::<MoeBatchArgs>(&self.b_args_o, 1)[0] = mk(h, q_dim, 1, 0);
+        buf_slice_mut::<MoeBatchArgs>(&self.b_args_attn, 1)[0] = mk(h, h, 0, if self.weights.has_qk_norm { 1 } else { 0 });
+
+        self.decode_allocator.reset();
+        self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
+        let enc = self.decode_cb.computeCommandEncoder().ok_or("MoE multi-slot encoder failed")?;
+
+        enc.setComputePipelineState(&self.p_embed_batch);
+        self.ctx.bind_addr(self.weights.embed_tokens.packed, 0);
+        self.ctx.bind_buf(&self.b_token_ids, 0, 1);
+        self.ctx.bind_buf(&self.b_hidden, 0, 2);
+        self.ctx.bind_buf(&self.b_args_base, 0, 3);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        let dummy_addr = self.dummy_buf.gpuAddress();
+        for l in 0..self.cfg.num_layers {
+            let lw = &self.weights.layers[l];
+            let meta_off = (l * MOE_MULTI_SLOT_META_STRIDE) as u64;
+
+            enc.setComputePipelineState(&self.p_rmsnorm_batch);
+            self.ctx.bind_buf(&self.b_hidden, 0, 0);
+            self.ctx.bind_addr(lw.input_layernorm, 1);
+            self.ctx.bind_buf(&self.b_x_raw, 0, 2);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 3);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 4);
+            self.ctx.bind_buf(&self.b_args_base, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_q4_matmul);
+            self.ctx.bind_addr(lw.q_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+            self.ctx.bind_addr(if lw.q_bias != 0 { lw.q_bias } else { dummy_addr }, 3);
+            self.ctx.bind_buf(&self.b_q_tmp, 0, 4);
+            self.ctx.bind_buf(&self.b_args_q, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+
+            self.ctx.bind_addr(lw.k_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+            self.ctx.bind_addr(if lw.k_bias != 0 { lw.k_bias } else { dummy_addr }, 3);
+            self.ctx.bind_buf(&self.b_k_tmp, 0, 4);
+            self.ctx.bind_buf(&self.b_args_k, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+
+            self.ctx.bind_addr(lw.v_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+            self.ctx.bind_addr(if lw.v_bias != 0 { lw.v_bias } else { dummy_addr }, 3);
+            self.ctx.bind_buf(&self.b_v_tmp, 0, 4);
+            self.ctx.bind_buf(&self.b_args_v, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_attn_prep_multi_slot);
+            self.ctx.bind_buf(&self.b_q_tmp, 0, 0);
+            self.ctx.bind_buf(&self.b_k_tmp, 0, 1);
+            self.ctx.bind_buf(&self.b_v_tmp, 0, 2);
+            self.ctx.bind_addr(if lw.q_norm != 0 { lw.q_norm } else { dummy_addr }, 3);
+            self.ctx.bind_addr(if lw.k_norm != 0 { lw.k_norm } else { dummy_addr }, 4);
+            self.ctx.bind_buf(&self.b_q_rope, 0, 5);
+            self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 6);
+            self.ctx.bind_buf(&self.b_args_attn, 0, 7);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
+                mtl_size(256, 1, 1),
+            );
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_gqa_multi_slot);
+            self.ctx.bind_buf(&self.b_q_rope, 0, 0);
+            self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 1);
+            self.ctx.bind_buf(&self.b_attn_scaled, 0, 2);
+            self.ctx.bind_buf(&self.b_attn_gsum, 0, 3);
+            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(self.cfg.num_attention_heads, b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_q4_matmul);
+            self.ctx.bind_addr(lw.o_proj.packed, 0);
+            self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_attn_gsum, 0, 2);
+            self.ctx.bind_addr(dummy_addr, 3);
+            self.ctx.bind_buf(&self.b_hidden, 0, 4);
+            self.ctx.bind_buf(&self.b_args_o, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_rmsnorm_batch);
+            self.ctx.bind_buf(&self.b_hidden, 0, 0);
+            self.ctx.bind_addr(lw.post_attention_layernorm, 1);
+            self.ctx.bind_buf(&self.b_x_raw, 0, 2);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 3);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 4);
+            self.ctx.bind_buf(&self.b_args_base, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_router_topk_batch);
+            self.ctx.bind_addr(lw.router_w, 0);
+            self.ctx.bind_buf(&self.b_x_raw, 0, 1);
+            self.ctx.bind_buf(&self.b_top_ids, 0, 2);
+            self.ctx.bind_buf(&self.b_top_w, 0, 3);
+            self.ctx.bind_buf(&self.b_sh_gate, 0, 4);
+            self.ctx.bind_buf(&self.b_args_base, 0, 5);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_gate_up_batch);
+            self.ctx.bind_addr(lw.sw_gate_up.packed, 0);
+            self.ctx.bind_addr(if lw.sh_gate_up != 0 { lw.sh_gate_up } else { dummy_addr }, 1);
+            self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
+            self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
+            self.ctx.bind_buf(&self.b_top_ids, 0, 4);
+            self.ctx.bind_buf(&self.b_inter, 0, 5);
+            self.ctx.bind_buf(&self.b_args_base, 0, 6);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((total_inter + 7) / 8, b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_prescale_inter);
+            self.ctx.bind_buf(&self.b_inter, 0, 0);
+            self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
+            self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
+            self.ctx.bind_buf(&self.b_args_base, 0, 3);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_down_reduce_batch);
+            self.ctx.bind_addr(lw.sw_down.packed, 0);
+            self.ctx.bind_addr(if lw.sh_down != 0 { lw.sh_down } else { dummy_addr }, 1);
+            self.ctx.bind_buf(&self.b_inter_scaled, 0, 2);
+            self.ctx.bind_buf(&self.b_inter_gsum, 0, 3);
+            self.ctx.bind_buf(&self.b_top_ids, 0, 4);
+            self.ctx.bind_buf(&self.b_top_w, 0, 5);
+            self.ctx.bind_buf(&self.b_sh_gate, 0, 6);
+            self.ctx.bind_buf(&self.b_hidden, 0, 7);
+            self.ctx.bind_buf(&self.b_args_base, 0, 8);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, b, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+        }
+
+        enc.setComputePipelineState(&self.p_rmsnorm_batch);
+        self.ctx.bind_buf(&self.b_hidden, 0, 0);
+        self.ctx.bind_addr(self.weights.final_norm, 1);
+        self.ctx.bind_buf(&self.b_x_raw, 0, 2);
+        self.ctx.bind_buf(&self.b_x_scaled, 0, 3);
+        self.ctx.bind_buf(&self.b_x_gsum, 0, 4);
+        self.ctx.bind_buf(&self.b_args_base, 0, 5);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        buf_slice_mut::<MoeLmArgs>(&self.lm_args, 1)[0] = MoeLmArgs {
+            vocab_size: self.cfg.vocab_size as u32,
+            b: b as u32,
+        };
+        enc.setComputePipelineState(&self.p_lm_batch);
+        self.ctx.bind_addr(self.weights.lm_head.packed, 0);
+        self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+        self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+        self.ctx.bind_buf(&self.b_logits, 0, 3);
+        self.ctx.bind_buf(&self.lm_args, 0, 4);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((self.cfg.vocab_size + 7) / 8, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&self.p_argmax_part);
+        self.ctx.bind_buf(&self.b_logits, 0, 0);
+        self.ctx.bind_buf(&self.argmax_part_val, 0, 1);
+        self.ctx.bind_buf(&self.argmax_part_idx, 0, 2);
+        self.ctx.bind_buf(&self.lm_args, 0, 3);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(64, b, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&self.p_argmax_final);
+        self.ctx.bind_buf(&self.argmax_part_val, 0, 0);
+        self.ctx.bind_buf(&self.argmax_part_idx, 0, 1);
+        self.ctx.bind_buf(&self.argmax_id, 0, 2);
+        self.ctx.bind_buf(&self.argmax_val, 0, 3);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(32, 1, 1));
+
+        enc.endEncoding();
+        self.ctx.submit_and_wait4_fast(&self.decode_cb)?;
+
+        for &(slot, _) in active {
+            if slot == 0 { self.pos += 1; } else { self.extra_slot_pos[slot] += 1; }
+        }
+        let ids = buf_slice::<u32>(&self.argmax_id, b);
+        let vals = buf_slice::<f32>(&self.argmax_val, b);
+        Ok((0..b).map(|i| (ids[i], vals[i])).collect())
+    }
+
+    pub fn batch_logits_slice(&self, b_idx: usize) -> &[f32] {
+        self.spec_logits_slice(b_idx)
     }
 }
 

@@ -149,6 +149,7 @@ impl SinterEngine {
 }
 
 const PREFIX_CACHE_SLOTS: usize = 4;
+const SYS_PREFIX_CACHE_SLOTS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -189,6 +190,7 @@ struct AppState {
 
 struct GenerateJob {
     prompt_tokens: Vec<u32>,
+    system_prefix_len: Option<usize>,
     max_tokens: usize,
     sampling: SamplingParams,
     stop_sequences: Vec<String>,
@@ -284,7 +286,8 @@ fn spawn_gpu_worker(
         .name("sinter-gpu-worker".into())
         .spawn(move || {
             let mut engine: Option<SinterEngine> = None;
-            let mut prefix_cache: VecDeque<StateSnapshot> = VecDeque::with_capacity(PREFIX_CACHE_SLOTS);
+            let mut prefix_cache: VecDeque<(StateSnapshot, bool)> =
+                VecDeque::with_capacity(PREFIX_CACHE_SLOTS + SYS_PREFIX_CACHE_SLOTS);
             let mut session_bank = SessionNgramBank::new();
             let mut last_active = Instant::now();
 
@@ -365,7 +368,7 @@ fn spawn_gpu_worker(
             };
 
             let unload_model = |eng_slot: &mut Option<SinterEngine>,
-                                cache: &mut VecDeque<StateSnapshot>,
+                                cache: &mut VecDeque<(StateSnapshot, bool)>,
                                 bank: &mut SessionNgramBank,
                                 metrics: &StatusMetrics| {
                 if eng_slot.is_some() || !cache.is_empty() {
@@ -395,18 +398,26 @@ fn spawn_gpu_worker(
                 }
             };
 
-            let push_snapshot = |cache: &mut VecDeque<StateSnapshot>,
+            let push_snapshot = |cache: &mut VecDeque<(StateSnapshot, bool)>,
                                  snap: StateSnapshot,
+                                 is_sys: bool,
                                  metrics: &StatusMetrics| {
-                // Avoid storing duplicate token sequences
-                if let Some(pos) = cache.iter().position(|s| s.tokens == snap.tokens) {
+                // Avoid storing duplicate token sequences; preserve pinned status if promoted
+                let mut pinned = is_sys;
+                if let Some(pos) = cache.iter().position(|(s, _)| s.tokens == snap.tokens) {
+                    pinned |= cache[pos].1;
                     cache.remove(pos);
                 }
-                while cache.len() >= PREFIX_CACHE_SLOTS {
-                    cache.pop_front();
+                let cap = if pinned { SYS_PREFIX_CACHE_SLOTS } else { PREFIX_CACHE_SLOTS };
+                while cache.iter().filter(|(_, p)| *p == pinned).count() >= cap {
+                    if let Some(pos) = cache.iter().position(|(_, p)| *p == pinned) {
+                        cache.remove(pos);
+                    } else {
+                        break;
+                    }
                 }
-                cache.push_back(snap);
-                let total_b: usize = cache.iter().map(|s| s.approx_bytes()).sum();
+                cache.push_back((snap, pinned));
+                let total_b: usize = cache.iter().map(|(s, _)| s.approx_bytes()).sum();
                 metrics.prefix_cache_entries.store(cache.len(), Ordering::Relaxed);
                 metrics.prefix_cache_bytes.store(total_b as u64, Ordering::Relaxed);
             };
@@ -454,7 +465,7 @@ fn spawn_gpu_worker(
                         // 1. Find longest strict prefix match in LRU cache (strict so final token runs fresh -> logits!)
                         let mut best_idx: Option<usize> = None;
                         let mut best_len = 0usize;
-                        for (idx, snap) in prefix_cache.iter().enumerate() {
+                        for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
                             if snap.tokens.len() < prompt_len
                                 && snap.tokens.len() > best_len
                                 && job.prompt_tokens.starts_with(&snap.tokens)
@@ -465,25 +476,44 @@ fn spawn_gpu_worker(
                         }
 
                         let cached_tokens = if let Some(idx) = best_idx {
-                            let snap = prefix_cache.remove(idx).unwrap();
+                            let (snap, pinned) = prefix_cache.remove(idx).unwrap();
                             eng.restore_state(&snap);
                             let n = snap.tokens.len();
-                            prefix_cache.push_back(snap);
+                            prefix_cache.push_back((snap, pinned));
                             n
                         } else {
                             eng.reset_state();
                             0
                         };
 
-                        // 2. Prefill uncached suffix; snapshot right before the last token when >= 8 tokens
-                        let suffix = &job.prompt_tokens[cached_tokens..];
-                        let prefill_res = if suffix.len() >= 2 && prompt_len >= 8 {
+                        // 2. Prefill uncached suffix; checkpoint system-prompt prefix (if any) and final prompt-1
+                        let mut cursor = cached_tokens;
+                        let mut sys_err: Option<String> = None;
+                        if let Some(sys_len) = job.system_prefix_len {
+                            if sys_len > cursor && sys_len < prompt_len - 1 {
+                                match eng.prefill_tokens(&job.prompt_tokens[cursor..sys_len], false) {
+                                    Ok(_) => {
+                                        let snap = eng.snapshot_state(job.prompt_tokens[..sys_len].to_vec());
+                                        push_snapshot(&mut prefix_cache, snap, true, &metrics);
+                                        cursor = sys_len;
+                                    }
+                                    Err(e) => {
+                                        sys_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+
+                        let suffix = &job.prompt_tokens[cursor..];
+                        let prefill_res = if let Some(e) = sys_err {
+                            Err(e)
+                        } else if suffix.len() >= 2 && prompt_len >= 8 {
                             let body = &suffix[..suffix.len() - 1];
                             let last_tok = *suffix.last().unwrap();
                             match eng.prefill_tokens(body, false) {
                                 Ok(_) => {
                                     let snap = eng.snapshot_state(job.prompt_tokens[..prompt_len - 1].to_vec());
-                                    push_snapshot(&mut prefix_cache, snap, &metrics);
+                                    push_snapshot(&mut prefix_cache, snap, false, &metrics);
                                     eng.step_decode(last_tok)
                                 }
                                 Err(e) => Err(e),
@@ -913,7 +943,7 @@ fn spawn_gpu_worker(
                                 all_toks.extend_from_slice(&generated_ids[..processed_gen.min(generated_ids.len())]);
                                 if all_toks.len() == eng.pos() as usize && all_toks.len() >= 8 {
                                     let snap = eng.snapshot_state(all_toks);
-                                    push_snapshot(&mut prefix_cache, snap, &metrics);
+                                    push_snapshot(&mut prefix_cache, snap, false, &metrics);
                                 }
                             }
 
@@ -1162,6 +1192,34 @@ async fn handle_chat_completions(
     };
     let started_in_thinking = st.chat_format == ChatFormat::QwenChatMl && enable_thinking;
 
+    // Identify reusable system-prompt prefix boundary so independent requests sharing
+    // the same system prompt (schemas, tools, agent instructions) hit the prefix cache.
+    let system_prefix_len = if req.messages.first().is_some_and(|m| m.role == "system") && req.messages.len() >= 2 {
+        let sys_tpl_opts = ChatTemplateOptions {
+            enable_thinking,
+            preserve_thinking,
+            add_generation_prompt: false,
+        };
+        apply_chat_template(st.chat_format, &req.messages[..1], req.tools.as_deref(), &sys_tpl_opts)
+            .ok()
+            .and_then(|sys_fmt| {
+                let res = if st.chat_format == ChatFormat::Llama3 {
+                    st.tokenizer.encode_no_special(&sys_fmt)
+                } else {
+                    st.tokenizer.encode(&sys_fmt)
+                };
+                res.ok()
+            })
+            .filter(|sys_toks| {
+                sys_toks.len() >= 64
+                    && sys_toks.len() + 2 <= prompt_tokens.len()
+                    && prompt_tokens.starts_with(sys_toks)
+            })
+            .map(|sys_toks| sys_toks.len())
+    } else {
+        None
+    };
+
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048);
     let sampling = SamplingParams {
@@ -1178,6 +1236,7 @@ async fn handle_chat_completions(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
+        system_prefix_len,
         max_tokens,
         sampling,
         stop_sequences,
@@ -1392,6 +1451,7 @@ async fn handle_completions(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
+        system_prefix_len: None,
         max_tokens,
         sampling,
         stop_sequences,

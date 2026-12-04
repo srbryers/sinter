@@ -1,7 +1,12 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{json, Value};
+
+/// Default Hugging Face repository containing the official Qwen4-35B-A3B MTP draft weights (`mtp.*`).
+pub const DEFAULT_QWEN4_MTP_REPO: &str = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp";
 
 /// Return the Hugging Face Hub cache directory (`$HF_HOME/hub` or `$HOME/.cache/huggingface/hub`).
 pub fn hf_hub_dir() -> Option<PathBuf> {
@@ -229,6 +234,549 @@ pub fn resolve_or_download_model(spec: &str) -> Result<PathBuf, String> {
     ))
 }
 
+// ============================================================================
+// Pure-Rust Qwen4 MTP HTTP Range Extractor (484 MB instead of 22 GB!)
+// ============================================================================
+
+#[inline]
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+#[inline]
+fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let exp = (bits >> 23) & 0xFF;
+    if exp == 0xFF {
+        // NaN or Inf
+        let nan_bit = if (bits & 0x007F_FFFF) != 0 { 1u32 } else { 0u32 };
+        return ((bits >> 16) | nan_bit) as u16;
+    }
+    // Round-to-nearest-even
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal
+        let mut m = mant;
+        let mut e = 127i32 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        return f32::from_bits(sign | ((e as u32) << 23) | (m << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | (0xFF << 23) | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+#[derive(Clone)]
+struct RawTensor {
+    dtype: String,
+    shape: Vec<usize>,
+    data: Vec<u8>,
+}
+
+fn read_floats_from_tensor(t: &RawTensor) -> Result<Vec<f32>, String> {
+    match t.dtype.as_str() {
+        "BF16" => Ok(t
+            .data
+            .chunks_exact(2)
+            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()),
+        "F16" => Ok(t
+            .data
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()),
+        "F32" => Ok(t
+            .data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        other => Err(format!("Unsupported float dtype `{other}`")),
+    }
+}
+
+fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+    }
+    out
+}
+
+/// Affine-dequantize an MLX quantized tensor `(U32 weight, BF16/F16 scales, BF16/F16 biases)` to `f32`.
+fn affine_dequantize(
+    w_t: &RawTensor,
+    s_t: &RawTensor,
+    b_t: &RawTensor,
+    bits: usize,
+    group_size: usize,
+) -> Result<(Vec<usize>, Vec<f32>), String> {
+    if w_t.dtype != "U32" {
+        return Err(format!("Expected U32 quantized weight, got {}", w_t.dtype));
+    }
+    if bits != 4 && bits != 8 {
+        return Err(format!("Unsupported affine bit-width {bits}"));
+    }
+    let scales = read_floats_from_tensor(s_t)?;
+    let biases = read_floats_from_tensor(b_t)?;
+    let w_cols = *w_t.shape.last().ok_or("Empty weight shape")?;
+    let s_cols = *s_t.shape.last().ok_or("Empty scales shape")?;
+    let n_per_word = 32 / bits;
+    let k = w_cols * n_per_word;
+    if s_cols * group_size != k {
+        return Err(format!(
+            "Quant geometry mismatch: w_cols={w_cols} bits={bits} -> K={k}, but s_cols={s_cols} gs={group_size}"
+        ));
+    }
+    let rows: usize = w_t.shape[..w_t.shape.len() - 1].iter().product::<usize>().max(1);
+    let words_per_group = group_size / n_per_word;
+    let mask = (1u32 << bits) - 1;
+
+    let mut out = vec![0.0f32; rows * k];
+    for r in 0..rows {
+        let row_w_byte = r * w_cols * 4;
+        let row_s_off = r * s_cols;
+        let row_out = r * k;
+        for g in 0..s_cols {
+            let sc = scales[row_s_off + g];
+            let bi = biases[row_s_off + g];
+            let g_out = row_out + g * group_size;
+            let g_w_byte = row_w_byte + g * words_per_group * 4;
+            for wi in 0..words_per_group {
+                let off = g_w_byte + wi * 4;
+                let word = u32::from_le_bytes([
+                    w_t.data[off],
+                    w_t.data[off + 1],
+                    w_t.data[off + 2],
+                    w_t.data[off + 3],
+                ]);
+                let base = g_out + wi * n_per_word;
+                for slot in 0..n_per_word {
+                    let q = ((word >> (slot * bits)) & mask) as f32;
+                    out[base + slot] = q.mul_add(sc, bi);
+                }
+            }
+        }
+    }
+    let mut out_shape = w_t.shape.clone();
+    *out_shape.last_mut().unwrap() = k;
+    Ok((out_shape, out))
+}
+
+/// Affine-quantize an `f32` matrix (`shape = [..., K]`, `K % 64 == 0`) to MLX uniform `4-bit, group_size=64`.
+fn affine_quantize_q4_g64(shape: &[usize], vals: &[f32]) -> Result<(RawTensor, RawTensor, RawTensor), String> {
+    let k = *shape.last().ok_or("Empty shape")?;
+    if k % 64 != 0 {
+        return Err(format!("K={k} is not a multiple of 64"));
+    }
+    let rows: usize = shape[..shape.len() - 1].iter().product::<usize>().max(1);
+    let groups = k / 64;
+    let w_cols = k / 8;
+
+    let mut w_bytes = Vec::with_capacity(rows * w_cols * 4);
+    let mut s_bytes = Vec::with_capacity(rows * groups * 2);
+    let mut b_bytes = Vec::with_capacity(rows * groups * 2);
+
+    for r in 0..rows {
+        let row = &vals[r * k..(r + 1) * k];
+        for g in 0..groups {
+            let grp = &row[g * 64..(g + 1) * 64];
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for &x in grp {
+                if x < mn {
+                    mn = x;
+                }
+                if x > mx {
+                    mx = x;
+                }
+            }
+            let scale_f = if mx > mn { (mx - mn) / 15.0 } else { 0.0 };
+            // Store BF16 scale & bias, then quantize using the exact BF16 values that metal will read!
+            let sc_bf = f32_to_bf16(scale_f);
+            let bi_bf = f32_to_bf16(mn);
+            let sc = bf16_to_f32(sc_bf);
+            let bi = bf16_to_f32(bi_bf);
+            s_bytes.extend_from_slice(&sc_bf.to_le_bytes());
+            b_bytes.extend_from_slice(&bi_bf.to_le_bytes());
+
+            let inv_sc = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+            for wi in 0..8 {
+                let mut word = 0u32;
+                for slot in 0..8 {
+                    let x = grp[wi * 8 + slot];
+                    let q = if inv_sc > 0.0 {
+                        ((x - bi) * inv_sc).round().clamp(0.0, 15.0) as u32
+                    } else {
+                        0u32
+                    };
+                    word |= q << (slot * 4);
+                }
+                w_bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+
+    let mut w_shape = shape.to_vec();
+    *w_shape.last_mut().unwrap() = w_cols;
+    let mut s_shape = shape.to_vec();
+    *s_shape.last_mut().unwrap() = groups;
+
+    Ok((
+        RawTensor { dtype: "U32".to_string(), shape: w_shape, data: w_bytes },
+        RawTensor { dtype: "BF16".to_string(), shape: s_shape.clone(), data: s_bytes },
+        RawTensor { dtype: "BF16".to_string(), shape: s_shape, data: b_bytes },
+    ))
+}
+
+fn qwen4_mtp_k_for_prefix(prefix: &str, w_cols: usize, s_cols: usize) -> usize {
+    match prefix {
+        "mtp.fc_embedding"
+        | "mtp.fc_hidden"
+        | "mtp.layers.0.self_attn.q_proj"
+        | "mtp.layers.0.self_attn.k_proj"
+        | "mtp.layers.0.self_attn.v_proj"
+        | "mtp.layers.0.self_attn.indexer.index_qk_proj"
+        | "mtp.layers.0.mlp.shared_expert.gate_proj"
+        | "mtp.layers.0.mlp.shared_expert.up_proj"
+        | "mtp.layers.0.mlp.shared_expert_gate"
+        | "mtp.layers.0.mlp.switch_mlp.gate_proj"
+        | "mtp.layers.0.mlp.switch_mlp.up_proj" => 2048,
+        "mtp.hyper_connection_mixer.input_mix_weight_down"
+        | "mtp.layers.0.attn_hyper_connection.input_mix_weight_down"
+        | "mtp.layers.0.attn_hyper_connection.block_inject_weight"
+        | "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down"
+        | "mtp.layers.0.mlp_hyper_connection.block_inject_weight" => 8192,
+        "mtp.hyper_connection_mixer.input_mix_weight_up"
+        | "mtp.layers.0.attn_hyper_connection.input_mix_weight_up"
+        | "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up" => 256,
+        "mtp.layers.0.self_attn.o_proj" => 4096,
+        "mtp.layers.0.mlp.shared_expert.down_proj"
+        | "mtp.layers.0.mlp.switch_mlp.down_proj" => 512,
+        _ => {
+            // Fallback: assume group_size=64 if consistent
+            if w_cols == s_cols * 8 || w_cols == s_cols * 16 {
+                s_cols * 64
+            } else {
+                w_cols * 8
+            }
+        }
+    }
+}
+
+fn curl_fetch_bytes(url: &str, range: Option<(u64, u64)>, hf_tok: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL"]);
+    if let Some((start, end_incl)) = range {
+        cmd.args(["-H", &format!("Range: bytes={start}-{end_incl}")]);
+    }
+    if let Some(tok) = hf_tok {
+        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    }
+    cmd.arg(url);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run curl for {url}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("curl failed for {url} ({}): {}", out.status, stderr.trim()));
+    }
+    Ok(out.stdout)
+}
+
+fn write_safetensors_atomic(path: &Path, tensors: &BTreeMap<String, RawTensor>) -> Result<(), String> {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, t) in tensors {
+        let end = offset + t.data.len();
+        header.insert(
+            name.clone(),
+            json!({
+                "dtype": t.dtype,
+                "shape": t.shape,
+                "data_offsets": [offset, end],
+            }),
+        );
+        offset = end;
+    }
+    let header_bytes = serde_json::to_vec(&Value::Object(header))
+        .map_err(|e| format!("serialize safetensors header: {e}"))?;
+
+    let tmp_path = path.with_extension("safetensors.tmp");
+    let mut f = std::fs::File::create(&tmp_path)
+        .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+    f.write_all(&(header_bytes.len() as u64).to_le_bytes())
+        .map_err(|e| format!("write header len: {e}"))?;
+    f.write_all(&header_bytes)
+        .map_err(|e| format!("write header: {e}"))?;
+    for t in tensors.values() {
+        f.write_all(&t.data)
+            .map_err(|e| format!("write tensor data: {e}"))?;
+    }
+    f.sync_all().map_err(|e| format!("fsync {}: {e}", tmp_path.display()))?;
+    drop(f);
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
+    Ok(())
+}
+
+fn qwen4_mtp_cache_dir(repo_id: &str) -> Option<PathBuf> {
+    let hub = hf_hub_dir()?;
+    Some(hub.join("sinter-cache").join(format!("qwen4-mtp--{}", repo_id.replace('/', "--"))))
+}
+
+/// Return the cached extracted Qwen4 4-bit MTP directory for `repo_id` if already prepared.
+pub fn find_cached_qwen4_mtp(repo_id: &str) -> Option<PathBuf> {
+    let dir = qwen4_mtp_cache_dir(repo_id)?;
+    if dir.join("model.safetensors").is_file() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Extract and cache ONLY the ~484 MB Qwen4 MTP draft head (`mtp.*`) from a Hugging Face repo
+/// (such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) via HTTP Range requests, folding GemmaRMSNorm
+/// `1 + w`, merging `block_inject_weight`, and normalizing non-4-bit projections to uniform 4-bit `gs=64`.
+/// Requires zero Python or MLX dependencies and skips downloading the ~20 GB base weights.
+pub fn ensure_qwen4_mtp_repo(repo_id: &str) -> Result<PathBuf, String> {
+    if let Some(cached) = find_cached_qwen4_mtp(repo_id) {
+        return Ok(cached);
+    }
+    let out_dir = qwen4_mtp_cache_dir(repo_id)
+        .ok_or("Could not determine $HOME or $HF_HOME for Qwen4 MTP cache")?;
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
+
+    let hf_tok = std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    eprintln!("[sinter] Extracting Qwen4 MTP head (~484 MB) from `{repo_id}` via HTTP Range ...");
+    let idx_url = format!("https://huggingface.co/{repo_id}/raw/main/model.safetensors.index.json");
+    let idx_bytes = curl_fetch_bytes(&idx_url, None, hf_tok.as_deref())?;
+    let idx_json: Value = serde_json::from_slice(&idx_bytes)
+        .map_err(|e| format!("Invalid model.safetensors.index.json for `{repo_id}`: {e}"))?;
+    let weight_map = idx_json["weight_map"]
+        .as_object()
+        .ok_or("model.safetensors.index.json missing weight_map")?;
+
+    let mut shard_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in weight_map {
+        if k.starts_with("mtp.") {
+            if let Some(sh) = v.as_str() {
+                shard_keys.entry(sh.to_string()).or_default().push(k.clone());
+            }
+        }
+    }
+    if shard_keys.is_empty() {
+        return Err(format!("No `mtp.*` tensors found in `{repo_id}`"));
+    }
+
+    let mut raw_tensors: HashMap<String, RawTensor> = HashMap::new();
+
+    for (sh, keys) in &shard_keys {
+        let url = format!("https://huggingface.co/{repo_id}/resolve/main/{sh}");
+        let len_bytes = curl_fetch_bytes(&url, Some((0, 7)), hf_tok.as_deref())?;
+        if len_bytes.len() != 8 {
+            return Err(format!("Short safetensors header length read for {sh}"));
+        }
+        let hlen = u64::from_le_bytes(len_bytes[0..8].try_into().unwrap());
+        let hdr_bytes = curl_fetch_bytes(&url, Some((8, 8 + hlen - 1)), hf_tok.as_deref())?;
+        let hdr: Value = serde_json::from_slice(&hdr_bytes)
+            .map_err(|e| format!("Invalid safetensors header JSON for {sh}: {e}"))?;
+
+        let mut items: Vec<(u64, u64, String, String, Vec<usize>)> = Vec::with_capacity(keys.len());
+        for k in keys {
+            let meta = hdr
+                .get(k)
+                .ok_or_else(|| format!("Tensor `{k}` missing from header of {sh}"))?;
+            let offs = meta["data_offsets"]
+                .as_array()
+                .ok_or_else(|| format!("Tensor `{k}` missing data_offsets"))?;
+            let s = offs[0].as_u64().ok_or("bad offset start")?;
+            let e = offs[1].as_u64().ok_or("bad offset end")?;
+            let dtype = meta["dtype"].as_str().ok_or("bad dtype")?.to_string();
+            let shape: Vec<usize> = meta["shape"]
+                .as_array()
+                .ok_or("bad shape")?
+                .iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect();
+            items.push((s, e, k.clone(), dtype, shape));
+        }
+        items.sort_by_key(|it| it.0);
+
+        // Coalesce ranges separated by <= 2 MB into contiguous HTTP Range fetches
+        let mut groups: Vec<(u64, u64, Vec<(u64, u64, String, String, Vec<usize>)>)> = Vec::new();
+        for it in items {
+            if let Some(last) = groups.last_mut() {
+                if it.0 <= last.1 + 2 * 1024 * 1024 {
+                    if it.1 > last.1 {
+                        last.1 = it.1;
+                    }
+                    last.2.push(it);
+                    continue;
+                }
+            }
+            let (s, e) = (it.0, it.1);
+            groups.push((s, e, vec![it]));
+        }
+
+        let data_base = 8 + hlen;
+        for (s0, e0, group_items) in groups {
+            eprintln!(
+                "[sinter]   Fetching {sh} ({:.1} MB, {} tensors) ...",
+                (e0 - s0) as f64 / 1e6,
+                group_items.len()
+            );
+            let buf = curl_fetch_bytes(&url, Some((data_base + s0, data_base + e0 - 1)), hf_tok.as_deref())?;
+            if buf.len() as u64 != e0 - s0 {
+                return Err(format!(
+                    "Short HTTP Range read for {sh}: got {} bytes, expected {}",
+                    buf.len(),
+                    e0 - s0
+                ));
+            }
+            for (s, e, k, dtype, shape) in group_items {
+                let lo = (s - s0) as usize;
+                let hi = (e - s0) as usize;
+                raw_tensors.insert(k, RawTensor { dtype, shape, data: buf[lo..hi].to_vec() });
+            }
+        }
+    }
+
+    // 1. Fold `1 + w` into all 7 GemmaRMSNorm weights (unfolded in oQ4e-mtp!) -> BF16
+    const FOLD_SUFFIXES: [&str; 7] = [
+        "pre_fc_norm_embedding.weight",
+        "pre_fc_norm_hidden.weight",
+        "hc_norm.weight",
+        "q_norm.weight",
+        "k_norm.weight",
+        "q_layernorm.weight",
+        "k_layernorm.weight",
+    ];
+    let fold_keys: Vec<String> = raw_tensors
+        .keys()
+        .filter(|k| FOLD_SUFFIXES.iter().any(|suf| k.ends_with(suf)))
+        .cloned()
+        .collect();
+    for k in fold_keys {
+        let t = raw_tensors.get(&k).unwrap();
+        let mut vals = read_floats_from_tensor(t)?;
+        for v in &mut vals {
+            *v += 1.0;
+        }
+        let shape = t.shape.clone();
+        raw_tensors.insert(
+            k,
+            RawTensor { dtype: "BF16".to_string(), shape, data: f32_to_bf16_bytes(&vals) },
+        );
+    }
+
+    // 2. Merge block_inject_weight (4 rows) onto input_mix_weight_down (256 rows -> 260 rows)
+    for hc_base in [
+        "mtp.layers.0.attn_hyper_connection",
+        "mtp.layers.0.mlp_hyper_connection",
+    ] {
+        let dn_p = format!("{hc_base}.input_mix_weight_down");
+        let bi_p = format!("{hc_base}.block_inject_weight");
+        if !raw_tensors.contains_key(&format!("{bi_p}.weight")) {
+            continue;
+        }
+        let deq_prefix = |p: &str, map: &HashMap<String, RawTensor>| -> Result<(Vec<usize>, Vec<f32>), String> {
+            let w = map.get(&format!("{p}.weight")).ok_or_else(|| format!("missing {p}.weight"))?;
+            let s = map.get(&format!("{p}.scales")).ok_or_else(|| format!("missing {p}.scales"))?;
+            let b = map.get(&format!("{p}.biases")).ok_or_else(|| format!("missing {p}.biases"))?;
+            let w_cols = *w.shape.last().unwrap();
+            let s_cols = *s.shape.last().unwrap();
+            let k = qwen4_mtp_k_for_prefix(p, w_cols, s_cols);
+            let bits = (w_cols * 32) / k;
+            let gs = k / s_cols;
+            affine_dequantize(w, s, b, bits, gs)
+        };
+        let (dn_shape, mut merged) = deq_prefix(&dn_p, &raw_tensors)?;
+        let (bi_shape, bi_vals) = deq_prefix(&bi_p, &raw_tensors)?;
+        merged.extend_from_slice(&bi_vals);
+        let merged_shape = vec![dn_shape[0] + bi_shape[0], dn_shape[1]];
+        let (qw, qs, qb) = affine_quantize_q4_g64(&merged_shape, &merged)?;
+        raw_tensors.insert(format!("{dn_p}.weight"), qw);
+        raw_tensors.insert(format!("{dn_p}.scales"), qs);
+        raw_tensors.insert(format!("{dn_p}.biases"), qb);
+        for suf in ["weight", "scales", "biases"] {
+            raw_tensors.remove(&format!("{bi_p}.{suf}"));
+        }
+    }
+
+    // 3. Re-quantize any remaining non-(bits=4, gs=64) quantized projections to uniform 4-bit gs=64
+    let q_prefixes: Vec<String> = raw_tensors
+        .keys()
+        .filter_map(|k| k.strip_suffix(".scales").map(|s| s.to_string()))
+        .collect();
+    for p in q_prefixes {
+        let w = raw_tensors.get(&format!("{p}.weight")).ok_or_else(|| format!("missing {p}.weight"))?;
+        let s = raw_tensors.get(&format!("{p}.scales")).ok_or_else(|| format!("missing {p}.scales"))?;
+        let w_cols = *w.shape.last().unwrap();
+        let s_cols = *s.shape.last().unwrap();
+        let k = qwen4_mtp_k_for_prefix(&p, w_cols, s_cols);
+        let bits = (w_cols * 32) / k;
+        let gs = k / s_cols;
+        if bits == 4 && gs == 64 && s.dtype == "BF16" {
+            continue;
+        }
+        let b = raw_tensors.get(&format!("{p}.biases")).ok_or_else(|| format!("missing {p}.biases"))?;
+        let (shape, vals) = affine_dequantize(w, s, b, bits, gs)?;
+        let (qw, qs, qb) = affine_quantize_q4_g64(&shape, &vals)?;
+        raw_tensors.insert(format!("{p}.weight"), qw);
+        raw_tensors.insert(format!("{p}.scales"), qs);
+        raw_tensors.insert(format!("{p}.biases"), qb);
+    }
+
+    let ordered: BTreeMap<String, RawTensor> = raw_tensors.into_iter().collect();
+    let out_file = out_dir.join("model.safetensors");
+    write_safetensors_atomic(&out_file, &ordered)?;
+    let size_mb = std::fs::metadata(&out_file).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+    eprintln!(
+        "[sinter] Cached Qwen4 MTP head: {} ({:.1} MB, {} tensors)",
+        out_file.display(),
+        size_mb,
+        ordered.len()
+    );
+    Ok(out_dir)
+}
+
+/// Resolve a Qwen4 `--mtp` spec that may be a local directory OR a Hugging Face repo ID (`org/repo`).
+/// For repo IDs, extracts ONLY the ~484 MB MTP head via HTTP Range requests into the local cache.
+pub fn resolve_or_download_qwen4_mtp(spec: &str) -> Result<PathBuf, String> {
+    let as_path = PathBuf::from(spec);
+    if as_path.is_dir() {
+        return Ok(as_path);
+    }
+    if looks_like_repo_id(spec) {
+        return ensure_qwen4_mtp_repo(spec);
+    }
+    Err(format!(
+        "Qwen4 MTP path `{spec}` does not exist and is not a Hugging Face repo ID (`org/repo`)."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +790,44 @@ mod tests {
         assert!(!looks_like_repo_id("~/models/qwen"));
         assert!(!looks_like_repo_id("single-segment"));
         assert!(!looks_like_repo_id("a/b/c"));
+    }
+
+    #[test]
+    fn qwen4_mtp_affine_quant_roundtrip_and_safetensors_write() {
+        // Test 2 rows x 128 cols (2 groups of 64 per row)
+        let mut src = Vec::with_capacity(2 * 128);
+        for i in 0..256usize {
+            src.push(((i as f32) * 0.03125 - 4.0).sin() * 2.5);
+        }
+        let (qw, qs, qb) = affine_quantize_q4_g64(&[2, 128], &src).expect("quantize");
+        assert_eq!(qw.shape, vec![2, 16]);
+        assert_eq!(qs.shape, vec![2, 2]);
+        assert_eq!(qb.shape, vec![2, 2]);
+
+        let (deq_shape, deq) = affine_dequantize(&qw, &qs, &qb, 4, 64).expect("dequantize");
+        assert_eq!(deq_shape, vec![2, 128]);
+        let max_err = src
+            .iter()
+            .zip(deq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // 4-bit quantization of range ~5.0 has step ~0.33, max err <= 0.20
+        assert!(max_err < 0.22, "max_err too large: {max_err}");
+
+        // Verify atomic safetensors write produces a valid header + payload
+        let tmp = std::env::temp_dir().join(format!("sinter-mtp-test-{}.safetensors", std::process::id()));
+        let mut map = BTreeMap::new();
+        map.insert("t.weight".to_string(), qw);
+        map.insert("t.scales".to_string(), qs);
+        map.insert("t.biases".to_string(), qb);
+        write_safetensors_atomic(&tmp, &map).expect("write_safetensors_atomic");
+        let raw = std::fs::read(&tmp).expect("read back");
+        let _ = std::fs::remove_file(&tmp);
+        let hlen = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let hdr: Value = serde_json::from_slice(&raw[8..8 + hlen]).expect("parse header");
+        assert_eq!(hdr["t.weight"]["dtype"], "U32");
+        assert_eq!(hdr["t.scales"]["dtype"], "BF16");
+        let payload_len = raw.len() - 8 - hlen;
+        assert_eq!(payload_len, hdr["t.weight"]["data_offsets"][1].as_u64().unwrap() as usize);
     }
 }

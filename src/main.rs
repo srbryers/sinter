@@ -76,15 +76,26 @@ fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, St
     std::process::exit(1);
 }
 
-fn resolve_mtp_dir(args: &[String]) -> (Option<PathBuf>, bool) {
+fn resolve_mtp_dir(args: &[String], is_qwen4: bool) -> (Option<PathBuf>, bool) {
     if let Some(spec) = flag_val(args, "--mtp") {
-        match download::resolve_or_download_model(&spec) {
+        let res = if is_qwen4 {
+            download::resolve_or_download_qwen4_mtp(&spec)
+        } else {
+            download::resolve_or_download_model(&spec)
+        };
+        match res {
             Ok(p) => return (Some(p), true),
             Err(e) => {
                 eprintln!("Error resolving --mtp `{spec}`: {e}");
                 std::process::exit(1);
             }
         }
+    }
+    if is_qwen4 {
+        return (
+            download::find_cached_qwen4_mtp(download::DEFAULT_QWEN4_MTP_REPO),
+            false,
+        );
     }
     let auto = download::find_cached_snapshot(weights::DEFAULT_MTP_REPO)
         .filter(|p| p.join("model.safetensors").exists());
@@ -94,10 +105,12 @@ fn resolve_mtp_dir(args: &[String]) -> (Option<PathBuf>, bool) {
 fn print_usage() {
     println!(
         "sinter — Metal 4 persistent LLM inference engine for Apple Silicon\n\
-         Supports 4-bit MLX Qwen3.5 / Qwen3.6 / Qwen3-Next Hybrid MoE, Standard MoE (Qwen3-MoE / Mixtral / Qwen2-MoE / OLMoE), AND Dense Qwen3 / Llama 3 / Mistral models.\n\n\
+         Supports 4-bit MLX Qwen4 (HC+PLE+QSA+MTP), Qwen3.5 / Qwen3.6 / Qwen3-Next Hybrid MoE, Standard MoE, AND Dense Qwen3 / Llama 3 / Mistral models.\n\n\
          USAGE:\n\
          \tsinter pull <org/repo>                   Download a Hugging Face model into the local HF cache\n\
+         \tsinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range\n\
          \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)\n\
+         \tsinter --bench-qwen4 --model <repo>      Verify & benchmark Qwen4-35B-A3B (pass --mtp <repo-or-dir>)\n\
          \tsinter --bench-dense --model <repo>      Verify & benchmark a dense model (persistent B=1 + prefill + spec)\n\
          \tsinter --bench-moe --model <repo>        Verify & benchmark a standard MoE model (persistent B=1 + prefill)\n\
          \tsinter --bench-autoresearch              Run 4-workload speculative benchmark\n\
@@ -108,7 +121,7 @@ fn print_usage() {
          \t--host <addr>            Bind address (default: 127.0.0.1)\n\
          \t--port <port>            Bind port (default: 8089)\n\
          \t--model <path-or-repo>   Local snapshot directory or HF repo ID (default: {})\n\
-         \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-discovered if cached)\n\
+         \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
          \t--idle-unload-secs <n>   Unload GPU weights after idle seconds; 0 disables (default: 300)\n\
@@ -130,8 +143,26 @@ fn main() {
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("pull") {
+        if args.get(2).map(|s| s.as_str()) == Some("--mtp") {
+            let repo = args
+                .get(3)
+                .map(|s| s.as_str())
+                .unwrap_or(download::DEFAULT_QWEN4_MTP_REPO);
+            if !download::looks_like_repo_id(repo) {
+                eprintln!("Expected a Hugging Face repo ID in `org/repo` format, got `{repo}`.");
+                std::process::exit(1);
+            }
+            match download::ensure_qwen4_mtp_repo(repo) {
+                Ok(dir) => println!("Cached Qwen4 MTP head from `{repo}` at {}", dir.display()),
+                Err(e) => {
+                    eprintln!("sinter pull --mtp failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         let Some(repo) = args.get(2) else {
-            eprintln!("Usage: sinter pull <org/repo>");
+            eprintln!("Usage: sinter pull <org/repo>  OR  sinter pull --mtp [org/repo]");
             std::process::exit(1);
         };
         if !download::looks_like_repo_id(repo) {
@@ -179,10 +210,14 @@ fn main() {
             .unwrap_or(0);
         let tgs_override: Option<usize> = flag_val(&args, "--tgs").and_then(|s| s.parse().ok());
         let no_mtp = args.iter().any(|a| a == "--no-mtp");
+        let is_qwen4 = matches!(
+            config::detect_model_family(&model_dir),
+            Ok(config::ModelFamily::Qwen4Moe(_))
+        );
         let (mtp_dir, mtp_explicit) = if no_mtp || !speculative {
             (None, false)
         } else {
-            resolve_mtp_dir(&args)
+            resolve_mtp_dir(&args, is_qwen4)
         };
 
         let cfg = server::ServerConfig {
@@ -301,10 +336,13 @@ fn main() {
         if let Some(tgs) = flag_val(&args, "--tgs").and_then(|s| s.parse::<usize>().ok()) {
             eng.ctx.persistent_tgs = (tgs & !1).max(16);
         }
-        if let Some(mtp_p) = flag_val(&args, "--mtp").map(PathBuf::from) {
-            if let Err(e) = eng.attach_mtp(&mtp_p) {
-                eprintln!("Qwen4 attach_mtp failed: {e}");
-                std::process::exit(1);
+        if !args.iter().any(|a| a == "--no-mtp") {
+            let (mtp_opt, _) = resolve_mtp_dir(&args, true);
+            if let Some(mtp_p) = mtp_opt {
+                if let Err(e) = eng.attach_mtp(&mtp_p) {
+                    eprintln!("Qwen4 attach_mtp failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         if args.iter().any(|a| a == "--xray") {
@@ -449,7 +487,7 @@ fn main() {
 
     if mode_bench_auto {
         let (model_dir, _) = resolve_model_dir(&args, false);
-        let (mtp_opt, _) = resolve_mtp_dir(&args);
+        let (mtp_opt, _) = resolve_mtp_dir(&args, false);
         let mtp_dir = mtp_opt.unwrap_or_else(|| {
             eprintln!(
                 "Could not find MTP draft head `{}`. Run `sinter pull {}` or pass `--mtp <path-or-repo>`.",
@@ -478,7 +516,7 @@ fn main() {
 
     if mode_test_mtp {
         let (model_dir, _) = resolve_model_dir(&args, false);
-        let (mtp_opt, _) = resolve_mtp_dir(&args);
+        let (mtp_opt, _) = resolve_mtp_dir(&args, false);
         let mtp_dir = mtp_opt.unwrap_or_else(|| {
             eprintln!("MTP model not found; run `sinter pull {}` or pass `--mtp <path-or-repo>`.", weights::DEFAULT_MTP_REPO);
             std::process::exit(1);

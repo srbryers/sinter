@@ -38,16 +38,16 @@ Any 4-bit MLX affine (`group_size=64`, `BF16` or `F16` scales/norms) dense check
 
 ### Qwen4-35B-A3B (`mlx-community/Qwen4-35B-A3B-4bit-text`)
 
-Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx-lm 0.32.3.dev26` on the same 4-bit checkpoint (speculative column uses the 484 MB 4-bit official Qwen4 MTP head extracted from `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` with trimmed 65K draft vocab):
+Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx-lm 0.32.3.dev26` on the same 4-bit checkpoint (speculative column uses the 484 MB official Qwen4 MTP head auto-extracted via HTTP Range from `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` with trimmed 65K draft vocab):
 
 | Metric | Apple `mlx-lm 0.32.3.dev26` | `sinter` Base (`B=1`) | `sinter` MTP Speculative (Lossless) | Delta vs `mlx-lm` |
 |---|---|---|---|---|
-| **Decode (4-task avg / tg128)** | 21.88 tok/s | **83.62 tok/s** | **91.40 tok/s** (508 tok) | **3.82x raw / 4.18x spec** |
-| **Math (128 tok)** | 21.88 tok/s | 83.62 tok/s | **101.53 tok/s** (66.9% acc) | **4.64x** |
-| **JSON (128 tok)** | 21.88 tok/s | 83.62 tok/s | **98.00 tok/s** (64.6% acc) | **4.48x** |
-| **Code (128 tok)** | 21.88 tok/s | 83.62 tok/s | **88.72 tok/s** (67.4% acc) | **4.05x** |
-| **Prose (128 tok)** | 21.88 tok/s | 83.62 tok/s | **80.41 tok/s** (56.4% acc) | **3.68x** |
-| **Prompt prefill (`pp256`)** | 578.3 tok/s | **811.5–839.7 tok/s** | **811.5–839.7 tok/s** | **+40% to +45%** |
+| **Decode (4-task avg / tg128)** | 21.88 tok/s | **81.7–83.6 tok/s** | **92.14 tok/s** (508 tok) | **3.8x raw / 4.21x spec** |
+| **JSON (128 tok)** | 21.88 tok/s | 83.62 tok/s | **107.25 tok/s** (71.9% acc) | **4.90x** |
+| **Math (128 tok)** | 21.88 tok/s | 83.62 tok/s | **105.39 tok/s** (72.0% acc) | **4.82x** |
+| **Code (128 tok)** | 21.88 tok/s | 83.62 tok/s | **82.43–88.72 tok/s** | **3.8x–4.05x** |
+| **Prose (128 tok)** | 21.88 tok/s | 83.62 tok/s | **80.21 tok/s** (65.9% acc) | **3.67x** |
+| **Prompt prefill (`pp256`)** | 578.3 tok/s | **811.5–879.2 tok/s** | **811.5–879.2 tok/s** | **+40% to +52%** |
 | **GPU weight RAM** | 31.50 GB | **19.75 GB** | **20.23 GB** | **36% less RAM** |
 
 ### Qwen3.6-35B-A3B (`mlx-community/Qwen3.6-35B-A3B-4bit`)
@@ -99,10 +99,13 @@ cargo build --release
 2. **Pull or serve any supported Hugging Face model in one command** (downloads into `$HF_HOME/hub` or `~/.cache/huggingface/hub` using `hf` if installed, or macOS built-in `curl` with resumable transfers):
 
 ```bash
-# Serve Qwen4-35B-A3B (auto-downloads from Hugging Face if not cached)
-./target/release/sinter serve mlx-community/Qwen4-35B-A3B-4bit-text --port 8089
+# Serve Qwen4-35B-A3B with one-command MTP (auto-extracts ONLY the 484 MB MTP head via HTTP Range!)
+./target/release/sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
+  --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
+  --port 8089
 
-# Or run the Qwen4 benchmark directly (pass --mtp <dir> for lossless MTP speculative decode)
+# Or pre-pull just the 484 MB Qwen4 MTP head once (auto-discovered on future Qwen4 runs)
+./target/release/sinter pull --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp
 ./target/release/sinter --bench-qwen4 --model mlx-community/Qwen4-35B-A3B-4bit-text
 
 # Optional: pull the Qwen3.6 MTP draft head for 3-4x speculative decode speed on Qwen3.6

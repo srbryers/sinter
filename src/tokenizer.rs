@@ -334,19 +334,34 @@ pub fn apply_qwen36_chat_template(
 
 pub struct QwenTokenizer {
     inner: Tokenizer,
+    think_end_id: Option<u32>,
+    tool_call_start_id: Option<u32>,
+    tool_call_end_id: Option<u32>,
 }
 
 impl QwenTokenizer {
+    fn from_inner(inner: Tokenizer) -> Self {
+        let think_end_id = inner.token_to_id("</think>");
+        let tool_call_start_id = inner.token_to_id("<tool_call>");
+        let tool_call_end_id = inner.token_to_id("</tool_call>");
+        Self {
+            inner,
+            think_end_id,
+            tool_call_start_id,
+            tool_call_end_id,
+        }
+    }
+
     pub fn load(model_dir: &Path) -> Result<Self, String> {
         if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
             let gf = crate::gguf::GgufFile::open(&gguf_path)?;
             let inner = gf.build_tokenizer()?;
-            return Ok(Self { inner });
+            return Ok(Self::from_inner(inner));
         }
         let path = model_dir.join("tokenizer.json");
         let inner = Tokenizer::from_file(&path)
             .map_err(|e| format!("Failed to load tokenizer from {}: {e}", path.display()))?;
-        Ok(Self { inner })
+        Ok(Self::from_inner(inner))
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
@@ -395,6 +410,21 @@ impl StreamTextSplitter {
 
     /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
+        if self.in_thinking && tok.think_end_id == Some(id) {
+            let reason_tail = std::mem::take(&mut self.pending_close_check);
+            self.in_thinking = false;
+            self.skip_leading_newlines = true;
+            return (reason_tail, String::new());
+        }
+        if !self.in_thinking {
+            if tok.tool_call_start_id == Some(id) {
+                self.skip_leading_newlines = false;
+                return (String::new(), "<tool_call>".to_string());
+            }
+            if tok.tool_call_end_id == Some(id) {
+                return (String::new(), "</tool_call>".to_string());
+            }
+        }
         self.tokens.push(id);
         let full = match tok.decode(&self.tokens, true) {
             Ok(s) => s,

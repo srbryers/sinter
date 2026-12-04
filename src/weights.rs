@@ -1159,4 +1159,456 @@ impl Qwen36Weights {
             layers,
         })
     }
+
+    /// Load a Hybrid MoE GGUF (`qwen35moe`, `qwen36moe`, `qwen3next`) directly into sinter's
+    /// packed Q4/Q8 BF16 `StorageModePrivate` GPU arenas.
+    pub fn load_gguf(ctx: &mut Metal4Context, gguf_path: &Path, cfg: &ModelConfig) -> Result<Self, String> {
+        use crate::gguf::{
+            dequant_row_f32, f32_to_bf16, ggml_row_bytes, ggml_type_name,
+            quantize_row_to_packed_q4_bf16, quantize_row_to_packed_q8_bf16, GgufFile,
+        };
+
+        let t0 = Instant::now();
+        let gf = GgufFile::open(gguf_path)?;
+        let file = File::open(gguf_path)
+            .map_err(|e| format!("Failed opening Hybrid MoE GGUF {}: {e}", gguf_path.display()))?;
+
+        let vocab = cfg.vocab_size;
+        let h = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let num_exp = cfg.num_experts;
+        let num_layers = cfg.num_layers;
+
+        let sample_type = gf
+            .tensors
+            .get("blk.0.ffn_gate_exps.weight")
+            .map(|t| ggml_type_name(t.ggml_type))
+            .unwrap_or("GGUF");
+        eprintln!(
+            "[sinter] Loading Hybrid MoE GGUF v{} ({}, {}, {}L, E={} top-{}) from {} -> packed Metal 4 Q4/Q8 ...",
+            gf.version,
+            gf.arch(),
+            sample_type,
+            num_layers,
+            num_exp,
+            cfg.top_k,
+            gguf_path.display()
+        );
+
+        let pack_lib = ctx.compile_library(PACK_SHADER)?;
+        let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .clamp(1, 16);
+
+        let copy_stage_to_private = |ctx: &mut Metal4Context,
+                                     stage_buf: &Retained<ProtocolObject<dyn MTLBuffer>>,
+                                     total_bytes: usize|
+         -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64), String> {
+            let alloc_sz = align256(total_bytes.max(256));
+            let priv_buf = ctx.alloc_private(alloc_sz)?;
+            let priv_addr = priv_buf.gpuAddress();
+            let args_buf = ctx.alloc_shared_untracked(256)?;
+            unsafe {
+                *(args_buf.contents().as_ptr() as *mut u32) = (alloc_sz / 4) as u32;
+            }
+            let staging_rs = ctx.new_residency_set(4)?;
+            let stage_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**stage_buf);
+            staging_rs.addAllocation(stage_alloc);
+            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
+            staging_rs.addAllocation(args_alloc);
+            staging_rs.commit();
+            staging_rs.requestResidency();
+            ctx.commit_residency();
+
+            let cb = ctx.new_command_buffer4()?;
+            cb.useResidencySet(&staging_rs);
+            let enc = cb.computeCommandEncoder().ok_or("hybrid gguf copy encoder failed")?;
+            enc.setComputePipelineState(&p_copy_u32);
+            ctx.bind_addr(stage_buf.gpuAddress(), 0);
+            ctx.bind_addr(priv_addr, 1);
+            ctx.bind_addr(args_buf.gpuAddress(), 2);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((alloc_sz / 4 + 255) / 256, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            enc.endEncoding();
+            ctx.submit_and_wait4(&cb)?;
+
+            staging_rs.removeAllAllocations();
+            staging_rs.commit();
+            drop(args_buf);
+            drop(staging_rs);
+            Ok((priv_buf, priv_addr, alloc_sz as u64))
+        };
+
+        let write_1d_bf16 = |dst_slice: &mut [u8], name: &str, len: usize| -> Result<(), String> {
+            let vals = gf.read_1d_f32(&file, name, len)?;
+            for (i, &val) in vals.iter().enumerate() {
+                let bf = f32_to_bf16(val).to_le_bytes();
+                dst_slice[i * 2] = bf[0];
+                dst_slice[i * 2 + 1] = bf[1];
+            }
+            Ok(())
+        };
+
+        let write_a_log_bf16 = |dst_slice: &mut [u8], name: &str, len: usize| -> Result<(), String> {
+            // llama.cpp stores `ssm_a = -exp(A_log)` (negative); qwen36.metal expects `A_log`!
+            let vals = gf.read_1d_f32(&file, name, len)?;
+            for (i, &val) in vals.iter().enumerate() {
+                let a_log = if val < 0.0 { (-val).max(1e-12).ln() } else { val };
+                let bf = f32_to_bf16(a_log).to_le_bytes();
+                dst_slice[i * 2] = bf[0];
+                dst_slice[i * 2 + 1] = bf[1];
+            }
+            Ok(())
+        };
+
+        let write_router_q8 = |dst_slice: &mut [u8], l: usize| -> Result<(), String> {
+            let q8_rb = (h / 64) * 68;
+            let (info, raw) = gf.read_tensor_bytes(&file, &format!("blk.{l}.ffn_gate_inp.weight"))?;
+            let rb = ggml_row_bytes(info.ggml_type, h)?;
+            let mut f32_row = vec![0.0f32; h];
+            for r in 0..num_exp {
+                dequant_row_f32(info.ggml_type, &raw[r * rb..(r + 1) * rb], &mut f32_row)?;
+                quantize_row_to_packed_q8_bf16(&f32_row, &mut dst_slice[r * q8_rb..(r + 1) * q8_rb]);
+            }
+            let sh = gf.read_1d_f32(&file, &format!("blk.{l}.ffn_gate_inp_shexp.weight"), h)?;
+            quantize_row_to_packed_q8_bf16(&sh, &mut dst_slice[num_exp * q8_rb..(num_exp + 1) * q8_rb]);
+            Ok(())
+        };
+
+        let write_rows_q4 = |dst_slice: &mut [u8], name: &str, total_rows: usize, k: usize| -> Result<(), String> {
+            let (info, raw) = gf.read_tensor_bytes(&file, name)?;
+            let n_elems: usize = info.dims.iter().copied().product();
+            if n_elems != total_rows * k || info.dims.first().copied() != Some(k) {
+                return Err(format!(
+                    "Hybrid MoE GGUF tensor `{name}` shape mismatch: expected [{k}, ... ({total_rows} rows)], got {:?}",
+                    info.dims
+                ));
+            }
+            let raw_rb = ggml_row_bytes(info.ggml_type, k)?;
+            let dst_rb = (k / 64) * 36;
+            let ggml_type = info.ggml_type;
+            let rows_per_t = total_rows.div_ceil(n_threads).max(1);
+            std::thread::scope(|s| -> Result<(), String> {
+                let mut handles = Vec::with_capacity(n_threads);
+                let mut rem = dst_slice;
+                let mut r0 = 0usize;
+                while r0 < total_rows {
+                    let r1 = (r0 + rows_per_t).min(total_rows);
+                    let cnt = r1 - r0;
+                    let (chunk, rest) = rem.split_at_mut(cnt * dst_rb);
+                    rem = rest;
+                    let raw_ref = &raw;
+                    handles.push(s.spawn(move || -> Result<(), String> {
+                        let mut f32_row = vec![0.0f32; k];
+                        for lr in 0..cnt {
+                            let r = r0 + lr;
+                            dequant_row_f32(ggml_type, &raw_ref[r * raw_rb..(r + 1) * raw_rb], &mut f32_row)?;
+                            quantize_row_to_packed_q4_bf16(&f32_row, &mut chunk[lr * dst_rb..(lr + 1) * dst_rb]);
+                        }
+                        Ok(())
+                    }));
+                    r0 = r1;
+                }
+                for h_res in handles {
+                    h_res.join().map_err(|_| format!("Hybrid GGUF pack panic on `{name}`"))??;
+                }
+                Ok(())
+            })
+        };
+
+        let write_gate_up_rows_q4 = |dst_slice: &mut [u8], g_name: &str, u_name: &str, total_rows: usize, k: usize| -> Result<(), String> {
+            let (g_info, g_raw) = gf.read_tensor_bytes(&file, g_name)?;
+            let (u_info, u_raw) = gf.read_tensor_bytes(&file, u_name)?;
+            let g_rb = ggml_row_bytes(g_info.ggml_type, k)?;
+            let u_rb = ggml_row_bytes(u_info.ggml_type, k)?;
+            let half_rb = (k / 64) * 36;
+            let full_rb = half_rb * 2;
+            let g_ty = g_info.ggml_type;
+            let u_ty = u_info.ggml_type;
+            let rows_per_t = total_rows.div_ceil(n_threads).max(1);
+            std::thread::scope(|s| -> Result<(), String> {
+                let mut handles = Vec::with_capacity(n_threads);
+                let mut rem = dst_slice;
+                let mut r0 = 0usize;
+                while r0 < total_rows {
+                    let r1 = (r0 + rows_per_t).min(total_rows);
+                    let cnt = r1 - r0;
+                    let (chunk, rest) = rem.split_at_mut(cnt * full_rb);
+                    rem = rest;
+                    let g_ref = &g_raw;
+                    let u_ref = &u_raw;
+                    handles.push(s.spawn(move || -> Result<(), String> {
+                        let mut f32_row = vec![0.0f32; k];
+                        for lr in 0..cnt {
+                            let r = r0 + lr;
+                            let out = &mut chunk[lr * full_rb..(lr + 1) * full_rb];
+                            dequant_row_f32(g_ty, &g_ref[r * g_rb..(r + 1) * g_rb], &mut f32_row)?;
+                            quantize_row_to_packed_q4_bf16(&f32_row, &mut out[..half_rb]);
+                            dequant_row_f32(u_ty, &u_ref[r * u_rb..(r + 1) * u_rb], &mut f32_row)?;
+                            quantize_row_to_packed_q4_bf16(&f32_row, &mut out[half_rb..]);
+                        }
+                        Ok(())
+                    }));
+                    r0 = r1;
+                }
+                for h_res in handles {
+                    h_res.join().map_err(|_| format!("Hybrid GGUF gate_up panic on `{g_name}`"))??;
+                }
+                Ok(())
+            })
+        };
+
+        let layers_per_arena = 2usize;
+        let mut private_buffers = Vec::with_capacity(1 + num_layers.div_ceil(layers_per_arena));
+        let mut total_weight_bytes = 0u64;
+
+        // Pass 0: embed_tokens, final_norm, lm_head
+        let (embed_tokens, final_norm, lm_head) = {
+            let mut cur = 0usize;
+            let mut reserve = |bytes: usize| -> usize {
+                let off = align256(cur);
+                cur = off + bytes;
+                off
+            };
+            let embed_bytes = packed_q4_bytes(vocab, h);
+            let embed_off = reserve(embed_bytes);
+            let fn_bytes = h * 2;
+            let fn_off = reserve(fn_bytes);
+            let has_out = !cfg.tie_word_embeddings && gf.tensors.contains_key("output.weight");
+            let lm_off = if has_out { reserve(embed_bytes) } else { embed_off };
+            let total_sz = align256(cur);
+
+            let stage_buf = ctx.alloc_shared_untracked(total_sz)?;
+            let sb = unsafe { std::slice::from_raw_parts_mut(stage_buf.contents().as_ptr() as *mut u8, total_sz) };
+            write_rows_q4(&mut sb[embed_off..embed_off + embed_bytes], "token_embd.weight", vocab, h)?;
+            write_1d_bf16(&mut sb[fn_off..fn_off + fn_bytes], "output_norm.weight", h)?;
+            if has_out {
+                write_rows_q4(&mut sb[lm_off..lm_off + embed_bytes], "output.weight", vocab, h)?;
+            }
+            let (priv_buf, base_addr, sz) = copy_stage_to_private(ctx, &stage_buf, total_sz)?;
+            total_weight_bytes += sz;
+            private_buffers.push(priv_buf);
+            drop(stage_buf);
+
+            (
+                QWeight { packed: base_addr + embed_off as u64, m: vocab as u32, k: h as u32 },
+                base_addr + fn_off as u64,
+                QWeight { packed: base_addr + lm_off as u64, m: vocab as u32, k: h as u32 },
+            )
+        };
+
+        enum GgufAttnOffs {
+            Linear {
+                qkv: usize,
+                z: usize,
+                a: usize,
+                b: usize,
+                conv1d: usize,
+                a_log: usize,
+                dt_bias: usize,
+                norm: usize,
+                out: usize,
+            },
+            Full {
+                q: usize,
+                k: usize,
+                v: usize,
+                q_norm: usize,
+                k_norm: usize,
+                o: usize,
+            },
+        }
+        struct GgufHybridLayerOffs {
+            in_ln: usize,
+            post_ln: usize,
+            attn: GgufAttnOffs,
+            router: usize,
+            sw_gu: usize,
+            sw_dn: usize,
+            sh_gu: usize,
+            sh_dn: usize,
+        }
+
+        let qkv_bytes = packed_q4_bytes(8192, h);
+        let z_bytes = packed_q4_bytes(4096, h);
+        let ab_bytes = packed_q4_bytes(32, h);
+        let kv_bytes = packed_q4_bytes(512, h);
+        let out_bytes = packed_q4_bytes(h, 4096);
+        let router_bytes = (num_exp + 1) * (h / 64) * 68;
+        let sw_gu_bytes = packed_q4_bytes(num_exp * inter, h) * 2;
+        let sw_dn_bytes = packed_q4_bytes(num_exp * h, inter);
+        let sh_gu_bytes = packed_q4_bytes(inter, h) * 2;
+        let sh_dn_bytes = packed_q4_bytes(h, inter);
+        let h_bf16 = h * 2;
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for chunk_start in (0..num_layers).step_by(layers_per_arena) {
+            let chunk_end = (chunk_start + layers_per_arena).min(num_layers);
+            let mut cur = 0usize;
+            let mut reserve = |bytes: usize| -> usize {
+                let off = align256(cur);
+                cur = off + bytes;
+                off
+            };
+            let mut offs = Vec::with_capacity(chunk_end - chunk_start);
+            for l in chunk_start..chunk_end {
+                let in_ln = reserve(h_bf16);
+                let post_ln = reserve(h_bf16);
+                let attn = if cfg.layer_is_linear[l] {
+                    GgufAttnOffs::Linear {
+                        qkv: reserve(qkv_bytes),
+                        z: reserve(z_bytes),
+                        a: reserve(ab_bytes),
+                        b: reserve(ab_bytes),
+                        conv1d: reserve(8192 * 4 * 2),
+                        a_log: reserve(32 * 2),
+                        dt_bias: reserve(32 * 2),
+                        norm: reserve(128 * 2),
+                        out: reserve(out_bytes),
+                    }
+                } else {
+                    GgufAttnOffs::Full {
+                        q: reserve(qkv_bytes),
+                        k: reserve(kv_bytes),
+                        v: reserve(kv_bytes),
+                        q_norm: reserve(256 * 2),
+                        k_norm: reserve(256 * 2),
+                        o: reserve(out_bytes),
+                    }
+                };
+                let router = reserve(router_bytes);
+                let sw_gu = reserve(sw_gu_bytes);
+                let sw_dn = reserve(sw_dn_bytes);
+                let sh_gu = reserve(sh_gu_bytes);
+                let sh_dn = reserve(sh_dn_bytes);
+                offs.push(GgufHybridLayerOffs { in_ln, post_ln, attn, router, sw_gu, sw_dn, sh_gu, sh_dn });
+            }
+
+            let total_sz = align256(cur);
+            let stage_buf = ctx.alloc_shared_untracked(total_sz)?;
+            let sb = unsafe { std::slice::from_raw_parts_mut(stage_buf.contents().as_ptr() as *mut u8, total_sz) };
+
+            for (idx, l) in (chunk_start..chunk_end).enumerate() {
+                let o = &offs[idx];
+                write_1d_bf16(&mut sb[o.in_ln..o.in_ln + h_bf16], &format!("blk.{l}.attn_norm.weight"), h)?;
+                let post_name = if gf.tensors.contains_key(&format!("blk.{l}.post_attention_norm.weight")) {
+                    format!("blk.{l}.post_attention_norm.weight")
+                } else {
+                    format!("blk.{l}.ffn_norm.weight")
+                };
+                write_1d_bf16(&mut sb[o.post_ln..o.post_ln + h_bf16], &post_name, h)?;
+
+                match &o.attn {
+                    GgufAttnOffs::Linear { qkv, z, a, b, conv1d, a_log, dt_bias, norm, out } => {
+                        write_rows_q4(&mut sb[*qkv..*qkv + qkv_bytes], &format!("blk.{l}.attn_qkv.weight"), 8192, h)?;
+                        write_rows_q4(&mut sb[*z..*z + z_bytes], &format!("blk.{l}.attn_gate.weight"), 4096, h)?;
+                        write_rows_q4(&mut sb[*a..*a + ab_bytes], &format!("blk.{l}.ssm_alpha.weight"), 32, h)?;
+                        write_rows_q4(&mut sb[*b..*b + ab_bytes], &format!("blk.{l}.ssm_beta.weight"), 32, h)?;
+                        write_1d_bf16(&mut sb[*conv1d..*conv1d + 8192 * 4 * 2], &format!("blk.{l}.ssm_conv1d.weight"), 8192 * 4)?;
+                        write_a_log_bf16(&mut sb[*a_log..*a_log + 32 * 2], &format!("blk.{l}.ssm_a"), 32)?;
+                        write_1d_bf16(&mut sb[*dt_bias..*dt_bias + 32 * 2], &format!("blk.{l}.ssm_dt.bias"), 32)?;
+                        write_1d_bf16(&mut sb[*norm..*norm + 128 * 2], &format!("blk.{l}.ssm_norm.weight"), 128)?;
+                        write_rows_q4(&mut sb[*out..*out + out_bytes], &format!("blk.{l}.ssm_out.weight"), h, 4096)?;
+                    }
+                    GgufAttnOffs::Full { q, k, v, q_norm, k_norm, o: oo } => {
+                        write_rows_q4(&mut sb[*q..*q + qkv_bytes], &format!("blk.{l}.attn_q.weight"), 8192, h)?;
+                        write_rows_q4(&mut sb[*k..*k + kv_bytes], &format!("blk.{l}.attn_k.weight"), 512, h)?;
+                        write_rows_q4(&mut sb[*v..*v + kv_bytes], &format!("blk.{l}.attn_v.weight"), 512, h)?;
+                        write_1d_bf16(&mut sb[*q_norm..*q_norm + 256 * 2], &format!("blk.{l}.attn_q_norm.weight"), 256)?;
+                        write_1d_bf16(&mut sb[*k_norm..*k_norm + 256 * 2], &format!("blk.{l}.attn_k_norm.weight"), 256)?;
+                        write_rows_q4(&mut sb[*oo..*oo + out_bytes], &format!("blk.{l}.attn_output.weight"), h, 4096)?;
+                    }
+                }
+
+                write_router_q8(&mut sb[o.router..o.router + router_bytes], l)?;
+                write_gate_up_rows_q4(
+                    &mut sb[o.sw_gu..o.sw_gu + sw_gu_bytes],
+                    &format!("blk.{l}.ffn_gate_exps.weight"),
+                    &format!("blk.{l}.ffn_up_exps.weight"),
+                    num_exp * inter,
+                    h,
+                )?;
+                write_rows_q4(
+                    &mut sb[o.sw_dn..o.sw_dn + sw_dn_bytes],
+                    &format!("blk.{l}.ffn_down_exps.weight"),
+                    num_exp * h,
+                    inter,
+                )?;
+                write_gate_up_rows_q4(
+                    &mut sb[o.sh_gu..o.sh_gu + sh_gu_bytes],
+                    &format!("blk.{l}.ffn_gate_shexp.weight"),
+                    &format!("blk.{l}.ffn_up_shexp.weight"),
+                    inter,
+                    h,
+                )?;
+                write_rows_q4(
+                    &mut sb[o.sh_dn..o.sh_dn + sh_dn_bytes],
+                    &format!("blk.{l}.ffn_down_shexp.weight"),
+                    h,
+                    inter,
+                )?;
+            }
+
+            let (priv_buf, base_addr, sz) = copy_stage_to_private(ctx, &stage_buf, total_sz)?;
+            total_weight_bytes += sz;
+            private_buffers.push(priv_buf);
+            drop(stage_buf);
+
+            let r_addr = |off: usize| base_addr + off as u64;
+            for o in offs {
+                let attn = match o.attn {
+                    GgufAttnOffs::Linear { qkv, z, a, b, conv1d, a_log, dt_bias, norm, out } => {
+                        AttnWeights::Linear(DeltaNetWeights {
+                            in_proj_qkv: QWeight { packed: r_addr(qkv), m: 8192, k: h as u32 },
+                            in_proj_z: QWeight { packed: r_addr(z), m: 4096, k: h as u32 },
+                            in_proj_a: QWeight { packed: r_addr(a), m: 32, k: h as u32 },
+                            in_proj_b: QWeight { packed: r_addr(b), m: 32, k: h as u32 },
+                            conv1d_w: r_addr(conv1d),
+                            a_log: r_addr(a_log),
+                            dt_bias: r_addr(dt_bias),
+                            norm_w: r_addr(norm),
+                            out_proj: QWeight { packed: r_addr(out), m: h as u32, k: 4096 },
+                        })
+                    }
+                    GgufAttnOffs::Full { q, k, v, q_norm, k_norm, o: oo } => {
+                        AttnWeights::Full(FullAttnWeights {
+                            q_proj: QWeight { packed: r_addr(q), m: 8192, k: h as u32 },
+                            k_proj: QWeight { packed: r_addr(k), m: 512, k: h as u32 },
+                            v_proj: QWeight { packed: r_addr(v), m: 512, k: h as u32 },
+                            q_norm: r_addr(q_norm),
+                            k_norm: r_addr(k_norm),
+                            o_proj: QWeight { packed: r_addr(oo), m: h as u32, k: 4096 },
+                        })
+                    }
+                };
+                layers.push(LayerWeights {
+                    input_layernorm: r_addr(o.in_ln),
+                    post_attention_layernorm: r_addr(o.post_ln),
+                    attn,
+                    mlp: MoeWeights {
+                        router_p: r_addr(o.router),
+                        switch_gate_up: QWeight { packed: r_addr(o.sw_gu), m: inter as u32, k: h as u32 },
+                        switch_down: QWeight { packed: r_addr(o.sw_dn), m: h as u32, k: inter as u32 },
+                        shared_gate_up: QWeight { packed: r_addr(o.sh_gu), m: inter as u32, k: h as u32 },
+                        shared_down: QWeight { packed: r_addr(o.sh_dn), m: h as u32, k: inter as u32 },
+                    },
+                });
+            }
+        }
+
+        Ok(Self {
+            private_buffers,
+            total_weight_bytes,
+            load_seconds: t0.elapsed().as_secs_f64(),
+            embed_tokens,
+            final_norm,
+            lm_head,
+            layers,
+        })
+    }
 }

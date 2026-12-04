@@ -44,7 +44,7 @@ pub struct DenseConfig {
 pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
     if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
         let gf = crate::gguf::GgufFile::open(&gguf_path)?;
-        return Ok(ModelFamily::Dense(gf.to_dense_config()?));
+        return gf.detect_model_family();
     }
     let cfg_path = model_dir.join("config.json");
     let text = std::fs::read_to_string(&cfg_path)
@@ -171,9 +171,9 @@ impl DenseConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.quant_bits != 4 || self.quant_group_size != 64 {
+        if (self.quant_bits != 4 && self.quant_bits != 8) || self.quant_group_size != 64 {
             return Err(format!(
-                "Unsupported quantization for `{}`: {}-bit group_size={} (sinter requires 4-bit MLX affine group_size=64)",
+                "Unsupported quantization for `{}`: {}-bit group_size={} (sinter requires 4-bit or 8-bit group_size=64)",
                 self.model_type, self.quant_bits, self.quant_group_size
             ));
         }
@@ -282,6 +282,7 @@ impl DenseConfig {
              #define DENSE_USE_TG_INTER {}\n\
              #define DENSE_TG_XH_LEN {}u\n\
              #define DENSE_TG_GSUM_LEN {}u\n\
+             #define DENSE_QUANT_BITS {}\n\
              #define SB_TYPE {}\n\
              #define SB2_TYPE {}\n\
              constant float DENSE_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
@@ -306,6 +307,7 @@ impl DenseConfig {
             use_tg_inter,
             tg_xh_len,
             tg_gsum_len,
+            self.quant_bits,
             sb_type,
             sb2_type,
             rope_half,
@@ -480,9 +482,9 @@ impl StandardMoeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.quant_bits != 4 || self.quant_group_size != 64 {
+        if (self.quant_bits != 4 && self.quant_bits != 8) || self.quant_group_size != 64 {
             return Err(format!(
-                "Unsupported quantization for `{}`: {}-bit group_size={} (sinter requires 4-bit MLX affine group_size=64)",
+                "Unsupported quantization for `{}`: {}-bit group_size={} (sinter requires 4-bit or 8-bit group_size=64)",
                 self.model_type, self.quant_bits, self.quant_group_size
             ));
         }

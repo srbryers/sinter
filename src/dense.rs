@@ -183,6 +183,11 @@ fn packed_q4_bytes(total_rows: usize, k: usize) -> usize {
     total_rows * (k / 64) * 36
 }
 
+fn packed_q_bytes(total_rows: usize, k: usize, quant_bits: usize) -> usize {
+    let group_bytes = if quant_bits == 8 { 68 } else { 36 };
+    total_rows * (k / 64) * group_bytes
+}
+
 struct RawQ4 {
     w: u64,
     s: u64,
@@ -757,7 +762,8 @@ impl DenseWeights {
     pub fn load_gguf(ctx: &mut Metal4Context, gguf_path: &Path, cfg: &DenseConfig) -> Result<Self, String> {
         use crate::gguf::{
             dequant_row_f32, f32_to_bf16, ggml_row_bytes, ggml_type_name,
-            interleaved_rope_src_row, quantize_row_to_packed_q4_bf16, GgufFile,
+            interleaved_rope_src_row, quantize_row_to_packed_q4_bf16,
+            quantize_row_to_packed_q8_bf16, GgufFile,
         };
 
         let t0 = Instant::now();
@@ -771,6 +777,8 @@ impl DenseWeights {
         let kv_dim = cfg.kv_dim();
         let hd = cfg.head_dim;
         let v = cfg.vocab_size;
+        let qbits = cfg.quant_bits;
+        let group_bytes = if qbits == 8 { 68usize } else { 36usize };
         let unpermute_rope = gf.uses_interleaved_rope();
         let has_qk_norm = gf.tensors.contains_key("blk.0.attn_q_norm.weight");
         let has_qkv_bias = gf.tensors.contains_key("blk.0.attn_q.bias");
@@ -781,11 +789,12 @@ impl DenseWeights {
             .map(|t| ggml_type_name(t.ggml_type))
             .unwrap_or("GGUF");
         eprintln!(
-            "[sinter] Loading GGUF v{} ({}, {}) from {} -> packed Metal 4 Q4 ...",
+            "[sinter] Loading GGUF v{} ({}, {}) from {} -> packed Metal 4 Q{} ...",
             gf.version,
             gf.arch(),
             sample_type,
-            gguf_path.display()
+            gguf_path.display(),
+            qbits
         );
 
         let pack_lib = ctx.compile_library(PACK_SHADER)?;
@@ -862,7 +871,7 @@ impl DenseWeights {
                 ));
             }
             let raw_row_bytes = ggml_row_bytes(info.ggml_type, k)?;
-            let dst_row_bytes = (k / 64) * 36;
+            let dst_row_bytes = (k / 64) * group_bytes;
             let ggml_type = info.ggml_type;
 
             let rows_per_t = m.div_ceil(n_threads).max(1);
@@ -888,7 +897,11 @@ impl DenseWeights {
                             let src_bytes = &raw_ref[src_r * raw_row_bytes..(src_r + 1) * raw_row_bytes];
                             dequant_row_f32(ggml_type, src_bytes, &mut f32_row)?;
                             let out = &mut chunk_dst[local_r * dst_row_bytes..(local_r + 1) * dst_row_bytes];
-                            quantize_row_to_packed_q4_bf16(&f32_row, out);
+                            if qbits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, out);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, out);
+                            }
                         }
                         Ok(())
                     }));
@@ -912,7 +925,7 @@ impl DenseWeights {
             }
             let g_rb = ggml_row_bytes(g_info.ggml_type, k)?;
             let u_rb = ggml_row_bytes(u_info.ggml_type, k)?;
-            let half_dst_rb = (k / 64) * 36;
+            let half_dst_rb = (k / 64) * group_bytes;
             let full_dst_rb = half_dst_rb * 2;
             let g_type = g_info.ggml_type;
             let u_type = u_info.ggml_type;
@@ -935,9 +948,17 @@ impl DenseWeights {
                             let r = r0 + local_r;
                             let row_out = &mut chunk_dst[local_r * full_dst_rb..(local_r + 1) * full_dst_rb];
                             dequant_row_f32(g_type, &g_ref[r * g_rb..(r + 1) * g_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut row_out[..half_dst_rb]);
+                            if qbits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut row_out[..half_dst_rb]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut row_out[..half_dst_rb]);
+                            }
                             dequant_row_f32(u_type, &u_ref[r * u_rb..(r + 1) * u_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut row_out[half_dst_rb..]);
+                            if qbits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut row_out[half_dst_rb..]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut row_out[half_dst_rb..]);
+                            }
                         }
                         Ok(())
                     }));
@@ -962,7 +983,7 @@ impl DenseWeights {
                 cur = off + bytes;
                 off
             };
-            let embed_bytes = packed_q4_bytes(v, h);
+            let embed_bytes = packed_q_bytes(v, h, qbits);
             let embed_off = reserve(embed_bytes);
             let fn_bytes = h * 2;
             let fn_off = reserve(fn_bytes);
@@ -1009,11 +1030,11 @@ impl DenseWeights {
             dn: usize,
         }
 
-        let q_bytes = packed_q4_bytes(q_dim, h);
-        let kv_bytes = packed_q4_bytes(kv_dim, h);
-        let o_bytes = packed_q4_bytes(h, q_dim);
-        let gu_bytes = packed_q4_bytes(i_dim, h) * 2;
-        let dn_bytes = packed_q4_bytes(h, i_dim);
+        let q_bytes = packed_q_bytes(q_dim, h, qbits);
+        let kv_bytes = packed_q_bytes(kv_dim, h, qbits);
+        let o_bytes = packed_q_bytes(h, q_dim, qbits);
+        let gu_bytes = packed_q_bytes(i_dim, h, qbits) * 2;
+        let dn_bytes = packed_q_bytes(h, i_dim, qbits);
         let h_bf16 = h * 2;
 
         let mut layers = Vec::with_capacity(cfg.num_layers);

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::config::{DenseConfig, Llama3RopeScaling};
+use crate::config::{DenseConfig, Llama3RopeScaling, ModelConfig, ModelFamily, StandardMoeConfig};
 use crate::tokenizer::ChatFormat;
 
 // ============================================================================
@@ -386,7 +386,308 @@ impl GgufFile {
     /// True if this GGUF architecture stores `attn_q` / `attn_k` in interleaved RoPE pairs
     /// (`[r0, i0, r1, i1, ...]`) and must be un-permuted to HF half-split (`[r0..r_{d/2-1}, i0..i_{d/2-1}]`).
     pub fn uses_interleaved_rope(&self) -> bool {
-        matches!(self.arch(), "llama" | "mistral")
+        matches!(self.arch(), "llama" | "mistral" | "mixtral")
+    }
+
+    pub fn detect_model_family(&self) -> Result<ModelFamily, String> {
+        let arch = self.arch();
+        match arch {
+            "qwen35moe" | "qwen36moe" | "qwen3next" => {
+                Ok(ModelFamily::HybridMoe(self.to_hybrid_moe_config()?))
+            }
+            "qwen3moe" | "qwen2moe" | "mixtral" | "olmoe" | "phimoe" => {
+                Ok(ModelFamily::StandardMoe(self.to_standard_moe_config()?))
+            }
+            "llama" if self.meta_u64("llama.expert_count").unwrap_or(0) > 0 => {
+                Ok(ModelFamily::StandardMoe(self.to_standard_moe_config()?))
+            }
+            "llama" | "qwen2" | "qwen3" | "mistral" => {
+                Ok(ModelFamily::Dense(self.to_dense_config()?))
+            }
+            other => Err(format!(
+                "GGUF architecture `{other}` is not yet supported (supported: llama, qwen2, qwen3, mistral, qwen3moe, qwen2moe, mixtral, qwen35moe, qwen3next)"
+            )),
+        }
+    }
+
+    fn collect_eos_ids(&self) -> Vec<u32> {
+        let mut eos_token_ids = Vec::new();
+        if let Some(eos) = self.meta_u64("tokenizer.ggml.eos_token_id") {
+            eos_token_ids.push(eos as u32);
+        }
+        if let Some(tokens) = self.metadata.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()) {
+            for (id, tok) in tokens.iter().enumerate() {
+                if let Some(s) = tok.as_str() {
+                    if matches!(s, "<|im_end|>" | "<|eot_id|>" | "<|endoftext|>" | "</s>") {
+                        let id_u32 = id as u32;
+                        if !eos_token_ids.contains(&id_u32) {
+                            eos_token_ids.push(id_u32);
+                        }
+                    }
+                }
+            }
+        }
+        if eos_token_ids.is_empty() {
+            eos_token_ids.push(2);
+        }
+        eos_token_ids
+    }
+
+    fn read_llama3_rope(&self, arch: &str) -> Option<Llama3RopeScaling> {
+        if self
+            .meta_str(&format!("{arch}.rope.scaling.type"))
+            .is_some_and(|s| s == "llama3")
+        {
+            Some(Llama3RopeScaling {
+                factor: self
+                    .meta_f64(&format!("{arch}.rope.scaling.factor"))
+                    .unwrap_or(8.0),
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max_position_embeddings: self
+                    .meta_u64(&format!("{arch}.rope.scaling.original_context_length"))
+                    .map(|v| v as f64)
+                    .unwrap_or(8192.0),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn to_standard_moe_config(&self) -> Result<StandardMoeConfig, String> {
+        let arch = self.arch();
+        let model_type = match arch {
+            "qwen3moe" => "qwen3_moe",
+            "qwen2moe" => "qwen2_moe",
+            "llama" | "mixtral" => "mixtral",
+            other => other,
+        }
+        .to_string();
+
+        let num_layers = self
+            .meta_u64(&format!("{arch}.block_count"))
+            .ok_or_else(|| format!("Missing GGUF metadata `{arch}.block_count`"))?
+            as usize;
+        let hidden_size = self
+            .meta_u64(&format!("{arch}.embedding_length"))
+            .ok_or_else(|| format!("Missing GGUF metadata `{arch}.embedding_length`"))?
+            as usize;
+        let num_attention_heads = self
+            .meta_u64(&format!("{arch}.attention.head_count"))
+            .ok_or_else(|| format!("Missing GGUF metadata `{arch}.attention.head_count`"))?
+            as usize;
+        let num_key_value_heads = self
+            .meta_u64(&format!("{arch}.attention.head_count_kv"))
+            .map(|v| v as usize)
+            .unwrap_or(num_attention_heads);
+        let head_dim = self
+            .meta_u64(&format!("{arch}.attention.key_length"))
+            .map(|v| v as usize)
+            .unwrap_or(hidden_size / num_attention_heads.max(1));
+
+        let num_experts = self
+            .meta_u64(&format!("{arch}.expert_count"))
+            .ok_or_else(|| format!("Missing GGUF metadata `{arch}.expert_count`"))?
+            as usize;
+        let top_k = self
+            .meta_u64(&format!("{arch}.expert_used_count"))
+            .unwrap_or(2) as usize;
+        let moe_intermediate_size = self
+            .meta_u64(&format!("{arch}.expert_feed_forward_length"))
+            .or_else(|| self.meta_u64(&format!("{arch}.feed_forward_length")))
+            .ok_or_else(|| format!("Missing GGUF metadata `{arch}.expert_feed_forward_length`"))?
+            as usize;
+        let shared_expert_intermediate_size = if self.tensors.contains_key("blk.0.ffn_gate_shexp.weight") {
+            self.meta_u64(&format!("{arch}.expert_shared_feed_forward_length"))
+                .map(|v| v as usize)
+                .or_else(|| {
+                    self.tensors
+                        .get("blk.0.ffn_gate_shexp.weight")
+                        .and_then(|t| t.dims.get(1).copied())
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let vocab_size = self
+            .tensors
+            .get("token_embd.weight")
+            .and_then(|t| t.dims.get(1).copied())
+            .or_else(|| {
+                self.metadata
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+            })
+            .ok_or("Missing token_embd.weight and tokenizer.ggml.tokens in GGUF")?;
+
+        let rope_theta = self
+            .meta_f64(&format!("{arch}.rope.freq_base"))
+            .unwrap_or(1_000_000.0);
+        let rope_dim = self
+            .meta_u64(&format!("{arch}.rope.dimension_count"))
+            .map(|v| v as usize)
+            .unwrap_or(head_dim);
+        let partial_rotary_factor = (rope_dim as f64 / head_dim.max(1) as f64).clamp(0.0, 1.0);
+        let rms_norm_eps = self
+            .meta_f64(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-6) as f32;
+        let tie_word_embeddings = !self.tensors.contains_key("output.weight");
+        let norm_topk_prob = match self.metadata.get(&format!("{arch}.expert_weights_norm")) {
+            Some(GgufValue::Bool(b)) => *b,
+            _ => arch != "qwen2moe",
+        };
+
+        let cfg = StandardMoeConfig {
+            model_type,
+            vocab_size,
+            hidden_size,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            num_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            num_experts,
+            top_k,
+            norm_topk_prob,
+            rope_theta,
+            partial_rotary_factor,
+            llama3_rope: self.read_llama3_rope(arch),
+            rms_norm_eps,
+            tie_word_embeddings,
+            eos_token_ids: self.collect_eos_ids(),
+            quant_bits: 4,
+            quant_group_size: 64,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn to_hybrid_moe_config(&self) -> Result<ModelConfig, String> {
+        let arch = self.arch();
+        let model_type = match arch {
+            "qwen3next" => "qwen3_next",
+            _ => "qwen3_5_moe",
+        }
+        .to_string();
+
+        let num_layers = self
+            .meta_u64(&format!("{arch}.block_count"))
+            .ok_or_else(|| format!("Missing GGUF metadata `{arch}.block_count`"))?
+            as usize;
+        let hidden_size = self
+            .meta_u64(&format!("{arch}.embedding_length"))
+            .ok_or_else(|| format!("Missing GGUF metadata `{arch}.embedding_length`"))?
+            as usize;
+        let num_experts = self
+            .meta_u64(&format!("{arch}.expert_count"))
+            .unwrap_or(256) as usize;
+        let top_k = self
+            .meta_u64(&format!("{arch}.expert_used_count"))
+            .unwrap_or(8) as usize;
+        let moe_intermediate_size = self
+            .meta_u64(&format!("{arch}.expert_feed_forward_length"))
+            .unwrap_or(512) as usize;
+        let shared_expert_intermediate_size = self
+            .meta_u64(&format!("{arch}.expert_shared_feed_forward_length"))
+            .map(|v| v as usize)
+            .unwrap_or(moe_intermediate_size);
+
+        let num_attention_heads = self
+            .meta_u64(&format!("{arch}.attention.head_count"))
+            .unwrap_or(16) as usize;
+        let num_key_value_heads = self
+            .meta_u64(&format!("{arch}.attention.head_count_kv"))
+            .unwrap_or(2) as usize;
+        let head_dim = self
+            .meta_u64(&format!("{arch}.attention.key_length"))
+            .unwrap_or(256) as usize;
+
+        let linear_num_key_heads = self
+            .meta_u64(&format!("{arch}.ssm.group_count"))
+            .unwrap_or(16) as usize;
+        let linear_num_value_heads = self
+            .meta_u64(&format!("{arch}.ssm.time_step_rank"))
+            .unwrap_or(32) as usize;
+        let linear_key_head_dim = self
+            .meta_u64(&format!("{arch}.ssm.state_size"))
+            .unwrap_or(128) as usize;
+        let linear_inner = self
+            .meta_u64(&format!("{arch}.ssm.inner_size"))
+            .unwrap_or(4096) as usize;
+        let linear_value_head_dim = linear_inner / linear_num_value_heads.max(1);
+        let linear_conv_kernel_dim = self
+            .meta_u64(&format!("{arch}.ssm.conv_kernel"))
+            .unwrap_or(4) as usize;
+
+        let vocab_size = self
+            .tensors
+            .get("token_embd.weight")
+            .and_then(|t| t.dims.get(1).copied())
+            .ok_or("Missing token_embd.weight in Hybrid MoE GGUF")?;
+
+        let full_interval = self
+            .meta_u64(&format!("{arch}.full_attention_interval"))
+            .unwrap_or(4) as usize;
+        let mut layer_is_linear = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let is_lin = if self.tensors.contains_key(&format!("blk.{l}.ssm_out.weight")) {
+                true
+            } else if self.tensors.contains_key(&format!("blk.{l}.attn_q.weight")) {
+                false
+            } else {
+                ((l + 1) % full_interval.max(1)) != 0
+            };
+            layer_is_linear.push(is_lin);
+        }
+        let num_linear_layers = layer_is_linear.iter().filter(|&&x| x).count();
+        let num_full_layers = num_layers - num_linear_layers;
+
+        let rope_theta = self
+            .meta_f64(&format!("{arch}.rope.freq_base"))
+            .unwrap_or(10_000_000.0);
+        let rope_dim = self
+            .meta_u64(&format!("{arch}.rope.dimension_count"))
+            .unwrap_or(64) as usize;
+        let partial_rotary_factor = (rope_dim as f64 / head_dim.max(1) as f64).clamp(0.0, 1.0);
+        let rms_norm_eps = self
+            .meta_f64(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-6) as f32;
+        let tie_word_embeddings = !self.tensors.contains_key("output.weight");
+
+        let cfg = ModelConfig {
+            model_type,
+            vocab_size,
+            hidden_size,
+            num_layers,
+            layer_is_linear,
+            num_linear_layers,
+            num_full_layers,
+            num_experts,
+            top_k,
+            num_slots: top_k + 1,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            linear_num_key_heads,
+            linear_num_value_heads,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            linear_conv_kernel_dim,
+            rope_theta,
+            partial_rotary_factor,
+            rms_norm_eps,
+            tie_word_embeddings,
+            eos_token_ids: self.collect_eos_ids(),
+            quant_bits: 4,
+            quant_group_size: 64,
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     pub fn to_dense_config(&self) -> Result<DenseConfig, String> {
@@ -490,6 +791,11 @@ impl GgufFile {
             eos_token_ids.push(2);
         }
 
+        let quant_bits = match self.tensors.get("blk.0.attn_q.weight").map(|t| t.ggml_type) {
+            Some(GGML_TYPE_Q8_0 | GGML_TYPE_F16 | GGML_TYPE_BF16 | GGML_TYPE_F32) => 8,
+            _ => 4,
+        };
+
         let cfg = DenseConfig {
             model_type,
             vocab_size,
@@ -505,7 +811,7 @@ impl GgufFile {
             rms_norm_eps,
             tie_word_embeddings,
             eos_token_ids,
-            quant_bits: 4,
+            quant_bits,
             quant_group_size: 64,
         };
         cfg.validate()?;
@@ -536,7 +842,7 @@ impl GgufFile {
                 return tpl.contains("<think>");
             }
         }
-        self.arch() == "qwen3"
+        matches!(self.arch(), "qwen3" | "qwen3moe" | "qwen35moe" | "qwen36moe")
     }
 
     /// Build a Hugging Face `tokenizers::Tokenizer` in memory directly from embedded GGUF metadata.
@@ -740,6 +1046,28 @@ pub fn f16_to_f32(h: u16) -> f32 {
     } else {
         f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
     }
+}
+
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0 {
+        return sign;
+    }
+    if exp == 0xFF {
+        return sign | 0x7C00 | if mant != 0 { 1 } else { 0 };
+    }
+    let h_exp = exp - 127 + 15;
+    if h_exp <= 0 {
+        return sign;
+    }
+    if h_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | ((h_exp as u16) << 10) | ((mant >> 13) as u16)
 }
 
 #[inline]
@@ -974,6 +1302,50 @@ pub fn quantize_row_to_packed_q4_bf16(row: &[f32], dst: &mut [u8]) {
     }
 }
 
+/// Quantize one row of `k` floats (`k % 64 == 0`) into sinter's native 8-bit packed BF16 layout:
+/// `[bfloat2(scale, bias) * (k/64)][uchar q * k]` (`(k/64) * 68` bytes).
+pub fn quantize_row_to_packed_q8_bf16(row: &[f32], dst: &mut [u8]) {
+    let k = row.len();
+    debug_assert_eq!(k % 64, 0);
+    let num_groups = k / 64;
+    let sb_bytes = num_groups * 4;
+    debug_assert_eq!(dst.len(), num_groups * 68);
+
+    for g in 0..num_groups {
+        let grp = &row[g * 64..(g + 1) * 64];
+        let mut vmin = f32::INFINITY;
+        let mut vmax = f32::NEG_INFINITY;
+        for &x in grp {
+            if x < vmin {
+                vmin = x;
+            }
+            if x > vmax {
+                vmax = x;
+            }
+        }
+        let scale_f = if vmax > vmin { (vmax - vmin) / 255.0 } else { 0.0 };
+        let s_bf16 = f32_to_bf16(scale_f);
+        let b_bf16 = f32_to_bf16(vmin);
+        let s_eff = f32::from_bits((s_bf16 as u32) << 16);
+        let b_eff = f32::from_bits((b_bf16 as u32) << 16);
+        let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+
+        let sb_off = g * 4;
+        dst[sb_off..sb_off + 2].copy_from_slice(&s_bf16.to_le_bytes());
+        dst[sb_off + 2..sb_off + 4].copy_from_slice(&b_bf16.to_le_bytes());
+
+        let w_base = sb_bytes + g * 64;
+        for i in 0..64 {
+            let q = if inv_s > 0.0 {
+                ((grp[i] - b_eff) * inv_s).round().clamp(0.0, 255.0) as u8
+            } else {
+                0
+            };
+            dst[w_base + i] = q;
+        }
+    }
+}
+
 /// Map an HF half-split output row `dst_row` (`0..n_heads*head_dim`) to its source row in a GGUF
 /// interleaved-RoPE `attn_q` / `attn_k` tensor.
 #[inline]
@@ -1109,5 +1481,271 @@ mod tests {
         assert_eq!(interleaved_rope_src_row(1, 64), 2);
         assert_eq!(interleaved_rope_src_row(32, 64), 1);
         assert_eq!(interleaved_rope_src_row(33, 64), 3);
+    }
+
+    #[test]
+    fn packed_q8_bf16_roundtrip_is_high_precision() {
+        let mut row = [0.0f32; 64];
+        for i in 0..64 {
+            row[i] = (i as f32 - 32.0) * 0.1;
+        }
+        let mut packed = [0u8; 68];
+        quantize_row_to_packed_q8_bf16(&row, &mut packed);
+        let s = f32::from_bits((u16::from_le_bytes([packed[0], packed[1]]) as u32) << 16);
+        let b = f32::from_bits((u16::from_le_bytes([packed[2], packed[3]]) as u32) << 16);
+        let mut max_err = 0.0f32;
+        for i in 0..64 {
+            let recon = s * packed[4 + i] as f32 + b;
+            max_err = max_err.max((recon - row[i]).abs());
+        }
+        assert!(max_err < 0.03, "packed Q8 roundtrip error too large: {max_err}");
+    }
+
+    struct MiniGgufWriter {
+        kvs: Vec<(String, u32, Vec<u8>)>,
+        tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+    }
+
+    impl MiniGgufWriter {
+        fn new() -> Self {
+            Self {
+                kvs: Vec::new(),
+                tensors: Vec::new(),
+            }
+        }
+        fn push_str(&mut self, k: &str, v: &str) {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+            self.kvs.push((k.to_string(), 8, b));
+        }
+        fn push_u32(&mut self, k: &str, v: u32) {
+            self.kvs.push((k.to_string(), 4, v.to_le_bytes().to_vec()));
+        }
+        fn push_f32(&mut self, k: &str, v: f32) {
+            self.kvs.push((k.to_string(), 6, v.to_le_bytes().to_vec()));
+        }
+        fn push_str_arr(&mut self, k: &str, vals: &[String]) {
+            let mut b = Vec::new();
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for s in vals {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
+            self.kvs.push((k.to_string(), 9, b));
+        }
+        fn push_tensor(&mut self, name: &str, dims: &[usize], ggml_type: u32, data: Vec<u8>) {
+            self.tensors.push((
+                name.to_string(),
+                dims.iter().map(|&d| d as u64).collect(),
+                ggml_type,
+                data,
+            ));
+        }
+        fn write_to(&self, path: &Path) {
+            use std::io::Write;
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+            hdr.extend_from_slice(&3u32.to_le_bytes());
+            hdr.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(&(self.kvs.len() as u64).to_le_bytes());
+            for (k, vt, vb) in &self.kvs {
+                hdr.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                hdr.extend_from_slice(k.as_bytes());
+                hdr.extend_from_slice(&vt.to_le_bytes());
+                hdr.extend_from_slice(vb);
+            }
+            let mut rel_off = 0u64;
+            let mut offs = Vec::with_capacity(self.tensors.len());
+            for (name, dims, tt, data) in &self.tensors {
+                let aligned = rel_off.div_ceil(32) * 32;
+                offs.push(aligned);
+                hdr.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                hdr.extend_from_slice(name.as_bytes());
+                hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for &d in dims {
+                    hdr.extend_from_slice(&d.to_le_bytes());
+                }
+                hdr.extend_from_slice(&tt.to_le_bytes());
+                hdr.extend_from_slice(&aligned.to_le_bytes());
+                rel_off = aligned + data.len() as u64;
+            }
+            let data_start = hdr.len().div_ceil(32) * 32;
+            hdr.resize(data_start, 0);
+            let mut f = File::create(path).unwrap();
+            f.write_all(&hdr).unwrap();
+            let mut written = 0u64;
+            for ((_, _, _, data), &off) in self.tensors.iter().zip(offs.iter()) {
+                if off > written {
+                    let pad = vec![0u8; (off - written) as usize];
+                    f.write_all(&pad).unwrap();
+                    written = off;
+                }
+                f.write_all(data).unwrap();
+                written += data.len() as u64;
+            }
+        }
+    }
+
+    fn make_f32_bytes(n: usize, val: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        let b = val.to_le_bytes();
+        for _ in 0..n {
+            out.extend_from_slice(&b);
+        }
+        out
+    }
+
+    fn make_q8_0_bytes(rows: usize, cols: usize, val: i8) -> Vec<u8> {
+        let nb = (rows * cols) / 32;
+        let mut out = Vec::with_capacity(nb * 34);
+        let d = f32_to_f16(0.01).to_le_bytes();
+        for _ in 0..nb {
+            out.extend_from_slice(&d);
+            out.extend_from_slice(&[val as u8; 32]);
+        }
+        out
+    }
+
+    #[test]
+    fn loads_and_runs_qwen3_moe_gguf_on_metal4_gpu() {
+        let path = std::env::temp_dir().join(format!("sinter_test_qwen3moe_{}.gguf", std::process::id()));
+        let mut w = MiniGgufWriter::new();
+        let (h, i_moe, e, nh, nkv, hd, v) = (256usize, 128usize, 8usize, 4usize, 2usize, 64usize, 256usize);
+        w.push_str("general.architecture", "qwen3moe");
+        w.push_u32("qwen3moe.block_count", 2);
+        w.push_u32("qwen3moe.embedding_length", h as u32);
+        w.push_u32("qwen3moe.expert_feed_forward_length", i_moe as u32);
+        w.push_u32("qwen3moe.expert_count", e as u32);
+        w.push_u32("qwen3moe.expert_used_count", 2);
+        w.push_u32("qwen3moe.attention.head_count", nh as u32);
+        w.push_u32("qwen3moe.attention.head_count_kv", nkv as u32);
+        w.push_u32("qwen3moe.attention.key_length", hd as u32);
+        w.push_f32("qwen3moe.rope.freq_base", 1_000_000.0);
+        w.push_f32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6);
+        w.push_u32("tokenizer.ggml.eos_token_id", 2);
+        let toks: Vec<String> = (0..v).map(|i| format!("tok{i}")).collect();
+        w.push_str_arr("tokenizer.ggml.tokens", &toks);
+
+        w.push_tensor("token_embd.weight", &[h, v], GGML_TYPE_Q8_0, make_q8_0_bytes(v, h, 2));
+        w.push_tensor("output_norm.weight", &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+        w.push_tensor("output.weight", &[h, v], GGML_TYPE_Q8_0, make_q8_0_bytes(v, h, 1));
+        for l in 0..2 {
+            w.push_tensor(&format!("blk.{l}.attn_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            w.push_tensor(&format!("blk.{l}.ffn_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_q.weight"), &[h, nh * hd], GGML_TYPE_Q8_0, make_q8_0_bytes(nh * hd, h, 1));
+            w.push_tensor(&format!("blk.{l}.attn_k.weight"), &[h, nkv * hd], GGML_TYPE_Q8_0, make_q8_0_bytes(nkv * hd, h, 1));
+            w.push_tensor(&format!("blk.{l}.attn_v.weight"), &[h, nkv * hd], GGML_TYPE_Q8_0, make_q8_0_bytes(nkv * hd, h, 1));
+            w.push_tensor(&format!("blk.{l}.attn_output.weight"), &[nh * hd, h], GGML_TYPE_Q8_0, make_q8_0_bytes(h, nh * hd, 1));
+            w.push_tensor(&format!("blk.{l}.attn_q_norm.weight"), &[hd], GGML_TYPE_F32, make_f32_bytes(hd, 1.0));
+            w.push_tensor(&format!("blk.{l}.attn_k_norm.weight"), &[hd], GGML_TYPE_F32, make_f32_bytes(hd, 1.0));
+            w.push_tensor(&format!("blk.{l}.ffn_gate_inp.weight"), &[h, e], GGML_TYPE_F32, make_f32_bytes(e * h, 0.05));
+            w.push_tensor(&format!("blk.{l}.ffn_gate_exps.weight"), &[h, i_moe, e], GGML_TYPE_Q8_0, make_q8_0_bytes(e * i_moe, h, 1));
+            w.push_tensor(&format!("blk.{l}.ffn_up_exps.weight"), &[h, i_moe, e], GGML_TYPE_Q8_0, make_q8_0_bytes(e * i_moe, h, 1));
+            w.push_tensor(&format!("blk.{l}.ffn_down_exps.weight"), &[i_moe, h, e], GGML_TYPE_Q8_0, make_q8_0_bytes(e * h, i_moe, 1));
+        }
+        w.write_to(&path);
+
+        let fam = crate::config::detect_model_family(&path).unwrap();
+        assert!(matches!(fam, ModelFamily::StandardMoe(_)));
+
+        let mut eng = crate::moe::MoeEngine::load(&path, 128).unwrap();
+        let (tok0, val0) = eng.prefill_tokens(&[1, 3, 5], true).unwrap();
+        assert!(val0.is_finite() && (tok0 as usize) < v, "bad prefill output: ({tok0}, {val0})");
+        let (tok1, val1) = eng.step_decode(tok0).unwrap();
+        assert!(val1.is_finite() && (tok1 as usize) < v, "bad decode output: ({tok1}, {val1})");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loads_and_runs_qwen35_hybrid_moe_gguf_on_metal4_gpu() {
+        let path = std::env::temp_dir().join(format!("sinter_test_qwen35moe_{}.gguf", std::process::id()));
+        let mut w = MiniGgufWriter::new();
+        let (h, inter, e, v) = (2048usize, 512usize, 256usize, 256usize);
+        w.push_str("general.architecture", "qwen35moe");
+        w.push_u32("qwen35moe.block_count", 2);
+        w.push_u32("qwen35moe.embedding_length", h as u32);
+        w.push_u32("qwen35moe.expert_feed_forward_length", inter as u32);
+        w.push_u32("qwen35moe.expert_shared_feed_forward_length", inter as u32);
+        w.push_u32("qwen35moe.expert_count", e as u32);
+        w.push_u32("qwen35moe.expert_used_count", 8);
+        w.push_u32("qwen35moe.attention.head_count", 16);
+        w.push_u32("qwen35moe.attention.head_count_kv", 2);
+        w.push_u32("qwen35moe.attention.key_length", 256);
+        w.push_u32("qwen35moe.rope.dimension_count", 64);
+        w.push_f32("qwen35moe.rope.freq_base", 10_000_000.0);
+        w.push_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6);
+        w.push_u32("qwen35moe.full_attention_interval", 2);
+        w.push_u32("qwen35moe.ssm.conv_kernel", 4);
+        w.push_u32("qwen35moe.ssm.group_count", 16);
+        w.push_u32("qwen35moe.ssm.inner_size", 4096);
+        w.push_u32("qwen35moe.ssm.state_size", 128);
+        w.push_u32("qwen35moe.ssm.time_step_rank", 32);
+        w.push_u32("tokenizer.ggml.eos_token_id", 2);
+        let toks: Vec<String> = (0..v).map(|i| format!("tok{i}")).collect();
+        w.push_str_arr("tokenizer.ggml.tokens", &toks);
+
+        let make_q4_0_bytes = |rows: usize, cols: usize| -> Vec<u8> {
+            let nb = (rows * cols) / 32;
+            let mut out = vec![0x88u8; nb * 18]; // nibbles=8 -> 0, plus d=0.01
+            let d = f32_to_f16(0.01).to_le_bytes();
+            for bi in 0..nb {
+                out[bi * 18] = d[0];
+                out[bi * 18 + 1] = d[1];
+                out[bi * 18 + 2] = 0x99; // +1
+            }
+            out
+        };
+
+        w.push_tensor("token_embd.weight", &[h, v], GGML_TYPE_Q4_0, make_q4_0_bytes(v, h));
+        w.push_tensor("output_norm.weight", &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+        w.push_tensor("output.weight", &[h, v], GGML_TYPE_Q4_0, make_q4_0_bytes(v, h));
+
+        for l in 0..2 {
+            w.push_tensor(&format!("blk.{l}.attn_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            w.push_tensor(&format!("blk.{l}.post_attention_norm.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 1.0));
+            if l == 0 {
+                // DeltaNet linear layer
+                w.push_tensor("blk.0.attn_qkv.weight", &[h, 8192], GGML_TYPE_Q4_0, make_q4_0_bytes(8192, h));
+                w.push_tensor("blk.0.attn_gate.weight", &[h, 4096], GGML_TYPE_Q4_0, make_q4_0_bytes(4096, h));
+                w.push_tensor("blk.0.ssm_alpha.weight", &[h, 32], GGML_TYPE_Q4_0, make_q4_0_bytes(32, h));
+                w.push_tensor("blk.0.ssm_beta.weight", &[h, 32], GGML_TYPE_Q4_0, make_q4_0_bytes(32, h));
+                w.push_tensor("blk.0.ssm_conv1d.weight", &[4, 8192], GGML_TYPE_F32, make_f32_bytes(4 * 8192, 0.25));
+                w.push_tensor("blk.0.ssm_a", &[32], GGML_TYPE_F32, make_f32_bytes(32, -0.05));
+                w.push_tensor("blk.0.ssm_dt.bias", &[32], GGML_TYPE_F32, make_f32_bytes(32, -2.0));
+                w.push_tensor("blk.0.ssm_norm.weight", &[128], GGML_TYPE_F32, make_f32_bytes(128, 1.0));
+                w.push_tensor("blk.0.ssm_out.weight", &[4096, h], GGML_TYPE_Q4_0, make_q4_0_bytes(h, 4096));
+            } else {
+                // Full GQA layer
+                w.push_tensor("blk.1.attn_q.weight", &[h, 8192], GGML_TYPE_Q4_0, make_q4_0_bytes(8192, h));
+                w.push_tensor("blk.1.attn_k.weight", &[h, 512], GGML_TYPE_Q4_0, make_q4_0_bytes(512, h));
+                w.push_tensor("blk.1.attn_v.weight", &[h, 512], GGML_TYPE_Q4_0, make_q4_0_bytes(512, h));
+                w.push_tensor("blk.1.attn_q_norm.weight", &[256], GGML_TYPE_F32, make_f32_bytes(256, 1.0));
+                w.push_tensor("blk.1.attn_k_norm.weight", &[256], GGML_TYPE_F32, make_f32_bytes(256, 1.0));
+                w.push_tensor("blk.1.attn_output.weight", &[4096, h], GGML_TYPE_Q4_0, make_q4_0_bytes(h, 4096));
+            }
+            w.push_tensor(&format!("blk.{l}.ffn_gate_inp.weight"), &[h, e], GGML_TYPE_F32, make_f32_bytes(e * h, 0.01));
+            w.push_tensor(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), &[h], GGML_TYPE_F32, make_f32_bytes(h, 0.01));
+            w.push_tensor(&format!("blk.{l}.ffn_gate_exps.weight"), &[h, inter, e], GGML_TYPE_Q4_0, make_q4_0_bytes(e * inter, h));
+            w.push_tensor(&format!("blk.{l}.ffn_up_exps.weight"), &[h, inter, e], GGML_TYPE_Q4_0, make_q4_0_bytes(e * inter, h));
+            w.push_tensor(&format!("blk.{l}.ffn_down_exps.weight"), &[inter, h, e], GGML_TYPE_Q4_0, make_q4_0_bytes(e * h, inter));
+            w.push_tensor(&format!("blk.{l}.ffn_gate_shexp.weight"), &[h, inter], GGML_TYPE_Q4_0, make_q4_0_bytes(inter, h));
+            w.push_tensor(&format!("blk.{l}.ffn_up_shexp.weight"), &[h, inter], GGML_TYPE_Q4_0, make_q4_0_bytes(inter, h));
+            w.push_tensor(&format!("blk.{l}.ffn_down_shexp.weight"), &[inter, h], GGML_TYPE_Q4_0, make_q4_0_bytes(h, inter));
+        }
+        w.write_to(&path);
+
+        let fam = crate::config::detect_model_family(&path).unwrap();
+        assert!(matches!(fam, ModelFamily::HybridMoe(_)));
+
+        let mut eng = crate::model::Qwen36Engine::load(&path, 128).unwrap();
+        let (tok0, val0) = eng.prefill_tokens(&[1, 3, 5], true).unwrap();
+        assert!(val0.is_finite() && (tok0 as usize) < v, "bad hybrid prefill output: ({tok0}, {val0})");
+        let (tok1, val1) = eng.step_decode(tok0).unwrap();
+        assert!(val1.is_finite() && (tok1 as usize) < v, "bad hybrid decode output: ({tok1}, {val1})");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

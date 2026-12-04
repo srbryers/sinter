@@ -533,9 +533,15 @@ impl Qwen36Engine {
     }
 
     pub fn load_with_opts(model_dir: &Path, max_seq: usize, moe_3bit: bool) -> Result<Self, String> {
-        let cfg = ModelConfig::from_dir(model_dir)?;
+        let gguf_opt = crate::gguf::resolve_gguf_file(model_dir);
+        let (cfg, effective_moe_3bit) = if let Some(ref gp) = gguf_opt {
+            let gf = crate::gguf::GgufFile::open(gp)?;
+            (gf.to_hybrid_moe_config()?, false)
+        } else {
+            (ModelConfig::from_dir(model_dir)?, moe_3bit)
+        };
         let mut ctx = Metal4Context::new()?;
-        let def_hdr = cfg.shader_header(moe_3bit);
+        let def_hdr = cfg.shader_header(effective_moe_3bit);
         let qwen36_src = format!("{def_hdr}{QWEN36_SHADER}");
         let pf_src = format!("{def_hdr}{QWEN36_PREFILL_SHADER}");
         let spec_src = format!("{def_hdr}{QWEN36_SPEC_SHADER}");
@@ -614,7 +620,11 @@ impl Qwen36Engine {
             args_out_add: ctx.alloc_shared_zeroed(64)?,
         };
 
-        let weights = Qwen36Weights::load_with_opts(&mut ctx, model_dir, &cfg, moe_3bit)?;
+        let weights = if let Some(ref gp) = gguf_opt {
+            Qwen36Weights::load_gguf(&mut ctx, gp, &cfg)?
+        } else {
+            Qwen36Weights::load_with_opts(&mut ctx, model_dir, &cfg, effective_moe_3bit)?
+        };
 
         let static_args = StaticArgs {
             rms_2048: fill_arg(&ctx, RmsArgs { n: HIDDEN_SIZE as u32, eps: cfg.rms_norm_eps })?,

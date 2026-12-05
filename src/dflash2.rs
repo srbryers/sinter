@@ -1,0 +1,1650 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLBlitCommandEncoder,
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputePipelineState,
+};
+use serde_json::Value;
+
+use crate::config::Qwen4Config;
+use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
+
+const DFLASH2_SHADER: &str = include_str!("../shaders/dflash2.metal");
+const MAX_COMMIT_CHUNK: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct Dflash2Config {
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub num_hidden_layers: usize,
+    pub intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub sliding_window: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub block_size: usize,
+    pub mask_token_id: u32,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub target_layer_ids: [usize; 5],
+}
+
+impl Dflash2Config {
+    pub fn from_dir(dir: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(dir.join("config.json"))
+            .map_err(|e| format!("read DFlash2 config.json: {e}"))?;
+        let v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("parse DFlash2 config.json: {e}"))?;
+        let df = v.get("dflash_config").unwrap_or(&v);
+
+        let archs = v
+            .get("architectures")
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !archs.is_empty() && !archs.iter().any(|s| s.contains("DFlash2")) {
+            return Err(format!(
+                "Expected DFlash2DraftModel in config.json architectures, got {archs:?}"
+            ));
+        }
+
+        let u = |obj: &Value, k: &str, d: usize| -> usize {
+            obj.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(d)
+        };
+        let f = |obj: &Value, k: &str, d: f32| -> f32 {
+            obj.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(d)
+        };
+
+        let tids_vec: Vec<usize> = df
+            .get("target_layer_ids")
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|y| y as usize)).collect())
+            .unwrap_or_else(|| vec![19, 23, 27, 31, 35]);
+        if tids_vec.len() != 5 {
+            return Err(format!(
+                "DFlash2 expects exactly 5 target_layer_ids, got {} ({tids_vec:?})",
+                tids_vec.len()
+            ));
+        }
+        let target_layer_ids = [
+            tids_vec[0],
+            tids_vec[1],
+            tids_vec[2],
+            tids_vec[3],
+            tids_vec[4],
+        ];
+
+        let cfg = Self {
+            hidden_size: u(&v, "hidden_size", 2048),
+            vocab_size: u(&v, "vocab_size", 248_320),
+            num_hidden_layers: u(&v, "num_hidden_layers", 5),
+            intermediate_size: u(&v, "intermediate_size", 6144),
+            num_attention_heads: u(&v, "num_attention_heads", 16),
+            num_key_value_heads: u(&v, "num_key_value_heads", 2),
+            head_dim: u(&v, "head_dim", 128),
+            sliding_window: u(&v, "sliding_window", 2048),
+            rope_theta: f(&v, "rope_theta", 10_000_000.0),
+            rms_norm_eps: f(&v, "rms_norm_eps", 1e-6),
+            block_size: u(df, "block_size", u(&v, "block_size", 8)),
+            mask_token_id: u(df, "mask_token_id", 248_077) as u32,
+            conv_group_size: u(df, "conv_group_size", 16),
+            selector_rank: u(df, "selector_rank", 256),
+            selector_top_k: u(df, "selector_top_k", 16),
+            target_layer_ids,
+        };
+        if cfg.hidden_size != 2048 {
+            return Err(format!(
+                "DFlash2 hidden_size={} not supported (expected 2048)",
+                cfg.hidden_size
+            ));
+        }
+        if cfg.block_size < 2 || cfg.block_size > 8 {
+            return Err(format!(
+                "DFlash2 block_size={} out of supported range 2..=8",
+                cfg.block_size
+            ));
+        }
+        if cfg.head_dim != 128 {
+            return Err(format!(
+                "DFlash2 head_dim={} not supported (expected 128)",
+                cfg.head_dim
+            ));
+        }
+        Ok(cfg)
+    }
+
+    /// Execution layer indices in Qwen4 where `attn_hc` outputs `x_in` (= target_layer_id + 1).
+    pub fn tap_layers_u32(&self) -> [u32; 5] {
+        [
+            (self.target_layer_ids[0] + 1) as u32,
+            (self.target_layer_ids[1] + 1) as u32,
+            (self.target_layer_ids[2] + 1) as u32,
+            (self.target_layer_ids[3] + 1) as u32,
+            (self.target_layer_ids[4] + 1) as u32,
+        ]
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfEmbedArgs {
+    tokens: [u32; 8],
+    b: u32,
+    hidden_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfNormArgs {
+    b: u32,
+    hidden_size: u32,
+    src_row_off: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfQuantInArgs {
+    b: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfGemmArgs {
+    m: u32,
+    k: u32,
+    b: u32,
+    out_is_half: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfConvArgs {
+    b: u32,
+    hidden_size: u32,
+    group_size: u32,
+    num_groups: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfRopeArgs {
+    b: u32,
+    pos0: u32,
+    window: u32,
+    hq: u32,
+    hkv: u32,
+    hd: u32,
+    eps: f32,
+    rope_theta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfProjArgs {
+    d1: u32,
+    r: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfLmArgs {
+    vocab_size: u32,
+    d1: u32,
+    top_k: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DfSelectArgs {
+    anchor_tok: u32,
+    d1: u32,
+    rank: u32,
+    top_k: u32,
+}
+
+struct TensorEntry {
+    file: PathBuf,
+    data_start: u64,
+    offset: u64,
+    len: usize,
+    dtype: String,
+    shape: Vec<usize>,
+}
+
+fn scan_safetensors(dir: &Path) -> Result<HashMap<String, TensorEntry>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let single = dir.join("model.safetensors");
+    if single.exists() {
+        files.push(single);
+    } else {
+        for ent in std::fs::read_dir(dir).map_err(|e| format!("read_dir: {e}"))? {
+            let p = ent.map_err(|e| e.to_string())?.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                files.push(p);
+            }
+        }
+        files.sort();
+    }
+    if files.is_empty() {
+        return Err(format!("No .safetensors files in {}", dir.display()));
+    }
+    let mut map = HashMap::new();
+    for path in files {
+        let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut hlen_b = [0u8; 8];
+        f.read_exact(&mut hlen_b).map_err(|e| e.to_string())?;
+        let hlen = u64::from_le_bytes(hlen_b);
+        let mut hbuf = vec![0u8; hlen as usize];
+        f.read_exact(&mut hbuf).map_err(|e| e.to_string())?;
+        let hdr: Value = serde_json::from_slice(&hbuf).map_err(|e| e.to_string())?;
+        let data_start = 8 + hlen;
+        if let Some(obj) = hdr.as_object() {
+            for (k, v) in obj {
+                if k == "__metadata__" {
+                    continue;
+                }
+                let dtype = v.get("dtype").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let shape: Vec<usize> = v
+                    .get("shape")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|y| y.as_u64().map(|z| z as usize)).collect())
+                    .unwrap_or_default();
+                let offs = v
+                    .get("data_offsets")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(|| format!("missing data_offsets for {k}"))?;
+                let s = offs[0].as_u64().unwrap();
+                let e = offs[1].as_u64().unwrap();
+                map.insert(
+                    k.clone(),
+                    TensorEntry {
+                        file: path.clone(),
+                        data_start,
+                        offset: s,
+                        len: (e - s) as usize,
+                        dtype,
+                        shape,
+                    },
+                );
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn read_tensor_bytes(map: &HashMap<String, TensorEntry>, name: &str) -> Result<(Vec<u8>, String, Vec<usize>), String> {
+    let e = map
+        .get(name)
+        .ok_or_else(|| format!("Missing DFlash2 tensor `{name}`"))?;
+    let f = File::open(&e.file).map_err(|err| format!("open {}: {err}", e.file.display()))?;
+    let mut buf = vec![0u8; e.len];
+    f.read_exact_at(&mut buf, e.data_start + e.offset)
+        .map_err(|err| format!("read {name}: {err}"))?;
+    Ok((buf, e.dtype.clone(), e.shape.clone()))
+}
+
+#[inline]
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+#[inline]
+fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let round = ((bits >> 16) & 1).wrapping_add(0x7FFF);
+    (bits.wrapping_add(round) >> 16) as u16
+}
+
+#[inline]
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let frac = bits & 0x7FFFFF;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (frac | 0x800000) >> (14 - exp);
+        return sign | ((m + 1) >> 1) as u16;
+    }
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | ((exp as u16) << 10) | ((frac + 0x1000) >> 13) as u16
+}
+
+fn decode_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
+    match dtype {
+        "BF16" => {
+            let n = raw.len() / 2;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(bf16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])));
+            }
+            Ok(out)
+        }
+        "F32" => {
+            let n = raw.len() / 4;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(f32::from_le_bytes([
+                    raw[4 * i],
+                    raw[4 * i + 1],
+                    raw[4 * i + 2],
+                    raw[4 * i + 3],
+                ]));
+            }
+            Ok(out)
+        }
+        _ => Err(format!("Unsupported DFlash2 tensor dtype `{dtype}`")),
+    }
+}
+
+/// Affine group-64 Q8 packing matching `df2_q8_gemm`:
+/// Per row: `[n_groups * bfloat2(scale, bias)][K * u8]`, total `(K/64) * 68` bytes/row!
+fn pack_bf16_matrix_to_q8(raw: &[u8], dtype: &str, rows: usize, k: usize) -> Result<Vec<u8>, String> {
+    if k % 64 != 0 {
+        return Err(format!("pack_bf16_matrix_to_q8 requires k%64==0, got k={k}"));
+    }
+    let n_groups = k / 64;
+    let row_bytes = n_groups * 68;
+    let q_base = n_groups * 4;
+    let mut out = vec![0u8; rows * row_bytes];
+
+    let is_bf16 = dtype == "BF16";
+    let is_f32 = dtype == "F32";
+    if !is_bf16 && !is_f32 {
+        return Err(format!("Unsupported linear weight dtype `{dtype}`"));
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(8)
+        .min(rows.max(1));
+    let chunk_rows = (rows + n_threads - 1) / n_threads;
+
+    std::thread::scope(|s| {
+        for (ti, out_chunk) in out.chunks_mut(chunk_rows * row_bytes).enumerate() {
+            let r_start = ti * chunk_rows;
+            let r_cnt = out_chunk.len() / row_bytes;
+            s.spawn(move || {
+                let mut vals = [0.0f32; 64];
+                for lr in 0..r_cnt {
+                    let r = r_start + lr;
+                    let dst = &mut out_chunk[lr * row_bytes..(lr + 1) * row_bytes];
+                    for g in 0..n_groups {
+                        let c0 = r * k + g * 64;
+                        let mut vmin = f32::INFINITY;
+                        let mut vmax = f32::NEG_INFINITY;
+                        if is_bf16 {
+                            let off = c0 * 2;
+                            for i in 0..64 {
+                                let v = bf16_to_f32(u16::from_le_bytes([
+                                    raw[off + 2 * i],
+                                    raw[off + 2 * i + 1],
+                                ]));
+                                vals[i] = v;
+                                if v < vmin { vmin = v; }
+                                if v > vmax { vmax = v; }
+                            }
+                        } else {
+                            let off = c0 * 4;
+                            for i in 0..64 {
+                                let v = f32::from_le_bytes([
+                                    raw[off + 4 * i],
+                                    raw[off + 4 * i + 1],
+                                    raw[off + 4 * i + 2],
+                                    raw[off + 4 * i + 3],
+                                ]);
+                                vals[i] = v;
+                                if v < vmin { vmin = v; }
+                                if v > vmax { vmax = v; }
+                            }
+                        }
+                        let scale = if vmax > vmin { (vmax - vmin) / 255.0 } else { 0.0 };
+                        let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                        let sb_scale = f32_to_bf16(scale);
+                        let sb_bias = f32_to_bf16(vmin);
+                        let s_eff = bf16_to_f32(sb_scale);
+                        let b_eff = bf16_to_f32(sb_bias);
+                        let inv_eff = if s_eff > 0.0 { 1.0 / s_eff } else { inv_s };
+                        dst[g * 4..g * 4 + 2].copy_from_slice(&sb_scale.to_le_bytes());
+                        dst[g * 4 + 2..g * 4 + 4].copy_from_slice(&sb_bias.to_le_bytes());
+                        let qdst = &mut dst[q_base + g * 64..q_base + g * 64 + 64];
+                        for i in 0..64 {
+                            let q = ((vals[i] - b_eff) * inv_eff).round().clamp(0.0, 255.0) as u8;
+                            qdst[i] = q;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+struct Dflash2LayerAddrs {
+    in_norm: u64,
+    post_norm: u64,
+    q_proj: u64,
+    k_proj: u64,
+    v_proj: u64,
+    o_proj: u64,
+    q_norm: u64,
+    k_norm: u64,
+    gate_proj: u64,
+    up_proj: u64,
+    down_proj: u64,
+    attn_conv_base: u64,
+    attn_conv_proj: u64,
+    mlp_conv_base: u64,
+    mlp_conv_proj: u64,
+}
+
+#[derive(Clone)]
+pub struct Dflash2Snapshot {
+    pub pos: u32,
+    pub k_rings: Vec<Vec<u8>>,
+    pub v_rings: Vec<Vec<u8>>,
+}
+
+pub struct Dflash2State {
+    pub cfg: Dflash2Config,
+    pub total_weight_bytes: usize,
+    pub load_seconds: f64,
+    pub pos: u32,
+    pub last_draft_ms: f64,
+    pub last_commit_ms: f64,
+
+    // Target Qwen4 shared GPU addresses (embed_tokens + lm_head, zero copy!)
+    target_embed_p: u64,
+    target_lm_p: u64,
+
+    // Private GPU weight arena
+    #[allow(dead_code)]
+    arena: Retained<ProtocolObject<dyn MTLBuffer>>,
+    fc_p: u64,
+    hidden_norm_p: u64,
+    final_norm_p: u64,
+    hidden_proj_fp16_p: u64,
+    pred_cb_p: u64,
+    succ_cb_p: u64,
+    layers: Vec<Dflash2LayerAddrs>,
+
+    // 5-layer sliding-window FP16 KV ring buffers ([HKV, W, HD] half)
+    k_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    v_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+
+    // Scratch buffers (shared with GPU residency)
+    taps_half: Retained<ProtocolObject<dyn MTLBuffer>>, // [MAX_COMMIT, 10240] half
+    taps_gsum: Retained<ProtocolObject<dyn MTLBuffer>>, // [MAX_COMMIT, 160] f32
+    ctx_f32: Retained<ProtocolObject<dyn MTLBuffer>>,   // [MAX_COMMIT, 2048] f32
+    xn_f32: Retained<ProtocolObject<dyn MTLBuffer>>,    // [MAX_COMMIT, 2048] f32
+    xn_half: Retained<ProtocolObject<dyn MTLBuffer>>,   // [MAX_COMMIT, 2048] half
+    xn_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,   // [MAX_COMMIT, 32] f32
+    x_f32: Retained<ProtocolObject<dyn MTLBuffer>>,     // [8, 2048] f32
+    dyn_buf: Retained<ProtocolObject<dyn MTLBuffer>>,   // [8, 512] f32
+    bh_half: Retained<ProtocolObject<dyn MTLBuffer>>,   // [8, 2048] half
+    bh_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,   // [8, 32] f32
+    q_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,     // [8, 2048] f32
+    k_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,     // [MAX_COMMIT, 256] f32
+    v_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,     // [MAX_COMMIT, 256] f32
+    q_rope: Retained<ProtocolObject<dyn MTLBuffer>>,    // [8, 2048] f32
+    k_blk: Retained<ProtocolObject<dyn MTLBuffer>>,     // [2, 8, 128] half
+    v_blk: Retained<ProtocolObject<dyn MTLBuffer>>,     // [2, 8, 128] half
+    attn_half: Retained<ProtocolObject<dyn MTLBuffer>>, // [8, 2048] half
+    attn_gsum: Retained<ProtocolObject<dyn MTLBuffer>>, // [8, 32] f32
+    y_out: Retained<ProtocolObject<dyn MTLBuffer>>,     // [8, 2048] f32
+    inter_half: Retained<ProtocolObject<dyn MTLBuffer>>,// [8, 6144] half
+    inter_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,// [8, 96] f32
+    g_proj: Retained<ProtocolObject<dyn MTLBuffer>>,    // [7, 256] f32
+    part_val: Retained<ProtocolObject<dyn MTLBuffer>>,  // [7, 256, 16] f32
+    part_idx: Retained<ProtocolObject<dyn MTLBuffer>>,  // [7, 256, 16] u32
+    top16_val: Retained<ProtocolObject<dyn MTLBuffer>>, // [7, 16] f32
+    top16_idx: Retained<ProtocolObject<dyn MTLBuffer>>, // [7, 16] u32
+    draft_out: Retained<ProtocolObject<dyn MTLBuffer>>, // [8] u32
+    args_ring: Retained<ProtocolObject<dyn MTLBuffer>>, // [256 * 64] u8
+
+    // Pipelines
+    p_embed_gather: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_rmsnorm_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_f32_to_half_gsum: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[allow(dead_code)]
+    p_half_gsum: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_q8_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_q8_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_conv2_pre: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_conv2_post_add: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_commit_kv_rope: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_draft_qk_rope: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_causal_sw_gqa: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_hidden_proj_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_lm_head_top16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_top16_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_bilinear_select: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+}
+
+impl Dflash2State {
+    pub fn load(
+        ctx: &mut Metal4Context,
+        dflash_dir: &Path,
+        target_cfg: &Qwen4Config,
+        target_embed_p: u64,
+        target_lm_p: u64,
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let cfg = Dflash2Config::from_dir(dflash_dir)?;
+        if cfg.vocab_size != target_cfg.vocab_size {
+            return Err(format!(
+                "DFlash2 vocab_size ({}) != target Qwen4 vocab_size ({})",
+                cfg.vocab_size, target_cfg.vocab_size
+            ));
+        }
+
+        let tensors = scan_safetensors(dflash_dir)?;
+
+        // Stage all weights into a single aligned Vec<u8>, then blit once to private GPU memory!
+        let mut staging: Vec<u8> = Vec::with_capacity(560 * 1024 * 1024);
+        let push_bytes = |buf: &mut Vec<u8>, data: &[u8]| -> usize {
+            while buf.len() % 256 != 0 {
+                buf.push(0);
+            }
+            let off = buf.len();
+            buf.extend_from_slice(data);
+            off
+        };
+        let push_f32 = |buf: &mut Vec<u8>, name: &str| -> Result<usize, String> {
+            let (raw, dt, _) = read_tensor_bytes(&tensors, name)?;
+            let vals = decode_to_f32(&raw, &dt)?;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4)
+            };
+            Ok(push_bytes(buf, bytes))
+        };
+        let push_q8 = |buf: &mut Vec<u8>, name: &str, expect_m: usize, expect_k: usize| -> Result<usize, String> {
+            let (raw, dt, sh) = read_tensor_bytes(&tensors, name)?;
+            if sh.len() != 2 || sh[0] != expect_m || sh[1] != expect_k {
+                return Err(format!(
+                    "DFlash2 tensor `{name}` shape {sh:?} != [{expect_m}, {expect_k}]"
+                ));
+            }
+            let packed = pack_bf16_matrix_to_q8(&raw, &dt, expect_m, expect_k)?;
+            Ok(push_bytes(buf, &packed))
+        };
+
+        let n = cfg.hidden_size;
+        let i_dim = cfg.intermediate_size;
+        let aq = cfg.num_attention_heads * cfg.head_dim;
+        let kv = cfg.num_key_value_heads * cfg.head_dim;
+        let conv_out = 4 * (n / cfg.conv_group_size);
+
+        let fc_off = push_q8(&mut staging, "fc.weight", n, 5 * n)?;
+        let hidden_norm_off = push_f32(&mut staging, "hidden_norm.weight")?;
+        let final_norm_off = push_f32(&mut staging, "norm.weight")?;
+
+        let hidden_proj_off = {
+            let (raw, dt, sh) = read_tensor_bytes(&tensors, "candidate_selector.hidden_projection.weight")?;
+            if sh != vec![cfg.selector_rank, n] {
+                return Err(format!(
+                    "hidden_projection shape {sh:?} != [{}, {n}]",
+                    cfg.selector_rank
+                ));
+            }
+            let vals = decode_to_f32(&raw, &dt)?;
+            let f16s: Vec<u16> = vals.iter().map(|&v| f32_to_f16(v)).collect();
+            let bytes = unsafe {
+                std::slice::from_raw_parts(f16s.as_ptr() as *const u8, f16s.len() * 2)
+            };
+            push_bytes(&mut staging, bytes)
+        };
+
+        let pred_cb_off = {
+            let (raw, dt, sh) = read_tensor_bytes(&tensors, "candidate_selector.predecessor_codebook")?;
+            if sh != vec![cfg.vocab_size, cfg.selector_rank] {
+                return Err(format!("predecessor_codebook shape {sh:?} mismatch"));
+            }
+            if dt == "BF16" {
+                push_bytes(&mut staging, &raw)
+            } else {
+                let vals = decode_to_f32(&raw, &dt)?;
+                let bfs: Vec<u16> = vals.iter().map(|&v| f32_to_bf16(v)).collect();
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(bfs.as_ptr() as *const u8, bfs.len() * 2)
+                };
+                push_bytes(&mut staging, bytes)
+            }
+        };
+        let succ_cb_off = {
+            let (raw, dt, sh) = read_tensor_bytes(&tensors, "candidate_selector.successor_codebook")?;
+            if sh != vec![cfg.vocab_size, cfg.selector_rank] {
+                return Err(format!("successor_codebook shape {sh:?} mismatch"));
+            }
+            if dt == "BF16" {
+                push_bytes(&mut staging, &raw)
+            } else {
+                let vals = decode_to_f32(&raw, &dt)?;
+                let bfs: Vec<u16> = vals.iter().map(|&v| f32_to_bf16(v)).collect();
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(bfs.as_ptr() as *const u8, bfs.len() * 2)
+                };
+                push_bytes(&mut staging, bytes)
+            }
+        };
+
+        let mut layer_offs = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let p = format!("layers.{l}");
+            layer_offs.push((
+                push_f32(&mut staging, &format!("{p}.input_layernorm.weight"))?,
+                push_f32(&mut staging, &format!("{p}.post_attention_layernorm.weight"))?,
+                push_q8(&mut staging, &format!("{p}.self_attn.q_proj.weight"), aq, n)?,
+                push_q8(&mut staging, &format!("{p}.self_attn.k_proj.weight"), kv, n)?,
+                push_q8(&mut staging, &format!("{p}.self_attn.v_proj.weight"), kv, n)?,
+                push_q8(&mut staging, &format!("{p}.self_attn.o_proj.weight"), n, aq)?,
+                push_f32(&mut staging, &format!("{p}.self_attn.q_norm.weight"))?,
+                push_f32(&mut staging, &format!("{p}.self_attn.k_norm.weight"))?,
+                push_q8(&mut staging, &format!("{p}.mlp.gate_proj.weight"), i_dim, n)?,
+                push_q8(&mut staging, &format!("{p}.mlp.up_proj.weight"), i_dim, n)?,
+                push_q8(&mut staging, &format!("{p}.mlp.down_proj.weight"), n, i_dim)?,
+                push_f32(&mut staging, &format!("{p}.attention_conv.base_kernel"))?,
+                push_q8(&mut staging, &format!("{p}.attention_conv.kernel_projection.weight"), conv_out, n)?,
+                push_f32(&mut staging, &format!("{p}.mlp_conv.base_kernel"))?,
+                push_q8(&mut staging, &format!("{p}.mlp_conv.kernel_projection.weight"), conv_out, n)?,
+            ));
+        }
+
+        let total_weight_bytes = staging.len();
+        let arena = ctx.alloc_private(total_weight_bytes)?;
+        {
+            let tmp_shared = ctx.alloc_shared_untracked(total_weight_bytes)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    staging.as_ptr(),
+                    tmp_shared.contents().as_ptr() as *mut u8,
+                    total_weight_bytes,
+                );
+            }
+            drop(staging);
+            let cb = ctx.new_command_buffer3()?;
+            let blit = cb.blitCommandEncoder().ok_or("dflash2 blit encoder failed")?;
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &tmp_shared,
+                    0,
+                    &arena,
+                    0,
+                    total_weight_bytes,
+                );
+            }
+            blit.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let base_addr = arena.gpuAddress();
+        let layers: Vec<Dflash2LayerAddrs> = layer_offs
+            .into_iter()
+            .map(|o| Dflash2LayerAddrs {
+                in_norm: base_addr + o.0 as u64,
+                post_norm: base_addr + o.1 as u64,
+                q_proj: base_addr + o.2 as u64,
+                k_proj: base_addr + o.3 as u64,
+                v_proj: base_addr + o.4 as u64,
+                o_proj: base_addr + o.5 as u64,
+                q_norm: base_addr + o.6 as u64,
+                k_norm: base_addr + o.7 as u64,
+                gate_proj: base_addr + o.8 as u64,
+                up_proj: base_addr + o.9 as u64,
+                down_proj: base_addr + o.10 as u64,
+                attn_conv_base: base_addr + o.11 as u64,
+                attn_conv_proj: base_addr + o.12 as u64,
+                mlp_conv_base: base_addr + o.13 as u64,
+                mlp_conv_proj: base_addr + o.14 as u64,
+            })
+            .collect();
+
+        // Compile DFlash2 shader library (inherits Q4_NE_BITS for zero-copy target embed & lm_head!)
+        let hdr = format!("#define Q4_NE_BITS {}u\n", target_cfg.non_expert_bits);
+        let lib = ctx.compile_library(&format!("{hdr}{DFLASH2_SHADER}"))?;
+        let p_embed_gather = ctx.make_pipeline(&lib, "df2_embed_gather", false, None)?;
+        let p_rmsnorm_batch = ctx.make_pipeline(&lib, "df2_rmsnorm_batch", false, None)?;
+        let p_f32_to_half_gsum = ctx.make_pipeline(&lib, "df2_f32_to_half_gsum", false, None)?;
+        let p_half_gsum = ctx.make_pipeline(&lib, "df2_half_gsum", false, None)?;
+        let p_q8_gemm = ctx.make_pipeline(&lib, "df2_q8_gemm", false, None)?;
+        let p_q8_swiglu = ctx.make_pipeline(&lib, "df2_q8_swiglu", false, None)?;
+        let p_conv2_pre = ctx.make_pipeline(&lib, "df2_conv2_pre", false, None)?;
+        let p_conv2_post_add = ctx.make_pipeline(&lib, "df2_conv2_post_add", false, None)?;
+        let p_commit_kv_rope = ctx.make_pipeline(&lib, "df2_commit_kv_rope", false, None)?;
+        let p_draft_qk_rope = ctx.make_pipeline(&lib, "df2_draft_qk_rope", false, None)?;
+        let p_causal_sw_gqa = ctx.make_pipeline(&lib, "df2_causal_sw_gqa", false, None)?;
+        let p_hidden_proj_fp16 = ctx.make_pipeline(&lib, "df2_hidden_proj_fp16", false, None)?;
+        let p_lm_head_top16 = ctx.make_pipeline(&lib, "df2_lm_head_top16", false, None)?;
+        let p_top16_final = ctx.make_pipeline(&lib, "df2_top16_final", false, None)?;
+        let p_bilinear_select = ctx.make_pipeline(&lib, "df2_bilinear_select", false, None)?;
+
+        let ring_bytes = cfg.num_key_value_heads * cfg.sliding_window * cfg.head_dim * 2;
+        let mut k_rings = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut v_rings = Vec::with_capacity(cfg.num_hidden_layers);
+        for _ in 0..cfg.num_hidden_layers {
+            k_rings.push(ctx.alloc_shared_zeroed(ring_bytes)?);
+            v_rings.push(ctx.alloc_shared_zeroed(ring_bytes)?);
+        }
+
+        let bmax = MAX_COMMIT_CHUNK;
+        let state = Self {
+            cfg,
+            total_weight_bytes,
+            load_seconds: t0.elapsed().as_secs_f64(),
+            pos: 0,
+            last_draft_ms: 0.0,
+            last_commit_ms: 0.0,
+            target_embed_p,
+            target_lm_p,
+            arena,
+            fc_p: base_addr + fc_off as u64,
+            hidden_norm_p: base_addr + hidden_norm_off as u64,
+            final_norm_p: base_addr + final_norm_off as u64,
+            hidden_proj_fp16_p: base_addr + hidden_proj_off as u64,
+            pred_cb_p: base_addr + pred_cb_off as u64,
+            succ_cb_p: base_addr + succ_cb_off as u64,
+            layers,
+            k_rings,
+            v_rings,
+            taps_half: ctx.alloc_shared(bmax * 5 * n * 2)?,
+            taps_gsum: ctx.alloc_shared(bmax * (5 * n / 64) * 4)?,
+            ctx_f32: ctx.alloc_shared(bmax * n * 4)?,
+            xn_f32: ctx.alloc_shared(bmax * n * 4)?,
+            xn_half: ctx.alloc_shared(bmax * n * 2)?,
+            xn_gsum: ctx.alloc_shared(bmax * (n / 64) * 4)?,
+            x_f32: ctx.alloc_shared(8 * n * 4)?,
+            dyn_buf: ctx.alloc_shared(8 * conv_out * 4)?,
+            bh_half: ctx.alloc_shared(8 * n * 2)?,
+            bh_gsum: ctx.alloc_shared(8 * (n / 64) * 4)?,
+            q_tmp: ctx.alloc_shared(8 * aq * 4)?,
+            k_tmp: ctx.alloc_shared(bmax * kv * 4)?,
+            v_tmp: ctx.alloc_shared(bmax * kv * 4)?,
+            q_rope: ctx.alloc_shared(8 * aq * 4)?,
+            k_blk: ctx.alloc_shared(8 * kv * 2)?,
+            v_blk: ctx.alloc_shared(8 * kv * 2)?,
+            attn_half: ctx.alloc_shared(8 * aq * 2)?,
+            attn_gsum: ctx.alloc_shared(8 * (aq / 64) * 4)?,
+            y_out: ctx.alloc_shared(8 * n * 4)?,
+            inter_half: ctx.alloc_shared(8 * i_dim * 2)?,
+            inter_gsum: ctx.alloc_shared(8 * (i_dim / 64) * 4)?,
+            g_proj: ctx.alloc_shared(7 * 256 * 4)?,
+            part_val: ctx.alloc_shared(7 * 256 * 16 * 4)?,
+            part_idx: ctx.alloc_shared(7 * 256 * 16 * 4)?,
+            top16_val: ctx.alloc_shared(7 * 16 * 4)?,
+            top16_idx: ctx.alloc_shared(7 * 16 * 4)?,
+            draft_out: ctx.alloc_shared(64)?,
+            args_ring: ctx.alloc_shared(256 * 64)?,
+            p_embed_gather,
+            p_rmsnorm_batch,
+            p_f32_to_half_gsum,
+            p_half_gsum,
+            p_q8_gemm,
+            p_q8_swiglu,
+            p_conv2_pre,
+            p_conv2_post_add,
+            p_commit_kv_rope,
+            p_draft_qk_rope,
+            p_causal_sw_gqa,
+            p_hidden_proj_fp16,
+            p_lm_head_top16,
+            p_top16_final,
+            p_bilinear_select,
+        };
+        ctx.commit_residency();
+        Ok(state)
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        let ring_bytes = self.cfg.num_key_value_heads * self.cfg.sliding_window * self.cfg.head_dim * 2;
+        for l in 0..self.cfg.num_hidden_layers {
+            unsafe {
+                std::ptr::write_bytes(self.k_rings[l].contents().as_ptr() as *mut u8, 0, ring_bytes);
+                std::ptr::write_bytes(self.v_rings[l].contents().as_ptr() as *mut u8, 0, ring_bytes);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Dflash2Snapshot {
+        let ring_bytes = self.cfg.num_key_value_heads * self.cfg.sliding_window * self.cfg.head_dim * 2;
+        let k_rings = self
+            .k_rings
+            .iter()
+            .map(|b| buf_slice::<u8>(b, ring_bytes).to_vec())
+            .collect();
+        let v_rings = self
+            .v_rings
+            .iter()
+            .map(|b| buf_slice::<u8>(b, ring_bytes).to_vec())
+            .collect();
+        Dflash2Snapshot {
+            pos: self.pos,
+            k_rings,
+            v_rings,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &Dflash2Snapshot) {
+        self.pos = snap.pos;
+        for l in 0..self.cfg.num_hidden_layers.min(snap.k_rings.len()) {
+            buf_slice_mut::<u8>(&self.k_rings[l], snap.k_rings[l].len())
+                .copy_from_slice(&snap.k_rings[l]);
+            buf_slice_mut::<u8>(&self.v_rings[l], snap.v_rings[l].len())
+                .copy_from_slice(&snap.v_rings[l]);
+        }
+    }
+
+    /// Commit `n_rows` (`<= 256`) target 5-layer hidden taps (`[n_rows, 5 * 2048]` f32)
+    /// starting at sequence position `pos0` into all 5 DFlash2 sliding-window KV rings!
+    pub fn commit(
+        &mut self,
+        ctx: &mut Metal4Context,
+        taps_buf: &ProtocolObject<dyn MTLBuffer>,
+        n_rows: usize,
+        pos0: u32,
+    ) -> Result<(), String> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        if n_rows > MAX_COMMIT_CHUNK {
+            return Err(format!(
+                "DFlash2 commit n_rows={n_rows} > MAX_COMMIT_CHUNK ({MAX_COMMIT_CHUNK})"
+            ));
+        }
+        let t0 = Instant::now();
+        let n = self.cfg.hidden_size;
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let args_base = self.args_ring.contents().as_ptr() as *mut u8;
+        let mut slot = 0usize;
+        let mut push_arg = |val_bytes: &[u8]| -> u64 {
+            let off = (slot * 64) as u64;
+            unsafe {
+                std::ptr::copy_nonoverlapping(val_bytes.as_ptr(), args_base.add(slot * 64), val_bytes.len());
+            }
+            slot += 1;
+            off
+        };
+        macro_rules! push_pod {
+            ($val:expr) => {{
+                let v = $val;
+                let b = unsafe {
+                    std::slice::from_raw_parts(&v as *const _ as *const u8, std::mem::size_of_val(&v))
+                };
+                push_arg(b)
+            }};
+        }
+
+        let cb = ctx.new_command_buffer4()?;
+        let enc = cb.computeCommandEncoder().ok_or("dflash2 commit enc")?;
+
+        // 1. Convert taps[n_rows, 10240] f32 -> taps_half + taps_gsum
+        let a_q = push_pod!(DfQuantInArgs {
+            b: n_rows as u32,
+            k: (5 * n) as u32,
+        });
+        enc.setComputePipelineState(&self.p_f32_to_half_gsum);
+        ctx.bind_buf(taps_buf, 0, 0);
+        ctx.bind_buf(&self.taps_half, 0, 1);
+        ctx.bind_buf(&self.taps_gsum, 0, 2);
+        ctx.bind_buf(&self.args_ring, a_q, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(((5 * n / 64) + 31) / 32, n_rows, 1),
+            mtl_size(256, 1, 1),
+        );
+        ctx.barrier_dispatch(&enc);
+
+        // 2. ctx_f32[n_rows, 2048] = taps @ fc^T
+        let b_chunks = (n_rows + 7) / 8;
+        let a_fc = push_pod!(DfGemmArgs {
+            m: n as u32,
+            k: (5 * n) as u32,
+            b: n_rows as u32,
+            out_is_half: 0,
+        });
+        enc.setComputePipelineState(&self.p_q8_gemm);
+        ctx.bind_addr(self.fc_p, 0);
+        ctx.bind_buf(&self.taps_half, 0, 1);
+        ctx.bind_buf(&self.taps_gsum, 0, 2);
+        ctx.bind_buf(&self.ctx_f32, 0, 3);
+        ctx.bind_buf(&self.args_ring, a_fc, 4);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size((n + 7) / 8, b_chunks, 1),
+            mtl_size(256, 1, 1),
+        );
+        ctx.barrier_dispatch(&enc);
+
+        // 3. ctx_norm = rms_norm(ctx_f32, hidden_norm, eps) -> xn_half + xn_gsum
+        let a_norm = push_pod!(DfNormArgs {
+            b: n_rows as u32,
+            hidden_size: n as u32,
+            src_row_off: 0,
+            eps: self.cfg.rms_norm_eps,
+        });
+        enc.setComputePipelineState(&self.p_rmsnorm_batch);
+        ctx.bind_buf(&self.ctx_f32, 0, 0);
+        ctx.bind_addr(self.hidden_norm_p, 1);
+        ctx.bind_buf(&self.xn_f32, 0, 2);
+        ctx.bind_buf(&self.xn_half, 0, 3);
+        ctx.bind_buf(&self.xn_gsum, 0, 4);
+        ctx.bind_buf(&self.args_ring, a_norm, 5);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(n_rows, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        // 4. For each of 5 layers: project K & V from ctx_norm -> k_norm + RoPE -> write ring!
+        let a_kv = push_pod!(DfGemmArgs {
+            m: kv as u32,
+            k: n as u32,
+            b: n_rows as u32,
+            out_is_half: 0,
+        });
+        let a_rope = push_pod!(DfRopeArgs {
+            b: n_rows as u32,
+            pos0,
+            window: self.cfg.sliding_window as u32,
+            hq: self.cfg.num_attention_heads as u32,
+            hkv: self.cfg.num_key_value_heads as u32,
+            hd: self.cfg.head_dim as u32,
+            eps: self.cfg.rms_norm_eps,
+            rope_theta: self.cfg.rope_theta,
+        });
+
+        for l in 0..self.cfg.num_hidden_layers {
+            let lw = self.layers[l];
+            enc.setComputePipelineState(&self.p_q8_gemm);
+            ctx.bind_addr(lw.k_proj, 0);
+            ctx.bind_buf(&self.xn_half, 0, 1);
+            ctx.bind_buf(&self.xn_gsum, 0, 2);
+            ctx.bind_buf(&self.k_tmp, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_kv, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((kv + 7) / 8, b_chunks, 1),
+                mtl_size(256, 1, 1),
+            );
+
+            ctx.bind_addr(lw.v_proj, 0);
+            ctx.bind_buf(&self.xn_half, 0, 1);
+            ctx.bind_buf(&self.xn_gsum, 0, 2);
+            ctx.bind_buf(&self.v_tmp, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_kv, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((kv + 7) / 8, b_chunks, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_commit_kv_rope);
+            ctx.bind_buf(&self.k_tmp, 0, 0);
+            ctx.bind_buf(&self.v_tmp, 0, 1);
+            ctx.bind_addr(lw.k_norm, 2);
+            ctx.bind_buf(&self.k_rings[l], 0, 3);
+            ctx.bind_buf(&self.v_rings[l], 0, 4);
+            ctx.bind_buf(&self.args_ring, a_rope, 5);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(self.cfg.num_key_value_heads, n_rows, 1),
+                mtl_size(self.cfg.head_dim, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+        }
+
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb)?;
+        self.pos = pos0 + n_rows as u32;
+        self.last_commit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    /// Draft `block_size - 1` (7) tokens in parallel conditioned on `anchor_tok` at position `pos`!
+    pub fn draft(
+        &mut self,
+        ctx: &mut Metal4Context,
+        anchor_tok: u32,
+        pos: u32,
+    ) -> Result<Vec<u32>, String> {
+        let t0 = Instant::now();
+        let b = self.cfg.block_size; // 8
+        let d1 = b - 1; // 7
+        let n = self.cfg.hidden_size; // 2048
+        let i_dim = self.cfg.intermediate_size; // 6144
+        let aq = self.cfg.num_attention_heads * self.cfg.head_dim; // 2048
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim; // 256
+        let num_groups = n / self.cfg.conv_group_size; // 128
+        let conv_out = 4 * num_groups; // 512
+
+        let args_base = self.args_ring.contents().as_ptr() as *mut u8;
+        let mut slot = 0usize;
+        let mut push_arg = |val_bytes: &[u8]| -> u64 {
+            let off = (slot * 64) as u64;
+            unsafe {
+                std::ptr::copy_nonoverlapping(val_bytes.as_ptr(), args_base.add(slot * 64), val_bytes.len());
+            }
+            slot += 1;
+            off
+        };
+        macro_rules! push_pod {
+            ($val:expr) => {{
+                let v = $val;
+                let b_sl = unsafe {
+                    std::slice::from_raw_parts(&v as *const _ as *const u8, std::mem::size_of_val(&v))
+                };
+                push_arg(b_sl)
+            }};
+        }
+
+        let mut toks = [self.cfg.mask_token_id; 8];
+        toks[0] = anchor_tok;
+        let a_emb = push_pod!(DfEmbedArgs {
+            tokens: toks,
+            b: b as u32,
+            hidden_size: n as u32,
+        });
+        let a_norm8 = push_pod!(DfNormArgs {
+            b: b as u32,
+            hidden_size: n as u32,
+            src_row_off: 0,
+            eps: self.cfg.rms_norm_eps,
+        });
+        let a_conv = push_pod!(DfConvArgs {
+            b: b as u32,
+            hidden_size: n as u32,
+            group_size: self.cfg.conv_group_size as u32,
+            num_groups: num_groups as u32,
+        });
+        let a_dyn = push_pod!(DfGemmArgs {
+            m: conv_out as u32,
+            k: n as u32,
+            b: b as u32,
+            out_is_half: 0,
+        });
+        let a_q = push_pod!(DfGemmArgs {
+            m: aq as u32,
+            k: n as u32,
+            b: b as u32,
+            out_is_half: 0,
+        });
+        let a_kv = push_pod!(DfGemmArgs {
+            m: kv as u32,
+            k: n as u32,
+            b: b as u32,
+            out_is_half: 0,
+        });
+        let a_o = push_pod!(DfGemmArgs {
+            m: n as u32,
+            k: aq as u32,
+            b: b as u32,
+            out_is_half: 0,
+        });
+        let a_rope = push_pod!(DfRopeArgs {
+            b: b as u32,
+            pos0: pos,
+            window: self.cfg.sliding_window as u32,
+            hq: self.cfg.num_attention_heads as u32,
+            hkv: self.cfg.num_key_value_heads as u32,
+            hd: self.cfg.head_dim as u32,
+            eps: self.cfg.rms_norm_eps,
+            rope_theta: self.cfg.rope_theta,
+        });
+        let a_swiglu = push_pod!(DfGemmArgs {
+            m: i_dim as u32,
+            k: n as u32,
+            b: b as u32,
+            out_is_half: 1,
+        });
+        let a_down = push_pod!(DfGemmArgs {
+            m: n as u32,
+            k: i_dim as u32,
+            b: b as u32,
+            out_is_half: 0,
+        });
+        let a_norm7 = push_pod!(DfNormArgs {
+            b: d1 as u32,
+            hidden_size: n as u32,
+            src_row_off: 1, // rows 1..8 = draft positions!
+            eps: self.cfg.rms_norm_eps,
+        });
+        let a_hproj = push_pod!(DfProjArgs {
+            d1: d1 as u32,
+            r: self.cfg.selector_rank as u32,
+            k: n as u32,
+        });
+        let a_lm = push_pod!(DfLmArgs {
+            vocab_size: self.cfg.vocab_size as u32,
+            d1: d1 as u32,
+            top_k: self.cfg.selector_top_k as u32,
+            _pad: 0,
+        });
+        let a_sel = push_pod!(DfSelectArgs {
+            anchor_tok,
+            d1: d1 as u32,
+            rank: self.cfg.selector_rank as u32,
+            top_k: self.cfg.selector_top_k as u32,
+        });
+
+        let cb = ctx.new_command_buffer4()?;
+        let enc = cb.computeCommandEncoder().ok_or("dflash2 draft enc")?;
+
+        // 0. Embed [anchor, MASK, ..., MASK] from target Qwen4 embed_tokens
+        enc.setComputePipelineState(&self.p_embed_gather);
+        ctx.bind_addr(self.target_embed_p, 0);
+        ctx.bind_buf(&self.x_f32, 0, 1);
+        ctx.bind_buf(&self.args_ring, a_emb, 2);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        // 1..5. Run all 5 DFlash2 causal sliding-window + dynamic-conv layers
+        for l in 0..self.cfg.num_hidden_layers {
+            let lw = self.layers[l];
+
+            // --- ATTENTION BLOCK ---
+            enc.setComputePipelineState(&self.p_rmsnorm_batch);
+            ctx.bind_buf(&self.x_f32, 0, 0);
+            ctx.bind_addr(lw.in_norm, 1);
+            ctx.bind_buf(&self.xn_f32, 0, 2);
+            ctx.bind_buf(&self.xn_half, 0, 3);
+            ctx.bind_buf(&self.xn_gsum, 0, 4);
+            ctx.bind_buf(&self.args_ring, a_norm8, 5);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            ctx.barrier_dispatch(&enc);
+
+            // dyn = xn @ attn_conv_proj^T
+            enc.setComputePipelineState(&self.p_q8_gemm);
+            ctx.bind_addr(lw.attn_conv_proj, 0);
+            ctx.bind_buf(&self.xn_half, 0, 1);
+            ctx.bind_buf(&self.xn_gsum, 0, 2);
+            ctx.bind_buf(&self.dyn_buf, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_dyn, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((conv_out + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            // pre-conv -> bh_half + bh_gsum
+            enc.setComputePipelineState(&self.p_conv2_pre);
+            ctx.bind_buf(&self.xn_f32, 0, 0);
+            ctx.bind_addr(lw.attn_conv_base, 1);
+            ctx.bind_buf(&self.dyn_buf, 0, 2);
+            ctx.bind_buf(&self.bh_half, 0, 3);
+            ctx.bind_buf(&self.bh_gsum, 0, 4);
+            ctx.bind_buf(&self.args_ring, a_conv, 5);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            ctx.barrier_dispatch(&enc);
+
+            // Q, K, V projections (can run concurrently before 1 barrier!)
+            enc.setComputePipelineState(&self.p_q8_gemm);
+            ctx.bind_addr(lw.q_proj, 0);
+            ctx.bind_buf(&self.bh_half, 0, 1);
+            ctx.bind_buf(&self.bh_gsum, 0, 2);
+            ctx.bind_buf(&self.q_tmp, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_q, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((aq + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+
+            ctx.bind_addr(lw.k_proj, 0);
+            ctx.bind_buf(&self.bh_half, 0, 1);
+            ctx.bind_buf(&self.bh_gsum, 0, 2);
+            ctx.bind_buf(&self.k_tmp, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_kv, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((kv + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+
+            ctx.bind_addr(lw.v_proj, 0);
+            ctx.bind_buf(&self.bh_half, 0, 1);
+            ctx.bind_buf(&self.bh_gsum, 0, 2);
+            ctx.bind_buf(&self.v_tmp, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_kv, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((kv + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            // Q/K norm + RoPE -> q_rope + k_blk/v_blk
+            enc.setComputePipelineState(&self.p_draft_qk_rope);
+            ctx.bind_buf(&self.q_tmp, 0, 0);
+            ctx.bind_buf(&self.k_tmp, 0, 1);
+            ctx.bind_buf(&self.v_tmp, 0, 2);
+            ctx.bind_addr(lw.q_norm, 3);
+            ctx.bind_addr(lw.k_norm, 4);
+            ctx.bind_buf(&self.q_rope, 0, 5);
+            ctx.bind_buf(&self.k_blk, 0, 6);
+            ctx.bind_buf(&self.v_blk, 0, 7);
+            ctx.bind_buf(&self.args_ring, a_rope, 8);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
+                mtl_size(self.cfg.head_dim, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            // Causal sliding-window GQA -> attn_half
+            enc.setComputePipelineState(&self.p_causal_sw_gqa);
+            ctx.bind_buf(&self.q_rope, 0, 0);
+            ctx.bind_buf(&self.k_rings[l], 0, 1);
+            ctx.bind_buf(&self.v_rings[l], 0, 2);
+            ctx.bind_buf(&self.k_blk, 0, 3);
+            ctx.bind_buf(&self.v_blk, 0, 4);
+            ctx.bind_buf(&self.attn_half, 0, 5);
+            ctx.bind_buf(&self.args_ring, a_rope, 6);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(self.cfg.num_attention_heads, b, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            // o_proj (hardware MMA reads attn_half directly, no gsum needed!) -> y_out
+            enc.setComputePipelineState(&self.p_q8_gemm);
+            ctx.bind_addr(lw.o_proj, 0);
+            ctx.bind_buf(&self.attn_half, 0, 1);
+            ctx.bind_buf(&self.attn_gsum, 0, 2);
+            ctx.bind_buf(&self.y_out, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_o, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((n + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            // post-conv + residual into x_f32
+            enc.setComputePipelineState(&self.p_conv2_post_add);
+            ctx.bind_buf(&self.x_f32, 0, 0);
+            ctx.bind_buf(&self.y_out, 0, 1);
+            ctx.bind_addr(lw.attn_conv_base, 2);
+            ctx.bind_buf(&self.dyn_buf, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_conv, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(n / 256, b, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            // --- MLP BLOCK ---
+            enc.setComputePipelineState(&self.p_rmsnorm_batch);
+            ctx.bind_buf(&self.x_f32, 0, 0);
+            ctx.bind_addr(lw.post_norm, 1);
+            ctx.bind_buf(&self.xn_f32, 0, 2);
+            ctx.bind_buf(&self.xn_half, 0, 3);
+            ctx.bind_buf(&self.xn_gsum, 0, 4);
+            ctx.bind_buf(&self.args_ring, a_norm8, 5);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_q8_gemm);
+            ctx.bind_addr(lw.mlp_conv_proj, 0);
+            ctx.bind_buf(&self.xn_half, 0, 1);
+            ctx.bind_buf(&self.xn_gsum, 0, 2);
+            ctx.bind_buf(&self.dyn_buf, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_dyn, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((conv_out + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_conv2_pre);
+            ctx.bind_buf(&self.xn_f32, 0, 0);
+            ctx.bind_addr(lw.mlp_conv_base, 1);
+            ctx.bind_buf(&self.dyn_buf, 0, 2);
+            ctx.bind_buf(&self.bh_half, 0, 3);
+            ctx.bind_buf(&self.bh_gsum, 0, 4);
+            ctx.bind_buf(&self.args_ring, a_conv, 5);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+            ctx.barrier_dispatch(&enc);
+
+            // Fused Hardware MMA SwiGLU(gate, up) -> inter_half
+            enc.setComputePipelineState(&self.p_q8_swiglu);
+            ctx.bind_addr(lw.gate_proj, 0);
+            ctx.bind_addr(lw.up_proj, 1);
+            ctx.bind_buf(&self.bh_half, 0, 2);
+            ctx.bind_buf(&self.bh_gsum, 0, 3);
+            ctx.bind_buf(&self.inter_half, 0, 4);
+            ctx.bind_buf(&self.args_ring, a_swiglu, 5);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((i_dim + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            // down_proj (hardware MMA reads inter_half directly!) -> y_out
+            enc.setComputePipelineState(&self.p_q8_gemm);
+            ctx.bind_addr(lw.down_proj, 0);
+            ctx.bind_buf(&self.inter_half, 0, 1);
+            ctx.bind_buf(&self.inter_gsum, 0, 2);
+            ctx.bind_buf(&self.y_out, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_down, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size((n + 7) / 8, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+
+            enc.setComputePipelineState(&self.p_conv2_post_add);
+            ctx.bind_buf(&self.x_f32, 0, 0);
+            ctx.bind_buf(&self.y_out, 0, 1);
+            ctx.bind_addr(lw.mlp_conv_base, 2);
+            ctx.bind_buf(&self.dyn_buf, 0, 3);
+            ctx.bind_buf(&self.args_ring, a_conv, 4);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(n / 256, b, 1),
+                mtl_size(256, 1, 1),
+            );
+            ctx.barrier_dispatch(&enc);
+        }
+
+        // 6. Final RMSNorm on draft rows 1..8 -> xn_half[7, 2048] + xn_gsum[7, 32]
+        enc.setComputePipelineState(&self.p_rmsnorm_batch);
+        ctx.bind_buf(&self.x_f32, 0, 0);
+        ctx.bind_addr(self.final_norm_p, 1);
+        ctx.bind_buf(&self.xn_f32, 0, 2);
+        ctx.bind_buf(&self.xn_half, 0, 3);
+        ctx.bind_buf(&self.xn_gsum, 0, 4);
+        ctx.bind_buf(&self.args_ring, a_norm7, 5);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(d1, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        // 7a. g_proj[7, 256] = hd @ hidden_projection^T (concurrent with LM head!)
+        enc.setComputePipelineState(&self.p_hidden_proj_fp16);
+        ctx.bind_addr(self.hidden_proj_fp16_p, 0);
+        ctx.bind_buf(&self.xn_half, 0, 1);
+        ctx.bind_buf(&self.g_proj, 0, 2);
+        ctx.bind_buf(&self.args_ring, a_hproj, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(self.cfg.selector_rank / 8, 1, 1),
+            mtl_size(256, 1, 1),
+        );
+
+        // 7b. Target LM head (reads 248K ONCE across 7 draft rows!) -> Per-TG Top-16
+        enc.setComputePipelineState(&self.p_lm_head_top16);
+        ctx.bind_addr(self.target_lm_p, 0);
+        ctx.bind_buf(&self.xn_half, 0, 1);
+        ctx.bind_buf(&self.xn_gsum, 0, 2);
+        ctx.bind_buf(&self.part_val, 0, 3);
+        ctx.bind_buf(&self.part_idx, 0, 4);
+        ctx.bind_buf(&self.args_ring, a_lm, 5);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        // 8. Merge 256 * 16 -> exact global Top-16 per draft row
+        enc.setComputePipelineState(&self.p_top16_final);
+        ctx.bind_buf(&self.part_val, 0, 0);
+        ctx.bind_buf(&self.part_idx, 0, 1);
+        ctx.bind_buf(&self.top16_val, 0, 2);
+        ctx.bind_buf(&self.top16_idx, 0, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(d1, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        // 9. Rank-256 7-step Bilinear Candidate Selector -> draft_out[7]!
+        enc.setComputePipelineState(&self.p_bilinear_select);
+        ctx.bind_addr(self.pred_cb_p, 0);
+        ctx.bind_addr(self.succ_cb_p, 1);
+        ctx.bind_buf(&self.g_proj, 0, 2);
+        ctx.bind_buf(&self.top16_val, 0, 3);
+        ctx.bind_buf(&self.top16_idx, 0, 4);
+        ctx.bind_buf(&self.draft_out, 0, 5);
+        ctx.bind_buf(&self.args_ring, a_sel, 6);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb)?;
+        self.last_draft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(buf_slice::<u32>(&self.draft_out, d1).to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dflash2_metal4_shaders_compile_and_ops_match_fp32() {
+        let mut ctx = Metal4Context::new().expect("Metal 4 context");
+        for ne_bits in [4u32, 8u32] {
+            let hdr = format!("#define Q4_NE_BITS {ne_bits}u\n");
+            let lib = ctx
+                .compile_library(&format!("{hdr}{DFLASH2_SHADER}"))
+                .unwrap_or_else(|e| panic!("dflash2.metal compile failed for ne_bits={ne_bits}: {e}"));
+            for name in [
+                "df2_embed_gather",
+                "df2_rmsnorm_batch",
+                "df2_f32_to_half_gsum",
+                "df2_half_gsum",
+                "df2_q8_gemm",
+                "df2_q8_swiglu",
+                "df2_conv2_pre",
+                "df2_conv2_post_add",
+                "df2_commit_kv_rope",
+                "df2_draft_qk_rope",
+                "df2_causal_sw_gqa",
+                "df2_hidden_proj_fp16",
+                "df2_lm_head_top16",
+                "df2_top16_final",
+                "df2_bilinear_select",
+            ] {
+                ctx.make_pipeline(&lib, name, false, None)
+                    .unwrap_or_else(|e| panic!("pipeline {name} (ne={ne_bits}) failed: {e}"));
+            }
+        }
+
+        // Verify conv2_pre + conv2_post_add + bilinear_select exact FP32 parity on GPU!
+        let lib = ctx
+            .compile_library(&format!("#define Q4_NE_BITS 4u\n{DFLASH2_SHADER}"))
+            .unwrap();
+        let p_pre = ctx.make_pipeline(&lib, "df2_conv2_pre", false, None).unwrap();
+        let p_post = ctx.make_pipeline(&lib, "df2_conv2_post_add", false, None).unwrap();
+        let p_sel = ctx.make_pipeline(&lib, "df2_bilinear_select", false, None).unwrap();
+
+        let b = 8usize;
+        let n = 2048usize;
+        let gs = 16usize;
+        let ng = n / gs; // 128
+        let xn: Vec<f32> = (0..b * n).map(|i| ((i as f32 * 0.17).sin()) * 0.5).collect();
+        let base_k: Vec<f32> = (0..4 * n).map(|i| ((i as f32 * 0.07).cos()) * 0.8).collect();
+        let dyn_v: Vec<f32> = (0..b * 4 * ng).map(|i| ((i as f32 * 0.23).sin()) * 0.3).collect();
+
+        // CPU reference for conv2_pre
+        let mut ref_bh = vec![0.0f32; b * n];
+        for t in 0..b {
+            for c in 0..n {
+                let grp = c / gs;
+                let w0 = base_k[c] + dyn_v[t * 4 * ng + grp];
+                let mut v = w0 * xn[t * n + c];
+                if t > 0 {
+                    let w1 = base_k[n + c] + dyn_v[t * 4 * ng + ng + grp];
+                    v += w1 * xn[(t - 1) * n + c];
+                }
+                ref_bh[t * n + c] = v;
+            }
+        }
+        // CPU reference for conv2_post_add (starting from x = xn, y_out = ref_bh)
+        let mut ref_x = xn.clone();
+        for t in 0..b {
+            for c in 0..n {
+                let grp = c / gs;
+                let w0 = base_k[2 * n + c] + dyn_v[t * 4 * ng + 2 * ng + grp];
+                let mut v = w0 * ref_bh[t * n + c];
+                if t > 0 {
+                    let w1 = base_k[3 * n + c] + dyn_v[t * 4 * ng + 3 * ng + grp];
+                    v += w1 * ref_bh[(t - 1) * n + c];
+                }
+                ref_x[t * n + c] += v;
+            }
+        }
+
+        let b_xn = ctx.alloc_shared(b * n * 4).unwrap();
+        let b_bk = ctx.alloc_shared(4 * n * 4).unwrap();
+        let b_dy = ctx.alloc_shared(b * 4 * ng * 4).unwrap();
+        let b_bh = ctx.alloc_shared(b * n * 2).unwrap();
+        let b_gs = ctx.alloc_shared(b * (n / 64) * 4).unwrap();
+        let b_x = ctx.alloc_shared(b * n * 4).unwrap();
+        let b_yo = ctx.alloc_shared(b * n * 4).unwrap();
+        let b_ca = ctx.alloc_shared(64).unwrap();
+
+        // Bilinear selector test buffers (V=64, rank=256, D1=7, top_k=16)
+        let v_small = 64usize;
+        let rank = 256usize;
+        let d1 = 7usize;
+        let pred_bf: Vec<u16> = (0..v_small * rank)
+            .map(|i| f32_to_bf16(((i as f32 * 0.13).sin()) * 0.4))
+            .collect();
+        let succ_bf: Vec<u16> = (0..v_small * rank)
+            .map(|i| f32_to_bf16(((i as f32 * 0.19).cos()) * 0.4))
+            .collect();
+        let g_proj: Vec<f32> = (0..d1 * rank)
+            .map(|i| ((i as f32 * 0.31).sin()) * 0.5)
+            .collect();
+        let top16_idx: Vec<u32> = (0..d1 * 16).map(|i| ((i * 7 + 3) % v_small) as u32).collect();
+        let top16_val: Vec<f32> = (0..d1 * 16).map(|i| 10.0 - (i % 16) as f32 * 0.2).collect();
+
+        let anchor = 5u32;
+        let mut ref_draft = [0u32; 7];
+        let mut prev = anchor as usize;
+        for d in 0..d1 {
+            let mut best_s = f32::NEG_INFINITY;
+            let mut best_c = 0u32;
+            for c in 0..16 {
+                let cid = top16_idx[d * 16 + c] as usize;
+                let mut dot = 0.0f32;
+                for r in 0..rank {
+                    let p = bf16_to_f32(pred_bf[prev * rank + r]);
+                    let s = bf16_to_f32(succ_bf[cid * rank + r]);
+                    dot += p * g_proj[d * rank + r] * s;
+                }
+                let sc = top16_val[d * 16 + c] + dot;
+                if sc > best_s || (sc == best_s && (cid as u32) < best_c) {
+                    best_s = sc;
+                    best_c = cid as u32;
+                }
+            }
+            ref_draft[d] = best_c;
+            prev = best_c as usize;
+        }
+
+        let b_pred = ctx.alloc_shared(v_small * rank * 2).unwrap();
+        let b_succ = ctx.alloc_shared(v_small * rank * 2).unwrap();
+        let b_g = ctx.alloc_shared(d1 * rank * 4).unwrap();
+        let b_tv = ctx.alloc_shared(d1 * 16 * 4).unwrap();
+        let b_ti = ctx.alloc_shared(d1 * 16 * 4).unwrap();
+        let b_do = ctx.alloc_shared(64).unwrap();
+        let b_sa = ctx.alloc_shared(64).unwrap();
+        ctx.commit_residency();
+
+        buf_slice_mut::<f32>(&b_xn, b * n).copy_from_slice(&xn);
+        buf_slice_mut::<f32>(&b_bk, 4 * n).copy_from_slice(&base_k);
+        buf_slice_mut::<f32>(&b_dy, b * 4 * ng).copy_from_slice(&dyn_v);
+        buf_slice_mut::<f32>(&b_x, b * n).copy_from_slice(&xn);
+        buf_slice_mut::<f32>(&b_yo, b * n).copy_from_slice(&ref_bh);
+        buf_slice_mut::<DfConvArgs>(&b_ca, 1)[0] = DfConvArgs {
+            b: b as u32,
+            hidden_size: n as u32,
+            group_size: gs as u32,
+            num_groups: ng as u32,
+        };
+        buf_slice_mut::<u16>(&b_pred, v_small * rank).copy_from_slice(&pred_bf);
+        buf_slice_mut::<u16>(&b_succ, v_small * rank).copy_from_slice(&succ_bf);
+        buf_slice_mut::<f32>(&b_g, d1 * rank).copy_from_slice(&g_proj);
+        buf_slice_mut::<f32>(&b_tv, d1 * 16).copy_from_slice(&top16_val);
+        buf_slice_mut::<u32>(&b_ti, d1 * 16).copy_from_slice(&top16_idx);
+        buf_slice_mut::<DfSelectArgs>(&b_sa, 1)[0] = DfSelectArgs {
+            anchor_tok: anchor,
+            d1: d1 as u32,
+            rank: rank as u32,
+            top_k: 16,
+        };
+
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&p_pre);
+        ctx.bind_buf(&b_xn, 0, 0);
+        ctx.bind_buf(&b_bk, 0, 1);
+        ctx.bind_buf(&b_dy, 0, 2);
+        ctx.bind_buf(&b_bh, 0, 3);
+        ctx.bind_buf(&b_gs, 0, 4);
+        ctx.bind_buf(&b_ca, 0, 5);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_post);
+        ctx.bind_buf(&b_x, 0, 0);
+        ctx.bind_buf(&b_yo, 0, 1);
+        ctx.bind_buf(&b_bk, 0, 2);
+        ctx.bind_buf(&b_dy, 0, 3);
+        ctx.bind_buf(&b_ca, 0, 4);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(n / 256, b, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_sel);
+        ctx.bind_buf(&b_pred, 0, 0);
+        ctx.bind_buf(&b_succ, 0, 1);
+        ctx.bind_buf(&b_g, 0, 2);
+        ctx.bind_buf(&b_tv, 0, 3);
+        ctx.bind_buf(&b_ti, 0, 4);
+        ctx.bind_buf(&b_do, 0, 5);
+        ctx.bind_buf(&b_sa, 0, 6);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        let got_x = buf_slice::<f32>(&b_x, b * n);
+        let max_err = got_x
+            .iter()
+            .zip(ref_x.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "df2_conv2_post_add max_err={max_err}");
+
+        let got_draft = buf_slice::<u32>(&b_do, d1);
+        assert_eq!(got_draft, &ref_draft[..], "df2_bilinear_select mismatch");
+    }
+}

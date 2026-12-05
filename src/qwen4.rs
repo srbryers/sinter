@@ -24,7 +24,7 @@ use crate::weights::QWeight;
 const PACK_SHADER: &str = include_str!("../shaders/pack.metal");
 const QWEN4_SHADER: &str = include_str!("../shaders/qwen4.metal");
 const QWEN4_SPEC_SHADER: &str = include_str!("../shaders/qwen4_spec.metal");
-pub const QWEN4_MAX_SPEC_B: usize = 5;
+pub const QWEN4_MAX_SPEC_B: usize = 8;
 pub const QWEN4_MAX_BATCH_SLOTS: usize = 4;
 
 pub const QWEN4_PREFILL_CHUNK: usize = 256;
@@ -2694,6 +2694,7 @@ struct Qwen4ScratchDesc {
     part_idx: u64,
     out_val: u64,
     out_idx: u64,
+    df_taps: u64,
 }
 
 #[repr(C)]
@@ -2712,7 +2713,9 @@ struct Qwen4RunArgs {
     echolock_pass1_end: u32,
     echolock_coda_start: u32,
     echolock_core_len: u32,
+    df_tap_layers: [u32; 5],
     _pad4: u32,
+    _pad5: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -3168,6 +3171,7 @@ struct PersistentBufs {
     part_idx: Retained<ProtocolObject<dyn MTLBuffer>>,
     out_val: Retained<ProtocolObject<dyn MTLBuffer>>,
     out_idx: Retained<ProtocolObject<dyn MTLBuffer>>,
+    df_taps: Retained<ProtocolObject<dyn MTLBuffer>>,
     grid_bar: Retained<ProtocolObject<dyn MTLBuffer>>,
     layer_descs: Retained<ProtocolObject<dyn MTLBuffer>>,
     scratch_desc: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -3207,6 +3211,7 @@ struct PrefillBufs {
     bucket_slot: Retained<ProtocolObject<dyn MTLBuffer>>,
     inter: Retained<ProtocolObject<dyn MTLBuffer>>,
     down_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
+    df_taps: Retained<ProtocolObject<dyn MTLBuffer>>,
     args_ring: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
@@ -3223,6 +3228,8 @@ struct Qwen4SpecScratchDesc {
     hc_down_out: u64,
     hc_inject: u64,
     x_in: u64,
+    x_half: u64,
+    df_taps: u64,
 
     ple_emb: u64,
     ple_key_raw: u64,
@@ -3255,6 +3262,16 @@ struct Qwen4SpecScratchDesc {
 
     replay_qkv: u64,
     replay_ab: u64,
+    moe_meta: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Q4SpecStepArg {
+    layer: u32,
+    mode: u32,
+    _p0: u32,
+    _p1: u32,
 }
 
 #[repr(C)]
@@ -3270,6 +3287,9 @@ struct Qwen4SpecRunArgs {
     stage_mask: u32,
     cd_mask: u32,
     tree_mode: u32,
+    df_tap_layers: [u32; 5],
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -3286,10 +3306,7 @@ struct Q4CommitArgs {
     start_pos: u32,
     max_seq: u32,
     eps: f32,
-    path_slots: [u32; 5],
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    path_slots: [u32; QWEN4_MAX_SPEC_B],
 }
 
 #[repr(C)]
@@ -3347,6 +3364,9 @@ struct SpecBufs {
     hc_inject: Retained<ProtocolObject<dyn MTLBuffer>>,
     #[allow(dead_code)]
     x_in: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    x_half: Retained<ProtocolObject<dyn MTLBuffer>>,
+    df_taps: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_emb: Retained<ProtocolObject<dyn MTLBuffer>>,
     #[allow(dead_code)]
     ple_key_raw: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -3409,7 +3429,33 @@ struct SpecBufs {
     commit_full_descs: Retained<ProtocolObject<dyn MTLBuffer>>,
     commit_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     multi_slot_meta: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    moe_meta: Retained<ProtocolObject<dyn MTLBuffer>>,
+    step_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     max_blocks: usize,
+}
+
+struct SpecFastPipelines {
+    embed: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    ple_proj: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    ple_conv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    hc_norm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    hc_down: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    hc_up: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_a: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_a_ab: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_b_dn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_b_fa_prep: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_b_fa_qsa_score: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_b_fa_qsa_topk: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_b_fa_attn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_c: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_d_router: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_e_dedup: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_f_moe_gu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_g_moe_dn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    stage_h_reduce: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    final_half: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 // ============================================================================
@@ -3452,6 +3498,7 @@ pub struct Qwen4Engine {
     p_persistent_loop: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_lm_head: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[allow(dead_code)]
     p_spec_verify: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_verify_loop: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -3467,6 +3514,7 @@ pub struct Qwen4Engine {
     p_spec_commit_dn_qk: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_ple: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_fa_tree: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    spec_fast: SpecFastPipelines,
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -3488,7 +3536,9 @@ pub struct Qwen4Engine {
     p_moe_dn_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_moe_reduce_inj: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_prescale_row: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_copy_tap_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub mtp: Option<Qwen4MtpState>,
+    pub dflash2: Option<crate::dflash2::Dflash2State>,
 }
 
 impl Qwen4Engine {
@@ -3566,6 +3616,28 @@ impl Qwen4Engine {
         let p_spec_commit_dn_qk = ctx.make_pipeline(&spec_lib, "q4_spec_commit_dn_qk_all30", false, None)?;
         let p_spec_commit_ple = ctx.make_pipeline(&spec_lib, "q4_spec_commit_ple", false, None)?;
         let p_spec_commit_fa_tree = ctx.make_pipeline(&spec_lib, "q4_spec_commit_fa_tree", false, None)?;
+        let spec_fast = SpecFastPipelines {
+            embed: ctx.make_pipeline(&spec_lib, "q4s_embed", false, None)?,
+            ple_proj: ctx.make_pipeline(&spec_lib, "q4s_ple_proj", false, None)?,
+            ple_conv: ctx.make_pipeline(&spec_lib, "q4s_ple_conv", false, None)?,
+            hc_norm: ctx.make_pipeline(&spec_lib, "q4s_hc_norm", false, None)?,
+            hc_down: ctx.make_pipeline(&spec_lib, "q4s_hc_down", false, None)?,
+            hc_up: ctx.make_pipeline(&spec_lib, "q4s_hc_up", false, None)?,
+            stage_a: ctx.make_pipeline(&spec_lib, "q4s_stage_a", false, None)?,
+            stage_a_ab: ctx.make_pipeline(&spec_lib, "q4s_stage_a_ab", false, None)?,
+            stage_b_dn: ctx.make_pipeline(&spec_lib, "q4s_stage_b_dn", false, None)?,
+            stage_b_fa_prep: ctx.make_pipeline(&spec_lib, "q4s_stage_b_fa_prep", false, None)?,
+            stage_b_fa_qsa_score: ctx.make_pipeline(&spec_lib, "q4s_stage_b_fa_qsa_score", false, None)?,
+            stage_b_fa_qsa_topk: ctx.make_pipeline(&spec_lib, "q4s_stage_b_fa_qsa_topk", false, None)?,
+            stage_b_fa_attn: ctx.make_pipeline(&spec_lib, "q4s_stage_b_fa_attn", false, None)?,
+            stage_c: ctx.make_pipeline(&spec_lib, "q4s_stage_c", false, None)?,
+            stage_d_router: ctx.make_pipeline(&spec_lib, "q4s_stage_d_router", false, None)?,
+            stage_e_dedup: ctx.make_pipeline(&spec_lib, "q4s_stage_e_dedup", false, None)?,
+            stage_f_moe_gu: ctx.make_pipeline(&spec_lib, "q4s_stage_f_moe_gu", false, None)?,
+            stage_g_moe_dn: ctx.make_pipeline(&spec_lib, "q4s_stage_g_moe_dn", false, None)?,
+            stage_h_reduce: ctx.make_pipeline(&spec_lib, "q4s_stage_h_reduce", false, None)?,
+            final_half: ctx.make_pipeline(&spec_lib, "q4s_final_half", false, None)?,
+        };
         let p_embed_batch = ctx.make_pipeline(&lib, "q4_embed_batch", false, None)?;
         let p_gemm_mma = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None)?;
         let p_gemm_mma_q4 = ctx.make_pipeline(&lib, "q4_gemm_mma_q4", false, None)?;
@@ -3587,6 +3659,7 @@ impl Qwen4Engine {
         let p_moe_dn_mma = ctx.make_pipeline(&lib, "q4_moe_down_bucket_mma", false, None)?;
         let p_moe_reduce_inj = ctx.make_pipeline(&lib, "q4_moe_reduce_inject_batch", false, None)?;
         let p_prescale_row = ctx.make_pipeline(&lib, "q4_prescale_row", false, None)?;
+        let p_copy_tap_batch = ctx.make_pipeline(&lib, "q4_copy_tap_batch", false, None)?;
 
         let mut dn_conv_states = Vec::with_capacity(num_exec_linear);
         let mut dn_rec_states = Vec::with_capacity(num_exec_linear);
@@ -3599,9 +3672,14 @@ impl Qwen4Engine {
             dn_conv_states.push(ctx.alloc_shared(8192 * 4 * 4)?);
             dn_rec_states.push(ctx.alloc_shared(32 * 128 * 128 * 4)?);
         }
+        let kv_buf_bytes = if cfg.kv_int8 {
+            2 * max_seq * 260
+        } else {
+            2 * max_seq * 256 * 2
+        };
         for _ in 0..num_exec_full {
-            kv_k_caches.push(ctx.alloc_shared(2 * max_seq * 256 * 2)?);
-            kv_v_caches.push(ctx.alloc_shared(2 * max_seq * 256 * 2)?);
+            kv_k_caches.push(ctx.alloc_shared(kv_buf_bytes)?);
+            kv_v_caches.push(ctx.alloc_shared(kv_buf_bytes)?);
             idx_raw_k_caches.push(ctx.alloc_shared(max_seq * 128 * 2)?);
             idx_blk_k_caches.push(ctx.alloc_shared((max_seq / 4) * 128 * 2)?);
         }
@@ -3643,6 +3721,7 @@ impl Qwen4Engine {
             part_idx: ctx.alloc_shared(512 * 4)?,
             out_val: ctx.alloc_shared(64)?,
             out_idx: ctx.alloc_shared(64)?,
+            df_taps: ctx.alloc_shared(5 * HIDDEN_SIZE * 4)?,
             grid_bar: ctx.alloc_shared(256)?,
             layer_descs: ctx.alloc_shared(exec_layers.len() * std::mem::size_of::<Qwen4LayerDesc>())?,
             scratch_desc: ctx.alloc_shared(std::mem::size_of::<Qwen4ScratchDesc>())?,
@@ -3683,6 +3762,7 @@ impl Qwen4Engine {
             bucket_slot: ctx.alloc_shared(bmax * 8 * 4)?,
             inter: ctx.alloc_shared(bmax * 9 * 512 * 4)?,
             down_tmp: ctx.alloc_shared(bmax * 9 * 2048 * 4)?,
+            df_taps: ctx.alloc_shared(bmax * 5 * HIDDEN_SIZE * 4)?,
             args_ring: ctx.alloc_shared(4096 * 64)?,
         };
 
@@ -3695,6 +3775,8 @@ impl Qwen4Engine {
             hc_down_out: ctx.alloc_shared(sb * 4 * 260 * 4)?,
             hc_inject: ctx.alloc_shared(sb * 4 * 4)?,
             x_in: ctx.alloc_shared(sb * HIDDEN_SIZE * 4)?,
+            x_half: ctx.alloc_shared(sb * HIDDEN_SIZE * 2)?,
+            df_taps: ctx.alloc_shared(sb * 5 * HIDDEN_SIZE * 4)?,
             ple_emb: ctx.alloc_shared(sb * HIDDEN_SIZE * 4)?,
             ple_key_raw: ctx.alloc_shared(sb * HC_DIM * 4)?,
             ple_val: ctx.alloc_shared(sb * HIDDEN_SIZE * 4)?,
@@ -3734,6 +3816,8 @@ impl Qwen4Engine {
             commit_full_descs: ctx.alloc_shared(num_exec_full.max(1) * std::mem::size_of::<Q4CommitFullDesc>())?,
             commit_args: ctx.alloc_shared(128)?,
             multi_slot_meta: ctx.alloc_shared(exec_layers.len() * std::mem::size_of::<Qwen4MultiSlotMeta>())?,
+            moe_meta: ctx.alloc_shared(4096)?,
+            step_args: ctx.alloc_shared((exec_layers.len() * 2 + 1) * 64)?,
             max_blocks,
         };
 
@@ -3925,6 +4009,7 @@ impl Qwen4Engine {
                 part_idx: sc.part_idx.gpuAddress(),
                 out_val: sc.out_val.gpuAddress(),
                 out_idx: sc.out_idx.gpuAddress(),
+                df_taps: sc.df_taps.gpuAddress(),
             };
 
             buf_slice_mut::<Q4LmArgs>(&sc.lm_args, 1)[0] = Q4LmArgs {
@@ -3940,6 +4025,8 @@ impl Qwen4Engine {
                 hc_down_out: spec.hc_down_out.gpuAddress(),
                 hc_inject: spec.hc_inject.gpuAddress(),
                 x_in: spec.x_in.gpuAddress(),
+                x_half: spec.x_half.gpuAddress(),
+                df_taps: spec.df_taps.gpuAddress(),
                 ple_emb: spec.ple_emb.gpuAddress(),
                 ple_key_raw: spec.ple_key_raw.gpuAddress(),
                 ple_val: spec.ple_val.gpuAddress(),
@@ -3967,7 +4054,33 @@ impl Qwen4Engine {
                 final_gsum: spec.final_gsum.gpuAddress(),
                 replay_qkv: spec.replay_qkv.gpuAddress(),
                 replay_ab: spec.replay_ab.gpuAddress(),
+                moe_meta: spec.moe_meta.gpuAddress(),
             };
+            let sa_base = spec.step_args.contents().as_ptr() as *mut u8;
+            for l in 0..exec_layers.len() {
+                unsafe {
+                    *(sa_base.add((l * 2) * 64) as *mut Q4SpecStepArg) = Q4SpecStepArg {
+                        layer: l as u32,
+                        mode: 0,
+                        _p0: 0,
+                        _p1: 0,
+                    };
+                    *(sa_base.add((l * 2 + 1) * 64) as *mut Q4SpecStepArg) = Q4SpecStepArg {
+                        layer: l as u32,
+                        mode: 1,
+                        _p0: 0,
+                        _p1: 0,
+                    };
+                }
+            }
+            unsafe {
+                *(sa_base.add((exec_layers.len() * 2) * 64) as *mut Q4SpecStepArg) = Q4SpecStepArg {
+                    layer: 0,
+                    mode: 2,
+                    _p0: 0,
+                    _p1: 0,
+                };
+            }
         }
 
         let (think_start_id, think_end_id) = Self::detect_think_token_ids(model_dir);
@@ -4019,6 +4132,7 @@ impl Qwen4Engine {
             p_spec_commit_dn_qk,
             p_spec_commit_ple,
             p_spec_commit_fa_tree,
+            spec_fast,
             p_embed_batch,
             p_gemm_mma,
             p_gemm_mma_q4,
@@ -4040,7 +4154,9 @@ impl Qwen4Engine {
             p_moe_dn_mma,
             p_moe_reduce_inj,
             p_prescale_row,
+            p_copy_tap_batch,
             mtp: None,
+            dflash2: None,
         };
         eng.reset_state();
         // Start non-blocking background sequential page-cache warmer for 12 GB PLE tables (~2s on NVMe, 0 wired GPU RAM!)
@@ -4053,7 +4169,14 @@ impl Qwen4Engine {
     pub fn total_weight_bytes(&self) -> u64 {
         self.weights.total_weight_bytes
             + self.mtp.as_ref().map_or(0, |m| m.weights.total_weight_bytes)
+            + self.dflash2.as_ref().map_or(0, |d| d.total_weight_bytes as u64)
             + self.loop_rt.as_ref().map_or(0, |l| l.adapter_bytes)
+    }
+
+    fn df_tap_layers(&self) -> [u32; 5] {
+        self.dflash2
+            .as_ref()
+            .map_or([u32::MAX; 5], |d| d.cfg.tap_layers_u32())
     }
 
     pub fn loop_depth(&self) -> usize {
@@ -4136,6 +4259,34 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    pub fn attach_dflash2(&mut self, dflash_dir: &Path) -> Result<(), String> {
+        let df = crate::dflash2::Dflash2State::load(
+            &mut self.ctx,
+            dflash_dir,
+            &self.cfg,
+            self.weights.embed_tokens.packed,
+            self.weights.lm_head.packed,
+        )?;
+        println!(
+            "Loaded DFlash2 drafter: {:.1} MB in {:.2}s (5L causal SW-GQA W={}, block={}, taps={:?})",
+            df.total_weight_bytes as f64 / 1e6,
+            df.load_seconds,
+            df.cfg.sliding_window,
+            df.cfg.block_size,
+            df.cfg.target_layer_ids,
+        );
+        self.dflash2 = Some(df);
+        Ok(())
+    }
+
+    pub fn dflash2_draft(&mut self, anchor_tok: u32) -> Result<Vec<u32>, String> {
+        let pos = self.pos;
+        let Some(ref mut df) = self.dflash2 else {
+            return Ok(Vec::new());
+        };
+        df.draft(&mut self.ctx, anchor_tok, pos)
+    }
+
     pub fn prepare_mtp_dvocab(&mut self, prompt_tokens: &[u32], eos_ids: &[u32]) -> Option<u32> {
         let limit = choose_mtp_vocab_limit(prompt_tokens, self.cfg.vocab_size);
         self.mtp
@@ -4158,6 +4309,9 @@ impl Qwen4Engine {
         if let Some(ref mut m) = self.mtp {
             m.reset();
         }
+        if let Some(ref mut df) = self.dflash2 {
+            df.reset();
+        }
         let zero_buf = |b: &Retained<ProtocolObject<dyn MTLBuffer>>| unsafe {
             std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, b.length());
         };
@@ -4166,21 +4320,30 @@ impl Qwen4Engine {
         zero_buf(&self.ple_conv_state);
         // Zero only the previously written prefix [0..prev_pos] of KV & QSA caches (0.1ms vs 15ms for full 8192!)
         if prev_pos > 0 {
-            let head_stride = self.max_seq * 256 * 2;
-            let head_zero = prev_pos * 256 * 2;
-            for b in &self.kv_k_caches {
-                unsafe {
-                    let p = b.contents().as_ptr() as *mut u8;
-                    for h in 0..2 {
-                        std::ptr::write_bytes(p.add(h * head_stride), 0, head_zero);
+            if self.cfg.kv_int8 {
+                let head_stride = self.max_seq * 256;
+                let head_zero = prev_pos * 256;
+                let sc_base = 2 * self.max_seq * 256;
+                let sc_stride = self.max_seq * 4;
+                let sc_zero = prev_pos * 4;
+                for b in self.kv_k_caches.iter().chain(self.kv_v_caches.iter()) {
+                    unsafe {
+                        let p = b.contents().as_ptr() as *mut u8;
+                        for h in 0..2 {
+                            std::ptr::write_bytes(p.add(h * head_stride), 0, head_zero);
+                            std::ptr::write_bytes(p.add(sc_base + h * sc_stride), 0, sc_zero);
+                        }
                     }
                 }
-            }
-            for b in &self.kv_v_caches {
-                unsafe {
-                    let p = b.contents().as_ptr() as *mut u8;
-                    for h in 0..2 {
-                        std::ptr::write_bytes(p.add(h * head_stride), 0, head_zero);
+            } else {
+                let head_stride = self.max_seq * 256 * 2;
+                let head_zero = prev_pos * 256 * 2;
+                for b in self.kv_k_caches.iter().chain(self.kv_v_caches.iter()) {
+                    unsafe {
+                        let p = b.contents().as_ptr() as *mut u8;
+                        for h in 0..2 {
+                            std::ptr::write_bytes(p.add(h * head_stride), 0, head_zero);
+                        }
                     }
                 }
             }
@@ -4229,28 +4392,55 @@ impl Qwen4Engine {
             dn_rec.push(buf_slice::<u8>(b, blks * 128 * 2).to_vec());
         }
 
-        let head_copy = pos * 256 * 2;
-        let head_stride = self.max_seq * 256 * 2;
         let mut kv_k = Vec::with_capacity(self.kv_k_caches.len());
         let mut kv_v = Vec::with_capacity(self.kv_v_caches.len());
-        for (bk, bv) in self.kv_k_caches.iter().zip(self.kv_v_caches.iter()) {
-            let mut kc = vec![0u8; 2 * head_copy];
-            let mut vc = vec![0u8; 2 * head_copy];
-            if head_copy > 0 {
-                unsafe {
-                    let ks = bk.contents().as_ptr() as *const u8;
-                    let vs = bv.contents().as_ptr() as *const u8;
-                    for h in 0..2 {
-                        std::ptr::copy_nonoverlapping(ks.add(h * head_stride), kc.as_mut_ptr().add(h * head_copy), head_copy);
-                        std::ptr::copy_nonoverlapping(vs.add(h * head_stride), vc.as_mut_ptr().add(h * head_copy), head_copy);
+        if self.cfg.kv_int8 {
+            let head_data_copy = pos * 256;
+            let head_data_stride = self.max_seq * 256;
+            let head_sc_copy = pos * 4;
+            let head_sc_stride = self.max_seq * 4;
+            let sc_base = 2 * self.max_seq * 256;
+            for (bk, bv) in self.kv_k_caches.iter().zip(self.kv_v_caches.iter()) {
+                let mut kc = vec![0u8; 2 * (head_data_copy + head_sc_copy)];
+                let mut vc = vec![0u8; 2 * (head_data_copy + head_sc_copy)];
+                if pos > 0 {
+                    unsafe {
+                        let ks = bk.contents().as_ptr() as *const u8;
+                        let vs = bv.contents().as_ptr() as *const u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(ks.add(h * head_data_stride), kc.as_mut_ptr().add(h * head_data_copy), head_data_copy);
+                            std::ptr::copy_nonoverlapping(vs.add(h * head_data_stride), vc.as_mut_ptr().add(h * head_data_copy), head_data_copy);
+                            std::ptr::copy_nonoverlapping(ks.add(sc_base + h * head_sc_stride), kc.as_mut_ptr().add(2 * head_data_copy + h * head_sc_copy), head_sc_copy);
+                            std::ptr::copy_nonoverlapping(vs.add(sc_base + h * head_sc_stride), vc.as_mut_ptr().add(2 * head_data_copy + h * head_sc_copy), head_sc_copy);
+                        }
                     }
                 }
+                kv_k.push(kc);
+                kv_v.push(vc);
             }
-            kv_k.push(kc);
-            kv_v.push(vc);
+        } else {
+            let head_copy = pos * 256 * 2;
+            let head_stride = self.max_seq * 256 * 2;
+            for (bk, bv) in self.kv_k_caches.iter().zip(self.kv_v_caches.iter()) {
+                let mut kc = vec![0u8; 2 * head_copy];
+                let mut vc = vec![0u8; 2 * head_copy];
+                if head_copy > 0 {
+                    unsafe {
+                        let ks = bk.contents().as_ptr() as *const u8;
+                        let vs = bv.contents().as_ptr() as *const u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(ks.add(h * head_stride), kc.as_mut_ptr().add(h * head_copy), head_copy);
+                            std::ptr::copy_nonoverlapping(vs.add(h * head_stride), vc.as_mut_ptr().add(h * head_copy), head_copy);
+                        }
+                    }
+                }
+                kv_k.push(kc);
+                kv_v.push(vc);
+            }
         }
         let mtp_snap = self.mtp.as_ref().map(|m| m.snapshot());
-        StateSnapshot::new_qwen4(tokens, pos, dn_conv, dn_rec, kv_k, kv_v, mtp_snap)
+        let df_snap = self.dflash2.as_ref().map(|d| d.snapshot());
+        StateSnapshot::new_qwen4(tokens, pos, dn_conv, dn_rec, kv_k, kv_v, mtp_snap).with_dflash2(df_snap)
     }
 
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
@@ -4266,6 +4456,13 @@ impl Qwen4Engine {
                 m.restore(ms);
             } else {
                 m.reset();
+            }
+        }
+        if let Some(ref mut df) = self.dflash2 {
+            if let Some(ds) = snap.dflash2_snapshot() {
+                df.restore(ds);
+            } else {
+                df.reset();
             }
         }
         let (dn_conv, dn_rec) = snap.dn_slices();
@@ -4303,16 +4500,38 @@ impl Qwen4Engine {
                 }
             }
         }
-        let head_copy = pos * 256 * 2;
-        let head_stride = self.max_seq * 256 * 2;
-        for (i, (ks, vs)) in snap.kv_slices().enumerate() {
-            if head_copy > 0 && i < self.kv_k_caches.len() {
-                unsafe {
-                    let kd = self.kv_k_caches[i].contents().as_ptr() as *mut u8;
-                    let vd = self.kv_v_caches[i].contents().as_ptr() as *mut u8;
-                    for h in 0..2 {
-                        std::ptr::copy_nonoverlapping(ks.as_ptr().add(h * head_copy), kd.add(h * head_stride), head_copy);
-                        std::ptr::copy_nonoverlapping(vs.as_ptr().add(h * head_copy), vd.add(h * head_stride), head_copy);
+        if self.cfg.kv_int8 {
+            let head_data_copy = pos * 256;
+            let head_data_stride = self.max_seq * 256;
+            let head_sc_copy = pos * 4;
+            let head_sc_stride = self.max_seq * 4;
+            let sc_base = 2 * self.max_seq * 256;
+            for (i, (ks, vs)) in snap.kv_slices().enumerate() {
+                if pos > 0 && i < self.kv_k_caches.len() {
+                    unsafe {
+                        let kd = self.kv_k_caches[i].contents().as_ptr() as *mut u8;
+                        let vd = self.kv_v_caches[i].contents().as_ptr() as *mut u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(ks.as_ptr().add(h * head_data_copy), kd.add(h * head_data_stride), head_data_copy);
+                            std::ptr::copy_nonoverlapping(vs.as_ptr().add(h * head_data_copy), vd.add(h * head_data_stride), head_data_copy);
+                            std::ptr::copy_nonoverlapping(ks.as_ptr().add(2 * head_data_copy + h * head_sc_copy), kd.add(sc_base + h * head_sc_stride), head_sc_copy);
+                            std::ptr::copy_nonoverlapping(vs.as_ptr().add(2 * head_data_copy + h * head_sc_copy), vd.add(sc_base + h * head_sc_stride), head_sc_copy);
+                        }
+                    }
+                }
+            }
+        } else {
+            let head_copy = pos * 256 * 2;
+            let head_stride = self.max_seq * 256 * 2;
+            for (i, (ks, vs)) in snap.kv_slices().enumerate() {
+                if head_copy > 0 && i < self.kv_k_caches.len() {
+                    unsafe {
+                        let kd = self.kv_k_caches[i].contents().as_ptr() as *mut u8;
+                        let vd = self.kv_v_caches[i].contents().as_ptr() as *mut u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(ks.as_ptr().add(h * head_copy), kd.add(h * head_stride), head_copy);
+                            std::ptr::copy_nonoverlapping(vs.as_ptr().add(h * head_copy), vd.add(h * head_stride), head_copy);
+                        }
                     }
                 }
             }
@@ -4391,7 +4610,9 @@ impl Qwen4Engine {
             echolock_pass1_end: el_p1_end,
             echolock_coda_start: el_coda,
             echolock_core_len: el_core,
+            df_tap_layers: self.df_tap_layers(),
             _pad4: 0,
+            _pad5: 0,
         };
 
         let cb = self.ctx.new_command_buffer4()?;
@@ -4422,7 +4643,11 @@ impl Qwen4Engine {
         self.ctx.submit_and_wait4(&cb)?;
         self.last_gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
 
+        let pos_before = self.pos;
         self.pos += 1;
+        if let Some(ref mut df) = self.dflash2 {
+            df.commit(&mut self.ctx, &self.sc.df_taps, 1, pos_before)?;
+        }
         if let Some(ref mut m) = self.mtp {
             if push_prev_to_mtp && m.has_last_h {
                 m.pending_sync.push((token_id, m.last_h_cpu.clone()));
@@ -4722,6 +4947,21 @@ impl Qwen4Engine {
 
             // 1. Attn Hyper-Connection
             encode_hc_batch!(lw.attn_hc, 260u32);
+
+            // Capture DFlash2 5-layer hidden tap right after attn_hc (target_layer_id + 1)!
+            if let Some(ref df) = self.dflash2 {
+                let taps = df.cfg.tap_layers_u32();
+                if let Some(tap_slot) = taps.iter().position(|&t| t as usize == exec_i) {
+                    let atap = push_args(tap_slot as u32, HIDDEN_SIZE as u32, pos0);
+                    enc.setComputePipelineState(&self.p_copy_tap_batch);
+                    ctx.bind_buf(&self.pf.x_in, 0, 0);
+                    ctx.bind_buf(&self.pf.df_taps, 0, 1);
+                    ctx.bind_buf(&self.pf.args_ring, atap, 2);
+                    enc.setArgumentTable(Some(&ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, b, 1), mtl_size(256, 1, 1));
+                    ctx.barrier_dispatch(&enc);
+                }
+            }
 
             // 2. Attention block -> pf.block_out[B, 2048]
             match lw.attn {
@@ -5157,6 +5397,9 @@ impl Qwen4Engine {
         self.ctx.submit_and_wait4(&cb)?;
         self.pos += b as u32;
 
+        if let Some(ref mut df) = self.dflash2 {
+            df.commit(&mut self.ctx, &self.pf.df_taps, b, pos0)?;
+        }
         if self.mtp.is_some() {
             self.mtp_prefill_after_chunk(chunk)?;
         }
@@ -5438,6 +5681,143 @@ impl Qwen4Engine {
         self.verify_spec_tree(tokens, 0)
     }
 
+    fn encode_spec_fast(
+        &self,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        b: usize,
+        pos0: u32,
+        stage_mask: u32,
+    ) {
+        self.ctx.bind_buf(&self.sc.layer_descs, 0, 0);
+        self.ctx.bind_buf(&self.spec.scratch_desc, 0, 1);
+        self.ctx.bind_buf(&self.spec.run_args, 0, 2);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+
+        // 0. Embed B tokens into 4 HC streams
+        enc.setComputePipelineState(&self.spec_fast.embed);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        self.ctx.barrier_dispatch(enc);
+
+        let num_layers = self.exec_layers.len();
+        let total_steps = num_layers * 2;
+        let max_u = (b * 8 + 1).min(65);
+
+        for step in 0..=total_steps {
+            let is_final = step == total_steps;
+            let layer = if is_final { 0 } else { step >> 1 };
+            let is_mlp = !is_final && ((step & 1) != 0);
+            let lw = &self.weights.layers[self.exec_layers[layer]];
+
+            self.ctx.bind_buf(&self.spec.step_args, (step * 64) as u64, 3);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+
+            if !is_final && !is_mlp && lw.ple.is_some() && (stage_mask & 1) != 0 {
+                enc.setComputePipelineState(&self.spec_fast.ple_proj);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1280, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(enc);
+                enc.setComputePipelineState(&self.spec_fast.ple_conv);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(enc);
+            }
+
+            if (stage_mask & 2) != 0 {
+                enc.setComputePipelineState(&self.spec_fast.hc_norm);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4 * b, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(enc);
+                enc.setComputePipelineState(&self.spec_fast.hc_down);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(if is_final { 32 } else { 33 }, 4, 1),
+                    mtl_size(256, 1, 1),
+                );
+                self.ctx.barrier_dispatch(enc);
+                enc.setComputePipelineState(&self.spec_fast.hc_up);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(enc);
+            }
+
+            if is_final {
+                break;
+            }
+
+            if !is_mlp {
+                let is_linear = matches!(lw.attn, Qwen4AttnWeights::Linear { .. });
+                if (stage_mask & 4) != 0 {
+                    enc.setComputePipelineState(&self.spec_fast.stage_a);
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(if is_linear { 1536 } else { 1232 }, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    if is_linear {
+                        enc.setComputePipelineState(&self.spec_fast.stage_a_ab);
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, 1, 1), mtl_size(256, 1, 1));
+                    }
+                    self.ctx.barrier_dispatch(enc);
+                }
+                if (stage_mask & 8) != 0 {
+                    if is_linear {
+                        enc.setComputePipelineState(&self.spec_fast.stage_b_dn);
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(64, 1, 1), mtl_size(256, 1, 1));
+                        self.ctx.barrier_dispatch(enc);
+                    } else {
+                        enc.setComputePipelineState(&self.spec_fast.stage_b_fa_prep);
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size(18 * b + 2, 1, 1),
+                            mtl_size(256, 1, 1),
+                        );
+                        self.ctx.barrier_dispatch(enc);
+                        if pos0 as usize + b > 2048 {
+                            let max_nblk = (pos0 as usize + b + 3) / 4;
+                            enc.setComputePipelineState(&self.spec_fast.stage_b_fa_qsa_score);
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((max_nblk + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                            self.ctx.barrier_dispatch(enc);
+                            enc.setComputePipelineState(&self.spec_fast.stage_b_fa_qsa_topk);
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+                            self.ctx.barrier_dispatch(enc);
+                        }
+                        enc.setComputePipelineState(&self.spec_fast.stage_b_fa_attn);
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(16 * b, 1, 1), mtl_size(256, 1, 1));
+                        self.ctx.barrier_dispatch(enc);
+                    }
+                }
+                if (stage_mask & 16) != 0 {
+                    enc.setComputePipelineState(&self.spec_fast.stage_c);
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+                    self.ctx.barrier_dispatch(enc);
+                }
+            } else {
+                if (stage_mask & 32) != 0 {
+                    enc.setComputePipelineState(&self.spec_fast.stage_d_router);
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(33, 1, 1), mtl_size(256, 1, 1));
+                    self.ctx.barrier_dispatch(enc);
+                    enc.setComputePipelineState(&self.spec_fast.stage_e_dedup);
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+                    self.ctx.barrier_dispatch(enc);
+                }
+                if (stage_mask & 64) != 0 {
+                    enc.setComputePipelineState(&self.spec_fast.stage_f_moe_gu);
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(64, max_u, 1), mtl_size(256, 1, 1));
+                    self.ctx.barrier_dispatch(enc);
+                }
+                if (stage_mask & 128) != 0 {
+                    enc.setComputePipelineState(&self.spec_fast.stage_g_moe_dn);
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(128, max_u, 1), mtl_size(256, 1, 1));
+                    self.ctx.barrier_dispatch(enc);
+                }
+                if (stage_mask & 256) != 0 {
+                    enc.setComputePipelineState(&self.spec_fast.stage_h_reduce);
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8 * b, 1, 1), mtl_size(256, 1, 1));
+                    self.ctx.barrier_dispatch(enc);
+                }
+            }
+        }
+
+        enc.setComputePipelineState(&self.spec_fast.final_half);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+    }
+
     pub fn verify_spec_tree(&mut self, tokens: &[u32], tree_mode: u32) -> Result<(Vec<u32>, Vec<f32>), String> {
         let b = tokens.len();
         if b == 0 || b > QWEN4_MAX_SPEC_B {
@@ -5490,6 +5870,9 @@ impl Qwen4Engine {
             stage_mask: 0x1FF,
             cd_mask,
             tree_mode,
+            df_tap_layers: self.df_tap_layers(),
+            _pad0: 0,
+            _pad1: 0,
         };
         buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
             vocab_size: self.cfg.vocab_size as u32,
@@ -5500,21 +5883,20 @@ impl Qwen4Engine {
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 spec encoder failed")?;
 
-        // Dispatch 1: ALL 40 (or 56/72 looped) layers persistent verify for B=1..5!
+        // Dispatch 1: ALL 40 layers (zero-spill standalone fast path when non-looped, persistent when looped!)
         if let Some(ref lrt) = self.loop_rt {
             enc.setComputePipelineState(&self.p_spec_verify_loop);
             self.ctx.bind_buf(&lrt.state_spec_desc, 0, 5);
+            self.ctx.bind_buf(&self.sc.layer_descs, 0, 0);
+            self.ctx.bind_buf(&self.spec.scratch_desc, 0, 1);
+            self.ctx.bind_buf(&self.sc.grid_bar, 0, 2);
+            self.ctx.bind_buf(&self.spec.run_args, 0, 3);
+            self.ctx.bind_buf(&self.spec.multi_slot_meta, 0, 4);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dispatch_tgs, 1, 1), mtl_size(256, 1, 1));
         } else {
-            enc.setComputePipelineState(&self.p_spec_verify);
-            self.ctx.bind_buf(&self.dummy_loop_desc, 0, 5);
+            self.encode_spec_fast(&enc, b, self.pos, 0x1FF);
         }
-        self.ctx.bind_buf(&self.sc.layer_descs, 0, 0);
-        self.ctx.bind_buf(&self.spec.scratch_desc, 0, 1);
-        self.ctx.bind_buf(&self.sc.grid_bar, 0, 2);
-        self.ctx.bind_buf(&self.spec.run_args, 0, 3);
-        self.ctx.bind_buf(&self.spec.multi_slot_meta, 0, 4);
-        enc.setArgumentTable(Some(&self.ctx.arg_table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dispatch_tgs, 1, 1), mtl_size(256, 1, 1));
         self.ctx.barrier_dispatch(&enc);
 
         // Dispatch 2: Fused TG-SRAM Multi-Token LM Head + Partial Argmax (256 TGs, reads 248K ONCE!)
@@ -5585,9 +5967,14 @@ impl Qwen4Engine {
             dn_conv_states.push(self.ctx.alloc_shared(8192 * 4 * 4)?);
             dn_rec_states.push(self.ctx.alloc_shared(32 * 128 * 128 * 4)?);
         }
+        let kv_buf_bytes = if self.cfg.kv_int8 {
+            2 * self.max_seq * 260
+        } else {
+            2 * self.max_seq * 256 * 2
+        };
         for _ in 0..n_full {
-            kv_k_caches.push(self.ctx.alloc_shared(2 * self.max_seq * 256 * 2)?);
-            kv_v_caches.push(self.ctx.alloc_shared(2 * self.max_seq * 256 * 2)?);
+            kv_k_caches.push(self.ctx.alloc_shared(kv_buf_bytes)?);
+            kv_v_caches.push(self.ctx.alloc_shared(kv_buf_bytes)?);
             idx_raw_k_caches.push(self.ctx.alloc_shared(self.max_seq * 128 * 2)?);
             idx_blk_k_caches.push(self.ctx.alloc_shared((self.max_seq / 4) * 128 * 2)?);
         }
@@ -5658,10 +6045,12 @@ impl Qwen4Engine {
             return Ok(());
         }
         let saved_mtp = self.mtp.take();
+        let saved_df = self.dflash2.take();
         self.swap_extra_slot(slot);
         self.reset_state();
         self.swap_extra_slot(slot);
         self.mtp = saved_mtp;
+        self.dflash2 = saved_df;
         Ok(())
     }
 
@@ -5671,10 +6060,12 @@ impl Qwen4Engine {
             return Ok(self.snapshot_state(tokens));
         }
         let saved_mtp = self.mtp.take();
+        let saved_df = self.dflash2.take();
         self.swap_extra_slot(slot);
         let snap = self.snapshot_state(tokens);
         self.swap_extra_slot(slot);
         self.mtp = saved_mtp;
+        self.dflash2 = saved_df;
         Ok(snap)
     }
 
@@ -5685,10 +6076,12 @@ impl Qwen4Engine {
             return Ok(());
         }
         let saved_mtp = self.mtp.take();
+        let saved_df = self.dflash2.take();
         self.swap_extra_slot(slot);
         self.restore_state(snap);
         self.swap_extra_slot(slot);
         self.mtp = saved_mtp;
+        self.dflash2 = saved_df;
         Ok(())
     }
 
@@ -5710,10 +6103,12 @@ impl Qwen4Engine {
             return Ok(res[0]);
         }
         let saved_mtp = self.mtp.take();
+        let saved_df = self.dflash2.take();
         self.swap_extra_slot(slot);
         let res = self.prefill_tokens(tokens, compute_logits);
         self.swap_extra_slot(slot);
         self.mtp = saved_mtp;
+        self.dflash2 = saved_df;
         res
     }
 
@@ -5846,6 +6241,9 @@ impl Qwen4Engine {
             stage_mask: 0x1FF,
             cd_mask,
             tree_mode: 0,
+            df_tap_layers: self.df_tap_layers(),
+            _pad0: 0,
+            _pad1: 0,
         };
         buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
             vocab_size: self.cfg.vocab_size as u32,
@@ -5901,7 +6299,18 @@ impl Qwen4Engine {
 
         for (bi, &(slot, tok)) in active.iter().enumerate() {
             if slot == 0 {
+                let pos_before = self.pos;
                 self.pos += 1;
+                if let Some(ref mut df) = self.dflash2 {
+                    let row_elems = 5 * HIDDEN_SIZE;
+                    if bi != 0 {
+                        let row = buf_slice::<f32>(&self.spec.df_taps, (bi + 1) * row_elems)
+                            [bi * row_elems..(bi + 1) * row_elems]
+                            .to_vec();
+                        buf_slice_mut::<f32>(&self.spec.df_taps, row_elems).copy_from_slice(&row);
+                    }
+                    df.commit(&mut self.ctx, &self.spec.df_taps, 1, pos_before)?;
+                }
                 if let Some(ref mut m) = self.mtp {
                     if m.has_last_h {
                         m.pending_sync.push((tok, m.last_h_cpu.clone()));
@@ -5949,7 +6358,7 @@ impl Qwen4Engine {
         if n == 0 {
             return Ok(());
         }
-        let mut slots_u32 = [0u32; 5];
+        let mut slots_u32 = [0u32; QWEN4_MAX_SPEC_B];
         for (i, &s) in path_slots.iter().take(n).enumerate() {
             slots_u32[i] = s as u32;
         }
@@ -5959,9 +6368,6 @@ impl Qwen4Engine {
             max_seq: self.max_seq as u32,
             eps: self.cfg.rms_norm_eps,
             path_slots: slots_u32,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
         };
 
         let cb = self.ctx.new_command_buffer4()?;
@@ -6021,7 +6427,24 @@ impl Qwen4Engine {
         for &tok in &accepted_toks {
             self.in_thinking = self.next_thinking_state(self.in_thinking, tok);
         }
+        let start_pos = self.pos;
         self.pos += n as u32;
+
+        // 4b. Sync accepted target hidden taps into DFlash2 sliding-window KV rings!
+        if let Some(ref mut df) = self.dflash2 {
+            let need_compact = path_slots.iter().take(n).enumerate().any(|(i, &s)| s != i);
+            if need_compact {
+                let row_elems = 5 * HIDDEN_SIZE;
+                let max_slot = path_slots.iter().take(n).copied().max().unwrap_or(0);
+                let src_copy = buf_slice::<f32>(&self.spec.df_taps, (max_slot + 1) * row_elems).to_vec();
+                let dst = buf_slice_mut::<f32>(&self.spec.df_taps, n * row_elems);
+                for (i, &s) in path_slots.iter().take(n).enumerate() {
+                    dst[i * row_elems..(i + 1) * row_elems]
+                        .copy_from_slice(&src_copy[s * row_elems..(s + 1) * row_elems]);
+                }
+            }
+            df.commit(&mut self.ctx, &self.spec.df_taps, n, start_pos)?;
+        }
 
         // 5. Sync accepted path into MTP (if used_mtp, slot 0 was already synced at d=0 of mtp_draft_chain!)
         if let Some(ref mut m) = self.mtp {
@@ -6315,7 +6738,9 @@ impl Qwen4Engine {
                     echolock_pass1_end: 0,
                     echolock_coda_start: 0,
                     echolock_core_len: 0,
+                    df_tap_layers: [u32::MAX; 5],
                     _pad4: 0,
+                    _pad5: 0,
                 };
                 let t0 = Instant::now();
                 let cb = eng.ctx.new_command_buffer4()?;
@@ -6396,7 +6821,7 @@ impl Qwen4Engine {
                     std::ptr::write_bytes(eng.sc.grid_bar.contents().as_ptr() as *mut u8, 0, 256);
                 }
                 buf_slice_mut::<Qwen4SpecRunArgs>(&eng.spec.run_args, 1)[0] = Qwen4SpecRunArgs {
-                    tokens: [760, 1156, 6587, 264, 61446],
+                    tokens: [760, 1156, 6587, 264, 61446, 760, 1156, 6587],
                     b: b as u32,
                     pos0: eng.pos,
                     max_seq: eng.max_seq as u32,
@@ -6404,8 +6829,11 @@ impl Qwen4Engine {
                     eps: eng.cfg.rms_norm_eps,
                     max_blocks: eng.spec.max_blocks as u32,
                     stage_mask: mask,
-                    cd_mask: 0x1F,
+                    cd_mask: 0xFF,
                     tree_mode: 0,
+                    df_tap_layers: [u32::MAX; 5],
+                    _pad0: 0,
+                    _pad1: 0,
                 };
                 buf_slice_mut::<Q4SpecLmArgs>(&eng.spec.lm_args, 1)[0] = Q4SpecLmArgs {
                     vocab_size: eng.cfg.vocab_size as u32,
@@ -6418,17 +6846,16 @@ impl Qwen4Engine {
                     if let Some(ref lrt) = eng.loop_rt {
                         enc.setComputePipelineState(&eng.p_spec_verify_loop);
                         eng.ctx.bind_buf(&lrt.state_spec_desc, 0, 5);
+                        eng.ctx.bind_buf(&eng.sc.layer_descs, 0, 0);
+                        eng.ctx.bind_buf(&eng.spec.scratch_desc, 0, 1);
+                        eng.ctx.bind_buf(&eng.sc.grid_bar, 0, 2);
+                        eng.ctx.bind_buf(&eng.spec.run_args, 0, 3);
+                        eng.ctx.bind_buf(&eng.spec.multi_slot_meta, 0, 4);
+                        enc.setArgumentTable(Some(&eng.ctx.arg_table));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dispatch_tgs, 1, 1), mtl_size(256, 1, 1));
                     } else {
-                        enc.setComputePipelineState(&eng.p_spec_verify);
-                        eng.ctx.bind_buf(&eng.dummy_loop_desc, 0, 5);
+                        eng.encode_spec_fast(&enc, b, eng.pos, mask);
                     }
-                    eng.ctx.bind_buf(&eng.sc.layer_descs, 0, 0);
-                    eng.ctx.bind_buf(&eng.spec.scratch_desc, 0, 1);
-                    eng.ctx.bind_buf(&eng.sc.grid_bar, 0, 2);
-                    eng.ctx.bind_buf(&eng.spec.run_args, 0, 3);
-                    eng.ctx.bind_buf(&eng.spec.multi_slot_meta, 0, 4);
-                    enc.setArgumentTable(Some(&eng.ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dispatch_tgs, 1, 1), mtl_size(256, 1, 1));
                     if run_lm {
                         eng.ctx.barrier_dispatch(&enc);
                     }
@@ -6459,26 +6886,41 @@ impl Qwen4Engine {
             }
             Ok(sum_ms / iters as f64)
         };
-        let _ = run_spec_masked(self, 4, 0x1FF, true, 3)?;
-        let s_full = run_spec_masked(self, 4, 0x1FF, true, 12)?;
-        let s_nolm = run_spec_masked(self, 4, 0x1FF, false, 12)?;
-        let s_stages: [(&str, u32); 9] = [
-            ("PLE (L1)", 1),
-            ("81x Hyper-Connections", 2),
-            ("Stage A (in_proj)", 4),
-            ("Stage B (DeltaNet/FA)", 8),
-            ("Stage C (out_proj)", 16),
-            ("Stage D+E (Router+Dedup)", 32),
-            ("Stage F (MoE Gate+Up)", 64),
-            ("Stage G (MoE Down)", 128),
-            ("Stage H (MoE Reduce)", 256),
-        ];
-        println!("=== Qwen4-35B-A3B B=4 Persistent Spec Verifier X-Ray (tgs={dispatch_tgs}) ===");
-        println!("  Full B=4 (40L + LM head) : {:.2} ms", s_full);
-        println!("  LM head + argmax (B=4)   : {:.2} ms", s_full - s_nolm);
-        for (name, bit) in s_stages {
-            let without = run_spec_masked(self, 4, 0x1FF & !bit, false, 10)?;
-            println!("  {:<25}: delta={:5.2} ms", name, (s_nolm - without).max(0.0));
+        for spec_b in [4usize, 8usize] {
+            let _ = run_spec_masked(self, spec_b, 0x1FF, true, 3)?;
+            let s_full = run_spec_masked(self, spec_b, 0x1FF, true, 12)?;
+            let s_nolm = run_spec_masked(self, spec_b, 0x1FF, false, 12)?;
+            let s_lm_solo = run_spec_masked(self, spec_b, 0, true, 15)?;
+            let s_stages: [(&str, u32); 9] = [
+                ("PLE (L1)", 1),
+                ("81x Hyper-Connections", 2),
+                ("Stage A (in_proj)", 4),
+                ("Stage B (DeltaNet/FA)", 8),
+                ("Stage C (out_proj)", 16),
+                ("Stage D+E (Router+Dedup)", 32),
+                ("Stage F (MoE Gate+Up)", 64),
+                ("Stage G (MoE Down)", 128),
+                ("Stage H (MoE Reduce)", 256),
+            ];
+            println!(
+                "=== Qwen4-35B-A3B B={spec_b} Hybrid MMA+Sparse Spec Verifier X-Ray ==="
+            );
+            println!("  Full B={spec_b} (40L + LM head) : {:.2} ms", s_full);
+            println!(
+                "  LM head + argmax (B={spec_b})   : delta={:.2} ms | solo={:.2} ms",
+                (s_full - s_nolm).max(0.0),
+                s_lm_solo
+            );
+            for (name, bit) in s_stages {
+                let without = run_spec_masked(self, spec_b, 0x1FF & !bit, false, 10)?;
+                let solo = run_spec_masked(self, spec_b, bit, false, 10)?;
+                println!(
+                    "  {:<25}: delta={:5.2} ms | solo={:5.2} ms",
+                    name,
+                    (s_nolm - without).max(0.0),
+                    solo
+                );
+            }
         }
         Ok(())
     }
@@ -6728,7 +7170,201 @@ impl Qwen4Engine {
                 );
             }
         }
+        // 5b. 4-Workload Real-World DFlash2 Block-Diffusion Speculative Suite + Exact B=1 Parity!
+        if self.dflash2.is_some() {
+            if let Ok(tok) = crate::tokenizer::QwenTokenizer::load(model_dir) {
+                let workloads: [(&str, &str); 4] = [
+                    ("Prose", "<|im_start|>user\nExplain how modern memory hierarchies work in Apple Silicon GPUs in clear technical detail.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
+                    ("Math", "<|im_start|>user\nSolve step by step: Find all positive integers n such that n^2 + 3n + 1 is a perfect square, and prove there are no others.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
+                    ("Code", "<|im_start|>user\nWrite a clean, idiomatic Rust implementation of an LRU cache using HashMap and a doubly-linked index arena with get and put methods.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
+                    ("JSON", "<|im_start|>user\nReturn a valid JSON array of 6 European capital cities with keys name, country, population_millions, and founded_year. Output ONLY JSON.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
+                ];
+                let eos = self.cfg.eos_token_ids.clone();
+
+                // First: exact B=8 verify_spec_tree logit parity vs B=1 greedy + 32-tok generation parity!
+                let parity_pids = tok.encode(workloads[2].1)?;
+                self.reset_state();
+                let (b1_first, _) = self.prefill_tokens(&parity_pids, true)?;
+                let mut b1_ids = vec![b1_first];
+                let mut b1_logits8: Vec<Vec<f32>> = Vec::new();
+                let mut cur_b1 = b1_first;
+                for step_i in 1..32 {
+                    let (nt, _) = self.step_decode(cur_b1)?;
+                    if step_i <= 8 {
+                        b1_logits8.push(self.logits_slice().to_vec());
+                    }
+                    b1_ids.push(nt);
+                    if eos.contains(&nt) {
+                        break;
+                    }
+                    cur_b1 = nt;
+                }
+
+                // Check direct B=8 verify_spec_tree max logit diff against B=1!
+                self.reset_state();
+                let _ = self.prefill_tokens(&parity_pids, true)?;
+                let (v8_ids, _) = self.verify_spec_tree(&b1_ids[..8], 0)?;
+                let mut max_logit_diff = 0.0f32;
+                let mut v8_exact = 0usize;
+                for bi in 0..8 {
+                    let vl = self.batch_logits_slice(bi);
+                    let diff = vl.iter().zip(b1_logits8[bi].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    if diff > max_logit_diff { max_logit_diff = diff; }
+                    if v8_ids[bi] == b1_ids[bi + 1] { v8_exact += 1; }
+                }
+                println!(
+                    "  [B=8 VERIFY PARITY] 8/8 argmax match: {}/8 | max_logit_diff vs B=1: {:.5}",
+                    v8_exact, max_logit_diff
+                );
+
+                self.reset_state();
+                let (df_first, _) = self.prefill_tokens(&parity_pids, true)?;
+                let (df_ids, _, _, _, df_steps, df_acc) = self.generate_dflash2_greedy(df_first, 32, &eos)?;
+                let first_diff = b1_ids.iter().zip(df_ids.iter()).position(|(a, b)| a != b);
+                println!(
+                    "  [DFLASH2 PARITY] 32-tok vs B=1 greedy: {} (first_diff={:?}, steps={}, acc={}, AL={:.2})",
+                    if first_diff.is_none() && b1_ids.len() == df_ids.len() { "EXACT MATCH (100% lossless)" } else { "DIFF" },
+                    first_diff,
+                    df_steps,
+                    df_acc,
+                    if df_steps > 0 { (df_ids.len() - 1) as f64 / df_steps as f64 } else { 0.0 },
+                );
+                if let Some(di) = first_diff {
+                    println!("    b1[{}..]: {:?}", di.saturating_sub(2), &b1_ids[di.saturating_sub(2)..b1_ids.len().min(di + 6)]);
+                    println!("    df[{}..]: {:?}", di.saturating_sub(2), &df_ids[di.saturating_sub(2)..df_ids.len().min(di + 6)]);
+                }
+
+                let mut total_toks = 0usize;
+                let mut total_steps = 0usize;
+                let mut total_secs = 0.0f64;
+                println!("  === Qwen4-35B-A3B 4-Workload DFlash2 Speculative Suite (128 tok/workload, B=8) ===");
+                for (name, prompt) in workloads {
+                    let pids = tok.encode(prompt)?;
+                    self.reset_state();
+                    let (t0_tok, _) = self.prefill_tokens(&pids, true)?;
+                    let tw = Instant::now();
+                    let (gen_ids, d_ms, v_ms, c_ms, steps, accepted) =
+                        self.generate_dflash2_greedy(t0_tok, 128, &eos)?;
+                    let dt = tw.elapsed().as_secs_f64();
+                    let n_gen = gen_ids.len().saturating_sub(1);
+                    total_toks += n_gen;
+                    total_steps += steps;
+                    total_secs += dt;
+                    let al = if steps > 0 { n_gen as f64 / steps as f64 } else { 0.0 };
+                    println!(
+                        "    {:<6}: {:6.2} tok/s ({:3} tok in {:6.1}ms | steps={:2} AL={:.2} | draft={:5.1}ms verify={:6.1}ms commit={:4.1}ms | acc={:3})",
+                        name,
+                        n_gen as f64 / dt,
+                        n_gen,
+                        dt * 1000.0,
+                        steps,
+                        al,
+                        d_ms,
+                        v_ms,
+                        c_ms,
+                        accepted,
+                    );
+                }
+                println!(
+                    "    COMBINED: {:.2} tok/s ({} tokens in {:.2}s | mean AL={:.2})",
+                    total_toks as f64 / total_secs,
+                    total_toks,
+                    total_secs,
+                    if total_steps > 0 { total_toks as f64 / total_steps as f64 } else { 0.0 }
+                );
+            }
+        }
         Ok(())
+    }
+
+    pub fn generate_dflash2_greedy(
+        &mut self,
+        first_tok: u32,
+        max_new: usize,
+        eos_ids: &[u32],
+    ) -> Result<(Vec<u32>, f64, f64, f64, usize, usize), String> {
+        let mut out = Vec::with_capacity(max_new);
+        out.push(first_tok);
+        if eos_ids.contains(&first_tok) || max_new <= 1 {
+            return Ok((out, 0.0, 0.0, 0.0, 0, 0));
+        }
+        let max_d = self
+            .dflash2
+            .as_ref()
+            .map(|d| d.cfg.block_size.saturating_sub(1))
+            .unwrap_or(0)
+            .min(QWEN4_MAX_SPEC_B - 1);
+        let mut cur = first_tok;
+        let mut draft_ms = 0.0f64;
+        let mut verify_ms = 0.0f64;
+        let mut commit_ms = 0.0f64;
+        let mut steps = 0usize;
+        let mut total_accepted = 0usize;
+
+        while out.len() < max_new {
+            let rem = max_new - out.len();
+            let room = self.max_seq.saturating_sub(self.pos as usize + 1);
+            let k = rem.saturating_sub(1).min(room).min(max_d);
+            if k == 0 {
+                let tv = Instant::now();
+                let (nt, _) = self.step_decode(cur)?;
+                verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+                steps += 1;
+                out.push(nt);
+                if eos_ids.contains(&nt) {
+                    break;
+                }
+                cur = nt;
+                continue;
+            }
+
+            let td = Instant::now();
+            let drafts = self.dflash2_draft(cur)?;
+            draft_ms += td.elapsed().as_secs_f64() * 1000.0;
+            let k_use = k.min(drafts.len());
+
+            let mut batch = Vec::with_capacity(1 + k_use);
+            batch.push(cur);
+            batch.extend_from_slice(&drafts[..k_use]);
+
+            let tv = Instant::now();
+            let (argmax_ids, _) = self.verify_spec_tree(&batch, 0)?;
+            verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+            steps += 1;
+
+            let mut n_acc = 0usize;
+            while n_acc < k_use && argmax_ids[n_acc] == drafts[n_acc] {
+                n_acc += 1;
+            }
+            let bonus = argmax_ids[n_acc];
+            let path: Vec<usize> = (0..=n_acc).collect();
+
+            let tc = Instant::now();
+            self.commit_spec_path(&batch, 0, &path, false)?;
+            commit_ms += tc.elapsed().as_secs_f64() * 1000.0;
+            total_accepted += n_acc;
+
+            let mut hit_eos = false;
+            for i in 0..n_acc {
+                let t = drafts[i];
+                out.push(t);
+                if eos_ids.contains(&t) || out.len() >= max_new {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if !hit_eos && out.len() < max_new {
+                out.push(bonus);
+                if eos_ids.contains(&bonus) {
+                    hit_eos = true;
+                }
+            }
+            if hit_eos {
+                break;
+            }
+            cur = bonus;
+        }
+        Ok((out, draft_ms, verify_ms, commit_ms, steps, total_accepted))
     }
 }
 
@@ -7020,7 +7656,7 @@ mod tests {
     #[test]
     fn qwen4_mixed_precision_8_4_5_compiles_and_matches_fp32() {
         let mut ctx = Metal4Context::new().expect("Metal 4 context");
-        let make_cfg = |ne: usize, egu: usize, edn: usize| Qwen4Config {
+        let make_cfg = |ne: usize, egu: usize, edn: usize, kv_int8: bool| Qwen4Config {
             model_type: "qwen4_moe".to_string(),
             vocab_size: 248_320,
             hidden_size: 2048,
@@ -7065,11 +7701,17 @@ mod tests {
             non_expert_bits: ne,
             expert_gu_bits: egu,
             expert_down_bits: edn,
+            kv_int8,
         };
-        // 1. Verify exact Unsloth recipe (8-bit non-expert, 4-bit expert gate/up, 5-bit expert down)
-        //    AND pure 8-bit compile cleanly across ALL 3 Qwen4 shader suites (decode, spec, MTP)!
-        for (ne, egu, edn) in [(8usize, 4usize, 5usize), (8, 8, 8)] {
-            let cfg = make_cfg(ne, egu, edn);
+        // 1. Verify exact Unsloth recipe (8-bit non-expert, 4-bit expert gate/up, 5-bit expert down),
+        //    pure 8-bit, AND KV-int8 compile cleanly across ALL 3 Qwen4 shader suites (decode, spec, MTP)!
+        for (ne, egu, edn, kv_i8) in [
+            (8usize, 4usize, 5usize, false),
+            (8, 8, 8, false),
+            (4, 4, 4, true),
+            (8, 4, 5, true),
+        ] {
+            let cfg = make_cfg(ne, egu, edn, kv_i8);
             let hdr = cfg.shader_header();
             let lib_main = ctx
                 .compile_library(&format!("{hdr}{QWEN4_SHADER}"))
@@ -7086,6 +7728,30 @@ mod tests {
             ctx.make_pipeline(&lib_spec, "qwen4_persistent_verify_b5", true, Some(256))
                 .unwrap();
             ctx.make_pipeline(&lib_spec, "q4_spec_lm_head_b5", false, None).unwrap();
+            for name in [
+                "q4s_embed",
+                "q4s_ple_proj",
+                "q4s_ple_conv",
+                "q4s_hc_norm",
+                "q4s_hc_down",
+                "q4s_hc_up",
+                "q4s_stage_a",
+                "q4s_stage_a_ab",
+                "q4s_stage_b_dn",
+                "q4s_stage_b_fa_prep",
+                "q4s_stage_b_fa_qsa_score",
+                "q4s_stage_b_fa_qsa_topk",
+                "q4s_stage_b_fa_attn",
+                "q4s_stage_c",
+                "q4s_stage_d_router",
+                "q4s_stage_e_dedup",
+                "q4s_stage_f_moe_gu",
+                "q4s_stage_g_moe_dn",
+                "q4s_stage_h_reduce",
+                "q4s_final_half",
+            ] {
+                ctx.make_pipeline(&lib_spec, name, false, None).unwrap();
+            }
             let lib_mtp = ctx
                 .compile_library(&format!("{hdr}{}", include_str!("../shaders/qwen4_mtp.metal")))
                 .unwrap_or_else(|e| panic!("qwen4_mtp.metal failed for ({ne},{egu},{edn}): {e}"));
@@ -7129,7 +7795,7 @@ mod tests {
         let p_pack_q8 = ctx.make_pipeline(&pack_lib, "pack_q8_rows", false, None).unwrap();
         let p_pack_q5 = ctx.make_pipeline(&pack_lib, "pack_q5_rows", false, None).unwrap();
 
-        let cfg = make_cfg(8, 4, 5);
+        let cfg = make_cfg(8, 4, 5, false);
         let lib = ctx.compile_library(&format!("{}{QWEN4_SHADER}", cfg.shader_header())).unwrap();
         let p_gemm8 = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None).unwrap();
 

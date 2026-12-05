@@ -798,6 +798,7 @@ impl GgufFile {
             non_expert_bits,
             expert_gu_bits,
             expert_down_bits,
+            kv_int8: false,
         };
         cfg.validate()?;
         Ok(cfg)

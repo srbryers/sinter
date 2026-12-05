@@ -94,7 +94,7 @@ impl SinterEngine {
     fn has_mtp(&self) -> bool {
         match self {
             SinterEngine::Hybrid(e) => e.mtp.is_some(),
-            SinterEngine::Qwen4(e) => e.mtp.is_some(),
+            SinterEngine::Qwen4(e) => e.mtp.is_some() || e.dflash2.is_some(),
             SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) => false,
         }
     }
@@ -254,6 +254,7 @@ pub struct ServerConfig {
     pub model_dir: PathBuf,
     pub mtp_dir: Option<PathBuf>,
     pub mtp_explicit: bool,
+    pub dflash_dir: Option<PathBuf>,
     pub model_id: String,
     pub max_seq: usize,
     pub max_batch: usize,
@@ -263,6 +264,7 @@ pub struct ServerConfig {
     pub moe_3bit: bool,
     pub moe_budget: u32,
     pub tgs_override: Option<usize>,
+    pub kv_int8: bool,
     pub qwen4_loop: Option<Qwen4LoopOptions>,
     pub default_system_prompt: Option<String>,
 }
@@ -1035,7 +1037,23 @@ fn step_single_slot_quantum(
                         crate::mtp::SpecPlan::Abort
                     }
                 } else if let SinterEngine::Qwen4(q4) = eng {
-                    if q4.mtp.is_some() {
+                    if q4.dflash2.is_some() {
+                        match q4.dflash2_draft(slot.next_tok) {
+                            Ok(drafts) if !drafts.is_empty() => {
+                                let k_use = max_k.min(drafts.len());
+                                draft_buf.clear();
+                                draft_buf.extend_from_slice(&drafts[..k_use]);
+                                crate::mtp::SpecPlan::Linear(k_use)
+                            }
+                            Ok(_) => crate::mtp::SpecPlan::Abort,
+                            Err(e) => {
+                                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                slot.client_disconnected = true;
+                                slot.done = true;
+                                break;
+                            }
+                        }
+                    } else if q4.mtp.is_some() {
                         let td = Instant::now();
                         let ask_k = max_k.min(4);
                         const Q4_MIN_CONT: [f32; 5] = [0.22, 0.16, 0.14, 0.12, 0.10];
@@ -1389,7 +1407,8 @@ fn spawn_gpu_worker(
                             let mt = eng.ctx.mtp_persistent_tgs;
                             (SinterEngine::Hybrid(eng), wb, dev, gc, pt, mt)
                         }
-                        ModelFamily::Qwen4Moe(q4cfg) => {
+                        ModelFamily::Qwen4Moe(mut q4cfg) => {
+                            q4cfg.kv_int8 = cfg.kv_int8;
                             let ctx = Metal4Context::new()?;
                             let mut eng = Qwen4Engine::new_with_loop(
                                 ctx,
@@ -1402,7 +1421,17 @@ fn spawn_gpu_worker(
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !3).max(16);
                             }
-                            if let Some(mtp_dir) = &cfg.mtp_dir {
+                            if let Some(df_dir) = &cfg.dflash_dir {
+                                eng.attach_dflash2(df_dir)?;
+                                let df = eng.dflash2.as_ref().unwrap();
+                                eprintln!(
+                                    "[sinter] Loaded DFlash2 block-diffusion drafter: {:.1} MB in {:.2}s (block={}, W={})",
+                                    df.total_weight_bytes as f64 / 1e6,
+                                    df.load_seconds,
+                                    df.cfg.block_size,
+                                    df.cfg.sliding_window,
+                                );
+                            } else if let Some(mtp_dir) = &cfg.mtp_dir {
                                 match eng.attach_mtp(mtp_dir) {
                                     Ok(()) => {
                                         let m = eng.mtp.as_ref().unwrap();

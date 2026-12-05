@@ -46,6 +46,7 @@ pub struct StateSnapshot {
     kv_k: Vec<Vec<u8>>,    // 10 x (2 heads x kv_len x 256 x 4)
     kv_v: Vec<Vec<u8>>,    // 10 x (2 heads x kv_len x 256 x 4)
     mtp: Option<MtpSnapshot>,
+    dflash2: Option<crate::dflash2::Dflash2Snapshot>,
 }
 
 impl StateSnapshot {
@@ -58,6 +59,7 @@ impl StateSnapshot {
             kv_k,
             kv_v,
             mtp: None,
+            dflash2: None,
         }
     }
 
@@ -78,7 +80,17 @@ impl StateSnapshot {
             kv_k,
             kv_v,
             mtp,
+            dflash2: None,
         }
+    }
+
+    pub fn with_dflash2(mut self, df: Option<crate::dflash2::Dflash2Snapshot>) -> Self {
+        self.dflash2 = df;
+        self
+    }
+
+    pub fn dflash2_snapshot(&self) -> Option<&crate::dflash2::Dflash2Snapshot> {
+        self.dflash2.as_ref()
     }
 
     pub fn mtp_snapshot(&self) -> Option<&MtpSnapshot> {
@@ -103,7 +115,15 @@ impl StateSnapshot {
         let kv: usize = self.kv_k.iter().map(|v| v.len()).sum::<usize>()
             + self.kv_v.iter().map(|v| v.len()).sum::<usize>();
         let mtp_b = self.mtp.as_ref().map(|m| m.approx_bytes()).unwrap_or(0);
-        dn + kv + mtp_b
+        let df_b = self
+            .dflash2
+            .as_ref()
+            .map(|d| {
+                d.k_rings.iter().map(|v| v.len()).sum::<usize>()
+                    + d.v_rings.iter().map(|v| v.len()).sum::<usize>()
+            })
+            .unwrap_or(0);
+        dn + kv + mtp_b + df_b
     }
 }
 
@@ -1068,7 +1088,7 @@ impl Qwen36Engine {
         }
 
         let mtp = self.mtp.as_ref().map(|m| m.snapshot());
-        StateSnapshot { tokens, dn_conv, dn_rec, kv_len, kv_k, kv_v, mtp }
+        StateSnapshot { tokens, dn_conv, dn_rec, kv_len, kv_k, kv_v, mtp, dflash2: None }
     }
 
     pub fn restore_state(&mut self, snap: &StateSnapshot) {

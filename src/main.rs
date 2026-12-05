@@ -2,6 +2,7 @@ mod abliterate;
 mod bench;
 mod config;
 mod dense;
+mod dflash2;
 mod download;
 mod gguf;
 mod lora;
@@ -166,6 +167,7 @@ fn print_usage() {
          \t--abliterate-experts     Also orthogonalize 3D MoE expert down_proj weights during abliteration\n\
          \t--system-prompt <text>   Default system prompt injected when a request omits a system message\n\
          \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
+         \t--dflash <path-or-repo>  DFlash2 block-diffusion drafter dir or HF repo (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
          \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=4 (default: 4)\n\
@@ -175,6 +177,7 @@ fn print_usage() {
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
          \t--moe-budget <n>         Optional MoE-Spec max unique experts/layer (0 = 100% exact lossless; e.g. 16)\n\
          \t--moe-3bit               Opt-in 3-bit MoE weight compression\n\
+         \t--kv-int8                Quantize Qwen4 Full Attention KV cache to int8 (~49% smaller KV)\n\
          \t--loop-adapter <repo>    Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. sliderforthewin/Looped-Qwen4-35B-A3B)\n\
          \t--loop-depth <n>         Recurrent loop depth T for --loop-adapter: 2 or 3 (default: 3)\n\
          \t--loopcd-omega <f>       Optional LoopCD-Hidden extrapolation weight (default: 0.0; e.g. 0.15)\n\
@@ -361,12 +364,23 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let tgs_override: Option<usize> = flag_val(&args, "--tgs").and_then(|s| s.parse().ok());
+        let kv_int8 = args.iter().any(|a| a == "--kv-int8");
         let no_mtp = args.iter().any(|a| a == "--no-mtp");
         let is_qwen4 = matches!(
             config::detect_model_family(&model_dir),
             Ok(config::ModelFamily::Qwen4Moe(_))
         );
-        let (mtp_dir, mtp_explicit) = if no_mtp || !speculative {
+        let dflash_dir = if !speculative || !is_qwen4 {
+            None
+        } else {
+            flag_val(&args, "--dflash").map(|spec| {
+                download::resolve_or_download_model(&spec).unwrap_or_else(|e| {
+                    eprintln!("Error resolving --dflash `{spec}`: {e}");
+                    std::process::exit(1);
+                })
+            })
+        };
+        let (mtp_dir, mtp_explicit) = if no_mtp || !speculative || dflash_dir.is_some() {
             (None, false)
         } else {
             resolve_mtp_dir(&args, is_qwen4)
@@ -405,6 +419,7 @@ fn main() {
             model_dir,
             mtp_dir,
             mtp_explicit,
+            dflash_dir,
             model_id,
             max_seq,
             max_batch,
@@ -414,6 +429,7 @@ fn main() {
             moe_3bit,
             moe_budget,
             tgs_override,
+            kv_int8,
             qwen4_loop,
             default_system_prompt,
         };
@@ -506,7 +522,7 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4096);
         let ref_json = flag_val(&args, "--ref-json").map(PathBuf::from);
-        let cfg = match config::detect_model_family(&model_dir) {
+        let mut cfg = match config::detect_model_family(&model_dir) {
             Ok(config::ModelFamily::Qwen4Moe(c)) => c,
             Ok(_) => {
                 eprintln!("--bench-qwen4 requires a Qwen4 model (MLX or qwen4exp GGUF)");
@@ -517,6 +533,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        cfg.kv_int8 = args.iter().any(|a| a == "--kv-int8");
         let qwen4_loop = flag_val(&args, "--loop-adapter").map(|spec| {
             let depth: usize = flag_val(&args, "--loop-depth")
                 .and_then(|s| s.parse().ok())
@@ -549,7 +566,16 @@ fn main() {
         if let Some(tgs) = flag_val(&args, "--tgs").and_then(|s| s.parse::<usize>().ok()) {
             eng.ctx.persistent_tgs = (tgs & !1).max(16);
         }
-        if !args.iter().any(|a| a == "--no-mtp") {
+        if let Some(df_spec) = flag_val(&args, "--dflash") {
+            let df_dir = download::resolve_or_download_model(&df_spec).unwrap_or_else(|e| {
+                eprintln!("Error resolving --dflash `{df_spec}`: {e}");
+                std::process::exit(1);
+            });
+            if let Err(e) = eng.attach_dflash2(&df_dir) {
+                eprintln!("Qwen4 attach_dflash2 failed: {e}");
+                std::process::exit(1);
+            }
+        } else if !args.iter().any(|a| a == "--no-mtp") {
             let (mtp_opt, _) = resolve_mtp_dir(&args, true);
             if let Some(mtp_p) = mtp_opt {
                 if let Err(e) = eng.attach_mtp(&mtp_p) {

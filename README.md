@@ -8,12 +8,12 @@ A pure Rust + hand-fused **Metal 4** persistent LLM inference engine for Apple S
 
 ### Qwen4 Hybrid MoE (`qwen4_moe`) — MLX & GGUF (`qwen4exp`)
 
-Native Metal 4 persistent kernels for Qwen4's 4-stream Hyper-Connections, zero-copy mmap PLE n-gram tables (saves ~12 GB GPU RAM), QSA sparse attention, fused single-dispatch 248K LM head, 2-branch speculative trees (`RootSplit` / `Depth1Split`), official MTP neural drafter (MLX or GGUF sidecar) with trimmed 65K draft vocabulary, native **mixed-precision (`8-bit / 5-bit / 4-bit`, mixed `group_size` 32/64/128)** MLX weights, **PEFT 3D MoE `target_parameters` LoRA fusion** (0.00 ms runtime overhead), and native **`qwen4exp` GGUF** loading:
+Native Metal 4 persistent kernels for Qwen4's 4-stream Hyper-Connections, zero-copy mmap PLE n-gram tables (saves ~12 GB GPU RAM), QSA sparse attention, **symmetric Int8 KV cache (`--kv-int8`, ~49.2% Full Attention KV RAM reduction)**, fused single-dispatch 248K LM head, **Hybrid MMA+Sparse `B = 1..8` speculative verifier**, **native Metal 4 DFlash2 block-diffusion drafter (`--dflash RadixArk/Qwen4-35B-A3B-Dflash2`, block width 8)**, 2-branch speculative trees (`RootSplit` / `Depth1Split`), official MTP neural drafter (MLX or GGUF sidecar) with trimmed 65K draft vocabulary, native **mixed-precision (`8-bit / 5-bit / 4-bit`, mixed `group_size` 32/64/128)** MLX weights, **PEFT 3D MoE `target_parameters` LoRA fusion** (0.00 ms runtime overhead), and native **`qwen4exp` GGUF** loading:
 
 | Model | Layers | Experts | Precision | Vocab | Status |
 |---|---|---|---|---|---|
-| `mlx-community/Qwen4-35B-A3B-4bit-text` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | 4-bit uniform | 248,320 | Verified M3 Ultra benchmarks (`107.1` B=1 / `121.9` MTP avg) |
-| `unsloth/Qwen4-35B-A3B-MLX-4bit` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Mixed 8b NE / 4b GU / 5b down | 248,320 | Verified M3 Ultra (`22.98 GB`, `88.6` B=1 / `96.2` MTP avg, `1,018.6` `pp256`) |
+| `mlx-community/Qwen4-35B-A3B-4bit-text` (+ MTP or DFlash2) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | 4-bit uniform | 248,320 | Verified M3 Ultra (`108.1` B=1 / **`127.6`** MTP avg / **`202.4`** DFlash2 JSON) |
+| `unsloth/Qwen4-35B-A3B-MLX-4bit` (+ MTP or DFlash2) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Mixed 8b NE / 4b GU / 5b down | 248,320 | Verified M3 Ultra (`23.03 GB`, **`216.3`** DFlash2 JSON, `112.6` DFlash2 avg, `1,026.8` `pp256`) |
 | `unsloth/Qwen4-35B-A3B-MLX-4bit` + `--lora OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Mixed 8b/4b/5b + 78/78 PEFT MoE LoRA | 248,320 | Verified M3 Ultra (`14.3s` fuse, `93.3` MTP avg, `1,020.5` `pp256`, 0 ms overhead) |
 | `OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF` (`qwen4exp` + GGUF MTP) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Native GGUF (`Q4_K`/`Q5_0`/`Q6_K`/`BF16`) | 248,320 | Native `qwen4exp` GGUF + zero-copy mmap PLE + GGUF MTP loader |
 
@@ -43,17 +43,19 @@ Supports both 4-bit MLX affine (`group_size=64`, `BF16` or `F16`) checkpoints **
 
 ### Qwen4-35B-A3B (`mlx-community/Qwen4-35B-A3B-4bit-text`)
 
-Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx-lm 0.32.3.dev26` on the same 4-bit checkpoint (speculative column uses the 484 MB official Qwen4 MTP head auto-extracted via HTTP Range from `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` with trimmed 65K draft vocab, fused single-dispatch LM head, 2-branch speculative trees, and 128-TG 8-token TG-SRAM DeltaNet prefill):
+Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx-lm 0.32.3.dev26` on the same 4-bit checkpoint using the Hybrid MMA+Sparse speculative verifier (MTP column uses the 484 MB official Qwen4 MTP head with `B=4` 2-branch trees; DFlash2 column uses `RadixArk/Qwen4-35B-A3B-Dflash2` 539.9 MB Q8 block-diffusion drafter with `B=8` parallel drafting, 100% lossless exact greedy parity vs `B=1`):
 
-| Metric | Apple `mlx-lm 0.32.3.dev26` | `sinter` Base (`B=1`) | `sinter` MTP Speculative (Lossless) | Delta vs `mlx-lm` |
-|---|---|---|---|---|
-| **Decode (4-task avg / tg128)** | 21.88 tok/s | **107.13 tok/s** (`9.33 ms/tok`) | **121.93 tok/s** (508 tok) | **4.90x raw / 5.57x spec** |
-| **JSON (128 tok)** | 21.88 tok/s | 107.13 tok/s | **135.83 tok/s** (76.4% acc) | **6.21x** |
-| **Math (128 tok)** | 21.88 tok/s | 107.13 tok/s | **129.00 tok/s** (71.8% acc) | **5.90x** |
-| **Code (128 tok)** | 21.88 tok/s | 107.13 tok/s | **113.28 tok/s** (72.4% acc) | **5.18x** |
-| **Prose (128 tok)** | 21.88 tok/s | 107.13 tok/s | **112.81 tok/s** (68.8% acc) | **5.16x** |
-| **Prompt prefill (`pp256`)** | 578.3 tok/s | **1,057.5 tok/s** (`242.1 ms`) | **1,057.5 tok/s** | **+82.9%** |
-| **GPU weight RAM** | 31.50 GB | **19.75 GB** | **20.23 GB** | **36% less RAM** |
+| Metric | Apple `mlx-lm 0.32.3.dev26` | `sinter` Base (`B=1`) | `sinter` MTP (`B=4`, Lossless) | `sinter` DFlash2 (`B=8`, Lossless) | Peak vs `mlx-lm` |
+|---|---|---|---|---|---|
+| **Decode (4-task avg / tg128)** | 21.88 tok/s | **108.10 tok/s** (`9.25 ms/tok`) | **127.59 tok/s** (508 tok) | 116.46 tok/s (`AL=3.53`) | **5.83x** (MTP avg) |
+| **JSON (128 tok)** | 21.88 tok/s | 108.10 tok/s | 147.03 tok/s | **202.43 tok/s** (`AL=5.77`) | **9.25x** (DFlash2) |
+| **Math (128 tok)** | 21.88 tok/s | 108.10 tok/s | 139.81 tok/s | **145.03 tok/s** (`AL=4.54`) | **6.63x** (DFlash2) |
+| **Code (128 tok)** | 21.88 tok/s | 108.10 tok/s | **109.39 tok/s** | 92.15 tok/s (`AL=2.65`) | **5.00x** (MTP) |
+| **Prose (128 tok)** | 21.88 tok/s | 108.10 tok/s | **121.14 tok/s** | 85.78 tok/s (`AL=2.76`) | **5.54x** (MTP) |
+| **Prompt prefill (`pp256`)** | 578.3 tok/s | **1,084.0 tok/s** (`236.2 ms`) | **1,084.0 tok/s** | **1,084.0 tok/s** | **+87.4%** |
+| **GPU weight RAM** | 31.50 GB | **19.75 GB** | **20.23 GB** | **20.29 GB** | **36% less RAM** |
+
+> **DFlash2 + Int8 KV & Unsloth Mixed `8b/4b/5b`:** Adding `--kv-int8` cuts Qwen4 Full Attention KV cache memory by **49.2%** while keeping DFlash2 at **200.09 tok/s JSON**, **153.21 tok/s Math**, and **118.28 tok/s combined** (`pp256 = 1,085.3 tok/s`). On `unsloth/Qwen4-35B-A3B-MLX-4bit` (`8b/4b/5b` mixed), DFlash2 reaches **216.29 tok/s JSON** (`AL=6.68`, `112.64 tok/s` combined) with `max_logit_diff = 0.01583` (`8/8` argmax, 100% lossless greedy match). Use `--mtp` for highest all-around average speed (`127.6 tok/s`) and `--dflash` for structured JSON/math generation (`202–216 tok/s`).
 
 > **Live streaming comparison (`stream_generate`):** On the exact same 114-token structured JSON prompt (`temperature=0`, uncontended sequential runs, zero prefix cache), `sinter serve` completes 367 tokens in **4.40s (96.8 tok/s decode, 20.2 GB GPU RAM)** vs Apple `mlx-lm 0.32.3.dev26` `stream_generate` at **12.28s (31.2 tok/s decode, 31.3 GB active / 31.6 GB peak GPU RAM)** — **3.1x faster decode, 2.8x faster wall-clock, 35% less GPU RAM**. ([1x real-time 60 FPS video](https://x.com/srbryers/status/2128926575663972442))
 
@@ -127,6 +129,12 @@ cargo build --release
 # Serve Qwen4-35B-A3B with one-command MTP (auto-extracts ONLY the 484 MB MTP head via HTTP Range!)
 sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
   --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
+  --port 8089
+
+# Or serve Qwen4-35B-A3B with Native Metal 4 DFlash2 (block=8 parallel drafting, up to 202–216 tok/s JSON) + Int8 KV cache (~49% less KV RAM)
+sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
+  --dflash RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --kv-int8 \
   --port 8089
 
 # Or serve Looped Qwen4-35B-A3B (auto-downloads the 24 MB recurrent-depth adapter, T=2 or T=3)
@@ -277,6 +285,8 @@ Key server flags:
 | `--abliterate-experts` | off | Also orthogonalize 3D MoE expert `down_proj` weights during abliteration |
 | `--system-prompt <text>` | off | Default system prompt injected when a request omits a system message |
 | `--mtp <path-or-repo>` | HF cache auto | Local snapshot or HF repo ID for MTP draft head |
+| `--dflash <path-or-repo>` | off | Native Metal 4 DFlash2 block-diffusion drafter dir or HF repo (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`, block width 8) |
+| `--kv-int8` | off | Symmetric per-token Int8 KV cache for Qwen4 Full Attention (~49.2% KV memory & attention bandwidth reduction) |
 | `--model-id <name>` | repo ID / folder name | Model name returned by `/v1/models` |
 | `--max-seq <n>` | `8192` | Maximum context length |
 | `--max-batch <n>` | `4` | Max concurrent requests for continuous batching (`1..=4`) |
@@ -313,8 +323,8 @@ Run the direct engine 4-workload benchmark (with strict exact-match gate in loss
 
 ## Roadmap
 
-- **DFlash2 block-diffusion speculative decoding & int8 KV cache:** Draft 4–8 tokens per parallel pass on structured/code workloads and cut long-context KV memory in half.
 - **Higher-concurrency batching (`B = 8..16`) & paged KV caches:** Scale continuous batching past 4 concurrent slots with paged block tables for multi-agent coding workloads.
+- **Int8 KV cache across Qwen3.6 / Dense / Standard MoE & FP8/Q4 KV options:** Extend `--kv-int8` beyond Qwen4 Full Attention to all engine families for ultra-long contexts.
 - **Apple M5 / Metal 4 TensorOps (`MTLTensor` / neural accelerators):** Add a TensorOps matmul path for prefill and `B >= 4` verification once M5 hardware is available.
 
 ## License

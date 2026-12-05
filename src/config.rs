@@ -1077,6 +1077,7 @@ pub struct Qwen4Config {
     pub non_expert_bits: usize,
     pub expert_gu_bits: usize,
     pub expert_down_bits: usize,
+    pub kv_int8: bool,
 }
 
 impl Qwen4Config {
@@ -1266,6 +1267,7 @@ impl Qwen4Config {
             non_expert_bits,
             expert_gu_bits,
             expert_down_bits,
+            kv_int8: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1337,6 +1339,7 @@ impl Qwen4Config {
              #define Q4_NE_BITS {}u\n\
              #define Q4_EGU_BITS {}u\n\
              #define Q4_EDN_BITS {}u\n\
+             #define Q4_KV_INT8 {}\n\
              constant float Q4_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
             if self.output_gate_sigmoid { 1 } else { 0 },
             rotary_dim,
@@ -1347,6 +1350,7 @@ impl Qwen4Config {
             self.non_expert_bits,
             self.expert_gu_bits,
             self.expert_down_bits,
+            if self.kv_int8 { 1 } else { 0 },
             rope_half,
             rope_vals,
         )
@@ -1359,9 +1363,10 @@ impl Qwen4Config {
             format!("{}b/{}b/{}b mixed", self.non_expert_bits, self.expert_gu_bits, self.expert_down_bits)
         };
         format!(
-            "{} (Qwen4 HC+PLE+QSA, {}) | {}L ({} DN + {} FA) | H={} (HCx{}) | E={} (top-{}+1) | PLE={:?} | V={}",
+            "{} (Qwen4 HC+PLE+QSA, {}{}) | {}L ({} DN + {} FA) | H={} (HCx{}) | E={} (top-{}+1) | PLE={:?} | V={}",
             self.model_type,
             q_tag,
+            if self.kv_int8 { ", KV-int8" } else { "" },
             self.num_layers,
             self.num_linear_layers,
             self.num_full_layers,

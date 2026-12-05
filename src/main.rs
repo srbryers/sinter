@@ -172,6 +172,9 @@ fn print_usage() {
          \t--max-seq <n>            Max context length (default: 8192)\n\
          \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=8 (default: 4; 1..=4 on Qwen3.6)\n\
          \t--idle-unload-secs <n>   Unload GPU weights after idle seconds; 0 disables (default: 300)\n\
+         \t--prefix-cache-dir <dir> Persistent disk prefix cache dir (default: ~/.cache/sinter/prefixes; 'none' disables)\n\
+         \t--prefix-cache-max-gb <n> Max disk prefix cache size in GB (default: 8)\n\
+         \t--no-disk-prefix-cache   Disable persistent disk prefix cache\n\
          \t--lazy                   Defer weight load until first request\n\
          \t--no-mtp                 Disable MTP neural drafter\n\
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
@@ -412,6 +415,20 @@ fn main() {
         });
 
         let default_system_prompt = flag_val(&args, "--system-prompt");
+        let no_disk_prefix_cache = args.iter().any(|a| a == "--no-disk-prefix-cache");
+        let prefix_cache_dir = if no_disk_prefix_cache {
+            None
+        } else {
+            match flag_val(&args, "--prefix-cache-dir") {
+                Some(s) if s.eq_ignore_ascii_case("none") || s.is_empty() => None,
+                Some(s) => Some(PathBuf::from(s)),
+                None => std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".cache/sinter/prefixes")),
+            }
+        };
+        let prefix_cache_max_gb: u64 = flag_val(&args, "--prefix-cache-max-gb")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8);
 
         let cfg = server::ServerConfig {
             host,
@@ -432,6 +449,8 @@ fn main() {
             kv_int8,
             qwen4_loop,
             default_system_prompt,
+            prefix_cache_dir,
+            prefix_cache_max_gb,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");

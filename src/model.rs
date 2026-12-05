@@ -149,6 +149,242 @@ impl StateSnapshot {
             .unwrap_or(0);
         dn + kv + mtp_b + df_b
     }
+
+    /// Persist this prefix snapshot atomically to `path` in `SPFX0001` binary format.
+    pub fn write_disk_file(
+        &self,
+        path: &Path,
+        engine_sig: &str,
+        kv_page_bytes: usize,
+    ) -> Result<u64, String> {
+        use std::io::{BufWriter, Write};
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create prefix cache dir {}: {e}", parent.display()))?;
+        }
+        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+        let file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        let mut w = BufWriter::with_capacity(1 << 20, file);
+
+        let write_u32 = |w: &mut BufWriter<std::fs::File>, v: u32| -> std::io::Result<()> {
+            w.write_all(&v.to_le_bytes())
+        };
+        let write_u64 = |w: &mut BufWriter<std::fs::File>, v: u64| -> std::io::Result<()> {
+            w.write_all(&v.to_le_bytes())
+        };
+        let write_vec_bytes = |w: &mut BufWriter<std::fs::File>, vecs: &[Vec<u8>]| -> std::io::Result<()> {
+            write_u32(w, vecs.len() as u32)?;
+            for v in vecs {
+                write_u64(w, v.len() as u64)?;
+                w.write_all(v)?;
+            }
+            Ok(())
+        };
+        let write_cow_pages = |w: &mut BufWriter<std::fs::File>,
+                               layers: &[Vec<SharedKvPage>]|
+         -> std::io::Result<()> {
+            write_u32(w, layers.len() as u32)?;
+            for pages in layers {
+                write_u32(w, pages.len() as u32)?;
+                for p in pages {
+                    write_u64(w, kv_page_bytes as u64)?;
+                    let slice = buf_slice::<u8>(p, kv_page_bytes);
+                    w.write_all(slice)?;
+                }
+            }
+            Ok(())
+        };
+
+        (|| -> std::io::Result<()> {
+            w.write_all(b"SPFX0001")?;
+            let sig_b = engine_sig.as_bytes();
+            write_u32(&mut w, sig_b.len() as u32)?;
+            w.write_all(sig_b)?;
+            write_u32(&mut w, self.tokens.len() as u32)?;
+            for &t in &self.tokens {
+                write_u32(&mut w, t)?;
+            }
+            write_u64(&mut w, self.kv_len as u64)?;
+            write_vec_bytes(&mut w, &self.dn_conv)?;
+            write_vec_bytes(&mut w, &self.dn_rec)?;
+            write_vec_bytes(&mut w, &self.kv_k)?;
+            write_vec_bytes(&mut w, &self.kv_v)?;
+            write_cow_pages(&mut w, &self.q4_cow_k_pages)?;
+            write_cow_pages(&mut w, &self.q4_cow_v_pages)?;
+            if let Some(ref df) = self.dflash2 {
+                w.write_all(&[1u8])?;
+                write_u32(&mut w, df.pos)?;
+                write_vec_bytes(&mut w, &df.k_rings)?;
+                write_vec_bytes(&mut w, &df.v_rings)?;
+            } else {
+                w.write_all(&[0u8])?;
+            }
+            w.flush()?;
+            Ok(())
+        })()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("write {}: {e}", tmp_path.display())
+        })?;
+        drop(w);
+        let written = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("rename {} -> {}: {e}", tmp_path.display(), path.display())
+        })?;
+        Ok(written)
+    }
+
+    /// Load a persisted `SPFX0001` prefix snapshot from `path`, verifying exact `engine_sig` and `expected_tokens`.
+    pub fn read_disk_file<F>(
+        path: &Path,
+        expected_sig: &str,
+        expected_tokens: &[u32],
+        mut alloc_page: F,
+    ) -> Result<Option<Self>, String>
+    where
+        F: FnMut(&[u8]) -> Result<SharedKvPage, String>,
+    {
+        use std::io::{BufReader, Read};
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("open {}: {e}", path.display())),
+        };
+        let mut r = BufReader::with_capacity(1 << 20, file);
+        let read_u32 = |r: &mut BufReader<std::fs::File>| -> std::io::Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let read_u64 = |r: &mut BufReader<std::fs::File>| -> std::io::Result<u64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        };
+        let read_vec_bytes =
+            |r: &mut BufReader<std::fs::File>| -> std::io::Result<Vec<Vec<u8>>> {
+                let n = read_u32(r)? as usize;
+                let mut out = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let len = read_u64(r)? as usize;
+                    let mut buf = vec![0u8; len];
+                    r.read_exact(&mut buf)?;
+                    out.push(buf);
+                }
+                Ok(out)
+            };
+
+        let mut magic = [0u8; 8];
+        if r.read_exact(&mut magic).is_err() || &magic != b"SPFX0001" {
+            return Ok(None);
+        }
+        let sig_len = read_u32(&mut r).map_err(|e| format!("read sig len: {e}"))? as usize;
+        if sig_len > 4096 {
+            return Ok(None);
+        }
+        let mut sig_bytes = vec![0u8; sig_len];
+        r.read_exact(&mut sig_bytes)
+            .map_err(|e| format!("read sig: {e}"))?;
+        if sig_bytes != expected_sig.as_bytes() {
+            return Ok(None);
+        }
+        let tok_len = read_u32(&mut r).map_err(|e| format!("read tok len: {e}"))? as usize;
+        if tok_len != expected_tokens.len() {
+            return Ok(None);
+        }
+        let mut tokens = Vec::with_capacity(tok_len);
+        for _ in 0..tok_len {
+            tokens.push(read_u32(&mut r).map_err(|e| format!("read tok: {e}"))?);
+        }
+        if tokens != expected_tokens {
+            return Ok(None);
+        }
+        let kv_len = read_u64(&mut r).map_err(|e| format!("read kv_len: {e}"))? as usize;
+        let dn_conv = read_vec_bytes(&mut r).map_err(|e| format!("read dn_conv: {e}"))?;
+        let dn_rec = read_vec_bytes(&mut r).map_err(|e| format!("read dn_rec: {e}"))?;
+        let kv_k = read_vec_bytes(&mut r).map_err(|e| format!("read kv_k: {e}"))?;
+        let kv_v = read_vec_bytes(&mut r).map_err(|e| format!("read kv_v: {e}"))?;
+
+        let read_cow_pages =
+            |r: &mut BufReader<std::fs::File>,
+             alloc_page: &mut F|
+             -> Result<Vec<Vec<SharedKvPage>>, String> {
+                let n_layers = read_u32(r).map_err(|e| format!("read cow layers: {e}"))? as usize;
+                let mut layers = Vec::with_capacity(n_layers);
+                let mut scratch = Vec::new();
+                for _ in 0..n_layers {
+                    let n_pages = read_u32(r).map_err(|e| format!("read cow pages: {e}"))? as usize;
+                    let mut pages = Vec::with_capacity(n_pages);
+                    for _ in 0..n_pages {
+                        let plen =
+                            read_u64(r).map_err(|e| format!("read cow page len: {e}"))? as usize;
+                        scratch.resize(plen, 0u8);
+                        r.read_exact(&mut scratch)
+                            .map_err(|e| format!("read cow page bytes: {e}"))?;
+                        pages.push(alloc_page(&scratch)?);
+                    }
+                    layers.push(pages);
+                }
+                Ok(layers)
+            };
+
+        let q4_cow_k_pages = read_cow_pages(&mut r, &mut alloc_page)?;
+        let q4_cow_v_pages = read_cow_pages(&mut r, &mut alloc_page)?;
+
+        let mut has_df = [0u8; 1];
+        r.read_exact(&mut has_df)
+            .map_err(|e| format!("read df flag: {e}"))?;
+        let dflash2 = if has_df[0] != 0 {
+            let pos = read_u32(&mut r).map_err(|e| format!("read df pos: {e}"))?;
+            let k_rings = read_vec_bytes(&mut r).map_err(|e| format!("read df k: {e}"))?;
+            let v_rings = read_vec_bytes(&mut r).map_err(|e| format!("read df v: {e}"))?;
+            Some(crate::dflash2::Dflash2Snapshot {
+                pos,
+                k_rings,
+                v_rings,
+            })
+        } else {
+            None
+        };
+
+        Ok(Some(Self {
+            tokens,
+            dn_conv,
+            dn_rec,
+            kv_len,
+            kv_k,
+            kv_v,
+            q4_cow_k_pages,
+            q4_cow_v_pages,
+            mtp: None,
+            dflash2,
+        }))
+    }
+}
+
+/// Deterministic 128-bit content key for disk prefix cache files (always paired with exact signature + token match on read).
+pub fn prefix_cache_key_hex(engine_sig: &str, tokens: &[u32]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in engine_sig.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_add((b as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        h2 = h2.rotate_left(27).wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    h1 ^= 0xff;
+    h2 ^= tokens.len() as u64;
+    for &t in tokens {
+        for b in t.to_le_bytes() {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+        }
+        h2 = h2.wrapping_add((t as u64).wrapping_mul(0x94d049bb133111eb));
+        h2 = h2.rotate_left(31).wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    format!("{h1:016x}{h2:016x}")
 }
 
 #[repr(C)]
@@ -4572,4 +4808,67 @@ pub fn run_phase1_verify_and_bench(model_dir: &Path, ref_dir: &Path) -> Result<P
         tg128_ms_per_tok,
         tg128_tok_s,
     })
+}
+
+#[cfg(test)]
+mod disk_prefix_cache_tests {
+    use super::*;
+
+    #[test]
+    fn state_snapshot_disk_roundtrip_and_mismatch_rejection() {
+        let dir = std::env::temp_dir().join(format!("sinter-spfx-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sig = "qwen4|test-model|kv_int8=true|dflash=true|loop=1|max_seq=8192|pg=139264";
+        let tokens: Vec<u32> = (10..90).collect();
+        let path = dir.join(format!("{}.spfx", prefix_cache_key_hex(sig, &tokens)));
+
+        let snap = StateSnapshot::new_qwen4(
+            tokens.clone(),
+            tokens.len(),
+            vec![vec![1, 2, 3, 4]],
+            vec![vec![5, 6, 7, 8, 9]],
+            vec![vec![11, 12]],
+            vec![vec![13, 14]],
+            None,
+        )
+        .with_dflash2(Some(crate::dflash2::Dflash2Snapshot {
+            pos: 80,
+            k_rings: vec![vec![21, 22, 23]],
+            v_rings: vec![vec![24, 25, 26]],
+        }));
+
+        let written = snap.write_disk_file(&path, sig, 0).expect("write spfx");
+        assert!(written > 32);
+
+        // Exact match roundtrips all state slices + DFlash2 rings.
+        let loaded = StateSnapshot::read_disk_file(&path, sig, &tokens, |_| {
+            Err("unexpected cow page".to_string())
+        })
+        .expect("read spfx")
+        .expect("expected Some(snapshot)");
+        assert_eq!(loaded.tokens, tokens);
+        assert_eq!(loaded.kv_len(), 80);
+        assert_eq!(loaded.dn_slices().0, &[vec![1, 2, 3, 4]]);
+        assert_eq!(loaded.dn_slices().1, &[vec![5, 6, 7, 8, 9]]);
+        let df = loaded.dflash2_snapshot().expect("dflash2 snapshot");
+        assert_eq!(df.pos, 80);
+        assert_eq!(df.k_rings, vec![vec![21, 22, 23]]);
+
+        // Different engine signature or token list must safely return None (no stale load).
+        let wrong_sig = StateSnapshot::read_disk_file(&path, "qwen4|other", &tokens, |_| {
+            Err("unexpected".to_string())
+        })
+        .expect("wrong sig read");
+        assert!(wrong_sig.is_none());
+
+        let mut wrong_toks = tokens.clone();
+        wrong_toks[0] = 9999;
+        let wrong_t = StateSnapshot::read_disk_file(&path, sig, &wrong_toks, |_| {
+            Err("unexpected".to_string())
+        })
+        .expect("wrong toks read");
+        assert!(wrong_t.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

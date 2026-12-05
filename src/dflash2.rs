@@ -17,7 +17,7 @@ use crate::config::Qwen4Config;
 use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
 
 const DFLASH2_SHADER: &str = include_str!("../shaders/dflash2.metal");
-const MAX_COMMIT_CHUNK: usize = 512;
+const MAX_COMMIT_CHUNK: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct Dflash2Config {
@@ -457,6 +457,12 @@ struct Dflash2LayerAddrs {
     mlp_conv_proj: u64,
 }
 
+struct Dflash2SlotRings {
+    pos: u32,
+    k_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    v_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+}
+
 #[derive(Clone)]
 pub struct Dflash2Snapshot {
     pub pos: u32,
@@ -490,6 +496,8 @@ pub struct Dflash2State {
     // 5-layer sliding-window FP16 KV ring buffers ([HKV, W, HD] half)
     k_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     v_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    // Lazily allocated extra slot KV ring banks for concurrent batched DFlash2 (slots 1..8)
+    extra_slots: Vec<Option<Dflash2SlotRings>>,
 
     // Scratch buffers (shared with GPU residency)
     taps_half: Retained<ProtocolObject<dyn MTLBuffer>>, // [MAX_COMMIT, 10240] half
@@ -766,6 +774,7 @@ impl Dflash2State {
             layers,
             k_rings,
             v_rings,
+            extra_slots: (0..7).map(|_| None).collect(),
             taps_half: ctx.alloc_shared(bmax * 5 * n * 2)?,
             taps_gsum: ctx.alloc_shared(bmax * (5 * n / 64) * 4)?,
             ctx_f32: ctx.alloc_shared(bmax * n * 4)?,
@@ -855,12 +864,93 @@ impl Dflash2State {
         }
     }
 
-    /// Commit `n_rows` (`<= 256`) target 5-layer hidden taps (`[n_rows, 5 * 2048]` f32)
+    pub fn ensure_slot(&mut self, ctx: &mut Metal4Context, slot: usize) -> Result<(), String> {
+        if slot == 0 {
+            return Ok(());
+        }
+        let idx = slot - 1;
+        if idx >= self.extra_slots.len() {
+            return Err(format!("DFlash2 slot {slot} out of range"));
+        }
+        if self.extra_slots[idx].is_some() {
+            return Ok(());
+        }
+        let ring_bytes =
+            self.cfg.num_key_value_heads * self.cfg.sliding_window * self.cfg.head_dim * 2;
+        let mut kr = Vec::with_capacity(self.cfg.num_hidden_layers);
+        let mut vr = Vec::with_capacity(self.cfg.num_hidden_layers);
+        for _ in 0..self.cfg.num_hidden_layers {
+            kr.push(ctx.alloc_shared(ring_bytes)?);
+            vr.push(ctx.alloc_shared(ring_bytes)?);
+        }
+        ctx.commit_residency();
+        self.extra_slots[idx] = Some(Dflash2SlotRings {
+            pos: 0,
+            k_rings: kr,
+            v_rings: vr,
+        });
+        Ok(())
+    }
+
+    pub fn swap_slot(&mut self, slot: usize) {
+        if slot == 0 {
+            return;
+        }
+        if let Some(ref mut ex) = self.extra_slots[slot - 1] {
+            std::mem::swap(&mut self.pos, &mut ex.pos);
+            std::mem::swap(&mut self.k_rings, &mut ex.k_rings);
+            std::mem::swap(&mut self.v_rings, &mut ex.v_rings);
+        }
+    }
+
+    pub fn commit_slot(
+        &mut self,
+        ctx: &mut Metal4Context,
+        slot: usize,
+        taps_buf: &ProtocolObject<dyn MTLBuffer>,
+        taps_row_offset: usize,
+        n_rows: usize,
+        pos0: u32,
+    ) -> Result<(), String> {
+        self.ensure_slot(ctx, slot)?;
+        self.swap_slot(slot);
+        let res = self.commit_offset(ctx, taps_buf, taps_row_offset, n_rows, pos0);
+        self.swap_slot(slot);
+        res
+    }
+
+    pub fn draft_block_slot(
+        &mut self,
+        ctx: &mut Metal4Context,
+        slot: usize,
+        anchor_tok: u32,
+        pos: u32,
+        vocab_limit: Option<u32>,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        self.ensure_slot(ctx, slot)?;
+        self.swap_slot(slot);
+        let res = self.draft_with_conf(ctx, anchor_tok, pos, vocab_limit);
+        self.swap_slot(slot);
+        res
+    }
+
+    /// Commit `n_rows` (`<= MAX_COMMIT_CHUNK`) target 5-layer hidden taps (`[n_rows, 5 * 2048]` f32)
     /// starting at sequence position `pos0` into all 5 DFlash2 sliding-window KV rings!
     pub fn commit(
         &mut self,
         ctx: &mut Metal4Context,
         taps_buf: &ProtocolObject<dyn MTLBuffer>,
+        n_rows: usize,
+        pos0: u32,
+    ) -> Result<(), String> {
+        self.commit_offset(ctx, taps_buf, 0, n_rows, pos0)
+    }
+
+    pub fn commit_offset(
+        &mut self,
+        ctx: &mut Metal4Context,
+        taps_buf: &ProtocolObject<dyn MTLBuffer>,
+        taps_row_offset: usize,
         n_rows: usize,
         pos0: u32,
     ) -> Result<(), String> {
@@ -903,8 +993,9 @@ impl Dflash2State {
             b: n_rows as u32,
             k: (5 * n) as u32,
         });
+        let taps_byte_off = (taps_row_offset * 5 * n * 4) as u64;
         enc.setComputePipelineState(&self.p_f32_to_half_gsum);
-        ctx.bind_buf(taps_buf, 0, 0);
+        ctx.bind_buf(taps_buf, taps_byte_off, 0);
         ctx.bind_buf(&self.taps_half, 0, 1);
         ctx.bind_buf(&self.taps_gsum, 0, 2);
         ctx.bind_buf(&self.args_ring, a_q, 3);

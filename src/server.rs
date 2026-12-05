@@ -242,6 +242,157 @@ impl SinterEngine {
             }
         }
     }
+    fn disk_cache_sig(&self, model_id: &str) -> (String, usize) {
+        match self {
+            SinterEngine::Qwen4(e) => (
+                format!(
+                    "qwen4|{}|kv_int8={}|dflash={}|loop={}|max_seq={}|pg={}",
+                    model_id,
+                    e.kv_int8_enabled(),
+                    e.dflash2.is_some(),
+                    e.loop_depth(),
+                    e.max_seq,
+                    e.kv_page_bytes(),
+                ),
+                e.kv_page_bytes(),
+            ),
+            SinterEngine::Hybrid(e) => (
+                format!("hybrid|{}|max_seq={}", model_id, e.max_seq),
+                0,
+            ),
+            SinterEngine::StandardMoe(e) => (
+                format!("stdmoe|{}|max_seq={}", model_id, e.max_seq),
+                0,
+            ),
+            SinterEngine::Dense(e) => (
+                format!("dense|{}|max_seq={}", model_id, e.max_seq),
+                0,
+            ),
+        }
+    }
+
+    fn alloc_cow_kv_page_from_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<crate::model::SharedKvPage, String> {
+        match self {
+            SinterEngine::Qwen4(e) => e.alloc_cow_kv_page_from_bytes(bytes),
+            _ => Err("CoW KV page restore only supported on Qwen4".to_string()),
+        }
+    }
+}
+
+struct DiskPrefixCache {
+    dir: PathBuf,
+    max_bytes: u64,
+}
+
+impl DiskPrefixCache {
+    fn new(dir: PathBuf, max_gb: u64) -> Self {
+        Self {
+            dir,
+            max_bytes: max_gb.saturating_mul(1024 * 1024 * 1024),
+        }
+    }
+
+    fn path_for(&self, sig: &str, tokens: &[u32]) -> PathBuf {
+        let key = crate::model::prefix_cache_key_hex(sig, tokens);
+        self.dir.join(format!("{key}.spfx"))
+    }
+
+    fn save(&self, snap: &StateSnapshot, sig: &str, kv_page_bytes: usize) {
+        if self.max_bytes == 0 || snap.tokens.len() < 64 {
+            return;
+        }
+        let path = self.path_for(sig, &snap.tokens);
+        if path.exists() {
+            return;
+        }
+        match snap.write_disk_file(&path, sig, kv_page_bytes) {
+            Ok(written) => {
+                eprintln!(
+                    "[sinter] Disk prefix cache saved {} tokens ({:.1} MB) -> {}",
+                    snap.tokens.len(),
+                    written as f64 / (1024.0 * 1024.0),
+                    path.display()
+                );
+                self.prune_if_needed();
+            }
+            Err(e) => {
+                eprintln!("[sinter] Disk prefix cache write skipped: {e}");
+            }
+        }
+    }
+
+    fn load(
+        &self,
+        eng: &mut SinterEngine,
+        sig: &str,
+        tokens: &[u32],
+    ) -> Option<StateSnapshot> {
+        if self.max_bytes == 0 || tokens.len() < 64 {
+            return None;
+        }
+        let path = self.path_for(sig, tokens);
+        if !path.exists() {
+            return None;
+        }
+        let t0 = Instant::now();
+        match StateSnapshot::read_disk_file(&path, sig, tokens, |bytes| {
+            eng.alloc_cow_kv_page_from_bytes(bytes)
+        }) {
+            Ok(Some(snap)) => {
+                eprintln!(
+                    "[sinter] Disk prefix cache HIT {} tokens in {:.1} ms ({})",
+                    snap.tokens.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    path.display()
+                );
+                Some(snap)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!(
+                    "[sinter] Disk prefix cache entry invalid ({}): {e}",
+                    path.display()
+                );
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+
+    fn prune_if_needed(&self) {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut total: u64 = 0;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("spfx") {
+                continue;
+            }
+            if let Ok(meta) = ent.metadata() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                entries.push((p, len, mtime));
+            }
+        }
+        if total <= self.max_bytes {
+            return;
+        }
+        entries.sort_by_key(|(_, _, mt)| *mt);
+        for (p, len, _) in entries {
+            if total <= self.max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+    }
 }
 
 const PREFIX_CACHE_SLOTS: usize = 8;
@@ -267,6 +418,8 @@ pub struct ServerConfig {
     pub kv_int8: bool,
     pub qwen4_loop: Option<Qwen4LoopOptions>,
     pub default_system_prompt: Option<String>,
+    pub prefix_cache_dir: Option<PathBuf>,
+    pub prefix_cache_max_gb: u64,
 }
 
 struct StatusMetrics {
@@ -276,6 +429,7 @@ struct StatusMetrics {
     weight_bytes: AtomicU64,
     prefix_cache_entries: AtomicUsize,
     prefix_cache_bytes: AtomicU64,
+    disk_prefix_cache_hits: AtomicU64,
     last_activity_epoch_ms: AtomicU64,
     requests_served: AtomicU64,
     active_requests: AtomicUsize,
@@ -691,6 +845,8 @@ fn admit_job_into_slot(
     job: GenerateJob,
     eng: &mut SinterEngine,
     prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    disk_cache: Option<&DiskPrefixCache>,
+    model_id: &str,
     session_bank: &mut SessionNgramBank,
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
@@ -715,7 +871,7 @@ fn admit_job_into_slot(
         return None;
     }
 
-    // 1. Find longest strict prefix match in LRU cache (strict so final token runs fresh -> logits!)
+    // 1. Find longest strict prefix match in RAM LRU cache (strict so final token runs fresh -> logits!)
     let mut best_idx: Option<usize> = None;
     let mut best_len = 0usize;
     for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
@@ -728,7 +884,35 @@ fn admit_job_into_slot(
         }
     }
 
-    let cached_tokens = if let Some(idx) = best_idx {
+    // 1b. Check persistent disk prefix cache for any explicit/system breakpoint longer than RAM hit!
+    let (disk_sig, kv_page_bytes) = if disk_cache.is_some() {
+        eng.disk_cache_sig(model_id)
+    } else {
+        (String::new(), 0)
+    };
+    let mut disk_hit: Option<StateSnapshot> = None;
+    if let Some(dc) = disk_cache {
+        for &bp in job.cache_breakpoints.iter().rev() {
+            if bp > best_len && bp < prompt_len {
+                if let Some(snap) = dc.load(eng, &disk_sig, &job.prompt_tokens[..bp]) {
+                    disk_hit = Some(snap);
+                    break;
+                }
+            }
+        }
+    }
+
+    let cached_tokens = if let Some(snap) = disk_hit {
+        let n = snap.tokens.len();
+        let restore_res = eng.restore_slot(slot_id, &snap);
+        push_prefix_snapshot(prefix_cache, snap, true, metrics);
+        metrics.disk_prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = restore_res {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return None;
+        }
+        n
+    } else if let Some(idx) = best_idx {
         let (snap, pinned) = prefix_cache.remove(idx).unwrap();
         let n = snap.tokens.len();
         let restore_res = eng.restore_slot(slot_id, &snap);
@@ -755,6 +939,9 @@ fn admit_job_into_slot(
             match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..bp], false) {
                 Ok(_) => {
                     if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..bp].to_vec()) {
+                        if let Some(dc) = disk_cache {
+                            dc.save(&snap, &disk_sig, kv_page_bytes);
+                        }
                         push_prefix_snapshot(prefix_cache, snap, true, metrics);
                     }
                     cache_creation_tokens += bp - cursor;
@@ -1380,6 +1567,10 @@ fn spawn_gpu_worker(
             let mut engine: Option<SinterEngine> = None;
             let mut prefix_cache: VecDeque<(StateSnapshot, bool)> =
                 VecDeque::with_capacity(PREFIX_CACHE_SLOTS + SYS_PREFIX_CACHE_SLOTS);
+            let disk_cache = cfg
+                .prefix_cache_dir
+                .clone()
+                .map(|dir| DiskPrefixCache::new(dir, cfg.prefix_cache_max_gb));
             let mut session_bank = SessionNgramBank::new();
             let mut last_active = Instant::now();
 
@@ -1652,6 +1843,8 @@ fn spawn_gpu_worker(
                             job,
                             eng,
                             &mut prefix_cache,
+                            disk_cache.as_ref(),
+                            &cfg.model_id,
                             &mut session_bank,
                             &tokenizer,
                             &metrics,
@@ -1669,10 +1862,157 @@ fn spawn_gpu_worker(
                     let eos_ids = eng.eos_token_ids().to_vec();
 
                     // 3. Advance active requests!
-                    //    - Solo request on slot 0: zero-overhead solo fast path (MTP / N-gram speculative decode & GPU greedy burst)
-                    //    - Concurrent requests (B = 2..=4) or surviving non-zero slot: true single-pass GPU-batched multi-slot decode
-                    //      across ALL 4 engine families (Dense, StandardMoE, Qwen3.6/Hybrid, and Qwen4)!
-                    if active.len() >= 2 || active[0].slot_id != 0 {
+                    //    - Solo request on slot 0: zero-overhead solo fast path (Adaptive DFlash2 / MTP / N-gram / GPU greedy burst)
+                    //    - 1..=4 concurrent Qwen4 streams with DFlash2: single-pass Multi-Slot Batched DFlash2 (`B <= 8` verify in 1 weight read!)
+                    //    - 5..=8 concurrent streams (or non-DFlash2 models): true single-pass GPU-batched multi-slot decode
+                    let use_multi_dflash2 = match eng {
+                        SinterEngine::Qwen4(q4) => {
+                            q4.supports_multi_slot_dflash2()
+                                && ((active.len() >= 2 && active.len() <= 3)
+                                    || (active.len() == 1 && active[0].slot_id != 0))
+                                && !active.iter().any(|s| s.job.json_object)
+                        }
+                        _ => false,
+                    };
+                    if use_multi_dflash2 {
+                        let SinterEngine::Qwen4(q4) = eng else { unreachable!() };
+                        let n_streams = active.len();
+                        // Split the B=8 verify budget across active streams (max 4 tokens/stream in tree_mode=3):
+                        // S=1 (non-zero slot): [4], S=2: [4, 4], S=3: [3, 3, 2], S=4: [2, 2, 2, 2]
+                        let budgets: [usize; 4] = match n_streams {
+                            1 => [4, 0, 0, 0],
+                            2 => [4, 4, 0, 0],
+                            3 => [3, 3, 2, 0],
+                            _ => [2, 2, 2, 2],
+                        };
+                        let mut group_toks: Vec<Vec<u32>> = Vec::with_capacity(n_streams);
+                        let mut draft_err: Option<String> = None;
+                        for (si, slot) in active.iter_mut().enumerate() {
+                            let rem = slot.job.max_tokens.saturating_sub(slot.generated_ids.len());
+                            let max_g = budgets[si].min(rem.max(1));
+                            let mut toks = Vec::with_capacity(max_g);
+                            toks.push(slot.next_tok);
+                            let want_draft = max_g.saturating_sub(1);
+                            if want_draft > 0 {
+                                match q4.dflash2_draft_slot(
+                                    slot.slot_id,
+                                    slot.next_tok,
+                                    Some(slot.mtp_vocab_limit),
+                                ) {
+                                    Ok((drafts, confs)) if !drafts.is_empty() => {
+                                        let k_lim = want_draft.min(drafts.len());
+                                        // Use confidence-gated width (at least 1 draft when budget >= 2)
+                                        let k_use = slot
+                                            .df_ctrl
+                                            .choose_k(&confs[..k_lim], k_lim)
+                                            .clamp(1, k_lim);
+                                        toks.extend_from_slice(&drafts[..k_use]);
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        draft_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            group_toks.push(toks);
+                        }
+                        if let Some(e) = draft_err {
+                            for slot in active.iter_mut() {
+                                let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                slot.client_disconnected = true;
+                                slot.done = true;
+                            }
+                        } else {
+                            let group_refs: Vec<(usize, &[u32])> = active
+                                .iter()
+                                .enumerate()
+                                .map(|(si, s)| (s.slot_id, group_toks[si].as_slice()))
+                                .collect();
+                            match q4.verify_multi_slot_spec(&group_refs) {
+                                Ok(argmaxes) => {
+                                    let mut commits: Vec<(usize, usize, Vec<u32>)> =
+                                        Vec::with_capacity(n_streams);
+                                    let mut g_start = 0usize;
+                                    for (si, slot) in active.iter_mut().enumerate() {
+                                        let toks = &group_toks[si];
+                                        let k_draft = toks.len() - 1;
+                                        let mut recent_scratch: Vec<u32> = if slot.apply_rep {
+                                            slot.generated_ids.clone()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let mut accepted_in = Vec::with_capacity(toks.len());
+                                        accepted_in.push(toks[0]);
+                                        let mut emit_list = Vec::with_capacity(toks.len());
+                                        let mut matched_all = true;
+                                        let mut bonus_or_corr = 0u32;
+                                        for j in 0..k_draft {
+                                            let bi = g_start + j;
+                                            let recent_ref: &[u32] =
+                                                if slot.apply_rep { &recent_scratch } else { &[] };
+                                            match slot.sampler.verify_draft_token(
+                                                toks[j + 1],
+                                                q4.batch_logits_slice(bi),
+                                                argmaxes[bi].0,
+                                                recent_ref,
+                                            ) {
+                                                Ok(()) => {
+                                                    accepted_in.push(toks[j + 1]);
+                                                    emit_list.push(toks[j + 1]);
+                                                    if slot.apply_rep {
+                                                        recent_scratch.push(toks[j + 1]);
+                                                    }
+                                                }
+                                                Err(correction) => {
+                                                    bonus_or_corr = correction;
+                                                    matched_all = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if matched_all {
+                                            let bi = g_start + k_draft;
+                                            let recent_ref: &[u32] =
+                                                if slot.apply_rep { &recent_scratch } else { &[] };
+                                            bonus_or_corr = slot.sampler.sample(
+                                                q4.batch_logits_slice(bi),
+                                                argmaxes[bi].0,
+                                                recent_ref,
+                                            );
+                                        }
+                                        emit_list.push(bonus_or_corr);
+                                        commits.push((slot.slot_id, g_start, accepted_in));
+                                        for &em in &emit_list {
+                                            if slot.emit_verified(em, &eos_ids, &tokenizer) {
+                                                break;
+                                            }
+                                            slot.next_tok = em;
+                                        }
+                                        g_start += toks.len();
+                                    }
+                                    let commit_refs: Vec<(usize, usize, &[u32])> = commits
+                                        .iter()
+                                        .map(|(sl, gs, acc)| (*sl, *gs, acc.as_slice()))
+                                        .collect();
+                                    if let Err(e) = q4.commit_multi_slot_spec(&commit_refs) {
+                                        for slot in active.iter_mut() {
+                                            let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                            slot.client_disconnected = true;
+                                            slot.done = true;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    for slot in active.iter_mut() {
+                                        let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                        slot.client_disconnected = true;
+                                        slot.done = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if active.len() >= 2 || active[0].slot_id != 0 {
                         let pairs: Vec<(usize, u32)> =
                             active.iter().map(|s| (s.slot_id, s.next_tok)).collect();
                         match eng.step_decode_multi_slot(&pairs) {
@@ -1847,6 +2187,7 @@ struct HealthResponse {
     phys_footprint_bytes: u64,
     prefix_cache_entries: usize,
     prefix_cache_bytes: u64,
+    disk_prefix_cache_hits: u64,
     idle_unload_secs: u64,
     idle_secs: u64,
     requests_served: u64,
@@ -1882,6 +2223,7 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
             phys_footprint_bytes: current_phys_footprint_bytes(),
             prefix_cache_entries: st.metrics.prefix_cache_entries.load(Ordering::Relaxed),
             prefix_cache_bytes: st.metrics.prefix_cache_bytes.load(Ordering::Relaxed),
+            disk_prefix_cache_hits: st.metrics.disk_prefix_cache_hits.load(Ordering::Relaxed),
             idle_unload_secs: st.metrics.idle_unload_secs,
             idle_secs,
             requests_served: st.metrics.requests_served.load(Ordering::Relaxed),
@@ -2524,6 +2866,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         weight_bytes: AtomicU64::new(0),
         prefix_cache_entries: AtomicUsize::new(0),
         prefix_cache_bytes: AtomicU64::new(0),
+        disk_prefix_cache_hits: AtomicU64::new(0),
         last_activity_epoch_ms: AtomicU64::new(now_unix_ms()),
         requests_served: AtomicU64::new(0),
         active_requests: AtomicUsize::new(0),

@@ -1657,6 +1657,19 @@ impl DenseEngine {
         self.decode_tgs
     }
 
+    /// Run a prompt through the model and return the final unnormalized residual stream `[hidden_size]`.
+    pub fn extract_last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("extract_last_hidden requires at least 1 token".into());
+        }
+        self.reset_state();
+        if tokens.len() > 1 {
+            self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
+        }
+        self.step_decode(*tokens.last().unwrap())?;
+        Ok(buf_slice::<f32>(&self.hidden, self.cfg.hidden_size).to_vec())
+    }
+
     /// 1-DISPATCH persistent all-layer decode + fused Final RMSNorm + LM Head + Argmax!
     pub fn step_decode(&mut self, token_id: u32) -> Result<(u32, f32), String> {
         if (self.pos as usize) >= self.max_seq {

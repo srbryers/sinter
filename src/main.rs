@@ -1,3 +1,4 @@
+mod abliterate;
 mod bench;
 mod config;
 mod dense;
@@ -36,18 +37,36 @@ fn serve_positional_model(args: &[String]) -> Option<String> {
     }
 }
 
-fn apply_lora_if_requested(args: &[String], base_dir: PathBuf, default_id: String) -> (PathBuf, String) {
+fn apply_lora_if_requested(args: &[String], mut base_dir: PathBuf, default_id: String) -> (PathBuf, String) {
     if let Some(lora_spec) = flag_val(args, "--lora") {
         match lora::resolve_or_cache_merged_lora(&base_dir, &lora_spec) {
-            Ok(merged_dir) => (merged_dir, default_id),
+            Ok(merged_dir) => base_dir = merged_dir,
             Err(e) => {
                 eprintln!("Error fusing --lora `{lora_spec}`: {e}");
                 std::process::exit(1);
             }
         }
-    } else {
-        (base_dir, default_id)
     }
+    if args.iter().any(|a| a == "--abliterate") {
+        let opts = abliterate::AbliterateOptions {
+            strength: flag_val(args, "--abliterate-strength")
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0),
+            layer_start: flag_val(args, "--abliterate-layer-start").and_then(|s| s.parse().ok()),
+            layer_end: flag_val(args, "--abliterate-layer-end").and_then(|s| s.parse().ok()),
+            include_experts: args.iter().any(|a| a == "--abliterate-experts"),
+            norm_preserve: !args.iter().any(|a| a == "--no-norm-preserve"),
+            hardlink_unchanged: true,
+        };
+        match abliterate::resolve_or_cache_abliterated(&base_dir, &opts) {
+            Ok(abl_dir) => base_dir = abl_dir,
+            Err(e) => {
+                eprintln!("Error applying --abliterate: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    (base_dir, default_id)
 }
 
 fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, String) {
@@ -127,7 +146,9 @@ fn print_usage() {
          \tsinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range\n\
          \tsinter merge-lora --model <base> --lora <adapter> --out <dir>\n\
          \t                                         Fuse a PEFT or MLX LoRA adapter permanently into an MLX directory\n\
-         \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)\n\
+         \tsinter abliterate --model <base> --out <dir> [--strength <f>] [--include-experts]\n\
+         \t                                         Local Metal 4 biprojected refusal-direction abliteration (0 ms overhead)\n\
+         \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI/Anthropic HTTP server (auto-downloads repo IDs)\n\
          \tsinter --bench-qwen4 --model <repo>      Verify & benchmark Qwen4-35B-A3B (pass --mtp <repo-or-dir>)\n\
          \tsinter --bench-dense --model <repo>      Verify & benchmark a dense model (persistent B=1 + prefill + spec)\n\
          \tsinter --bench-moe --model <repo>        Verify & benchmark a standard MoE model (persistent B=1 + prefill)\n\
@@ -140,6 +161,10 @@ fn print_usage() {
          \t--port <port>            Bind port (default: 8089)\n\
          \t--model <path-or-repo>   Local snapshot directory or HF repo ID (default: {})\n\
          \t--lora <path-or-repo>    PEFT or MLX LoRA adapter dir/repo (load-time fused, 0 ms runtime overhead)\n\
+         \t--abliterate             Auto-abliterate MLX model on Metal 4 & cache (0 ms runtime overhead)\n\
+         \t--abliterate-strength <f> Refusal orthogonalization strength (default: 1.0)\n\
+         \t--abliterate-experts     Also orthogonalize 3D MoE expert down_proj weights during abliteration\n\
+         \t--system-prompt <text>   Default system prompt injected when a request omits a system message\n\
          \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
@@ -261,6 +286,57 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(|s| s.as_str()) == Some("abliterate") {
+        let Some(base_spec) = flag_val(&args, "--model") else {
+            eprintln!("Usage: sinter abliterate --model <base-dir-or-repo> --out <out-dir> [--strength 1.0] [--include-experts]");
+            std::process::exit(1);
+        };
+        let Some(out_dir_str) = flag_val(&args, "--out") else {
+            eprintln!("Usage: sinter abliterate --model <base-dir-or-repo> --out <out-dir> [--strength 1.0] [--include-experts]");
+            std::process::exit(1);
+        };
+        let base_dir = match download::resolve_or_download_model(&base_spec) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error resolving --model `{base_spec}`: {e}");
+                std::process::exit(1);
+            }
+        };
+        let opts = abliterate::AbliterateOptions {
+            strength: flag_val(&args, "--strength")
+                .or_else(|| flag_val(&args, "--abliterate-strength"))
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0),
+            layer_start: flag_val(&args, "--layer-start").and_then(|s| s.parse().ok()),
+            layer_end: flag_val(&args, "--layer-end").and_then(|s| s.parse().ok()),
+            include_experts: args.iter().any(|a| a == "--include-experts" || a == "--abliterate-experts"),
+            norm_preserve: !args.iter().any(|a| a == "--no-norm-preserve"),
+            hardlink_unchanged: false,
+        };
+        let out_dir = PathBuf::from(&out_dir_str);
+        match abliterate::abliterate_model_to_dir(&base_dir, &out_dir, &opts) {
+            Ok(st) => {
+                println!(
+                    "Abliterated model written to {} ({} tensors in layers {}..{}, H={}, sep={:.2}, {} shard(s) rewritten, {} copied in {:.2}s)",
+                    out_dir.display(),
+                    st.modified_tensors,
+                    st.layer_start,
+                    st.layer_end,
+                    st.hidden_size,
+                    st.refusal_separation,
+                    st.rewritten_shards,
+                    st.linked_shards,
+                    st.elapsed_secs
+                );
+            }
+            Err(e) => {
+                eprintln!("sinter abliterate failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.get(1).map(|s| s.as_str()) == Some("serve") || args.iter().any(|a| a == "--serve") {
         let host = flag_val(&args, "--host").unwrap_or_else(|| "127.0.0.1".into());
         let port: u16 = flag_val(&args, "--port")
@@ -321,6 +397,8 @@ fn main() {
             }
         });
 
+        let default_system_prompt = flag_val(&args, "--system-prompt");
+
         let cfg = server::ServerConfig {
             host,
             port,
@@ -337,6 +415,7 @@ fn main() {
             moe_budget,
             tgs_override,
             qwen4_loop,
+            default_system_prompt,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");
@@ -427,10 +506,17 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4096);
         let ref_json = flag_val(&args, "--ref-json").map(PathBuf::from);
-        let cfg = config::Qwen4Config::from_dir(&model_dir).unwrap_or_else(|e| {
-            eprintln!("Qwen4Config error: {e}");
-            std::process::exit(1);
-        });
+        let cfg = match config::detect_model_family(&model_dir) {
+            Ok(config::ModelFamily::Qwen4Moe(c)) => c,
+            Ok(_) => {
+                eprintln!("--bench-qwen4 requires a Qwen4 model (MLX or qwen4exp GGUF)");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("Qwen4Config error: {e}");
+                std::process::exit(1);
+            }
+        };
         let qwen4_loop = flag_val(&args, "--loop-adapter").map(|spec| {
             let depth: usize = flag_val(&args, "--loop-depth")
                 .and_then(|s| s.parse().ok())

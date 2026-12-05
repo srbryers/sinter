@@ -6,14 +6,16 @@ A pure Rust + hand-fused **Metal 4** persistent LLM inference engine for Apple S
 
 ## Supported Models
 
-### Qwen4 Hybrid MoE (`qwen4_moe`)
+### Qwen4 Hybrid MoE (`qwen4_moe`) — MLX & GGUF (`qwen4exp`)
 
-Native Metal 4 persistent kernels for Qwen4's 4-stream Hyper-Connections, zero-copy mmap PLE n-gram tables (saves ~12 GB GPU RAM), QSA sparse attention, fused single-dispatch 248K LM head, 2-branch speculative trees (`RootSplit` / `Depth1Split`), official MTP neural drafter with trimmed 65K draft vocabulary, and native **mixed-precision (`8-bit / 5-bit / 4-bit`)** MLX weights (including Unsloth's high-accuracy `8-bit non-expert + 5-bit expert down_proj + 4-bit gate/up` dynamic quant):
+Native Metal 4 persistent kernels for Qwen4's 4-stream Hyper-Connections, zero-copy mmap PLE n-gram tables (saves ~12 GB GPU RAM), QSA sparse attention, fused single-dispatch 248K LM head, 2-branch speculative trees (`RootSplit` / `Depth1Split`), official MTP neural drafter (MLX or GGUF sidecar) with trimmed 65K draft vocabulary, native **mixed-precision (`8-bit / 5-bit / 4-bit`, mixed `group_size` 32/64/128)** MLX weights, **PEFT 3D MoE `target_parameters` LoRA fusion** (0.00 ms runtime overhead), and native **`qwen4exp` GGUF** loading:
 
 | Model | Layers | Experts | Precision | Vocab | Status |
 |---|---|---|---|---|---|
-| `mlx-community/Qwen4-35B-A3B-4bit-text` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | 4-bit uniform | 248,320 | Verified M3 Ultra benchmarks + HTTP serve |
-| `unsloth/Qwen4-35B-A3B-MLX-4bit` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Mixed 8b NE / 4b GU / 5b down | 248,320 | Native mixed-precision kernels + GPU test verified |
+| `mlx-community/Qwen4-35B-A3B-4bit-text` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | 4-bit uniform | 248,320 | Verified M3 Ultra benchmarks (`107.1` B=1 / `121.9` MTP avg) |
+| `unsloth/Qwen4-35B-A3B-MLX-4bit` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Mixed 8b NE / 4b GU / 5b down | 248,320 | Verified M3 Ultra (`22.98 GB`, `88.6` B=1 / `96.2` MTP avg, `1,018.6` `pp256`) |
+| `unsloth/Qwen4-35B-A3B-MLX-4bit` + `--lora OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Mixed 8b/4b/5b + 78/78 PEFT MoE LoRA | 248,320 | Verified M3 Ultra (`14.3s` fuse, `93.3` MTP avg, `1,020.5` `pp256`, 0 ms overhead) |
+| `OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF` (`qwen4exp` + GGUF MTP) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Native GGUF (`Q4_K`/`Q5_0`/`Q6_K`/`BF16`) | 248,320 | Native `qwen4exp` GGUF + zero-copy mmap PLE + GGUF MTP loader |
 
 ### Hybrid MoE Models (`qwen3_5_moe`, `qwen3_next`)
 
@@ -151,12 +153,28 @@ sinter serve mlx-community/Qwen3.6-35B-A3B-4bit \
 You can also serve other supported checkpoints directly by repo ID (for example `sinter serve mlx-community/Llama-3.2-1B-Instruct-4bit`, `sinter serve mlx-community/Qwen3-0.6B-4bit`, or `sinter serve lmstudio-community/Qwen3-Coder-Next-MLX-4bit`), pass a local `.gguf` file (`sinter serve /path/to/model.gguf`), or pull-and-serve a single GGUF file directly from Hugging Face:
 
 ```bash
-# Serve Dense, Standard MoE, or Hybrid MoE GGUFs directly from Hugging Face (no sidecar files needed)
+# Serve Unsloth high-accuracy mixed-precision Qwen4 (8-bit non-expert / 4-bit gate+up / 5-bit down_proj)
+sinter serve unsloth/Qwen4-35B-A3B-MLX-4bit \
+  --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
+  --port 8089
+
+# Fuse an uncensored PEFT MoE LoRA (including 3D expert target_parameters) at load time (0.00 ms runtime overhead)
+sinter serve unsloth/Qwen4-35B-A3B-MLX-4bit \
+  --lora OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
+  --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
+  --port 8089
+
+# Or abliterate any local MLX model directly on Metal 4 (no Python/PyTorch needed, 0.00 ms runtime overhead)
+sinter abliterate --model mlx-community/Qwen3-4B-4bit --out ./Qwen3-4B-4bit-abliterated
+sinter serve mlx-community/Qwen3-4B-4bit --abliterate --port 8089
+
+# Or serve Dense, Standard MoE, Hybrid MoE, or Qwen4 (`qwen4exp`) GGUFs directly from Hugging Face
 sinter serve unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-Q4_K_M.gguf --port 8089
 sinter serve bartowski/Llama-3.2-1B-Instruct-GGUF:Llama-3.2-1B-Instruct-Q8_0.gguf --port 8089
 sinter serve bartowski/OLMoE-1B-7B-0924-Instruct-GGUF:OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf --port 8089
 sinter serve unsloth/Qwen3-30B-A3B-GGUF:Qwen3-30B-A3B-Q4_K_M.gguf --port 8089
 sinter serve unsloth/Qwen3.5-35B-A3B-GGUF:Qwen3.5-35B-A3B-Q4_K_M.gguf --port 8089
+sinter serve OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf --port 8089
 ```
 
 3. **Send a streaming chat completion request:**
@@ -236,8 +254,10 @@ In **Settings -> Connections -> OpenAI API**:
 sinter pull <org/repo>                   Download a Hugging Face model into the local HF cache
 sinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range
 sinter merge-lora --model <base> --lora <adapter> --out <dir>
-                                         Fuse a PEFT or MLX LoRA adapter permanently into an MLX directory
-sinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)
+                                         Fuse a PEFT (2D linear + 3D MoE target_parameters) or MLX LoRA adapter permanently into an MLX directory
+sinter abliterate --model <base> --out <dir> [--strength <f>] [--include-experts]
+                                         Local Metal 4 biprojected refusal-direction abliteration (0.00 ms runtime overhead)
+sinter serve [model-or-repo] [OPTIONS]   Start OpenAI/Anthropic HTTP server (auto-downloads repo IDs; supports assistant prefill)
 sinter --bench-autoresearch              Run 4-workload speculative benchmark
 sinter --xray                            Stage-by-stage GPU timing X-ray
 sinter --ref <dir> [--out <path>]        Run MLX layer/token parity & latency suite
@@ -251,7 +271,11 @@ Key server flags:
 | `--host <addr>` | `127.0.0.1` | Bind address |
 | `--port <port>` | `8089` | Bind port |
 | `--model <path-or-repo>` | `mlx-community/Qwen3.6-35B-A3B-4bit` | Local snapshot directory or HF repo ID (auto-downloads if needed) |
-| `--lora <path-or-repo>` | off | PEFT or MLX LoRA adapter dir/repo (load-time fused & cached, 0.00 ms runtime overhead) |
+| `--lora <path-or-repo>` | off | PEFT (including 3D MoE `target_parameters`) or MLX LoRA adapter dir/repo (load-time fused & cached, 0.00 ms runtime overhead) |
+| `--abliterate` | off | Run local Metal 4 biprojected refusal-direction abliteration and cache the modified checkpoint (0.00 ms runtime overhead) |
+| `--abliterate-strength <f>` | `1.0` | Refusal orthogonalization strength when `--abliterate` is enabled |
+| `--abliterate-experts` | off | Also orthogonalize 3D MoE expert `down_proj` weights during abliteration |
+| `--system-prompt <text>` | off | Default system prompt injected when a request omits a system message |
 | `--mtp <path-or-repo>` | HF cache auto | Local snapshot or HF repo ID for MTP draft head |
 | `--model-id <name>` | repo ID / folder name | Model name returned by `/v1/models` |
 | `--max-seq <n>` | `8192` | Maximum context length |
@@ -289,7 +313,7 @@ Run the direct engine 4-workload benchmark (with strict exact-match gate in loss
 
 ## Roadmap
 
-- **Qwen4 GGUF support:** Add GGUF loading for `qwen4_moe` once upstream Qwen4 GGUF exports stabilize.
+- **DFlash2 block-diffusion speculative decoding & int8 KV cache:** Draft 4–8 tokens per parallel pass on structured/code workloads and cut long-context KV memory in half.
 - **Higher-concurrency batching (`B = 8..16`) & paged KV caches:** Scale continuous batching past 4 concurrent slots with paged block tables for multi-agent coding workloads.
 - **Apple M5 / Metal 4 TensorOps (`MTLTensor` / neural accelerators):** Add a TensorOps matmul path for prefill and `B >= 4` verification once M5 hardware is available.
 

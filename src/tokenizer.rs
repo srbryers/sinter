@@ -30,6 +30,7 @@ pub struct ChatTemplateOptions {
     pub enable_thinking: bool,
     pub preserve_thinking: bool,
     pub add_generation_prompt: bool,
+    pub continue_final_message: bool,
 }
 
 impl Default for ChatTemplateOptions {
@@ -38,6 +39,7 @@ impl Default for ChatTemplateOptions {
             enable_thinking: true,
             preserve_thinking: false,
             add_generation_prompt: true,
+            continue_final_message: false,
         }
     }
 }
@@ -145,15 +147,22 @@ pub fn apply_llama3_chat_template(
     }
     let mut out = String::with_capacity(1024);
     out.push_str("<|begin_of_text|>");
-    for msg in messages {
+    let last_idx = messages.len() - 1;
+    let continuing_assistant =
+        opts.continue_final_message && messages[last_idx].role == "assistant";
+    for (i, msg) in messages.iter().enumerate() {
         let content = render_content(&msg.content);
         out.push_str("<|start_header_id|>");
         out.push_str(msg.role.as_str());
         out.push_str("<|end_header_id|>\n\n");
-        out.push_str(content.trim());
-        out.push_str("<|eot_id|>");
+        if continuing_assistant && i == last_idx {
+            out.push_str(&content);
+        } else {
+            out.push_str(content.trim());
+            out.push_str("<|eot_id|>");
+        }
     }
-    if opts.add_generation_prompt {
+    if opts.add_generation_prompt && !continuing_assistant {
         out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
     }
     Ok(out)
@@ -168,7 +177,10 @@ pub fn apply_tulu_chat_template(
     }
     let mut out = String::with_capacity(1024);
     out.push_str("<|endoftext|>");
-    for msg in messages {
+    let last_idx = messages.len() - 1;
+    let continuing_assistant =
+        opts.continue_final_message && messages[last_idx].role == "assistant";
+    for (i, msg) in messages.iter().enumerate() {
         let content = render_content(&msg.content);
         match msg.role.as_str() {
             "system" => {
@@ -183,8 +195,12 @@ pub fn apply_tulu_chat_template(
             }
             "assistant" => {
                 out.push_str("<|assistant|>\n");
-                out.push_str(content.trim());
-                out.push_str("<|endoftext|>\n");
+                if continuing_assistant && i == last_idx {
+                    out.push_str(&content);
+                } else {
+                    out.push_str(content.trim());
+                    out.push_str("<|endoftext|>\n");
+                }
             }
             _ => {
                 out.push_str("<|user|>\n");
@@ -193,7 +209,7 @@ pub fn apply_tulu_chat_template(
             }
         }
     }
-    if opts.add_generation_prompt {
+    if opts.add_generation_prompt && !continuing_assistant {
         out.push_str("<|assistant|>\n");
     }
     Ok(out)
@@ -261,6 +277,10 @@ pub fn apply_qwen36_chat_template(
         }
     }
 
+    let last_idx = messages.len() - 1;
+    let continuing_assistant =
+        opts.continue_final_message && messages[last_idx].role == "assistant";
+
     for (i, msg) in messages.iter().enumerate() {
         let raw_content = render_content(&msg.content);
         let mut content = raw_content.trim().to_string();
@@ -277,6 +297,16 @@ pub fn apply_qwen36_chat_template(
                 out.push_str("<|im_end|>\n");
             }
             "assistant" => {
+                if continuing_assistant && i == last_idx {
+                    out.push_str("<|im_start|>assistant\n");
+                    if raw_content.contains("<think>") {
+                        out.push_str(&raw_content);
+                    } else {
+                        out.push_str("<think>\n\n</think>\n\n");
+                        out.push_str(&raw_content);
+                    }
+                    continue;
+                }
                 let mut reasoning = String::new();
                 if let Some(rc) = &msg.reasoning_content {
                     reasoning = rc.clone();
@@ -363,7 +393,7 @@ pub fn apply_qwen36_chat_template(
         }
     }
 
-    if opts.add_generation_prompt {
+    if opts.add_generation_prompt && !continuing_assistant {
         out.push_str("<|im_start|>assistant\n");
         if opts.enable_thinking {
             out.push_str("<think>\n");
@@ -549,5 +579,71 @@ impl StreamTextSplitter {
         let emit = self.pending_close_check[..emit_len].to_string();
         self.pending_close_check = self.pending_close_check[emit_len..].to_string();
         (emit, String::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assistant_prefill_continue_final_message_formats_all_chat_templates() {
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Write a short story.".into())),
+                reasoning_content: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(Value::String("Sure, here is the opening: ".into())),
+                reasoning_content: None,
+                tool_calls: None,
+            },
+        ];
+        let opts = ChatTemplateOptions {
+            enable_thinking: true,
+            preserve_thinking: false,
+            add_generation_prompt: false,
+            continue_final_message: true,
+        };
+
+        let qwen = apply_chat_template(ChatFormat::QwenChatMl, &msgs, None, &opts).unwrap();
+        assert!(
+            qwen.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\nSure, here is the opening: "),
+            "unexpected Qwen prefill: {qwen:?}"
+        );
+        assert!(!qwen.ends_with("<|im_end|>\n"));
+
+        let llama = apply_chat_template(ChatFormat::Llama3, &msgs, None, &opts).unwrap();
+        assert!(
+            llama.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\nSure, here is the opening: "),
+            "unexpected Llama3 prefill: {llama:?}"
+        );
+        assert!(!llama.ends_with("<|eot_id|>"));
+
+        let tulu = apply_chat_template(ChatFormat::Tulu, &msgs, None, &opts).unwrap();
+        assert!(
+            tulu.ends_with("<|assistant|>\nSure, here is the opening: "),
+            "unexpected Tulu prefill: {tulu:?}"
+        );
+
+        // Explicit <think> prefill preserves open thinking block
+        let msgs_think = vec![
+            msgs[0].clone(),
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(Value::String("<think>\nLet me plan".into())),
+                reasoning_content: None,
+                tool_calls: None,
+            },
+        ];
+        let qwen_think =
+            apply_chat_template(ChatFormat::QwenChatMl, &msgs_think, None, &opts).unwrap();
+        assert!(
+            qwen_think.ends_with("<|im_start|>assistant\n<think>\nLet me plan"),
+            "unexpected Qwen <think> prefill: {qwen_think:?}"
+        );
     }
 }

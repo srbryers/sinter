@@ -224,8 +224,10 @@ struct NgramHeadTable {
     b_offset: usize,
     sb_is_f16: bool,
     bits: u8,
+    group_size: usize,
     rows: u64,
     head_dim: usize,
+    ggml_type: Option<u32>,
 }
 
 struct PleNgramReader {
@@ -244,14 +246,24 @@ impl PleNgramReader {
         cfg: &Qwen4Config,
         ple_layer_idx: usize,
         ple_index: usize,
+        model_prefix: &str,
         weight_map: &HashMap<String, String>,
         file_headers: &HashMap<String, (usize, HashMap<String, SfMeta>)>,
     ) -> Result<Self, String> {
         let n_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
         let head_dim = cfg.ple_embed_dim / n_heads;
-        let prefix = format!(
-            "model.layers.{ple_layer_idx}.ple.ple_embedding.ngram_embedding."
+        let base_prefix = format!(
+            "{model_prefix}layers.{ple_layer_idx}.ple.ple_embedding.ngram_embedding."
         );
+        let prefix = if weight_map.contains_key(&format!("{base_prefix}0.weight")) {
+            base_prefix
+        } else if weight_map.contains_key(&format!("{base_prefix}shards.0.weight")) {
+            format!("{base_prefix}shards.")
+        } else {
+            return Err(format!(
+                "Missing PLE n-gram tensor `{base_prefix}0.weight` (also checked `{base_prefix}shards.0.weight`)"
+            ));
+        };
 
         let mut needed_files: BTreeSet<String> = BTreeSet::new();
         for h in 0..n_heads {
@@ -300,8 +312,15 @@ impl PleNgramReader {
                 ));
             }
             let w_cols = wm.shape.get(1).copied().unwrap_or(head_dim / 8);
+            let s_cols = sm.shape.get(1).copied().unwrap_or(head_dim / 64).max(1);
+            let group_size = head_dim / s_cols;
+            if head_dim % s_cols != 0 || !matches!(group_size, 32 | 64 | 128) {
+                return Err(format!(
+                    "Unsupported PLE n-gram group_size={group_size} for head {h} (s_cols={s_cols}, head_dim={head_dim})"
+                ));
+            }
             let bits = ((w_cols * 32) / head_dim) as u8;
-            if bits != 4 && bits != 8 {
+            if !matches!(bits, 4 | 5 | 6 | 8) {
                 return Err(format!(
                     "Unsupported PLE n-gram bit-width {bits} for head {h} (w_cols={w_cols}, head_dim={head_dim})"
                 ));
@@ -313,8 +332,10 @@ impl PleNgramReader {
                 b_offset: hdr_base + bm.start,
                 sb_is_f16: sm.dtype == "F16",
                 bits,
+                group_size,
                 rows: expected_rows,
                 head_dim,
+                ggml_type: None,
             });
         }
 
@@ -326,6 +347,76 @@ impl PleNgramReader {
         let history = vec![cfg.ple_eos_token_id; cfg.ngram_size - 1];
         Ok(Self {
             _mmaps: mmaps,
+            heads,
+            mults,
+            ngram_size: cfg.ngram_size,
+            heads_per_ngram: cfg.heads_per_ngram,
+            eos_id: cfg.ple_eos_token_id,
+            history,
+        })
+    }
+
+    fn open_gguf(gguf: &crate::gguf::GgufFile, cfg: &Qwen4Config) -> Result<Self, String> {
+        let arch = gguf.arch();
+        let n_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+        let head_dim = cfg.ple_embed_dim / n_heads.max(1);
+        let t_info = gguf
+            .tensors
+            .get("per_layer_token_embd.weight")
+            .ok_or("Missing `per_layer_token_embd.weight` in Qwen4 GGUF")?;
+        let row_bytes = crate::gguf::ggml_row_bytes(t_info.ggml_type, head_dim)?;
+        let base_off = (gguf.data_offset + t_info.rel_offset) as usize;
+
+        let head_offsets: Vec<u64> = gguf
+            .metadata
+            .get(&format!("{arch}.ple.head_offsets"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+            .unwrap_or_default();
+        let head_vocab_sizes: Vec<u64> = gguf
+            .metadata
+            .get(&format!("{arch}.ple.head_vocab_sizes"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+            .unwrap_or_default();
+
+        let mut heads = Vec::with_capacity(n_heads);
+        let mut running_off = 0u64;
+        for h in 0..n_heads {
+            let rows = head_vocab_sizes
+                .get(h)
+                .copied()
+                .unwrap_or_else(|| nth_prime_after((cfg.ngram_vocab_size_base - 1) as u64, h + 1));
+            let row_off = head_offsets.get(h).copied().unwrap_or(running_off);
+            running_off = row_off + rows;
+            heads.push(NgramHeadTable {
+                file_idx: 0,
+                w_offset: base_off + (row_off as usize) * row_bytes,
+                s_offset: 0,
+                b_offset: 0,
+                sb_is_f16: false,
+                bits: 0,
+                group_size: 64,
+                rows,
+                head_dim,
+                ggml_type: Some(t_info.ggml_type),
+            });
+        }
+
+        let mults: Vec<u64> = gguf
+            .metadata
+            .get(&format!("{arch}.ple.layer_multipliers"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+            .filter(|v: &Vec<u64>| v.len() >= cfg.ngram_size)
+            .unwrap_or_else(|| {
+                ngram_multipliers(cfg.vocab_size as u64, cfg.ngram_size, cfg.ple_seed)
+            });
+
+        let mmap = MmapFile::open(&gguf.path)?;
+        let history = vec![cfg.ple_eos_token_id; cfg.ngram_size - 1];
+        Ok(Self {
+            _mmaps: vec![mmap],
             heads,
             mults,
             ngram_size: cfg.ngram_size,
@@ -348,11 +439,17 @@ impl PleNgramReader {
         for tbl in &self.heads {
             let p = self._mmaps[tbl.file_idx].path.clone();
             let rows = tbl.rows as usize;
-            let w_len = rows * ((tbl.head_dim * tbl.bits as usize) / 8);
-            let sb_len = rows * (tbl.head_dim / 64) * 2;
-            ranges.push((p.clone(), tbl.w_offset, w_len));
-            ranges.push((p.clone(), tbl.s_offset, sb_len));
-            ranges.push((p, tbl.b_offset, sb_len));
+            if let Some(gt) = tbl.ggml_type {
+                if let Ok(rb) = crate::gguf::ggml_row_bytes(gt, tbl.head_dim) {
+                    ranges.push((p, tbl.w_offset, rows * rb));
+                }
+            } else {
+                let w_len = rows * ((tbl.head_dim * tbl.bits as usize) / 8);
+                let sb_len = rows * (tbl.head_dim / tbl.group_size) * 2;
+                ranges.push((p.clone(), tbl.w_offset, w_len));
+                ranges.push((p.clone(), tbl.s_offset, sb_len));
+                ranges.push((p, tbl.b_offset, sb_len));
+            }
         }
         // Stream with 4 MB sequential chunks so NVMe hits ~6 GB/s and OS populates clean page cache
         let mut buf = vec![0u8; 4 * 1024 * 1024];
@@ -384,11 +481,17 @@ impl PleNgramReader {
         for tbl in &self.heads {
             let p = self._mmaps[tbl.file_idx].path.clone();
             let rows = tbl.rows as usize;
-            let w_len = rows * ((tbl.head_dim * tbl.bits as usize) / 8);
-            let sb_len = rows * (tbl.head_dim / 64) * 2;
-            ranges.push((p.clone(), tbl.w_offset, w_len));
-            ranges.push((p.clone(), tbl.s_offset, sb_len));
-            ranges.push((p, tbl.b_offset, sb_len));
+            if let Some(gt) = tbl.ggml_type {
+                if let Ok(rb) = crate::gguf::ggml_row_bytes(gt, tbl.head_dim) {
+                    ranges.push((p, tbl.w_offset, rows * rb));
+                }
+            } else {
+                let w_len = rows * ((tbl.head_dim * tbl.bits as usize) / 8);
+                let sb_len = rows * (tbl.head_dim / tbl.group_size) * 2;
+                ranges.push((p.clone(), tbl.w_offset, w_len));
+                ranges.push((p.clone(), tbl.s_offset, sb_len));
+                ranges.push((p, tbl.b_offset, sb_len));
+            }
         }
         // Sort by (file, offset) so each worker streams contiguous NVMe ranges sequentially
         ranges.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -470,42 +573,30 @@ impl PleNgramReader {
                     let tbl = &self.heads[h];
                     let row = (mixed % tbl.rows) as usize;
                     let hd = tbl.head_dim;
-                    let groups = hd / 64;
-                    let row_w_bytes = (hd * tbl.bits as usize) / 8;
                     let slice = self._mmaps[tbl.file_idx].as_slice();
-
-                    let w_ptr = &slice[tbl.w_offset + row * row_w_bytes..];
-                    let s_ptr = &slice[tbl.s_offset + row * groups * 2..];
-                    let b_ptr = &slice[tbl.b_offset + row * groups * 2..];
-
                     let h_dst = &mut out[dst_base + h * hd..dst_base + (h + 1) * hd];
-                    for g in 0..groups {
-                        let sb_s = u16::from_le_bytes([s_ptr[g * 2], s_ptr[g * 2 + 1]]);
-                        let sb_b = u16::from_le_bytes([b_ptr[g * 2], b_ptr[g * 2 + 1]]);
-                        let sc = if tbl.sb_is_f16 { f16_to_f32(sb_s) } else { bf16_to_f32(sb_s) };
-                        let bi_v = if tbl.sb_is_f16 { f16_to_f32(sb_b) } else { bf16_to_f32(sb_b) };
-                        if tbl.bits == 8 {
-                            let base = g * 64;
-                            for i in 0..64 {
-                                let q = w_ptr[base + i] as f32;
-                                h_dst[base + i] = q.mul_add(sc, bi_v);
-                            }
-                        } else {
-                            for wi in 0..8 {
-                                let w_off = (g * 8 + wi) * 4;
-                                let word = u32::from_le_bytes([
-                                    w_ptr[w_off],
-                                    w_ptr[w_off + 1],
-                                    w_ptr[w_off + 2],
-                                    w_ptr[w_off + 3],
-                                ]);
-                                let base = g * 64 + wi * 8;
-                                for nib in 0..8 {
-                                    let q = ((word >> (nib * 4)) & 0xFu32) as f32;
-                                    h_dst[base + nib] = q.mul_add(sc, bi_v);
-                                }
-                            }
+                    if let Some(gt) = tbl.ggml_type {
+                        if let Ok(rb) = crate::gguf::ggml_row_bytes(gt, hd) {
+                            let row_bytes = &slice[tbl.w_offset + row * rb..tbl.w_offset + (row + 1) * rb];
+                            let _ = crate::gguf::dequant_row_f32(gt, row_bytes, h_dst);
                         }
+                    } else {
+                        let gs = tbl.group_size;
+                        let groups = hd / gs;
+                        let row_w_bytes = (hd * tbl.bits as usize) / 8;
+                        let w_ptr = &slice[tbl.w_offset + row * row_w_bytes..tbl.w_offset + (row + 1) * row_w_bytes];
+                        let s_ptr = &slice[tbl.s_offset + row * groups * 2..tbl.s_offset + (row + 1) * groups * 2];
+                        let b_ptr = &slice[tbl.b_offset + row * groups * 2..tbl.b_offset + (row + 1) * groups * 2];
+                        crate::lora::dequant_mlx_row_f32(
+                            w_ptr,
+                            s_ptr,
+                            b_ptr,
+                            tbl.sb_is_f16,
+                            hd,
+                            tbl.bits as usize,
+                            gs,
+                            h_dst,
+                        );
                     }
                 }
             }
@@ -787,22 +878,159 @@ impl LoadedTensor {
     }
 }
 
-fn detect_mlx_bits(w: &LoadedTensor, s: &LoadedTensor) -> Result<(usize, usize, u8), String> {
+fn detect_mlx_bits_gs(
+    w: &LoadedTensor,
+    s: &LoadedTensor,
+    expected_k: Option<usize>,
+) -> Result<(usize, usize, u8, usize), String> {
     let s_cols = *s.shape.last().ok_or("bad scales shape")?;
     let w_cols = *w.shape.last().ok_or("bad weight shape")?;
-    let k = s_cols * 64;
-    if k == 0 || (w_cols * 32) % k != 0 {
+    let (k, group_size) = if let Some(ek) = expected_k {
+        if s_cols == 0 || ek % s_cols != 0 {
+            return Err(format!(
+                "Invalid MLX scales cols {s_cols} for expected_k={ek} (w_shape={:?}, s_shape={:?})",
+                w.shape, s.shape
+            ));
+        }
+        (ek, ek / s_cols)
+    } else {
+        (s_cols * 64, 64)
+    };
+    if !matches!(group_size, 32 | 64 | 128) || k == 0 || (w_cols * 32) % k != 0 {
         return Err(format!(
-            "Cannot infer MLX bit-width: w_shape={:?}, s_shape={:?}",
+            "Cannot infer MLX bit-width/group_size: w_shape={:?}, s_shape={:?}, k={k}, gs={group_size}",
             w.shape, s.shape
         ));
     }
     let bits = ((w_cols * 32) / k) as u8;
     if !matches!(bits, 4 | 5 | 6 | 8) {
-        return Err(format!("Unsupported MLX bit-width {bits} (w_shape={:?}, s_shape={:?})", w.shape, s.shape));
+        return Err(format!(
+            "Unsupported MLX bit-width {bits} (w_shape={:?}, s_shape={:?})",
+            w.shape, s.shape
+        ));
     }
     let total_rows: usize = w.shape[..w.shape.len() - 1].iter().product();
-    Ok((total_rows, k, bits))
+    Ok((total_rows, k, bits, group_size))
+}
+
+fn requant_mlx_to_gs64_bf16(
+    w: &LoadedTensor,
+    s: &LoadedTensor,
+    b: &LoadedTensor,
+    total_rows: usize,
+    k: usize,
+    src_bits: u8,
+    src_gs: usize,
+    dst_bits: u8,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let sb_is_f16 = s.dtype == "F16";
+    let src_w_rb = (k * src_bits as usize) / 8;
+    let src_sb_rb = (k / src_gs) * 2;
+    let dst_w_rb = (k * dst_bits as usize) / 8;
+    let dst_sb_rb = (k / 64) * 2;
+    let mut out_w = vec![0u8; total_rows * dst_w_rb];
+    let mut out_s = vec![0u8; total_rows * dst_sb_rb];
+    let mut out_b = vec![0u8; total_rows * dst_sb_rb];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(1, 16);
+    let rows_per_t = total_rows.div_ceil(n_threads).max(1);
+    std::thread::scope(|scope| {
+        let mut rw = out_w.as_mut_slice();
+        let mut rs = out_s.as_mut_slice();
+        let mut rb = out_b.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < total_rows {
+            let r1 = (r0 + rows_per_t).min(total_rows);
+            let cnt = r1 - r0;
+            let (cw, nw) = rw.split_at_mut(cnt * dst_w_rb);
+            let (cs, ns) = rs.split_at_mut(cnt * dst_sb_rb);
+            let (cb, nb) = rb.split_at_mut(cnt * dst_sb_rb);
+            rw = nw;
+            rs = ns;
+            rb = nb;
+            let start = r0;
+            scope.spawn(move || {
+                let mut f32_row = vec![0.0f32; k];
+                for lr in 0..cnt {
+                    let r = start + lr;
+                    crate::lora::dequant_mlx_row_f32(
+                        &w.raw[r * src_w_rb..(r + 1) * src_w_rb],
+                        &s.raw[r * src_sb_rb..(r + 1) * src_sb_rb],
+                        &b.raw[r * src_sb_rb..(r + 1) * src_sb_rb],
+                        sb_is_f16,
+                        k,
+                        src_bits as usize,
+                        src_gs,
+                        &mut f32_row,
+                    );
+                    crate::lora::quantize_mlx_row_f32(
+                        &f32_row,
+                        false,
+                        dst_bits as usize,
+                        64,
+                        &mut cw[lr * dst_w_rb..(lr + 1) * dst_w_rb],
+                        &mut cs[lr * dst_sb_rb..(lr + 1) * dst_sb_rb],
+                        &mut cb[lr * dst_sb_rb..(lr + 1) * dst_sb_rb],
+                    );
+                }
+            });
+            r0 = r1;
+        }
+    });
+    (out_w, out_s, out_b)
+}
+
+fn quant_float_to_gs64_bf16(
+    vals: &[f32],
+    total_rows: usize,
+    k: usize,
+    dst_bits: u8,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let dst_w_rb = (k * dst_bits as usize) / 8;
+    let dst_sb_rb = (k / 64) * 2;
+    let mut out_w = vec![0u8; total_rows * dst_w_rb];
+    let mut out_s = vec![0u8; total_rows * dst_sb_rb];
+    let mut out_b = vec![0u8; total_rows * dst_sb_rb];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(1, 16);
+    let rows_per_t = total_rows.div_ceil(n_threads).max(1);
+    std::thread::scope(|scope| {
+        let mut rw = out_w.as_mut_slice();
+        let mut rs = out_s.as_mut_slice();
+        let mut rb = out_b.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < total_rows {
+            let r1 = (r0 + rows_per_t).min(total_rows);
+            let cnt = r1 - r0;
+            let (cw, nw) = rw.split_at_mut(cnt * dst_w_rb);
+            let (cs, ns) = rs.split_at_mut(cnt * dst_sb_rb);
+            let (cb, nb) = rb.split_at_mut(cnt * dst_sb_rb);
+            rw = nw;
+            rs = ns;
+            rb = nb;
+            let start = r0;
+            scope.spawn(move || {
+                for lr in 0..cnt {
+                    let r = start + lr;
+                    crate::lora::quantize_mlx_row_f32(
+                        &vals[r * k..(r + 1) * k],
+                        false,
+                        dst_bits as usize,
+                        64,
+                        &mut cw[lr * dst_w_rb..(lr + 1) * dst_w_rb],
+                        &mut cs[lr * dst_sb_rb..(lr + 1) * dst_sb_rb],
+                        &mut cb[lr * dst_sb_rb..(lr + 1) * dst_sb_rb],
+                    );
+                }
+            });
+            r0 = r1;
+        }
+    });
+    (out_w, out_s, out_b)
 }
 
 fn widen_mlx_to_u8(w_raw: &[u8], total_rows: usize, k: usize, bits: u8) -> Vec<u8> {
@@ -844,22 +1072,31 @@ fn widen_mlx_to_u8(w_raw: &[u8], total_rows: usize, k: usize, bits: u8) -> Vec<u
     out
 }
 
-fn dequant_affine_to_f16(w: &LoadedTensor, s: &LoadedTensor, b: &LoadedTensor) -> Result<Vec<u16>, String> {
-    let (total_rows, k, bits) = detect_mlx_bits(w, s)?;
-    let sc = s.to_f32_vec(false)?;
-    let bi = b.to_f32_vec(false)?;
-    let q_u8 = widen_mlx_to_u8(&w.raw, total_rows, k, bits);
+fn dequant_affine_to_f16(
+    w: &LoadedTensor,
+    s: &LoadedTensor,
+    b: &LoadedTensor,
+    expected_k: Option<usize>,
+) -> Result<Vec<u16>, String> {
+    let (total_rows, k, bits, gs) = detect_mlx_bits_gs(w, s, expected_k)?;
+    let sb_is_f16 = s.dtype == "F16";
+    let w_rb = (k * bits as usize) / 8;
+    let sb_rb = (k / gs) * 2;
     let mut out = vec![0u16; total_rows * k];
-    let groups_per_row = k / 64;
+    let mut f32_row = vec![0.0f32; k];
     for r in 0..total_rows {
-        for g in 0..groups_per_row {
-            let gi = r * groups_per_row + g;
-            let sv = sc[gi];
-            let bv = bi[gi];
-            let base = r * k + g * 64;
-            for i in 0..64 {
-                out[base + i] = f32_to_f16((q_u8[base + i] as f32).mul_add(sv, bv));
-            }
+        crate::lora::dequant_mlx_row_f32(
+            &w.raw[r * w_rb..(r + 1) * w_rb],
+            &s.raw[r * sb_rb..(r + 1) * sb_rb],
+            &b.raw[r * sb_rb..(r + 1) * sb_rb],
+            sb_is_f16,
+            k,
+            bits as usize,
+            gs,
+            &mut f32_row,
+        );
+        for i in 0..k {
+            out[r * k + i] = f32_to_f16(f32_row[i]);
         }
     }
     Ok(out)
@@ -1147,18 +1384,33 @@ impl<'b> ArenaBatchBuilder<'b> {
         Ok(self.stage_raw_bytes(bytes))
     }
 
-    fn stage_q4_dequant_f16(&mut self, prefix: &str) -> Result<u64, String> {
-        let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
-        let s = self.loader.read_tensor(&format!("{prefix}.scales"))?;
-        let b = self.loader.read_tensor(&format!("{prefix}.biases"))?;
-        let vals = dequant_affine_to_f16(&w, &s, &b)?;
+    fn stage_q4_dequant_f16(&mut self, prefix: &str, expected_k: usize) -> Result<u64, String> {
+        let sk = format!("{prefix}.scales");
+        let vals = if self.loader.weight_map.contains_key(&sk) {
+            let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
+            let s = self.loader.read_tensor(&sk)?;
+            let b = self.loader.read_tensor(&format!("{prefix}.biases"))?;
+            dequant_affine_to_f16(&w, &s, &b, Some(expected_k))?
+        } else {
+            let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
+            w.to_f16_vec()?
+        };
         let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 2) };
         Ok(self.stage_raw_bytes(bytes))
     }
 
     fn stage_router_fp16(&mut self, layer_prefix: &str) -> Result<u64, String> {
-        let gate = self.loader.read_tensor(&format!("{layer_prefix}.mlp.gate.weight"))?;
-        let mut fp16 = gate.to_f16_vec()?;
+        let g_key = format!("{layer_prefix}.mlp.gate.weight");
+        let g_s_key = format!("{layer_prefix}.mlp.gate.scales");
+        let mut fp16 = if self.loader.weight_map.contains_key(&g_s_key) {
+            let w = self.loader.read_tensor(&g_key)?;
+            let s = self.loader.read_tensor(&g_s_key)?;
+            let b = self.loader.read_tensor(&format!("{layer_prefix}.mlp.gate.biases"))?;
+            dequant_affine_to_f16(&w, &s, &b, Some(HIDDEN_SIZE))?
+        } else {
+            let gate = self.loader.read_tensor(&g_key)?;
+            gate.to_f16_vec()?
+        };
         // Append shared_expert_gate as row 256
         let sg_key = format!("{layer_prefix}.mlp.shared_expert_gate.weight");
         let sg_s_key = format!("{layer_prefix}.mlp.shared_expert_gate.scales");
@@ -1168,7 +1420,7 @@ impl<'b> ArenaBatchBuilder<'b> {
             let b = self
                 .loader
                 .read_tensor(&format!("{layer_prefix}.mlp.shared_expert_gate.biases"))?;
-            let sh = dequant_affine_to_f16(&w, &s, &b)?;
+            let sh = dequant_affine_to_f16(&w, &s, &b, Some(HIDDEN_SIZE))?;
             fp16.extend_from_slice(&sh);
         } else {
             let w = self.loader.read_tensor(&sg_key)?;
@@ -1179,27 +1431,51 @@ impl<'b> ArenaBatchBuilder<'b> {
         Ok(self.stage_raw_bytes(bytes))
     }
 
-    fn stage_quant(&mut self, prefix: &str, target_bits: usize) -> Result<QWeight, String> {
-        let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
-        let s = self.loader.read_tensor(&format!("{prefix}.scales"))?;
-        let b = self.loader.read_tensor(&format!("{prefix}.biases"))?;
-        if s.dtype != "BF16" || b.dtype != "BF16" {
-            return Err(format!("Expected BF16 scales/biases for `{prefix}`, got {}/{}", s.dtype, b.dtype));
-        }
-        let (total_rows, k, src_bits) = detect_mlx_bits(&w, &s)?;
+    fn stage_quant(&mut self, prefix: &str, expected_k: usize, target_bits: usize) -> Result<QWeight, String> {
         let dst_bits = target_bits as u8;
-        let (w_off, job_src_bits) = if src_bits == dst_bits || (src_bits == 6 && dst_bits == 8) {
-            (self.push_staging(&w.raw), src_bits)
-        } else if dst_bits == 8 {
-            let widened = widen_mlx_to_u8(&w.raw, total_rows, k, src_bits);
-            (self.push_staging(&widened), 8u8)
-        } else {
-            return Err(format!(
-                "Cannot pack `{prefix}` from {src_bits}-bit into {dst_bits}-bit target slot"
-            ));
-        };
-        let s_off = self.push_staging(&s.raw);
-        let b_off = self.push_staging(&b.raw);
+        let sk = format!("{prefix}.scales");
+        let (total_rows, k, w_off, s_off, b_off, job_src_bits) =
+            if self.loader.weight_map.contains_key(&sk) {
+                let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
+                let s = self.loader.read_tensor(&sk)?;
+                let b = self.loader.read_tensor(&format!("{prefix}.biases"))?;
+                let (total_rows, k, src_bits, src_gs) = detect_mlx_bits_gs(&w, &s, Some(expected_k))?;
+                if src_gs == 64 && s.dtype == "BF16" && b.dtype == "BF16" {
+                    let (w_off, job_src_bits) =
+                        if src_bits == dst_bits || (src_bits == 6 && dst_bits == 8) {
+                            (self.push_staging(&w.raw), src_bits)
+                        } else if dst_bits == 8 {
+                            let widened = widen_mlx_to_u8(&w.raw, total_rows, k, src_bits);
+                            (self.push_staging(&widened), 8u8)
+                        } else {
+                            return Err(format!(
+                                "Cannot pack `{prefix}` from {src_bits}-bit into {dst_bits}-bit target slot"
+                            ));
+                        };
+                    let s_off = self.push_staging(&s.raw);
+                    let b_off = self.push_staging(&b.raw);
+                    (total_rows, k, w_off, s_off, b_off, job_src_bits)
+                } else {
+                    // Auto-regroup non-64 group_size (32/128) or F16 scales/biases into native gs=64 BF16!
+                    let (rw, rs, rb) =
+                        requant_mlx_to_gs64_bf16(&w, &s, &b, total_rows, k, src_bits, src_gs, dst_bits);
+                    let w_off = self.push_staging(&rw);
+                    let s_off = self.push_staging(&rs);
+                    let b_off = self.push_staging(&rb);
+                    (total_rows, k, w_off, s_off, b_off, dst_bits)
+                }
+            } else {
+                // Unquantized BF16/F16/F32 weight -> quantize directly to dst_bits (gs=64, BF16 s/b)
+                let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
+                let k = *w.shape.last().ok_or("bad float weight shape")?;
+                let total_rows: usize = w.shape[..w.shape.len() - 1].iter().product();
+                let vals = w.to_f32_vec(false)?;
+                let (rw, rs, rb) = quant_float_to_gs64_bf16(&vals, total_rows, k, dst_bits);
+                let w_off = self.push_staging(&rw);
+                let s_off = self.push_staging(&rs);
+                let b_off = self.push_staging(&rb);
+                (total_rows, k, w_off, s_off, b_off, dst_bits)
+            };
         let group_bytes = match dst_bits {
             4 => 36usize,
             5 => 44usize,
@@ -1229,37 +1505,48 @@ impl<'b> ArenaBatchBuilder<'b> {
         &mut self,
         gate_prefix: &str,
         up_prefix: &str,
+        expected_k: usize,
         target_bits: usize,
     ) -> Result<QWeight, String> {
-        let gw = self.loader.read_tensor(&format!("{gate_prefix}.weight"))?;
-        let gs = self.loader.read_tensor(&format!("{gate_prefix}.scales"))?;
-        let gb = self.loader.read_tensor(&format!("{gate_prefix}.biases"))?;
-        let uw = self.loader.read_tensor(&format!("{up_prefix}.weight"))?;
-        let us = self.loader.read_tensor(&format!("{up_prefix}.scales"))?;
-        let ub = self.loader.read_tensor(&format!("{up_prefix}.biases"))?;
-        let (total_rows, k, g_bits) = detect_mlx_bits(&gw, &gs)?;
-        let (_, _, u_bits) = detect_mlx_bits(&uw, &us)?;
         let dst_bits = target_bits as u8;
-        let gw_off = if g_bits == dst_bits {
-            self.push_staging(&gw.raw)
-        } else if dst_bits == 8 {
-            let widened = widen_mlx_to_u8(&gw.raw, total_rows, k, g_bits);
-            self.push_staging(&widened)
-        } else {
-            return Err(format!("Cannot pack gate `{gate_prefix}` ({g_bits}-bit) into {dst_bits}-bit"));
+        let stage_one = |loader: &ArenaLoader<'_>, pfx: &str| -> Result<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+            let sk = format!("{pfx}.scales");
+            if loader.weight_map.contains_key(&sk) {
+                let w = loader.read_tensor(&format!("{pfx}.weight"))?;
+                let s = loader.read_tensor(&sk)?;
+                let b = loader.read_tensor(&format!("{pfx}.biases"))?;
+                let (total_rows, k, src_bits, src_gs) = detect_mlx_bits_gs(&w, &s, Some(expected_k))?;
+                if src_gs == 64 && s.dtype == "BF16" && b.dtype == "BF16" {
+                    let w_bytes = if src_bits == dst_bits {
+                        w.raw
+                    } else if dst_bits == 8 {
+                        widen_mlx_to_u8(&w.raw, total_rows, k, src_bits)
+                    } else {
+                        return Err(format!("Cannot pack `{pfx}` ({src_bits}-bit) into {dst_bits}-bit"));
+                    };
+                    Ok((total_rows, k, w_bytes, s.raw, b.raw))
+                } else {
+                    let (rw, rs, rb) =
+                        requant_mlx_to_gs64_bf16(&w, &s, &b, total_rows, k, src_bits, src_gs, dst_bits);
+                    Ok((total_rows, k, rw, rs, rb))
+                }
+            } else {
+                let w = loader.read_tensor(&format!("{pfx}.weight"))?;
+                let k = *w.shape.last().ok_or("bad float weight shape")?;
+                let total_rows: usize = w.shape[..w.shape.len() - 1].iter().product();
+                let vals = w.to_f32_vec(false)?;
+                let (rw, rs, rb) = quant_float_to_gs64_bf16(&vals, total_rows, k, dst_bits);
+                Ok((total_rows, k, rw, rs, rb))
+            }
         };
-        let uw_off = if u_bits == dst_bits {
-            self.push_staging(&uw.raw)
-        } else if dst_bits == 8 {
-            let widened = widen_mlx_to_u8(&uw.raw, total_rows, k, u_bits);
-            self.push_staging(&widened)
-        } else {
-            return Err(format!("Cannot pack up `{up_prefix}` ({u_bits}-bit) into {dst_bits}-bit"));
-        };
-        let gs_off = self.push_staging(&gs.raw);
-        let gb_off = self.push_staging(&gb.raw);
-        let us_off = self.push_staging(&us.raw);
-        let ub_off = self.push_staging(&ub.raw);
+        let (total_rows, k, gw, gs, gb) = stage_one(self.loader, gate_prefix)?;
+        let (_, _, uw, us, ub) = stage_one(self.loader, up_prefix)?;
+        let gw_off = self.push_staging(&gw);
+        let gs_off = self.push_staging(&gs);
+        let gb_off = self.push_staging(&gb);
+        let uw_off = self.push_staging(&uw);
+        let us_off = self.push_staging(&us);
+        let ub_off = self.push_staging(&ub);
         let group_bytes = match dst_bits {
             4 => 36usize,
             8 => 68usize,
@@ -1288,8 +1575,8 @@ impl<'b> ArenaBatchBuilder<'b> {
 
     fn stage_hc(&mut self, prefix: &str, ne_bits: usize) -> Result<HcWeights, String> {
         let hc_norm = self.stage_f32_tensor(&format!("{prefix}.hc_norm.weight"), self.loader.fold_one)?;
-        let down = self.stage_quant(&format!("{prefix}.input_mix_weight_down"), ne_bits)?;
-        let up = self.stage_quant(&format!("{prefix}.input_mix_weight_up"), ne_bits)?;
+        let down = self.stage_quant(&format!("{prefix}.input_mix_weight_down"), HC_DIM, ne_bits)?;
+        let up = self.stage_quant(&format!("{prefix}.input_mix_weight_up"), 256, ne_bits)?;
         Ok(HcWeights { hc_norm, down, up })
     }
 }
@@ -1344,6 +1631,20 @@ impl Qwen4Weights {
             (wm, hdrs)
         };
 
+        let model_prefix = if weight_map.keys().any(|k| k.starts_with("language_model.model.")) {
+            "language_model.model."
+        } else if weight_map.keys().any(|k| k.starts_with("model.language_model.")) {
+            "model.language_model."
+        } else {
+            "model."
+        };
+        let lm_head_prefix = if weight_map.contains_key("language_model.lm_head.weight") {
+            "language_model.lm_head"
+        } else if weight_map.contains_key("lm_head.weight") {
+            "lm_head"
+        } else {
+            "model.embed_tokens"
+        };
         let fold_one = weight_map
             .keys()
             .any(|k| k.starts_with("model.language_model."));
@@ -1355,6 +1656,7 @@ impl Qwen4Weights {
                 cfg,
                 ple_l,
                 0,
+                model_prefix,
                 &weight_map,
                 &file_headers,
             )?)
@@ -1371,9 +1673,9 @@ impl Qwen4Weights {
         // Arena 0: embed_tokens + lm_head + final hyper_connection_mixer
         let (embed_tokens, lm_head, final_hc) = {
             let rel = loader.run_arena_batch(|b| {
-                let emb = b.stage_quant("model.embed_tokens", ne_bits)?;
-                let lm = b.stage_quant("lm_head", ne_bits)?;
-                let fhc = b.stage_hc("model.hyper_connection_mixer", ne_bits)?;
+                let emb = b.stage_quant(&format!("{model_prefix}embed_tokens"), HIDDEN_SIZE, ne_bits)?;
+                let lm = b.stage_quant(lm_head_prefix, HIDDEN_SIZE, ne_bits)?;
+                let fhc = b.stage_hc(&format!("{model_prefix}hyper_connection_mixer"), ne_bits)?;
                 Ok((emb, lm, fhc))
             })?;
             let base = loader.private_buffers.last().unwrap().gpuAddress();
@@ -1391,35 +1693,35 @@ impl Qwen4Weights {
             let rel_chunk = loader.run_arena_batch(|b| {
                 let mut out = Vec::with_capacity(chunk_end - chunk_start);
                 for i in chunk_start..chunk_end {
-                    let lp = format!("model.layers.{i}");
+                    let lp = format!("{model_prefix}layers.{i}");
                     let attn_hc = b.stage_hc(&format!("{lp}.attn_hyper_connection"), ne_bits)?;
                     let mlp_hc = b.stage_hc(&format!("{lp}.mlp_hyper_connection"), ne_bits)?;
 
                     let attn = if cfg.layer_is_linear[i] {
                         let ap = format!("{lp}.linear_attn");
                         Qwen4AttnWeights::Linear {
-                            in_proj_qkv: b.stage_quant(&format!("{ap}.in_proj_qkv"), ne_bits)?,
-                            in_proj_z: b.stage_quant(&format!("{ap}.in_proj_z"), ne_bits)?,
-                            in_proj_a_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_a"))?,
-                            in_proj_b_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_b"))?,
+                            in_proj_qkv: b.stage_quant(&format!("{ap}.in_proj_qkv"), HIDDEN_SIZE, ne_bits)?,
+                            in_proj_z: b.stage_quant(&format!("{ap}.in_proj_z"), HIDDEN_SIZE, ne_bits)?,
+                            in_proj_a_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_a"), HIDDEN_SIZE)?,
+                            in_proj_b_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_b"), HIDDEN_SIZE)?,
                             conv_w: b.stage_f32_tensor(&format!("{ap}.conv1d.weight"), false)?,
                             a_log: b.stage_f32_tensor(&format!("{ap}.A_log"), false)?,
                             dt_bias: b.stage_f32_tensor(&format!("{ap}.dt_bias"), false)?,
                             norm_w: b.stage_f32_tensor(&format!("{ap}.norm.weight"), false)?,
-                            out_proj: b.stage_quant(&format!("{ap}.out_proj"), ne_bits)?,
+                            out_proj: b.stage_quant(&format!("{ap}.out_proj"), 4096, ne_bits)?,
                         }
                     } else {
                         let ap = format!("{lp}.self_attn");
                         Qwen4AttnWeights::Full {
-                            q_proj: b.stage_quant(&format!("{ap}.q_proj"), ne_bits)?,
-                            k_proj: b.stage_quant(&format!("{ap}.k_proj"), ne_bits)?,
-                            v_proj: b.stage_quant(&format!("{ap}.v_proj"), ne_bits)?,
-                            idx_qk_proj: b.stage_quant(&format!("{ap}.indexer.index_qk_proj"), ne_bits)?,
+                            q_proj: b.stage_quant(&format!("{ap}.q_proj"), HIDDEN_SIZE, ne_bits)?,
+                            k_proj: b.stage_quant(&format!("{ap}.k_proj"), HIDDEN_SIZE, ne_bits)?,
+                            v_proj: b.stage_quant(&format!("{ap}.v_proj"), HIDDEN_SIZE, ne_bits)?,
+                            idx_qk_proj: b.stage_quant(&format!("{ap}.indexer.index_qk_proj"), HIDDEN_SIZE, ne_bits)?,
                             q_norm: b.stage_f32_tensor(&format!("{ap}.q_norm.weight"), b.loader.fold_one)?,
                             k_norm: b.stage_f32_tensor(&format!("{ap}.k_norm.weight"), b.loader.fold_one)?,
                             idx_q_norm: b.stage_f32_tensor(&format!("{ap}.indexer.q_layernorm.weight"), b.loader.fold_one)?,
                             idx_k_norm: b.stage_f32_tensor(&format!("{ap}.indexer.k_layernorm.weight"), b.loader.fold_one)?,
-                            o_proj: b.stage_quant(&format!("{ap}.o_proj"), ne_bits)?,
+                            o_proj: b.stage_quant(&format!("{ap}.o_proj"), 4096, ne_bits)?,
                         }
                     };
 
@@ -1427,21 +1729,31 @@ impl Qwen4Weights {
                     let sw_gate_up = b.stage_quant_gate_up(
                         &format!("{lp}.mlp.switch_mlp.gate_proj"),
                         &format!("{lp}.mlp.switch_mlp.up_proj"),
+                        HIDDEN_SIZE,
                         egu_bits,
                     )?;
-                    let sw_down = b.stage_quant(&format!("{lp}.mlp.switch_mlp.down_proj"), edn_bits)?;
+                    let sw_down = b.stage_quant(
+                        &format!("{lp}.mlp.switch_mlp.down_proj"),
+                        cfg.moe_intermediate_size,
+                        edn_bits,
+                    )?;
                     let sh_gate_up = b.stage_quant_gate_up(
                         &format!("{lp}.mlp.shared_expert.gate_proj"),
                         &format!("{lp}.mlp.shared_expert.up_proj"),
+                        HIDDEN_SIZE,
                         ne_bits,
                     )?;
-                    let sh_down = b.stage_quant(&format!("{lp}.mlp.shared_expert.down_proj"), ne_bits)?;
+                    let sh_down = b.stage_quant(
+                        &format!("{lp}.mlp.shared_expert.down_proj"),
+                        cfg.shared_expert_intermediate_size,
+                        ne_bits,
+                    )?;
 
                     let ple = if cfg.ple_layer_indices.contains(&i) {
                         let pp = format!("{lp}.ple");
                         Some(PleLayerWeights {
-                            key_proj: b.stage_quant(&format!("{pp}.key_proj"), ne_bits)?,
-                            val_proj: b.stage_quant(&format!("{pp}.value_proj"), ne_bits)?,
+                            key_proj: b.stage_quant(&format!("{pp}.key_proj"), HIDDEN_SIZE, ne_bits)?,
+                            val_proj: b.stage_quant(&format!("{pp}.value_proj"), HIDDEN_SIZE, ne_bits)?,
                             norm_key: b.stage_f32_tensor(&format!("{pp}.norm_key.weight"), b.loader.fold_one)?,
                             norm_qry: b.stage_f32_tensor(&format!("{pp}.norm_query.weight"), b.loader.fold_one)?,
                             norm_conv: b.stage_f32_tensor(&format!("{pp}.norm_conv.weight"), b.loader.fold_one)?,
@@ -1536,6 +1848,742 @@ impl Qwen4Weights {
             Self {
                 _private_buffers: loader.private_buffers,
                 total_weight_bytes: loader.total_weight_bytes,
+                load_seconds,
+                embed_tokens,
+                final_hc,
+                lm_head,
+                layers,
+            },
+            ple_reader,
+        ))
+    }
+
+    fn load_gguf(
+        ctx: &mut Metal4Context,
+        gguf_path: &Path,
+        cfg: &Qwen4Config,
+    ) -> Result<(Self, Option<PleNgramReader>), String> {
+        use crate::gguf::{
+            dequant_row_f32, ggml_row_bytes, quantize_row_to_packed_q4_bf16,
+            quantize_row_to_packed_q5_bf16, quantize_row_to_packed_q8_bf16, GgufFile,
+        };
+        let t0 = Instant::now();
+        let gguf = GgufFile::open(gguf_path)?;
+        let file = File::open(gguf_path)
+            .map_err(|e| format!("open GGUF {}: {e}", gguf_path.display()))?;
+
+        let ple_reader = if !cfg.ple_layer_indices.is_empty()
+            && gguf.tensors.contains_key("per_layer_token_embd.weight")
+        {
+            Some(PleNgramReader::open_gguf(&gguf, cfg)?)
+        } else {
+            None
+        };
+
+        let lib = ctx.compile_library(PACK_SHADER)?;
+        let p_copy_u32 = ctx.make_pipeline(&lib, "copy_raw_u32", false, None)?;
+        let mut private_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
+        let mut total_weight_bytes = 0u64;
+
+        let read_gguf_f32_all = |name: &str| -> Result<Vec<f32>, String> {
+            let ti = gguf
+                .tensors
+                .get(name)
+                .ok_or_else(|| format!("Missing GGUF tensor `{name}`"))?;
+            let n_elems: usize = ti.dims.iter().copied().product();
+            let mut raw = vec![0u8; ti.byte_len];
+            file.read_exact_at(&mut raw, gguf.data_offset + ti.rel_offset)
+                .map_err(|e| format!("read GGUF `{name}`: {e}"))?;
+            let mut out = vec![0.0f32; n_elems];
+            dequant_row_f32(ti.ggml_type, &raw, &mut out)?;
+            Ok(out)
+        };
+
+        let quant_packed_rows = |name: &str,
+                                 row_start: usize,
+                                 row_count: usize,
+                                 k: usize,
+                                 dst_bits: usize|
+         -> Result<Vec<u8>, String> {
+            let ti = gguf
+                .tensors
+                .get(name)
+                .ok_or_else(|| format!("Missing GGUF tensor `{name}`"))?;
+            let src_rb = ggml_row_bytes(ti.ggml_type, k)?;
+            let mut raw = vec![0u8; row_count * src_rb];
+            let byte_off = gguf.data_offset + ti.rel_offset + (row_start as u64) * (src_rb as u64);
+            file.read_exact_at(&mut raw, byte_off)
+                .map_err(|e| format!("read GGUF `{name}` rows {row_start}..{}: {e}", row_start + row_count))?;
+            let gb = match dst_bits {
+                4 => 36usize,
+                5 => 44usize,
+                8 => 68usize,
+                _ => return Err(format!("Unsupported Qwen4 GGUF dst_bits={dst_bits}")),
+            };
+            let dst_rb = (k / 64) * gb;
+            let mut out = vec![0u8; row_count * dst_rb];
+            let ggml_ty = ti.ggml_type;
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8)
+                .clamp(1, 16);
+            let rows_per_t = row_count.div_ceil(n_threads).max(1);
+            std::thread::scope(|scope| {
+                let mut rem = out.as_mut_slice();
+                let mut r0 = 0usize;
+                while r0 < row_count {
+                    let r1 = (r0 + rows_per_t).min(row_count);
+                    let cnt = r1 - r0;
+                    let (chunk, next) = rem.split_at_mut(cnt * dst_rb);
+                    rem = next;
+                    let raw_ref = &raw;
+                    let start = r0;
+                    scope.spawn(move || {
+                        let mut f32_row = vec![0.0f32; k];
+                        for lr in 0..cnt {
+                            let r = start + lr;
+                            let _ = dequant_row_f32(
+                                ggml_ty,
+                                &raw_ref[r * src_rb..(r + 1) * src_rb],
+                                &mut f32_row,
+                            );
+                            let d = &mut chunk[lr * dst_rb..(lr + 1) * dst_rb];
+                            match dst_bits {
+                                4 => quantize_row_to_packed_q4_bf16(&f32_row, d),
+                                5 => quantize_row_to_packed_q5_bf16(&f32_row, d),
+                                _ => quantize_row_to_packed_q8_bf16(&f32_row, d),
+                            }
+                        }
+                    });
+                    r0 = r1;
+                }
+            });
+            Ok(out)
+        };
+
+        let quant_packed_gate_up = |g_name: &str,
+                                    u_name: &str,
+                                    row_count: usize,
+                                    k: usize,
+                                    dst_bits: usize|
+         -> Result<Vec<u8>, String> {
+            let tg = gguf
+                .tensors
+                .get(g_name)
+                .ok_or_else(|| format!("Missing GGUF tensor `{g_name}`"))?;
+            let tu = gguf
+                .tensors
+                .get(u_name)
+                .ok_or_else(|| format!("Missing GGUF tensor `{u_name}`"))?;
+            let g_rb = ggml_row_bytes(tg.ggml_type, k)?;
+            let u_rb = ggml_row_bytes(tu.ggml_type, k)?;
+            let mut g_raw = vec![0u8; row_count * g_rb];
+            let mut u_raw = vec![0u8; row_count * u_rb];
+            file.read_exact_at(&mut g_raw, gguf.data_offset + tg.rel_offset)
+                .map_err(|e| format!("read GGUF `{g_name}`: {e}"))?;
+            file.read_exact_at(&mut u_raw, gguf.data_offset + tu.rel_offset)
+                .map_err(|e| format!("read GGUF `{u_name}`: {e}"))?;
+            let gb = if dst_bits == 8 { 68usize } else { 36usize };
+            let half_rb = (k / 64) * gb;
+            let full_rb = half_rb * 2;
+            let mut out = vec![0u8; row_count * full_rb];
+            let g_ty = tg.ggml_type;
+            let u_ty = tu.ggml_type;
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8)
+                .clamp(1, 16);
+            let rows_per_t = row_count.div_ceil(n_threads).max(1);
+            std::thread::scope(|scope| {
+                let mut rem = out.as_mut_slice();
+                let mut r0 = 0usize;
+                while r0 < row_count {
+                    let r1 = (r0 + rows_per_t).min(row_count);
+                    let cnt = r1 - r0;
+                    let (chunk, next) = rem.split_at_mut(cnt * full_rb);
+                    rem = next;
+                    let gr = &g_raw;
+                    let ur = &u_raw;
+                    let start = r0;
+                    scope.spawn(move || {
+                        let mut f32_row = vec![0.0f32; k];
+                        for lr in 0..cnt {
+                            let r = start + lr;
+                            let _ = dequant_row_f32(
+                                g_ty,
+                                &gr[r * g_rb..(r + 1) * g_rb],
+                                &mut f32_row,
+                            );
+                            let dg = &mut chunk[lr * full_rb..lr * full_rb + half_rb];
+                            if dst_bits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, dg);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, dg);
+                            }
+                            let _ = dequant_row_f32(
+                                u_ty,
+                                &ur[r * u_rb..(r + 1) * u_rb],
+                                &mut f32_row,
+                            );
+                            let du = &mut chunk[lr * full_rb + half_rb..(lr + 1) * full_rb];
+                            if dst_bits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, du);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, du);
+                            }
+                        }
+                    });
+                    r0 = r1;
+                }
+            });
+            Ok(out)
+        };
+
+        let read_gguf_f16_rows =
+            |name: &str, row_start: usize, row_count: usize, k: usize| -> Result<Vec<u16>, String> {
+                let ti = gguf
+                    .tensors
+                    .get(name)
+                    .ok_or_else(|| format!("Missing GGUF tensor `{name}`"))?;
+                let src_rb = ggml_row_bytes(ti.ggml_type, k)?;
+                let mut raw = vec![0u8; row_count * src_rb];
+                let byte_off =
+                    gguf.data_offset + ti.rel_offset + (row_start as u64) * (src_rb as u64);
+                file.read_exact_at(&mut raw, byte_off)
+                    .map_err(|e| format!("read GGUF `{name}`: {e}"))?;
+                let mut f32_row = vec![0.0f32; k];
+                let mut out = Vec::with_capacity(row_count * k);
+                for r in 0..row_count {
+                    dequant_row_f32(ti.ggml_type, &raw[r * src_rb..(r + 1) * src_rb], &mut f32_row)?;
+                    for &v in &f32_row {
+                        out.push(f32_to_f16(v));
+                    }
+                }
+                Ok(out)
+            };
+
+        let mut upload_arena = |staging: Vec<u8>| -> Result<u64, String> {
+            let sz = align256(staging.len().max(256));
+            let priv_buf = ctx.alloc_private(sz)?;
+            let stg_buf = ctx.alloc_shared(sz)?;
+            if !staging.is_empty() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        staging.as_ptr(),
+                        stg_buf.contents().as_ptr() as *mut u8,
+                        staging.len(),
+                    );
+                }
+            }
+            let args_buf = ctx.alloc_shared(64)?;
+            let count_u32 = ((staging.len() + 3) / 4) as u32;
+            unsafe {
+                *(args_buf.contents().as_ptr() as *mut u32) = count_u32;
+            }
+            ctx.commit_residency();
+            let cb = ctx.new_command_buffer4()?;
+            let enc = cb.computeCommandEncoder().ok_or("gguf copy encoder failed")?;
+            enc.setComputePipelineState(&p_copy_u32);
+            ctx.bind_buf(&stg_buf, 0, 0);
+            ctx.bind_buf(&priv_buf, 0, 1);
+            ctx.bind_buf(&args_buf, 0, 2);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(((count_u32 as usize) + 255) / 256, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            enc.endEncoding();
+            ctx.submit_and_wait4(&cb)?;
+            let stg_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*stg_buf);
+            ctx.residency_set.removeAllocation(stg_alloc);
+            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
+            ctx.residency_set.removeAllocation(args_alloc);
+            ctx.residency_set.commit();
+            let base = priv_buf.gpuAddress();
+            total_weight_bytes += sz as u64;
+            private_buffers.push(priv_buf);
+            Ok(base)
+        };
+
+        let push_bytes = |arena: &mut Vec<u8>, bytes: &[u8]| -> u64 {
+            let off = align256(arena.len());
+            arena.resize(off, 0);
+            arena.extend_from_slice(bytes);
+            off as u64
+        };
+        let push_f32s = |arena: &mut Vec<u8>, vals: &[f32]| -> u64 {
+            let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+            push_bytes(arena, bytes)
+        };
+        let push_f16s = |arena: &mut Vec<u8>, vals: &[u16]| -> u64 {
+            let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 2) };
+            push_bytes(arena, bytes)
+        };
+
+        let ne_bits = cfg.non_expert_bits;
+        let egu_bits = cfg.expert_gu_bits;
+        let edn_bits = cfg.expert_down_bits;
+
+        // Arena 0: embed_tokens + lm_head + final hyper_connection_mixer
+        let (embed_tokens, lm_head, final_hc) = {
+            let mut arena = Vec::new();
+            let emb_b = quant_packed_rows("token_embd.weight", 0, cfg.vocab_size, HIDDEN_SIZE, ne_bits)?;
+            let emb_off = push_bytes(&mut arena, &emb_b);
+            let lm_name = if gguf.tensors.contains_key("output.weight") {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            let lm_b = quant_packed_rows(lm_name, 0, cfg.vocab_size, HIDDEN_SIZE, ne_bits)?;
+            let lm_off = push_bytes(&mut arena, &lm_b);
+            let fhc_norm = push_f32s(&mut arena, &read_gguf_f32_all("output_hc_norm.weight")?);
+            let fhc_down_b = quant_packed_rows("output_hc_down.weight", 0, cfg.hc_lowrank, HC_DIM, ne_bits)?;
+            let fhc_down = QWeight {
+                packed: push_bytes(&mut arena, &fhc_down_b),
+                m: cfg.hc_lowrank as u32,
+                k: HC_DIM as u32,
+            };
+            let fhc_up_b = quant_packed_rows("output_hc_up.weight", 0, HC_DIM, cfg.hc_lowrank, ne_bits)?;
+            let fhc_up = QWeight {
+                packed: push_bytes(&mut arena, &fhc_up_b),
+                m: HC_DIM as u32,
+                k: cfg.hc_lowrank as u32,
+            };
+            let base = upload_arena(arena)?;
+            (
+                rebase_qw(
+                    QWeight {
+                        packed: emb_off,
+                        m: cfg.vocab_size as u32,
+                        k: HIDDEN_SIZE as u32,
+                    },
+                    base,
+                ),
+                rebase_qw(
+                    QWeight {
+                        packed: lm_off,
+                        m: cfg.vocab_size as u32,
+                        k: HIDDEN_SIZE as u32,
+                    },
+                    base,
+                ),
+                rebase_hc(
+                    HcWeights {
+                        hc_norm: fhc_norm,
+                        down: fhc_down,
+                        up: fhc_up,
+                    },
+                    base,
+                ),
+            )
+        };
+
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        for chunk_start in (0..cfg.num_layers).step_by(4) {
+            let chunk_end = (chunk_start + 4).min(cfg.num_layers);
+            let mut arena = Vec::new();
+            let mut rel_chunk = Vec::with_capacity(chunk_end - chunk_start);
+
+            for i in chunk_start..chunk_end {
+                let stage_hc_gguf = |arena: &mut Vec<u8>, tag: &str| -> Result<HcWeights, String> {
+                    let hc_norm =
+                        push_f32s(arena, &read_gguf_f32_all(&format!("blk.{i}.hc_{tag}_norm.weight"))?);
+                    let merged_name = format!("blk.{i}.hc_{tag}_down_inject.weight");
+                    let down_b = if gguf.tensors.contains_key(&merged_name) {
+                        quant_packed_rows(&merged_name, 0, cfg.hc_lowrank + cfg.hc_count, HC_DIM, ne_bits)?
+                    } else {
+                        let mut d = quant_packed_rows(
+                            &format!("blk.{i}.hc_{tag}_down.weight"),
+                            0,
+                            cfg.hc_lowrank,
+                            HC_DIM,
+                            ne_bits,
+                        )?;
+                        let inj = quant_packed_rows(
+                            &format!("blk.{i}.hc_{tag}_inject.weight"),
+                            0,
+                            cfg.hc_count,
+                            HC_DIM,
+                            ne_bits,
+                        )?;
+                        d.extend_from_slice(&inj);
+                        d
+                    };
+                    let down = QWeight {
+                        packed: push_bytes(arena, &down_b),
+                        m: (cfg.hc_lowrank + cfg.hc_count) as u32,
+                        k: HC_DIM as u32,
+                    };
+                    let up_b = quant_packed_rows(
+                        &format!("blk.{i}.hc_{tag}_up.weight"),
+                        0,
+                        HC_DIM,
+                        cfg.hc_lowrank,
+                        ne_bits,
+                    )?;
+                    let up = QWeight {
+                        packed: push_bytes(arena, &up_b),
+                        m: HC_DIM as u32,
+                        k: cfg.hc_lowrank as u32,
+                    };
+                    Ok(HcWeights { hc_norm, down, up })
+                };
+
+                let attn_hc = stage_hc_gguf(&mut arena, "attn")?;
+                let mlp_hc = stage_hc_gguf(&mut arena, "ffn")?;
+
+                let attn = if cfg.layer_is_linear[i] {
+                    let qkv_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2
+                        + cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                    let z_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                    let merged_qkvz = format!("blk.{i}.attn_qkv_gate.weight");
+                    let (qkv_b, z_b) = if gguf.tensors.contains_key(&merged_qkvz) {
+                        (
+                            quant_packed_rows(&merged_qkvz, 0, qkv_dim, HIDDEN_SIZE, ne_bits)?,
+                            quant_packed_rows(&merged_qkvz, qkv_dim, z_dim, HIDDEN_SIZE, ne_bits)?,
+                        )
+                    } else {
+                        (
+                            quant_packed_rows(&format!("blk.{i}.attn_qkv.weight"), 0, qkv_dim, HIDDEN_SIZE, ne_bits)?,
+                            quant_packed_rows(&format!("blk.{i}.attn_gate.weight"), 0, z_dim, HIDDEN_SIZE, ne_bits)?,
+                        )
+                    };
+                    let nv = cfg.linear_num_value_heads;
+                    let merged_ba = format!("blk.{i}.ssm_beta_alpha.weight");
+                    let (b_f16, a_f16) = if gguf.tensors.contains_key(&merged_ba) {
+                        (
+                            read_gguf_f16_rows(&merged_ba, 0, nv, HIDDEN_SIZE)?,
+                            read_gguf_f16_rows(&merged_ba, nv, nv, HIDDEN_SIZE)?,
+                        )
+                    } else {
+                        (
+                            read_gguf_f16_rows(&format!("blk.{i}.ssm_beta.weight"), 0, nv, HIDDEN_SIZE)?,
+                            read_gguf_f16_rows(&format!("blk.{i}.ssm_alpha.weight"), 0, nv, HIDDEN_SIZE)?,
+                        )
+                    };
+                    let ssm_a_raw = read_gguf_f32_all(&format!("blk.{i}.ssm_a"))?;
+                    // llama.cpp stores ssm_a = -exp(A_log) (negative); qwen4.metal expects A_log
+                    let a_log_vals: Vec<f32> = ssm_a_raw
+                        .into_iter()
+                        .map(|v| if v < 0.0 { (-v).max(1e-30).ln() } else { v })
+                        .collect();
+                    let conv_vals = read_gguf_f32_all(&format!("blk.{i}.ssm_conv1d.weight"))?;
+                    let dt_bias_vals = read_gguf_f32_all(&format!("blk.{i}.ssm_dt.bias"))?;
+                    let norm_vals = read_gguf_f32_all(&format!("blk.{i}.ssm_norm.weight"))?;
+                    let out_b = quant_packed_rows(
+                        &format!("blk.{i}.ssm_out.weight"),
+                        0,
+                        HIDDEN_SIZE,
+                        z_dim,
+                        ne_bits,
+                    )?;
+                    Qwen4AttnWeights::Linear {
+                        in_proj_qkv: QWeight {
+                            packed: push_bytes(&mut arena, &qkv_b),
+                            m: qkv_dim as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        in_proj_z: QWeight {
+                            packed: push_bytes(&mut arena, &z_b),
+                            m: z_dim as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        in_proj_a_fp16: push_f16s(&mut arena, &a_f16),
+                        in_proj_b_fp16: push_f16s(&mut arena, &b_f16),
+                        conv_w: push_f32s(&mut arena, &conv_vals),
+                        a_log: push_f32s(&mut arena, &a_log_vals),
+                        dt_bias: push_f32s(&mut arena, &dt_bias_vals),
+                        norm_w: push_f32s(&mut arena, &norm_vals),
+                        out_proj: QWeight {
+                            packed: push_bytes(&mut arena, &out_b),
+                            m: HIDDEN_SIZE as u32,
+                            k: z_dim as u32,
+                        },
+                    }
+                } else {
+                    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+                    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+                    let q_b = quant_packed_rows(
+                        &format!("blk.{i}.attn_q.weight"),
+                        0,
+                        q_dim * 2,
+                        HIDDEN_SIZE,
+                        ne_bits,
+                    )?;
+                    let k_b = quant_packed_rows(
+                        &format!("blk.{i}.attn_k.weight"),
+                        0,
+                        kv_dim,
+                        HIDDEN_SIZE,
+                        ne_bits,
+                    )?;
+                    let v_b = quant_packed_rows(
+                        &format!("blk.{i}.attn_v.weight"),
+                        0,
+                        kv_dim,
+                        HIDDEN_SIZE,
+                        ne_bits,
+                    )?;
+                    let idx_q_rows = cfg.indexer_n_heads * cfg.indexer_head_dim;
+                    let idx_k_rows = cfg.indexer_head_dim;
+                    let mut idx_qk_b = quant_packed_rows(
+                        &format!("blk.{i}.indexer.q_proj.weight"),
+                        0,
+                        idx_q_rows,
+                        HIDDEN_SIZE,
+                        ne_bits,
+                    )?;
+                    let idx_k_b = quant_packed_rows(
+                        &format!("blk.{i}.indexer.k_proj.weight"),
+                        0,
+                        idx_k_rows,
+                        HIDDEN_SIZE,
+                        ne_bits,
+                    )?;
+                    idx_qk_b.extend_from_slice(&idx_k_b);
+                    let o_b = quant_packed_rows(
+                        &format!("blk.{i}.attn_output.weight"),
+                        0,
+                        HIDDEN_SIZE,
+                        q_dim,
+                        ne_bits,
+                    )?;
+                    Qwen4AttnWeights::Full {
+                        q_proj: QWeight {
+                            packed: push_bytes(&mut arena, &q_b),
+                            m: (q_dim * 2) as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        k_proj: QWeight {
+                            packed: push_bytes(&mut arena, &k_b),
+                            m: kv_dim as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        v_proj: QWeight {
+                            packed: push_bytes(&mut arena, &v_b),
+                            m: kv_dim as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        idx_qk_proj: QWeight {
+                            packed: push_bytes(&mut arena, &idx_qk_b),
+                            m: (idx_q_rows + idx_k_rows) as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        q_norm: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.attn_q_norm.weight"))?,
+                        ),
+                        k_norm: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.attn_k_norm.weight"))?,
+                        ),
+                        idx_q_norm: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.indexer.q_norm.weight"))?,
+                        ),
+                        idx_k_norm: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.indexer.k_norm.weight"))?,
+                        ),
+                        o_proj: QWeight {
+                            packed: push_bytes(&mut arena, &o_b),
+                            m: HIDDEN_SIZE as u32,
+                            k: q_dim as u32,
+                        },
+                    }
+                };
+
+                let mut router_f16 = read_gguf_f16_rows(
+                    &format!("blk.{i}.ffn_gate_inp.weight"),
+                    0,
+                    cfg.num_experts,
+                    HIDDEN_SIZE,
+                )?;
+                let sh_gate_f16 = read_gguf_f16_rows(
+                    &format!("blk.{i}.ffn_gate_inp_shexp.weight"),
+                    0,
+                    1,
+                    HIDDEN_SIZE,
+                )?;
+                router_f16.extend_from_slice(&sh_gate_f16);
+                let router_fp16 = push_f16s(&mut arena, &router_f16);
+
+                let sw_gu_rows = cfg.num_experts * cfg.moe_intermediate_size;
+                let sw_gu_b = quant_packed_gate_up(
+                    &format!("blk.{i}.ffn_gate_exps.weight"),
+                    &format!("blk.{i}.ffn_up_exps.weight"),
+                    sw_gu_rows,
+                    HIDDEN_SIZE,
+                    egu_bits,
+                )?;
+                let sw_down_b = quant_packed_rows(
+                    &format!("blk.{i}.ffn_down_exps.weight"),
+                    0,
+                    cfg.num_experts * HIDDEN_SIZE,
+                    cfg.moe_intermediate_size,
+                    edn_bits,
+                )?;
+                let sh_gu_b = quant_packed_gate_up(
+                    &format!("blk.{i}.ffn_gate_shexp.weight"),
+                    &format!("blk.{i}.ffn_up_shexp.weight"),
+                    cfg.shared_expert_intermediate_size,
+                    HIDDEN_SIZE,
+                    ne_bits,
+                )?;
+                let sh_down_b = quant_packed_rows(
+                    &format!("blk.{i}.ffn_down_shexp.weight"),
+                    0,
+                    HIDDEN_SIZE,
+                    cfg.shared_expert_intermediate_size,
+                    ne_bits,
+                )?;
+
+                let ple = if cfg.ple_layer_indices.contains(&i) {
+                    let key_b = quant_packed_rows(
+                        &format!("blk.{i}.ple_key.weight"),
+                        0,
+                        HC_DIM,
+                        HIDDEN_SIZE,
+                        ne_bits,
+                    )?;
+                    let val_b = quant_packed_rows(
+                        &format!("blk.{i}.ple_value.weight"),
+                        0,
+                        HIDDEN_SIZE,
+                        HIDDEN_SIZE,
+                        ne_bits,
+                    )?;
+                    Some(PleLayerWeights {
+                        key_proj: QWeight {
+                            packed: push_bytes(&mut arena, &key_b),
+                            m: HC_DIM as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        val_proj: QWeight {
+                            packed: push_bytes(&mut arena, &val_b),
+                            m: HIDDEN_SIZE as u32,
+                            k: HIDDEN_SIZE as u32,
+                        },
+                        norm_key: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.ple_norm_key.weight"))?,
+                        ),
+                        norm_qry: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.ple_norm_query.weight"))?,
+                        ),
+                        norm_conv: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.ple_norm_conv.weight"))?,
+                        ),
+                        conv_w: push_f32s(
+                            &mut arena,
+                            &read_gguf_f32_all(&format!("blk.{i}.ple_conv1d.weight"))?,
+                        ),
+                    })
+                } else {
+                    None
+                };
+
+                rel_chunk.push(Qwen4LayerWeights {
+                    attn_hc,
+                    mlp_hc,
+                    attn,
+                    router_fp16,
+                    sw_gate_up: QWeight {
+                        packed: push_bytes(&mut arena, &sw_gu_b),
+                        m: sw_gu_rows as u32,
+                        k: HIDDEN_SIZE as u32,
+                    },
+                    sw_down: QWeight {
+                        packed: push_bytes(&mut arena, &sw_down_b),
+                        m: (cfg.num_experts * HIDDEN_SIZE) as u32,
+                        k: cfg.moe_intermediate_size as u32,
+                    },
+                    sh_gate_up: QWeight {
+                        packed: push_bytes(&mut arena, &sh_gu_b),
+                        m: cfg.shared_expert_intermediate_size as u32,
+                        k: HIDDEN_SIZE as u32,
+                    },
+                    sh_down: QWeight {
+                        packed: push_bytes(&mut arena, &sh_down_b),
+                        m: HIDDEN_SIZE as u32,
+                        k: cfg.shared_expert_intermediate_size as u32,
+                    },
+                    ple,
+                });
+            }
+
+            let base = upload_arena(arena)?;
+            for mut lw in rel_chunk {
+                lw.attn_hc = rebase_hc(lw.attn_hc, base);
+                lw.mlp_hc = rebase_hc(lw.mlp_hc, base);
+                lw.attn = match lw.attn {
+                    Qwen4AttnWeights::Linear {
+                        in_proj_qkv,
+                        in_proj_z,
+                        in_proj_a_fp16,
+                        in_proj_b_fp16,
+                        conv_w,
+                        a_log,
+                        dt_bias,
+                        norm_w,
+                        out_proj,
+                    } => Qwen4AttnWeights::Linear {
+                        in_proj_qkv: rebase_qw(in_proj_qkv, base),
+                        in_proj_z: rebase_qw(in_proj_z, base),
+                        in_proj_a_fp16: in_proj_a_fp16 + base,
+                        in_proj_b_fp16: in_proj_b_fp16 + base,
+                        conv_w: conv_w + base,
+                        a_log: a_log + base,
+                        dt_bias: dt_bias + base,
+                        norm_w: norm_w + base,
+                        out_proj: rebase_qw(out_proj, base),
+                    },
+                    Qwen4AttnWeights::Full {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        idx_qk_proj,
+                        q_norm,
+                        k_norm,
+                        idx_q_norm,
+                        idx_k_norm,
+                        o_proj,
+                    } => Qwen4AttnWeights::Full {
+                        q_proj: rebase_qw(q_proj, base),
+                        k_proj: rebase_qw(k_proj, base),
+                        v_proj: rebase_qw(v_proj, base),
+                        idx_qk_proj: rebase_qw(idx_qk_proj, base),
+                        q_norm: q_norm + base,
+                        k_norm: k_norm + base,
+                        idx_q_norm: idx_q_norm + base,
+                        idx_k_norm: idx_k_norm + base,
+                        o_proj: rebase_qw(o_proj, base),
+                    },
+                };
+                lw.router_fp16 += base;
+                lw.sw_gate_up = rebase_qw(lw.sw_gate_up, base);
+                lw.sw_down = rebase_qw(lw.sw_down, base);
+                lw.sh_gate_up = rebase_qw(lw.sh_gate_up, base);
+                lw.sh_down = rebase_qw(lw.sh_down, base);
+                if let Some(ref mut p) = lw.ple {
+                    p.key_proj = rebase_qw(p.key_proj, base);
+                    p.val_proj = rebase_qw(p.val_proj, base);
+                    p.norm_key += base;
+                    p.norm_qry += base;
+                    p.norm_conv += base;
+                    p.conv_w += base;
+                }
+                layers.push(lw);
+            }
+        }
+
+        let load_seconds = t0.elapsed().as_secs_f64();
+        Ok((
+            Self {
+                _private_buffers: private_buffers,
+                total_weight_bytes,
                 load_seconds,
                 embed_tokens,
                 final_hc,
@@ -2462,7 +3510,11 @@ impl Qwen4Engine {
         loop_opts: Option<&Qwen4LoopOptions>,
     ) -> Result<Self, String> {
         let max_seq = (max_seq.max(256) + 3) & !3;
-        let (weights, ple_reader) = Qwen4Weights::load(&mut ctx, model_dir, &cfg)?;
+        let (weights, ple_reader) = if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
+            Qwen4Weights::load_gguf(&mut ctx, &gguf_path, &cfg)?
+        } else {
+            Qwen4Weights::load(&mut ctx, model_dir, &cfg)?
+        };
 
         let (loop_rt, exec_layers) = if let Some(opts) = loop_opts.filter(|o| o.depth > 1) {
             let (rt, sched) = Qwen4LoopRuntime::load(&mut ctx, opts, cfg.num_layers)?;
@@ -3270,6 +4322,28 @@ impl Qwen4Engine {
     /// Single-dispatch persistent Metal 4 B=1 decode step!
     pub fn step_decode(&mut self, token_id: u32) -> Result<(u32, f32), String> {
         self.step_decode_inner(token_id, true)
+    }
+
+    /// Run a prompt through the model and return the stream-averaged final residual vector `[hidden_size]`.
+    pub fn extract_last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("extract_last_hidden requires at least 1 token".into());
+        }
+        self.reset_state();
+        if tokens.len() > 1 {
+            self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
+        }
+        self.step_decode(*tokens.last().unwrap())?;
+        let hc = buf_slice::<f32>(&self.sc.hidden_hc, HC_DIM);
+        let mut out = vec![0.0f32; HIDDEN_SIZE];
+        let inv_c = 1.0f32 / (self.cfg.hc_count as f32);
+        for s in 0..self.cfg.hc_count {
+            let base = s * HIDDEN_SIZE;
+            for i in 0..HIDDEN_SIZE {
+                out[i] += hc[base + i] * inv_c;
+            }
+        }
+        Ok(out)
     }
 
     pub fn step_decode_inner(&mut self, token_id: u32, push_prev_to_mtp: bool) -> Result<(u32, f32), String> {

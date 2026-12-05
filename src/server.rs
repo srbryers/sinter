@@ -264,6 +264,7 @@ pub struct ServerConfig {
     pub moe_budget: u32,
     pub tgs_override: Option<usize>,
     pub qwen4_loop: Option<Qwen4LoopOptions>,
+    pub default_system_prompt: Option<String>,
 }
 
 struct StatusMetrics {
@@ -286,6 +287,7 @@ struct AppState {
     chat_format: ChatFormat,
     thinking_default: bool,
     default_speculative: bool,
+    default_system_prompt: Option<String>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
     metrics: Arc<StatusMetrics>,
@@ -1757,6 +1759,8 @@ struct ChatCompletionRequest {
     speculative: Option<bool>,
     #[serde(default)]
     response_format: Option<Value>,
+    #[serde(default)]
+    continue_final_message: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1884,13 +1888,31 @@ async fn handle_chat_completions(
         .and_then(|k| k.preserve_thinking)
         .unwrap_or(false);
 
+    let mut messages = req.messages.clone();
+    if let Some(ref sys) = st.default_system_prompt {
+        if !messages.first().is_some_and(|m| m.role == "system") {
+            messages.insert(
+                0,
+                ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(Value::String(sys.clone())),
+                    reasoning_content: None,
+                    tool_calls: None,
+                },
+            );
+        }
+    }
+    let last_is_assistant = messages.last().is_some_and(|m| m.role == "assistant");
+    let continue_final_message = req.continue_final_message.unwrap_or(last_is_assistant);
+
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
         preserve_thinking,
-        add_generation_prompt: true,
+        add_generation_prompt: !continue_final_message,
+        continue_final_message,
     };
 
-    let formatted = match apply_chat_template(st.chat_format, &req.messages, req.tools.as_deref(), &tpl_opts) {
+    let formatted = match apply_chat_template(st.chat_format, &messages, req.tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
     };
@@ -1902,17 +1924,29 @@ async fn handle_chat_completions(
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
     };
-    let started_in_thinking = st.chat_format == ChatFormat::QwenChatMl && enable_thinking;
+    let started_in_thinking = if st.chat_format != ChatFormat::QwenChatMl {
+        false
+    } else if continue_final_message && last_is_assistant {
+        let last_txt = messages
+            .last()
+            .and_then(|m| m.content.as_ref())
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        last_txt.contains("<think>") && !last_txt.contains("</think>")
+    } else {
+        enable_thinking
+    };
 
     // Identify reusable system-prompt prefix boundary so independent requests sharing
     // the same system prompt (schemas, tools, agent instructions) hit the prefix cache.
-    let system_prefix_len = if req.messages.first().is_some_and(|m| m.role == "system") && req.messages.len() >= 2 {
+    let system_prefix_len = if messages.first().is_some_and(|m| m.role == "system") && messages.len() >= 2 {
         let sys_tpl_opts = ChatTemplateOptions {
             enable_thinking,
             preserve_thinking,
             add_generation_prompt: false,
+            continue_final_message: false,
         };
-        apply_chat_template(st.chat_format, &req.messages[..1], req.tools.as_deref(), &sys_tpl_opts)
+        apply_chat_template(st.chat_format, &messages[..1], req.tools.as_deref(), &sys_tpl_opts)
             .ok()
             .and_then(|sys_fmt| {
                 let res = if st.chat_format == ChatFormat::Llama3 {
@@ -2456,6 +2490,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let model_id = cfg.model_id.clone();
     let idle_secs = cfg.idle_unload_secs;
     let default_speculative = cfg.speculative;
+    let default_system_prompt = cfg.default_system_prompt.clone();
     let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
 
     let state = AppState {
@@ -2463,6 +2498,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         chat_format,
         thinking_default,
         default_speculative,
+        default_system_prompt,
         tokenizer,
         worker_tx,
         metrics,
@@ -3181,12 +3217,27 @@ async fn handle_anthropic_count_tokens(
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
     let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref(), st.thinking_default);
-    let chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
+    let mut chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
+    if let Some(ref sys) = st.default_system_prompt {
+        if !chat_msgs.first().is_some_and(|m| m.role == "system") {
+            chat_msgs.insert(
+                0,
+                ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(Value::String(sys.clone())),
+                    reasoning_content: None,
+                    tool_calls: None,
+                },
+            );
+        }
+    }
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
+    let continue_final_message = chat_msgs.last().is_some_and(|m| m.role == "assistant");
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
         preserve_thinking: false,
-        add_generation_prompt: true,
+        add_generation_prompt: !continue_final_message,
+        continue_final_message,
     };
     let formatted = match apply_chat_template(st.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
@@ -3220,7 +3271,20 @@ async fn handle_anthropic_messages(
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
     let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref(), st.thinking_default);
-    let chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
+    let mut chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
+    if let Some(ref sys) = st.default_system_prompt {
+        if !chat_msgs.first().is_some_and(|m| m.role == "system") {
+            chat_msgs.insert(
+                0,
+                ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(Value::String(sys.clone())),
+                    reasoning_content: None,
+                    tool_calls: None,
+                },
+            );
+        }
+    }
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
     let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = openai_tools
@@ -3228,10 +3292,12 @@ async fn handle_anthropic_messages(
         .map(extract_tool_param_types)
         .unwrap_or_default();
 
+    let last_is_assistant = chat_msgs.last().is_some_and(|m| m.role == "assistant");
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
         preserve_thinking: false,
-        add_generation_prompt: true,
+        add_generation_prompt: !last_is_assistant,
+        continue_final_message: last_is_assistant,
     };
     let formatted = match apply_chat_template(st.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
@@ -3258,13 +3324,25 @@ async fn handle_anthropic_messages(
         }
     };
     let input_tok_count = prompt_tokens.len();
-    let started_in_thinking = st.chat_format == ChatFormat::QwenChatMl && enable_thinking;
+    let started_in_thinking = if st.chat_format != ChatFormat::QwenChatMl {
+        false
+    } else if last_is_assistant {
+        let last_txt = chat_msgs
+            .last()
+            .and_then(|m| m.content.as_ref())
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        last_txt.contains("<think>") && !last_txt.contains("</think>")
+    } else {
+        enable_thinking
+    };
 
     let system_prefix_len = if chat_msgs.first().is_some_and(|m| m.role == "system") && chat_msgs.len() >= 2 {
         let sys_tpl_opts = ChatTemplateOptions {
             enable_thinking,
             preserve_thinking: false,
             add_generation_prompt: false,
+            continue_final_message: false,
         };
         apply_chat_template(st.chat_format, &chat_msgs[..1], openai_tools.as_deref(), &sys_tpl_opts)
             .ok()

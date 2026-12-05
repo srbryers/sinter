@@ -2057,6 +2057,19 @@ impl MoeEngine {
         self.run_persistent_step(token_id, true)
     }
 
+    /// Run a prompt through the model and return the final unnormalized residual stream `[hidden_size]`.
+    pub fn extract_last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("extract_last_hidden requires at least 1 token".into());
+        }
+        self.reset_state();
+        if tokens.len() > 1 {
+            self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
+        }
+        self.step_decode(*tokens.last().unwrap())?;
+        Ok(buf_slice::<f32>(&self.hidden, self.cfg.hidden_size).to_vec())
+    }
+
     pub fn commit_spec_batch(&mut self, num_accept: usize) {
         self.pos += num_accept as u32;
     }

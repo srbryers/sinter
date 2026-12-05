@@ -229,6 +229,9 @@ pub struct Qwen4MtpWeights {
 
 impl Qwen4MtpWeights {
     pub fn load(ctx: &mut Metal4Context, mtp_dir: &Path) -> Result<Self, String> {
+        if let Some(gguf_path) = crate::gguf::resolve_gguf_file(mtp_dir) {
+            return Self::load_gguf(ctx, &gguf_path);
+        }
         let t0 = Instant::now();
         let path = if mtp_dir.is_file() {
             mtp_dir.to_path_buf()
@@ -531,6 +534,283 @@ impl Qwen4MtpWeights {
         let base = priv_buf.gpuAddress();
         let rb = |qw: QWeight| QWeight { packed: qw.packed + base, m: qw.m, k: qw.k };
 
+        Ok(Self {
+            private_arena: priv_buf,
+            total_weight_bytes: priv_size as u64,
+            load_seconds: t0.elapsed().as_secs_f64(),
+            pre_fc_norm_emb: base + pre_fc_norm_emb as u64,
+            pre_fc_norm_hid: base + pre_fc_norm_hid as u64,
+            fc_emb: rb(fc_emb),
+            fc_hid: rb(fc_hid),
+            attn_hc_norm: base + attn_hc_norm as u64,
+            attn_hc_down: rb(attn_hc_down),
+            attn_hc_up: rb(attn_hc_up),
+            mlp_hc_norm: base + mlp_hc_norm as u64,
+            mlp_hc_down: rb(mlp_hc_down),
+            mlp_hc_up: rb(mlp_hc_up),
+            final_hc_norm: base + final_hc_norm as u64,
+            final_hc_down: rb(final_hc_down),
+            final_hc_up: rb(final_hc_up),
+            q_proj: rb(q_proj),
+            k_proj: rb(k_proj),
+            v_proj: rb(v_proj),
+            idx_qk_proj: rb(idx_qk_proj),
+            o_proj: rb(o_proj),
+            q_norm: base + q_norm as u64,
+            k_norm: base + k_norm as u64,
+            idx_q_norm: base + idx_q_norm as u64,
+            idx_k_norm: base + idx_k_norm as u64,
+            router_fp16: base + router_off as u64,
+            sw_gate_up: rb(sw_gate_up),
+            sw_down: rb(sw_down),
+            sh_gate_up: rb(sh_gate_up),
+            sh_down: rb(sh_down),
+        })
+    }
+
+    pub fn load_gguf(ctx: &mut Metal4Context, gguf_path: &Path) -> Result<Self, String> {
+        use crate::gguf::{dequant_row_f32, ggml_row_bytes, quantize_row_to_packed_q4_bf16, GgufFile};
+        let t0 = Instant::now();
+        let gguf = GgufFile::open(gguf_path)?;
+        let file = File::open(gguf_path)
+            .map_err(|e| format!("open Qwen4 MTP GGUF {}: {e}", gguf_path.display()))?;
+
+        // Find the MTP block index (e.g. `blk.40.nextn.eh_proj.weight`)
+        let mtp_blk = gguf
+            .tensors
+            .keys()
+            .find_map(|k| {
+                let rest = k.strip_prefix("blk.")?;
+                let idx_str = rest.strip_suffix(".nextn.eh_proj.weight")?;
+                idx_str.parse::<usize>().ok()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "No `blk.<N>.nextn.eh_proj.weight` found in GGUF {}",
+                    gguf_path.display()
+                )
+            })?;
+        let bp = format!("blk.{mtp_blk}");
+
+        let read_f32_all = |name: &str| -> Result<Vec<f32>, String> {
+            let ti = gguf
+                .tensors
+                .get(name)
+                .ok_or_else(|| format!("Qwen4 MTP GGUF missing `{name}`"))?;
+            let n_elems: usize = ti.dims.iter().copied().product();
+            let mut raw = vec![0u8; ti.byte_len];
+            file.read_exact_at(&mut raw, gguf.data_offset + ti.rel_offset)
+                .map_err(|e| format!("read `{name}`: {e}"))?;
+            let mut out = vec![0.0f32; n_elems];
+            dequant_row_f32(ti.ggml_type, &raw, &mut out)?;
+            Ok(out)
+        };
+
+        let read_f16_rows = |name: &str, rows: usize, k: usize| -> Result<Vec<u16>, String> {
+            let ti = gguf
+                .tensors
+                .get(name)
+                .ok_or_else(|| format!("Qwen4 MTP GGUF missing `{name}`"))?;
+            let src_rb = ggml_row_bytes(ti.ggml_type, k)?;
+            let mut raw = vec![0u8; rows * src_rb];
+            file.read_exact_at(&mut raw, gguf.data_offset + ti.rel_offset)
+                .map_err(|e| format!("read `{name}`: {e}"))?;
+            let mut row_f32 = vec![0.0f32; k];
+            let mut out = Vec::with_capacity(rows * k);
+            for r in 0..rows {
+                dequant_row_f32(ti.ggml_type, &raw[r * src_rb..(r + 1) * src_rb], &mut row_f32)?;
+                for &v in &row_f32 {
+                    out.push(f32_to_f16(v));
+                }
+            }
+            Ok(out)
+        };
+
+        let quant_q4 = |name: &str, rows: usize, k: usize| -> Result<Vec<u8>, String> {
+            let ti = gguf
+                .tensors
+                .get(name)
+                .ok_or_else(|| format!("Qwen4 MTP GGUF missing `{name}`"))?;
+            let src_rb = ggml_row_bytes(ti.ggml_type, k)?;
+            let mut raw = vec![0u8; rows * src_rb];
+            file.read_exact_at(&mut raw, gguf.data_offset + ti.rel_offset)
+                .map_err(|e| format!("read `{name}`: {e}"))?;
+            let dst_rb = (k / 64) * 36;
+            let mut out = vec![0u8; rows * dst_rb];
+            let mut row_f32 = vec![0.0f32; k];
+            for r in 0..rows {
+                dequant_row_f32(ti.ggml_type, &raw[r * src_rb..(r + 1) * src_rb], &mut row_f32)?;
+                quantize_row_to_packed_q4_bf16(&row_f32, &mut out[r * dst_rb..(r + 1) * dst_rb]);
+            }
+            Ok(out)
+        };
+
+        let quant_q4_gu = |g_name: &str, u_name: &str, rows: usize, k: usize| -> Result<Vec<u8>, String> {
+            let tg = gguf
+                .tensors
+                .get(g_name)
+                .ok_or_else(|| format!("Qwen4 MTP GGUF missing `{g_name}`"))?;
+            let tu = gguf
+                .tensors
+                .get(u_name)
+                .ok_or_else(|| format!("Qwen4 MTP GGUF missing `{u_name}`"))?;
+            let g_rb = ggml_row_bytes(tg.ggml_type, k)?;
+            let u_rb = ggml_row_bytes(tu.ggml_type, k)?;
+            let mut g_raw = vec![0u8; rows * g_rb];
+            let mut u_raw = vec![0u8; rows * u_rb];
+            file.read_exact_at(&mut g_raw, gguf.data_offset + tg.rel_offset)
+                .map_err(|e| format!("read `{g_name}`: {e}"))?;
+            file.read_exact_at(&mut u_raw, gguf.data_offset + tu.rel_offset)
+                .map_err(|e| format!("read `{u_name}`: {e}"))?;
+            let half_rb = (k / 64) * 36;
+            let mut out = vec![0u8; rows * half_rb * 2];
+            let mut row_f32 = vec![0.0f32; k];
+            for r in 0..rows {
+                dequant_row_f32(tg.ggml_type, &g_raw[r * g_rb..(r + 1) * g_rb], &mut row_f32)?;
+                quantize_row_to_packed_q4_bf16(&row_f32, &mut out[r * half_rb * 2..r * half_rb * 2 + half_rb]);
+                dequant_row_f32(tu.ggml_type, &u_raw[r * u_rb..(r + 1) * u_rb], &mut row_f32)?;
+                quantize_row_to_packed_q4_bf16(&row_f32, &mut out[r * half_rb * 2 + half_rb..(r + 1) * half_rb * 2]);
+            }
+            Ok(out)
+        };
+
+        let mut arena: Vec<u8> = Vec::with_capacity(512 * 1024 * 1024);
+        let push_bytes = |a: &mut Vec<u8>, bytes: &[u8]| -> usize {
+            let off = align256(a.len());
+            a.resize(off, 0);
+            a.extend_from_slice(bytes);
+            off
+        };
+        let push_f32 = |a: &mut Vec<u8>, vals: &[f32]| -> usize {
+            let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+            push_bytes(a, bytes)
+        };
+        let push_qw = |a: &mut Vec<u8>, bytes: &[u8], m_dim: usize, k: usize| -> QWeight {
+            QWeight {
+                packed: push_bytes(a, bytes) as u64,
+                m: m_dim as u32,
+                k: k as u32,
+            }
+        };
+
+        // Router FP16: rows 0..255 + shared_expert_gate row 256
+        let mut router_f16 = read_f16_rows(&format!("{bp}.ffn_gate_inp.weight"), 256, HIDDEN_SIZE)?;
+        router_f16.extend_from_slice(&read_f16_rows(&format!("{bp}.ffn_gate_inp_shexp.weight"), 1, HIDDEN_SIZE)?);
+        let router_bytes = unsafe { std::slice::from_raw_parts(router_f16.as_ptr() as *const u8, router_f16.len() * 2) };
+        let router_off = push_bytes(&mut arena, router_bytes);
+
+        let pre_fc_norm_emb = push_f32(&mut arena, &read_f32_all(&format!("{bp}.nextn.enorm.weight"))?);
+        let pre_fc_norm_hid = push_f32(&mut arena, &read_f32_all(&format!("{bp}.nextn.hnorm.weight"))?);
+
+        // Split `nextn.eh_proj.weight` [2048, 4096] into `fc_emb` (cols 0..2048) and `fc_hid` (cols 2048..4096)
+        let (fc_emb_b, fc_hid_b) = {
+            let name = format!("{bp}.nextn.eh_proj.weight");
+            let ti = gguf
+                .tensors
+                .get(&name)
+                .ok_or_else(|| format!("Qwen4 MTP GGUF missing `{name}`"))?;
+            let src_rb = ggml_row_bytes(ti.ggml_type, HIDDEN_SIZE * 2)?;
+            let mut raw = vec![0u8; HIDDEN_SIZE * src_rb];
+            file.read_exact_at(&mut raw, gguf.data_offset + ti.rel_offset)
+                .map_err(|e| format!("read `{name}`: {e}"))?;
+            let dst_rb = (HIDDEN_SIZE / 64) * 36;
+            let mut eb = vec![0u8; HIDDEN_SIZE * dst_rb];
+            let mut hb = vec![0u8; HIDDEN_SIZE * dst_rb];
+            let mut row_f32 = vec![0.0f32; HIDDEN_SIZE * 2];
+            for r in 0..HIDDEN_SIZE {
+                dequant_row_f32(ti.ggml_type, &raw[r * src_rb..(r + 1) * src_rb], &mut row_f32)?;
+                quantize_row_to_packed_q4_bf16(&row_f32[..HIDDEN_SIZE], &mut eb[r * dst_rb..(r + 1) * dst_rb]);
+                quantize_row_to_packed_q4_bf16(&row_f32[HIDDEN_SIZE..], &mut hb[r * dst_rb..(r + 1) * dst_rb]);
+            }
+            (eb, hb)
+        };
+        let fc_emb = push_qw(&mut arena, &fc_emb_b, HIDDEN_SIZE, HIDDEN_SIZE);
+        let fc_hid = push_qw(&mut arena, &fc_hid_b, HIDDEN_SIZE, HIDDEN_SIZE);
+
+        let attn_hc_norm = push_f32(&mut arena, &read_f32_all(&format!("{bp}.hc_attn_norm.weight"))?);
+        let attn_hc_down = push_qw(&mut arena, &quant_q4(&format!("{bp}.hc_attn_down_inject.weight"), 260, HC_DIM)?, 260, HC_DIM);
+        let attn_hc_up = push_qw(&mut arena, &quant_q4(&format!("{bp}.hc_attn_up.weight"), HC_DIM, 256)?, HC_DIM, 256);
+
+        let mlp_hc_norm = push_f32(&mut arena, &read_f32_all(&format!("{bp}.hc_ffn_norm.weight"))?);
+        let mlp_hc_down = push_qw(&mut arena, &quant_q4(&format!("{bp}.hc_ffn_down_inject.weight"), 260, HC_DIM)?, 260, HC_DIM);
+        let mlp_hc_up = push_qw(&mut arena, &quant_q4(&format!("{bp}.hc_ffn_up.weight"), HC_DIM, 256)?, HC_DIM, 256);
+
+        let final_hc_norm = push_f32(&mut arena, &read_f32_all(&format!("{bp}.nextn.hc_head_norm.weight"))?);
+        let final_hc_down = push_qw(&mut arena, &quant_q4(&format!("{bp}.nextn.hc_head_down.weight"), 256, HC_DIM)?, 256, HC_DIM);
+        let final_hc_up = push_qw(&mut arena, &quant_q4(&format!("{bp}.nextn.hc_head_up.weight"), HC_DIM, 256)?, HC_DIM, 256);
+
+        let q_proj = push_qw(&mut arena, &quant_q4(&format!("{bp}.attn_q.weight"), 8192, HIDDEN_SIZE)?, 8192, HIDDEN_SIZE);
+        let k_proj = push_qw(&mut arena, &quant_q4(&format!("{bp}.attn_k.weight"), 512, HIDDEN_SIZE)?, 512, HIDDEN_SIZE);
+        let v_proj = push_qw(&mut arena, &quant_q4(&format!("{bp}.attn_v.weight"), 512, HIDDEN_SIZE)?, 512, HIDDEN_SIZE);
+        let mut idx_qk_b = quant_q4(&format!("{bp}.indexer.q_proj.weight"), 512, HIDDEN_SIZE)?;
+        idx_qk_b.extend_from_slice(&quant_q4(&format!("{bp}.indexer.k_proj.weight"), 128, HIDDEN_SIZE)?);
+        let idx_qk_proj = push_qw(&mut arena, &idx_qk_b, 640, HIDDEN_SIZE);
+        let o_proj = push_qw(&mut arena, &quant_q4(&format!("{bp}.attn_output.weight"), HIDDEN_SIZE, 4096)?, HIDDEN_SIZE, 4096);
+        let q_norm = push_f32(&mut arena, &read_f32_all(&format!("{bp}.attn_q_norm.weight"))?);
+        let k_norm = push_f32(&mut arena, &read_f32_all(&format!("{bp}.attn_k_norm.weight"))?);
+        let idx_q_norm = push_f32(&mut arena, &read_f32_all(&format!("{bp}.indexer.q_norm.weight"))?);
+        let idx_k_norm = push_f32(&mut arena, &read_f32_all(&format!("{bp}.indexer.k_norm.weight"))?);
+
+        let sw_gate_up = push_qw(
+            &mut arena,
+            &quant_q4_gu(&format!("{bp}.ffn_gate_exps.weight"), &format!("{bp}.ffn_up_exps.weight"), 256 * 512, HIDDEN_SIZE)?,
+            512,
+            HIDDEN_SIZE,
+        );
+        let sw_down = push_qw(
+            &mut arena,
+            &quant_q4(&format!("{bp}.ffn_down_exps.weight"), 256 * HIDDEN_SIZE, 512)?,
+            HIDDEN_SIZE,
+            512,
+        );
+        let sh_gate_up = push_qw(
+            &mut arena,
+            &quant_q4_gu(&format!("{bp}.ffn_gate_shexp.weight"), &format!("{bp}.ffn_up_shexp.weight"), 512, HIDDEN_SIZE)?,
+            512,
+            HIDDEN_SIZE,
+        );
+        let sh_down = push_qw(
+            &mut arena,
+            &quant_q4(&format!("{bp}.ffn_down_shexp.weight"), HIDDEN_SIZE, 512)?,
+            HIDDEN_SIZE,
+            512,
+        );
+
+        let priv_size = align256(arena.len().max(256));
+        let priv_buf = ctx.alloc_private(priv_size)?;
+        let stg_buf = ctx.alloc_shared(priv_size)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(arena.as_ptr(), stg_buf.contents().as_ptr() as *mut u8, arena.len());
+        }
+        let args_buf = ctx.alloc_shared(64)?;
+        let count_u32 = ((arena.len() + 3) / 4) as u32;
+        unsafe { *(args_buf.contents().as_ptr() as *mut u32) = count_u32; }
+        ctx.commit_residency();
+
+        let pack_lib = ctx.compile_library(PACK_SHADER)?;
+        let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
+        let cb = ctx.new_command_buffer4()?;
+        let enc = cb.computeCommandEncoder().ok_or("mtp gguf copy encoder failed")?;
+        enc.setComputePipelineState(&p_copy_u32);
+        ctx.bind_buf(&stg_buf, 0, 0);
+        ctx.bind_buf(&priv_buf, 0, 1);
+        ctx.bind_buf(&args_buf, 0, 2);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(((count_u32 as usize) + 255) / 256, 1, 1),
+            mtl_size(256, 1, 1),
+        );
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb)?;
+
+        let stg_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*stg_buf);
+        ctx.residency_set.removeAllocation(stg_alloc);
+        let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
+        ctx.residency_set.removeAllocation(args_alloc);
+        ctx.commit_residency();
+
+        let base = priv_buf.gpuAddress();
+        let rb = |qw: QWeight| QWeight { packed: qw.packed + base, m: qw.m, k: qw.k };
         Ok(Self {
             private_arena: priv_buf,
             total_weight_bytes: priv_size as u64,

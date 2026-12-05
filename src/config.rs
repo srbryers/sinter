@@ -1187,28 +1187,32 @@ impl Qwen4Config {
         let quant_group_size = quant_obj
             .and_then(|q| q.get("group_size").and_then(|v| v.as_u64()))
             .unwrap_or(64) as usize;
-        let q_key_bits = |keys: &[&str]| -> usize {
-            for &k in keys {
-                if let Some(b) = quant_obj
-                    .and_then(|q| q.get(k))
-                    .and_then(|v| v.get("bits"))
-                    .and_then(|v| v.as_u64())
-                {
-                    return b as usize;
+        let q_key_bits = |suffixes: &[&str]| -> usize {
+            let mut best = 0usize;
+            if let Some(qmap) = quant_obj.and_then(|q| q.as_object()) {
+                for (k, v) in qmap {
+                    if suffixes.iter().any(|s| k == *s || k.ends_with(&format!(".{s}"))) {
+                        if let Some(b) = v.get("bits").and_then(|x| x.as_u64()) {
+                            best = best.max(b as usize);
+                        }
+                    }
                 }
             }
-            quant_bits
+            if best > 0 { best } else { quant_bits }
         };
         let ne_raw = q_key_bits(&[
-            "model.layers.0.linear_attn.in_proj_qkv",
-            "model.layers.0.self_attn.q_proj",
-            "model.embed_tokens",
+            "layers.0.linear_attn.in_proj_qkv",
+            "layers.0.self_attn.q_proj",
+            "layers.0.mlp.shared_expert.gate_proj",
+            "layers.0.mlp.shared_expert.down_proj",
+            "embed_tokens",
+            "lm_head",
         ]);
         let egu_raw = q_key_bits(&[
-            "model.layers.0.mlp.switch_mlp.gate_proj",
-            "model.layers.0.mlp.switch_mlp.up_proj",
+            "layers.0.mlp.switch_mlp.gate_proj",
+            "layers.0.mlp.switch_mlp.up_proj",
         ]);
-        let edn_raw = q_key_bits(&["model.layers.0.mlp.switch_mlp.down_proj"]);
+        let edn_raw = q_key_bits(&["layers.0.mlp.switch_mlp.down_proj"]);
         let non_expert_bits = if ne_raw == 4 { 4 } else { 8 };
         let expert_gu_bits = if egu_raw == 4 { 4 } else { 8 };
         let expert_down_bits = match edn_raw {
@@ -1268,9 +1272,9 @@ impl Qwen4Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.quant_bits, 4 | 5 | 6 | 8) || self.quant_group_size != 64 {
+        if !matches!(self.quant_bits, 4 | 5 | 6 | 8) || !matches!(self.quant_group_size, 32 | 64 | 128) {
             return Err(format!(
-                "Unsupported Qwen4 quantization: {}-bit group_size={} (expected 4/5/6/8-bit group_size=64)",
+                "Unsupported Qwen4 quantization: {}-bit group_size={} (expected 4/5/6/8-bit group_size=32/64/128)",
                 self.quant_bits, self.quant_group_size
             ));
         }

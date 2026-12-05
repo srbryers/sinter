@@ -1107,6 +1107,19 @@ impl Qwen36Engine {
         self.step_persistent_tgs(token_id, tgs)
     }
 
+    /// Run a prompt through the model and return the final unnormalized residual stream `[hidden_size]`.
+    pub fn extract_last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("extract_last_hidden requires at least 1 token".into());
+        }
+        self.reset_state();
+        if tokens.len() > 1 {
+            self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
+        }
+        self.step_decode(*tokens.last().unwrap())?;
+        Ok(buf_slice::<f32>(&self.scratch.hidden, self.cfg.hidden_size).to_vec())
+    }
+
     /// Run `B=1` decode when MTP Step 0 ALREADY synced `(token_id, prev_last_h)` during a confidence-gated abort (`k* == 0`).
     pub fn step_decode_after_mtp_abort(&mut self, token_id: u32) -> Result<(u32, f32), String> {
         let tgs = self.ctx.persistent_tgs;
@@ -2789,6 +2802,7 @@ impl Qwen36Engine {
                     enable_thinking: think,
                     preserve_thinking: false,
                     add_generation_prompt: true,
+                    continue_final_message: false,
                 },
             )?;
             let prompt_ids = tok.encode(&prompt_str)?;
@@ -2977,6 +2991,7 @@ impl Qwen36Engine {
                     enable_thinking: think,
                     preserve_thinking: false,
                     add_generation_prompt: true,
+                    continue_final_message: false,
                 },
             )?;
             let prompt_ids = tok.encode(&prompt_str)?;

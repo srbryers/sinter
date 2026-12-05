@@ -10,11 +10,11 @@ use serde_json::{json, Value};
 use crate::download;
 
 #[derive(Clone)]
-struct SfTensorMeta {
-    dtype: String,
-    shape: Vec<usize>,
-    start: usize,
-    end: usize,
+pub(crate) struct SfTensorMeta {
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,7 +118,7 @@ fn f32_to_f16(v: f32) -> u16 {
     }
 }
 
-fn raw_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
+pub(crate) fn raw_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
     match dtype {
         "F32" => Ok(raw
             .chunks_exact(4)
@@ -136,7 +136,7 @@ fn raw_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
     }
 }
 
-fn f32_to_raw(vals: &[f32], dtype: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn f32_to_raw(vals: &[f32], dtype: &str) -> Result<Vec<u8>, String> {
     match dtype {
         "F32" => {
             let mut out = Vec::with_capacity(vals.len() * 4);
@@ -163,7 +163,9 @@ fn f32_to_raw(vals: &[f32], dtype: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn parse_safetensors_header(path: &Path) -> Result<(usize, BTreeMap<String, SfTensorMeta>, Option<Value>), String> {
+pub(crate) fn parse_safetensors_header(
+    path: &Path,
+) -> Result<(usize, BTreeMap<String, SfTensorMeta>, Option<Value>), String> {
     let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut lb = [0u8; 8];
     f.read_exact(&mut lb)
@@ -327,6 +329,21 @@ impl LoraAdapter {
             .get("lora_alpha")
             .and_then(|v| v.as_f64());
 
+        // Parse PEFT `target_parameters` (e.g. `model.language_model.layers.8.mlp.experts.down_proj`)
+        // so `ParamWrapper` 3D MoE LoRA keys (`layers.8.mlp.experts.lora_A/B.weight`) map to their
+        // exact parameter name and expert count.
+        let mut target_param_map: HashMap<String, String> = HashMap::new();
+        if let Some(arr) = cfg_json.get("target_parameters").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let canon = canonical_module_key(s);
+                    if let Some((parent, param)) = canon.rsplit_once('.') {
+                        target_param_map.insert(parent.to_string(), param.to_string());
+                    }
+                }
+            }
+        }
+
         // Group A/B tensors by canonical module path
         let mut a_map: HashMap<String, (&RawTensor, bool)> = HashMap::new(); // (tensor, is_mlx_transposed)
         let mut b_map: HashMap<String, (&RawTensor, bool)> = HashMap::new();
@@ -364,6 +381,8 @@ impl LoraAdapter {
             let a_raw = raw_to_f32(&ta.data, &ta.dtype)?;
             let b_raw = raw_to_f32(&tb.data, &tb.dtype)?;
 
+            let target_param_name = target_param_map.get(mod_key).cloned();
+
             let (num_experts, rank, in_dim, out_dim, a_f32, b_f32) = match (ta.shape.as_slice(), tb.shape.as_slice()) {
                 (&[a0, a1], &[b0, b1]) => {
                     if *is_mlx_a {
@@ -380,8 +399,33 @@ impl LoraAdapter {
                         let a_t = transpose_2d(&a_raw, in_d, r); // -> [r, in_dim]
                         let b_t = transpose_2d(&b_raw, r, out_d); // -> [out_dim, r]
                         (1, r, in_d, out_d, a_t, b_t)
+                    } else if target_param_name.is_some()
+                        && cfg_r > 0
+                        && a0 == b1
+                        && a0 > cfg_r
+                        && a0 % cfg_r == 0
+                    {
+                        // PEFT `ParamWrapper` for 3D MoE experts:
+                        //   lora_A: [E * r, in_dim] reshaped to [E, r, in_dim]
+                        //   lora_B: [out_dim, r * E] reshaped to [out_dim, r, E]
+                        //   delta_W = einsum("o r e, e r i -> e o i", B, A) * (alpha / r)
+                        let e_cnt = a0 / cfg_r;
+                        let r = cfg_r;
+                        let in_d = a1;
+                        let out_d = b0;
+                        let mut b_repacked = vec![0.0f32; e_cnt * out_d * r];
+                        for o in 0..out_d {
+                            let row_base = o * (r * e_cnt);
+                            for ri in 0..r {
+                                let rk_base = row_base + ri * e_cnt;
+                                for e in 0..e_cnt {
+                                    b_repacked[(e * out_d + o) * r + ri] = b_raw[rk_base + e];
+                                }
+                            }
+                        }
+                        (e_cnt, r, in_d, out_d, a_raw, b_repacked)
                     } else {
-                        // PEFT stores lora_A as [r, in_dim] and lora_B as [out_dim, r]
+                        // Standard PEFT 2D Linear: lora_A is [r, in_dim], lora_B is [out_dim, r]
                         let r = a0;
                         let in_d = a1;
                         if b1 != r {
@@ -453,18 +497,68 @@ impl LoraAdapter {
             }
             default_scale = scale;
 
-            pairs.insert(
-                mod_key.clone(),
-                LoraPair {
-                    a_f32,
-                    b_f32,
-                    num_experts,
-                    rank,
-                    in_dim,
-                    out_dim,
-                    scale,
-                },
-            );
+            if let Some(param_name) = target_param_name {
+                if param_name == "gate_up_proj" && out_dim % 2 == 0 {
+                    let half = out_dim / 2;
+                    let mut b_gate = Vec::with_capacity(num_experts * half * rank);
+                    let mut b_up = Vec::with_capacity(num_experts * half * rank);
+                    for e in 0..num_experts {
+                        let eb = &b_f32[e * out_dim * rank..(e + 1) * out_dim * rank];
+                        b_gate.extend_from_slice(&eb[..half * rank]);
+                        b_up.extend_from_slice(&eb[half * rank..]);
+                    }
+                    pairs.insert(
+                        format!("{mod_key}.gate_proj"),
+                        LoraPair {
+                            a_f32: a_f32.clone(),
+                            b_f32: b_gate,
+                            num_experts,
+                            rank,
+                            in_dim,
+                            out_dim: half,
+                            scale,
+                        },
+                    );
+                    pairs.insert(
+                        format!("{mod_key}.up_proj"),
+                        LoraPair {
+                            a_f32,
+                            b_f32: b_up,
+                            num_experts,
+                            rank,
+                            in_dim,
+                            out_dim: half,
+                            scale,
+                        },
+                    );
+                } else {
+                    pairs.insert(
+                        format!("{mod_key}.{param_name}"),
+                        LoraPair {
+                            a_f32,
+                            b_f32,
+                            num_experts,
+                            rank,
+                            in_dim,
+                            out_dim,
+                            scale,
+                        },
+                    );
+                }
+            } else {
+                pairs.insert(
+                    mod_key.clone(),
+                    LoraPair {
+                        a_f32,
+                        b_f32,
+                        num_experts,
+                        rank,
+                        in_dim,
+                        out_dim,
+                        scale,
+                    },
+                );
+            }
         }
 
         if pairs.is_empty() {
@@ -488,21 +582,31 @@ impl LoraAdapter {
 
     fn get(&self, base_prefix: &str) -> Option<&LoraPair> {
         let key = canonical_module_key(base_prefix);
-        self.pairs.get(&key)
+        if let Some(p) = self.pairs.get(&key) {
+            return Some(p);
+        }
+        if key.contains(".mlp.switch_mlp.") {
+            let alt = key.replace(".mlp.switch_mlp.", ".mlp.experts.");
+            if let Some(p) = self.pairs.get(&alt) {
+                return Some(p);
+            }
+        }
+        None
     }
 }
 
-/// Dequantize 1 row of MLX affine-quantized weights (`bits` in {4, 5, 6, 8}, `group_size = 64`) to FP32.
-fn dequant_mlx_row_f32(
+/// Dequantize 1 row of MLX affine-quantized weights (`bits` in {4, 5, 6, 8}, `group_size` in {32, 64, 128}) to FP32.
+pub(crate) fn dequant_mlx_row_f32(
     w_row: &[u8],
     s_row: &[u8],
     b_row: &[u8],
     sb_is_f16: bool,
     k: usize,
     bits: usize,
+    group_size: usize,
     out: &mut [f32],
 ) {
-    let groups = k / 64;
+    let groups = k / group_size;
     let mask = (1u32 << bits) - 1;
     let words = w_row.len() / 4;
     for g in 0..groups {
@@ -510,19 +614,20 @@ fn dequant_mlx_row_f32(
         let b_u16 = u16::from_le_bytes([b_row[g * 2], b_row[g * 2 + 1]]);
         let sc = if sb_is_f16 { f16_to_f32(s_u16) } else { bf16_to_f32(s_u16) };
         let bi = if sb_is_f16 { f16_to_f32(b_u16) } else { bf16_to_f32(b_u16) };
-        let base = g * 64;
+        let base = g * group_size;
         if bits == 4 {
-            for i in 0..32 {
-                let byte = w_row[g * 32 + i];
+            let half_g = group_size / 2;
+            for i in 0..half_g {
+                let byte = w_row[g * half_g + i];
                 out[base + i * 2] = ((byte & 0x0F) as f32).mul_add(sc, bi);
                 out[base + i * 2 + 1] = ((byte >> 4) as f32).mul_add(sc, bi);
             }
         } else if bits == 8 {
-            for i in 0..64 {
+            for i in 0..group_size {
                 out[base + i] = (w_row[base + i] as f32).mul_add(sc, bi);
             }
         } else {
-            for i in 0..64 {
+            for i in 0..group_size {
                 let idx = base + i;
                 let bit = idx * bits;
                 let wi = bit >> 5;
@@ -549,22 +654,23 @@ fn dequant_mlx_row_f32(
     }
 }
 
-/// Re-quantize 1 FP32 row back into native MLX affine format (`bits` in {4, 5, 6, 8}, `group_size = 64`).
-fn quantize_mlx_row_f32(
+/// Re-quantize 1 FP32 row back into native MLX affine format (`bits` in {4, 5, 6, 8}, `group_size` in {32, 64, 128}).
+pub(crate) fn quantize_mlx_row_f32(
     vals: &[f32],
     sb_is_f16: bool,
     bits: usize,
+    group_size: usize,
     w_out: &mut [u8],
     s_out: &mut [u8],
     b_out: &mut [u8],
 ) {
     let k = vals.len();
-    let groups = k / 64;
+    let groups = k / group_size;
     let qmax = ((1u32 << bits) - 1) as f32;
     w_out.fill(0);
     for g in 0..groups {
-        let base = g * 64;
-        let grp = &vals[base..base + 64];
+        let base = g * group_size;
+        let grp = &vals[base..base + group_size];
         let mut mn = f32::INFINITY;
         let mut mx = f32::NEG_INFINITY;
         for &v in grp {
@@ -587,21 +693,22 @@ fn quantize_mlx_row_f32(
         let inv_sc = if sc > 0.0 { 1.0 / sc } else { 0.0 };
 
         if bits == 4 {
-            for i in 0..32 {
+            let half_g = group_size / 2;
+            for i in 0..half_g {
                 let q0 = ((grp[i * 2] - bi) * inv_sc).round().clamp(0.0, qmax) as u8;
                 let q1 = ((grp[i * 2 + 1] - bi) * inv_sc).round().clamp(0.0, qmax) as u8;
-                w_out[g * 32 + i] = q0 | (q1 << 4);
+                w_out[g * half_g + i] = q0 | (q1 << 4);
             }
         } else if bits == 8 {
-            for i in 0..64 {
+            for i in 0..group_size {
                 w_out[base + i] = ((grp[i] - bi) * inv_sc).round().clamp(0.0, qmax) as u8;
             }
         } else {
-            // Bit-pack 5-bit or 6-bit little-endian into u32 words
+            // Bit-pack 5-bit or 6-bit little-endian into u32 words (group_size up to 128 -> <= 24 words)
             let words_start = (base * bits) / 32;
-            let words_end = ((base + 64) * bits) / 32;
-            let mut local_w = [0u32; 12]; // max 64*6/32 = 12 words
-            for i in 0..64 {
+            let words_end = ((base + group_size) * bits) / 32;
+            let mut local_w = [0u32; 24];
+            for i in 0..group_size {
                 let q = ((grp[i] - bi) * inv_sc).round().clamp(0.0, qmax) as u32;
                 let bit = i * bits;
                 let wi = bit >> 5;
@@ -630,11 +737,16 @@ fn fuse_lora_into_quant_tensor(
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
     let s_cols = *s_shape.last().ok_or("bad scales shape")?;
     let w_cols = *w_shape.last().ok_or("bad weight shape")?;
-    let k = s_cols * 64;
-    if k != pair.in_dim {
+    let k = pair.in_dim;
+    if s_cols == 0 || k % s_cols != 0 {
         return Err(format!(
-            "LoRA in_dim mismatch: base K={k}, adapter in_dim={}",
-            pair.in_dim
+            "LoRA in_dim/scales mismatch: adapter in_dim={k}, scales cols={s_cols}"
+        ));
+    }
+    let group_size = k / s_cols;
+    if !matches!(group_size, 32 | 64 | 128) {
+        return Err(format!(
+            "Unsupported MLX group_size={group_size} (adapter in_dim={k}, scales cols={s_cols})"
         ));
     }
     let total_rows: usize = w_shape[..w_shape.len() - 1].iter().product();
@@ -642,6 +754,11 @@ fn fuse_lora_into_quant_tensor(
         return Err(format!(
             "LoRA out_dim mismatch: base rows={total_rows}, adapter E*out={}",
             pair.num_experts * pair.out_dim
+        ));
+    }
+    if (w_cols * 32) % k != 0 {
+        return Err(format!(
+            "Cannot infer MLX quant bits: w_cols={w_cols}, in_dim={k}"
         ));
     }
     let bits = (w_cols * 32) / k;
@@ -693,6 +810,7 @@ fn fuse_lora_into_quant_tensor(
                         sb_is_f16,
                         k,
                         bits,
+                        group_size,
                         &mut f32_row,
                     );
                     let b_base = (e * out_dim + er) * rank;
@@ -711,6 +829,7 @@ fn fuse_lora_into_quant_tensor(
                         &f32_row,
                         sb_is_f16,
                         bits,
+                        group_size,
                         &mut cw[lr * w_rb..(lr + 1) * w_rb],
                         &mut cs[lr * sb_rb..(lr + 1) * sb_rb],
                         &mut cb[lr * sb_rb..(lr + 1) * sb_rb],
@@ -857,16 +976,19 @@ pub fn merge_lora_to_dir(
         }
 
         if matched_prefixes.is_empty() {
-            if dst_path.exists() {
+            if dst_path.exists() || dst_path.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&dst_path);
             }
+            // Resolve HF hub relative symlinks (`../../blobs/<sha>`) before hardlinking so
+            // hardlinks in `sinter-cache/lora-merged-*` point directly to the real blob inode.
+            let real_src = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
             if hardlink_unchanged {
-                if fs::hard_link(&src_path, &dst_path).is_err() {
-                    fs::copy(&src_path, &dst_path)
+                if fs::hard_link(&real_src, &dst_path).is_err() {
+                    fs::copy(&real_src, &dst_path)
                         .map_err(|e| format!("copy shard {shard_name}: {e}"))?;
                 }
             } else {
-                fs::copy(&src_path, &dst_path)
+                fs::copy(&real_src, &dst_path)
                     .map_err(|e| format!("copy shard {shard_name}: {e}"))?;
             }
             linked_shards += 1;
@@ -1010,7 +1132,7 @@ pub fn resolve_or_cache_merged_lora(base_dir: &Path, lora_spec: &str) -> Result<
     let canon_lora = fs::canonicalize(&lora_dir).unwrap_or_else(|_| lora_dir.clone());
 
     let mut h = 0xCBF2_9CE4_8422_2325u64;
-    h = fnv1a_update(h, b"sinter-lora-v1|");
+    h = fnv1a_update(h, b"sinter-lora-v2|");
     h = fnv1a_update(h, canon_base.to_string_lossy().as_bytes());
     h = fnv1a_update(h, b"|");
     h = fnv1a_update(h, canon_lora.to_string_lossy().as_bytes());
@@ -1163,6 +1285,7 @@ mod tests {
                     &w_base[r * in_dim..(r + 1) * in_dim],
                     false,
                     bits,
+                    64,
                     &mut qw[r * w_rb..(r + 1) * w_rb],
                     &mut qs[r * sb_rb..(r + 1) * sb_rb],
                     &mut qb[r * sb_rb..(r + 1) * sb_rb],
@@ -1192,6 +1315,7 @@ mod tests {
                     false,
                     in_dim,
                     bits,
+                    64,
                     &mut row_f32,
                 );
                 let y_got: f32 = row_f32.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
@@ -1235,6 +1359,7 @@ mod tests {
                 &w_base[r * in_dim..(r + 1) * in_dim],
                 false,
                 8,
+                64,
                 &mut qw[r * w_rb..(r + 1) * w_rb],
                 &mut qs[r * sb_rb..(r + 1) * sb_rb],
                 &mut qb[r * sb_rb..(r + 1) * sb_rb],
@@ -1312,6 +1437,169 @@ mod tests {
             tm["model.layers.0.self_attn.q_proj.weight"].data
         );
 
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn peft_moe_param_wrapper_3d_fusion_matches_exact_einsum() {
+        // Verify PEFT 0.22 `target_parameters` ParamWrapper layout on 5-bit 3D `switch_mlp.down_proj`:
+        //   lora_A: [E * r, in_dim] -> [E, r, in_dim]
+        //   lora_B: [out_dim, r * E] -> [out_dim, r, E]
+        //   delta_W[e, o, i] = scale * sum_ri B[o, ri, e] * A[e, ri, i]
+        let num_experts = 4usize;
+        let out_dim = 16usize;
+        let in_dim = 128usize;
+        let rank = 2usize;
+        let alpha = 2.0f32;
+        let scale = alpha / rank as f32;
+
+        let mut w_base = vec![0.0f32; num_experts * out_dim * in_dim];
+        for e in 0..num_experts {
+            for o in 0..out_dim {
+                for i in 0..in_dim {
+                    let idx = (e * out_dim + o) * in_dim + i;
+                    w_base[idx] = ((e * 31 + o * 13 + i * 7) as f32 * 0.09).sin() * 0.35;
+                }
+            }
+        }
+        // Raw PEFT lora_A [E*r, in_dim]
+        let mut a_raw = vec![0.0f32; num_experts * rank * in_dim];
+        for i in 0..a_raw.len() {
+            a_raw[i] = ((i as f32) * 0.17).cos() * 0.22;
+        }
+        // Raw PEFT lora_B [out_dim, r*E] (indexed as [o, ri, e])
+        let mut b_raw = vec![0.0f32; out_dim * rank * num_experts];
+        for i in 0..b_raw.len() {
+            b_raw[i] = ((i as f32) * 0.29).sin() * 0.28;
+        }
+
+        // Exact reference W_ref[e, o, i]
+        let mut w_ref = w_base.clone();
+        for e in 0..num_experts {
+            for o in 0..out_dim {
+                for ri in 0..rank {
+                    let bv = b_raw[o * (rank * num_experts) + ri * num_experts + e] * scale;
+                    for i in 0..in_dim {
+                        let av = a_raw[(e * rank + ri) * in_dim + i];
+                        w_ref[(e * out_dim + o) * in_dim + i] += bv * av;
+                    }
+                }
+            }
+        }
+
+        let tmp_root =
+            std::env::temp_dir().join(format!("sinter_moe_lora_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let base_dir = tmp_root.join("base");
+        let peft_dir = tmp_root.join("peft");
+        let out_dir = tmp_root.join("out");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&peft_dir).unwrap();
+        fs::write(base_dir.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
+
+        // Base 5-bit MLX tensor with group_size=64 (just like Unsloth Qwen4 switch_mlp.down_proj!)
+        let bits = 5usize;
+        let gs = 64usize;
+        let total_rows = num_experts * out_dim;
+        let w_rb = (in_dim * bits) / 8;
+        let sb_rb = (in_dim / gs) * 2;
+        let mut qw = vec![0u8; total_rows * w_rb];
+        let mut qs = vec![0u8; total_rows * sb_rb];
+        let mut qb = vec![0u8; total_rows * sb_rb];
+        for r in 0..total_rows {
+            quantize_mlx_row_f32(
+                &w_base[r * in_dim..(r + 1) * in_dim],
+                false,
+                bits,
+                gs,
+                &mut qw[r * w_rb..(r + 1) * w_rb],
+                &mut qs[r * sb_rb..(r + 1) * sb_rb],
+                &mut qb[r * sb_rb..(r + 1) * sb_rb],
+            );
+        }
+        write_test_safetensors(
+            &base_dir.join("model.safetensors"),
+            &[
+                (
+                    "model.layers.8.mlp.switch_mlp.down_proj.weight",
+                    "U32",
+                    vec![num_experts, out_dim, (in_dim * bits) / 32],
+                    qw,
+                ),
+                (
+                    "model.layers.8.mlp.switch_mlp.down_proj.scales",
+                    "BF16",
+                    vec![num_experts, out_dim, in_dim / gs],
+                    qs,
+                ),
+                (
+                    "model.layers.8.mlp.switch_mlp.down_proj.biases",
+                    "BF16",
+                    vec![num_experts, out_dim, in_dim / gs],
+                    qb,
+                ),
+            ],
+        );
+
+        fs::write(
+            peft_dir.join("adapter_config.json"),
+            format!(
+                r#"{{"r":{rank},"lora_alpha":{alpha},"target_parameters":["model.language_model.layers.8.mlp.experts.down_proj"]}}"#
+            ),
+        )
+        .unwrap();
+        write_test_safetensors(
+            &peft_dir.join("adapter_model.safetensors"),
+            &[
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.experts.lora_A.weight",
+                    "F32",
+                    vec![num_experts * rank, in_dim],
+                    f32_to_raw(&a_raw, "F32").unwrap(),
+                ),
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.experts.lora_B.weight",
+                    "F32",
+                    vec![out_dim, rank * num_experts],
+                    f32_to_raw(&b_raw, "F32").unwrap(),
+                ),
+            ],
+        );
+
+        let stats = merge_lora_to_dir(&base_dir, &peft_dir, &out_dir, false).unwrap();
+        assert_eq!(stats.fused_modules, 1);
+        assert_eq!(stats.total_adapter_modules, 1);
+
+        let merged = read_all_safetensors(&out_dir.join("model.safetensors")).unwrap();
+        let fw = &merged["model.layers.8.mlp.switch_mlp.down_proj.weight"].data;
+        let fs_d = &merged["model.layers.8.mlp.switch_mlp.down_proj.scales"].data;
+        let fb = &merged["model.layers.8.mlp.switch_mlp.down_proj.biases"].data;
+
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut row_f32 = vec![0.0f32; in_dim];
+        for r in 0..total_rows {
+            dequant_mlx_row_f32(
+                &fw[r * w_rb..(r + 1) * w_rb],
+                &fs_d[r * sb_rb..(r + 1) * sb_rb],
+                &fb[r * sb_rb..(r + 1) * sb_rb],
+                false,
+                in_dim,
+                bits,
+                gs,
+                &mut row_f32,
+            );
+            for i in 0..in_dim {
+                let got = row_f32[i] as f64;
+                let rf = w_ref[r * in_dim + i] as f64;
+                dot += got * rf;
+                na += got * got;
+                nb += rf * rf;
+            }
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos > 0.999, "PEFT 3D MoE ParamWrapper cosine similarity too low: {cos:.6}");
         let _ = fs::remove_dir_all(&tmp_root);
     }
 }

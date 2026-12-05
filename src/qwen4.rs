@@ -3575,6 +3575,7 @@ pub struct Qwen4Engine {
     p_copy_tap_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub mtp: Option<Qwen4MtpState>,
     pub dflash2: Option<crate::dflash2::Dflash2State>,
+    layer_limit_override: Option<u32>,
 }
 
 impl Qwen4Engine {
@@ -4222,6 +4223,7 @@ impl Qwen4Engine {
             p_copy_tap_batch,
             mtp: None,
             dflash2: None,
+            layer_limit_override: None,
         };
         eng.reset_state();
         // Start non-blocking background sequential page-cache warmer for 12 GB PLE tables (~2s on NVMe, 0 wired GPU RAM!)
@@ -4333,15 +4335,41 @@ impl Qwen4Engine {
             self.weights.lm_head.packed,
         )?;
         println!(
-            "Loaded DFlash2 drafter: {:.1} MB in {:.2}s (5L causal SW-GQA W={}, block={}, taps={:?})",
+            "Loaded DFlash2 drafter: {:.1} MB in {:.2}s (5L causal SW-GQA W={}, block={}, taps={:?}, head={})",
             df.total_weight_bytes as f64 / 1e6,
             df.load_seconds,
             df.cfg.sliding_window,
             df.cfg.block_size,
             df.cfg.target_layer_ids,
+            if df.full_head { "full-248k" } else { "65k+512supp" },
         );
         self.dflash2 = Some(df);
         Ok(())
+    }
+
+    pub fn set_dflash2_full_head(&mut self, full_head: bool) {
+        if let Some(ref mut df) = self.dflash2 {
+            df.full_head = full_head;
+        }
+    }
+
+    pub fn prepare_dflash2_vocab_slot(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[u32],
+        eos_ids: &[u32],
+    ) -> Option<(u32, usize)> {
+        let df = self.dflash2.as_mut()?;
+        if slot > 0 {
+            let _ = df.ensure_slot(&mut self.ctx, slot);
+        }
+        Some(df.prepare_vocab_slot(slot, prompt_tokens, eos_ids))
+    }
+
+    pub fn observe_dflash2_tokens_slot(&mut self, slot: usize, tokens: &[u32]) {
+        if let Some(ref mut df) = self.dflash2 {
+            df.observe_tokens_slot(slot, tokens);
+        }
     }
 
     pub fn dflash2_draft_with_conf(
@@ -4900,6 +4928,45 @@ impl Qwen4Engine {
         self.step_decode_inner(token_id, true)
     }
 
+    /// Extract exact per-layer unnormalized stream-averaged residual vectors `[layers.len()][hidden_size]`
+    /// (`0.25 * sum_s hidden_hc[s]`) right after each layer in `layers`, matching the residual space
+    /// that `linear_attn.out_proj` writes into.
+    pub fn extract_post_layer_hiddens(
+        &mut self,
+        tokens: &[u32],
+        layers: &[usize],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if tokens.is_empty() {
+            return Err("extract_post_layer_hiddens requires at least 1 token".into());
+        }
+        let mut results: Vec<Vec<f32>> = Vec::with_capacity(layers.len());
+        let last_tok = *tokens.last().unwrap();
+        let n_exec = self.exec_layers.len();
+        let inv_c = 1.0f32 / (self.cfg.hc_count as f32);
+        for &l in layers {
+            let lim = (l + 1).min(n_exec) as u32;
+            self.reset_state();
+            if tokens.len() > 1 {
+                self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
+            }
+            self.layer_limit_override = Some(lim);
+            let step_res = self.step_decode(last_tok);
+            self.layer_limit_override = None;
+            step_res?;
+
+            let hc = buf_slice::<f32>(&self.sc.hidden_hc, HC_DIM);
+            let mut v = vec![0.0f32; HIDDEN_SIZE];
+            for s in 0..self.cfg.hc_count {
+                let base = s * HIDDEN_SIZE;
+                for j in 0..HIDDEN_SIZE {
+                    v[j] += hc[base + j] * inv_c;
+                }
+            }
+            results.push(v);
+        }
+        Ok(results)
+    }
+
     /// Run a prompt through the model and return the stream-averaged final residual vector `[hidden_size]`.
     pub fn extract_last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         if tokens.is_empty() {
@@ -4954,13 +5021,21 @@ impl Qwen4Engine {
             }
             _ => (0.0f32, 0u32, 0u32, 0u32),
         };
+        let run_num_layers = self
+            .layer_limit_override
+            .unwrap_or(self.exec_layers.len() as u32);
+        let run_stage_mask = if self.layer_limit_override.is_some() {
+            0x0FFu32 // skip LM head when probing intermediate hidden_hc
+        } else {
+            0x1FFu32
+        };
         buf_slice_mut::<Qwen4RunArgs>(&self.sc.run_args, 1)[0] = Qwen4RunArgs {
             token_id,
             pos: self.pos,
             max_seq: self.max_seq as u32,
-            num_layers: self.exec_layers.len() as u32,
+            num_layers: run_num_layers,
             eps: self.cfg.rms_norm_eps,
-            stage_mask: 0x1FF,
+            stage_mask: run_stage_mask,
             has_loop: if self.loop_rt.is_some() { 1 } else { 0 },
             vocab_size: self.cfg.vocab_size as u32,
             cd_mask,
@@ -8289,8 +8364,8 @@ impl Qwen4Engine {
                 self.reset_state();
                 let (df_first, _) = self.prefill_tokens(&parity_pids, true)?;
                 let parity_vlim = Some(choose_mtp_vocab_limit(&parity_pids, self.cfg.vocab_size));
-                let (df_ids, _, _, _, df_steps, df_acc) =
-                    self.generate_dflash2_greedy(df_first, 32, &eos, parity_vlim)?;
+                let (df_ids, _, _, _, df_steps, df_acc, _df_lkp) =
+                    self.generate_dflash2_greedy(&parity_pids, df_first, 32, &eos, parity_vlim)?;
                 let first_diff = b1_ids.iter().zip(df_ids.iter()).position(|(a, b)| a != b);
                 println!(
                     "  [DFLASH2 PARITY] 32-tok vs B=1 greedy: {} (first_diff={:?}, steps={}, acc={}, AL={:.2})",
@@ -8308,15 +8383,20 @@ impl Qwen4Engine {
                 let mut total_toks = 0usize;
                 let mut total_steps = 0usize;
                 let mut total_secs = 0.0f64;
-                println!("  === Qwen4-35B-A3B 4-Workload Adaptive DFlash2 Speculative Suite (128 tok/workload, B=2..8) ===");
+                let head_label = if self.dflash2.as_ref().map(|d| d.full_head).unwrap_or(false) {
+                    "full-248k"
+                } else {
+                    "65k+512supp"
+                };
+                println!("  === Qwen4-35B-A3B 4-Workload Adaptive DFlash2+Lookup Speculative Suite (128 tok/workload, B=2..8, head={head_label}) ===");
                 for (name, prompt) in workloads {
                     let pids = tok.encode(prompt)?;
                     let vlim = Some(choose_mtp_vocab_limit(&pids, self.cfg.vocab_size));
                     self.reset_state();
                     let (t0_tok, _) = self.prefill_tokens(&pids, true)?;
                     let tw = Instant::now();
-                    let (gen_ids, d_ms, v_ms, c_ms, steps, accepted) =
-                        self.generate_dflash2_greedy(t0_tok, 128, &eos, vlim)?;
+                    let (gen_ids, d_ms, v_ms, c_ms, steps, accepted, lkp_steps) =
+                        self.generate_dflash2_greedy(&pids, t0_tok, 128, &eos, vlim)?;
                     let dt = tw.elapsed().as_secs_f64();
                     let n_gen = gen_ids.len().saturating_sub(1);
                     total_toks += n_gen;
@@ -8324,12 +8404,13 @@ impl Qwen4Engine {
                     total_secs += dt;
                     let al = if steps > 0 { n_gen as f64 / steps as f64 } else { 0.0 };
                     println!(
-                        "    {:<6}: {:6.2} tok/s ({:3} tok in {:6.1}ms | steps={:2} AL={:.2} | draft={:5.1}ms verify={:6.1}ms commit={:4.1}ms | acc={:3})",
+                        "    {:<6}: {:6.2} tok/s ({:3} tok in {:6.1}ms | steps={:2} lkp={:2} AL={:.2} | draft={:5.1}ms verify={:6.1}ms commit={:4.1}ms | acc={:3})",
                         name,
                         n_gen as f64 / dt,
                         n_gen,
                         dt * 1000.0,
                         steps,
+                        lkp_steps,
                         al,
                         d_ms,
                         v_ms,
@@ -8344,6 +8425,31 @@ impl Qwen4Engine {
                     total_secs,
                     if total_steps > 0 { total_toks as f64 / total_steps as f64 } else { 0.0 }
                 );
+
+                // 5th standalone benchmark: realistic Code-Edit / Refactor workload exercising Cost-Model Prompt Lookup + DFlash2!
+                let edit_prompt = "<|im_start|>user\nUpdate the following Rust struct and impl to add a `pub retry_limit: u32` field (default 3) and output the full updated code block verbatim with no extra commentary:\n\n```rust\n#[derive(Clone, Debug)]\npub struct WorkerConfig {\n    pub host: String,\n    pub port: u16,\n    pub max_batch: usize,\n    pub timeout_ms: u64,\n    pub enable_cache: bool,\n}\n\nimpl WorkerConfig {\n    pub fn local_default() -> Self {\n        Self {\n            host: \"127.0.0.1\".to_string(),\n            port: 8089,\n            max_batch: 8,\n            timeout_ms: 30_000,\n            enable_cache: true,\n        }\n    }\n\n    pub fn endpoint(&self) -> String {\n        format!(\"http://{}:{}\", self.host, self.port)\n    }\n}\n```<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n";
+                let edit_pids = tok.encode(edit_prompt)?;
+                let edit_vlim = Some(choose_mtp_vocab_limit(&edit_pids, self.cfg.vocab_size));
+                self.reset_state();
+                let (e0_tok, _) = self.prefill_tokens(&edit_pids, true)?;
+                let te = Instant::now();
+                let (e_ids, ed_ms, ev_ms, ec_ms, e_steps, e_acc, e_lkp) =
+                    self.generate_dflash2_greedy(&edit_pids, e0_tok, 128, &eos, edit_vlim)?;
+                let edt = te.elapsed().as_secs_f64();
+                let e_gen = e_ids.len().saturating_sub(1);
+                println!(
+                    "    CodeEdit (Hybrid Lookup+DF2): {:6.2} tok/s ({:3} tok in {:6.1}ms | steps={:2} lkp={:2} AL={:.2} | draft={:5.1}ms verify={:6.1}ms commit={:4.1}ms | acc={:3})",
+                    e_gen as f64 / edt,
+                    e_gen,
+                    edt * 1000.0,
+                    e_steps,
+                    e_lkp,
+                    if e_steps > 0 { e_gen as f64 / e_steps as f64 } else { 0.0 },
+                    ed_ms,
+                    ev_ms,
+                    ec_ms,
+                    e_acc,
+                );
             }
         }
         Ok(())
@@ -8351,16 +8457,19 @@ impl Qwen4Engine {
 
     pub fn generate_dflash2_greedy(
         &mut self,
+        prompt_tokens: &[u32],
         first_tok: u32,
         max_new: usize,
         eos_ids: &[u32],
         vocab_limit: Option<u32>,
-    ) -> Result<(Vec<u32>, f64, f64, f64, usize, usize), String> {
+    ) -> Result<(Vec<u32>, f64, f64, f64, usize, usize, usize), String> {
         let mut out = Vec::with_capacity(max_new);
         out.push(first_tok);
         if eos_ids.contains(&first_tok) || max_new <= 1 {
-            return Ok((out, 0.0, 0.0, 0.0, 0, 0));
+            return Ok((out, 0.0, 0.0, 0.0, 0, 0, 0));
         }
+        let _ = self.prepare_dflash2_vocab_slot(0, prompt_tokens, eos_ids);
+        self.observe_dflash2_tokens_slot(0, &[first_tok]);
         let max_d = self
             .dflash2
             .as_ref()
@@ -8373,7 +8482,12 @@ impl Qwen4Engine {
         let mut commit_ms = 0.0f64;
         let mut steps = 0usize;
         let mut total_accepted = 0usize;
+        let mut lookup_steps = 0usize;
         let mut ctrl = Dflash2AdaptiveController::new();
+        let mut lkp = crate::speculate::PromptLookup::new(prompt_tokens);
+        lkp.push_token(first_tok);
+        let mut lkp_buf: Vec<u32> = Vec::with_capacity(7);
+        let disable_lookup = std::env::var("SINTER_NO_PROMPT_LOOKUP").ok().as_deref() == Some("1");
 
         while out.len() < max_new {
             let rem = max_new - out.len();
@@ -8385,6 +8499,8 @@ impl Qwen4Engine {
                 verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
                 steps += 1;
                 out.push(nt);
+                lkp.push_token(nt);
+                self.observe_dflash2_tokens_slot(0, &[nt]);
                 if eos_ids.contains(&nt) {
                     break;
                 }
@@ -8392,12 +8508,26 @@ impl Qwen4Engine {
                 continue;
             }
 
-            let td = Instant::now();
-            let (drafts, confs) = self.dflash2_draft_with_conf(cur, vocab_limit)?;
-            let step_d_ms = td.elapsed().as_secs_f64() * 1000.0;
-            draft_ms += step_d_ms;
-            let k_lim = k.min(drafts.len());
-            let k_use = ctrl.choose_k(&confs[..k_lim], k_lim);
+            // Cost-model arbitration: try zero-GPU-draft Prompt Lookup before running DFlash2!
+            let (lkp_k, lkp_prob, lkp_conf) = if disable_lookup {
+                (0, 0.0, false)
+            } else {
+                lkp.propose(k, eos_ids, &mut lkp_buf)
+            };
+            let use_lookup = ctrl.choose_lookup_k(lkp_prob, lkp_k, lkp_conf);
+
+            let (drafts, confs_opt, step_d_ms, k_use) = if let Some(ku) = use_lookup {
+                lookup_steps += 1;
+                (lkp_buf[..ku].to_vec(), None, 0.0f64, ku)
+            } else {
+                let td = Instant::now();
+                let (df_drafts, confs) = self.dflash2_draft_with_conf(cur, vocab_limit)?;
+                let sd_ms = td.elapsed().as_secs_f64() * 1000.0;
+                draft_ms += sd_ms;
+                let k_lim = k.min(df_drafts.len());
+                let ku = ctrl.choose_k(&confs[..k_lim], k_lim);
+                (df_drafts, Some(confs), sd_ms, ku)
+            };
 
             let mut batch = Vec::with_capacity(1 + k_use);
             batch.push(cur);
@@ -8421,12 +8551,18 @@ impl Qwen4Engine {
             let step_c_ms = tc.elapsed().as_secs_f64() * 1000.0;
             commit_ms += step_c_ms;
             total_accepted += n_acc;
-            ctrl.observe(k_use, n_acc, &confs[..k_use], step_d_ms, step_v_ms, step_c_ms);
+            if let Some(ref confs) = confs_opt {
+                ctrl.observe(k_use, n_acc, &confs[..k_use], step_d_ms, step_v_ms, step_c_ms);
+            } else {
+                ctrl.observe_lookup(k_use, step_v_ms, step_c_ms);
+            }
 
+            let mut step_emitted: Vec<u32> = Vec::with_capacity(n_acc + 1);
             let mut hit_eos = false;
             for i in 0..n_acc {
                 let t = drafts[i];
                 out.push(t);
+                step_emitted.push(t);
                 if eos_ids.contains(&t) || out.len() >= max_new {
                     hit_eos = true;
                     break;
@@ -8434,29 +8570,34 @@ impl Qwen4Engine {
             }
             if !hit_eos && out.len() < max_new {
                 out.push(bonus);
+                step_emitted.push(bonus);
                 if eos_ids.contains(&bonus) {
                     hit_eos = true;
                 }
             }
+            lkp.observe(&step_emitted);
+            lkp.push_slice(&step_emitted);
+            self.observe_dflash2_tokens_slot(0, &step_emitted);
             if hit_eos {
                 break;
             }
             cur = bonus;
         }
-        Ok((out, draft_ms, verify_ms, commit_ms, steps, total_accepted))
+        Ok((out, draft_ms, verify_ms, commit_ms, steps, total_accepted, lookup_steps))
     }
 }
 
-/// Online-calibrated expected-throughput controller for DFlash2 speculative decoding.
+/// Online-calibrated expected-throughput controller for DFlash2 + Prompt Lookup speculative decoding.
 /// Chooses dynamic verify width `k_use in 1..=max_k` (`B = 2..=8`) using DFlash2's per-position
-/// bilinear softmax confidences and live EMA timings so structured JSON stays at `B=8` while
-/// uncertain prose/code shrinks to `B=3..5` with 100% lossless target verification.
+/// bilinear softmax confidences and live EMA timings, and arbitrates against zero-GPU-cost
+/// Prompt Lookup proposals whenever lookup expected `tok/ms` exceeds DFlash2's running throughput.
 #[derive(Clone, Debug)]
 pub struct Dflash2AdaptiveController {
     verify_ms: [f64; 9],
     draft_ms: f64,
     commit_ms: f64,
     conf_cal: f64,
+    dflash_tok_per_ms: f64,
 }
 
 impl Dflash2AdaptiveController {
@@ -8464,9 +8605,49 @@ impl Dflash2AdaptiveController {
         Self {
             // Seeded from measured M3 Ultra Qwen4-35B-A3B curve; auto-adapts via EMA on any Mac/precision!
             verify_ms: [0.0, 9.3, 14.0, 15.6, 17.0, 18.8, 20.4, 21.9, 23.3],
-            draft_ms: 3.6,
-            commit_ms: 1.0,
+            draft_ms: 2.0,
+            commit_ms: 0.9,
             conf_cal: 0.90,
+            dflash_tok_per_ms: 0.145,
+        }
+    }
+
+    /// Decide whether a zero-GPU-draft PromptLookup proposal beats running DFlash2 this step.
+    /// Returns `Some(k_use)` (`1..=avail_k`) when expected `tok/ms` beats DFlash2's EMA (or lookup is confident).
+    pub fn choose_lookup_k(&self, lkp_prob: f64, avail_k: usize, confident: bool) -> Option<usize> {
+        let lim = avail_k.min(7);
+        if lim == 0 || lkp_prob < 0.35 {
+            return None;
+        }
+        let p = lkp_prob.clamp(0.01, 0.98);
+        let mut best_k = 1usize;
+        let mut best_tps = -1.0f64;
+        let mut p_cum = 1.0f64;
+        let mut e_tok = 1.0f64;
+        for k in 1..=lim {
+            p_cum *= p;
+            e_tok += p_cum;
+            let t_step = (self.verify_ms[k + 1] + self.commit_ms).max(1.0);
+            let tps = e_tok / t_step;
+            if tps > best_tps {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        if confident || best_tps > self.dflash_tok_per_ms {
+            Some(best_k)
+        } else {
+            None
+        }
+    }
+
+    pub fn observe_lookup(&mut self, k_use: usize, step_verify_ms: f64, step_commit_ms: f64) {
+        let b = (k_use + 1).min(8);
+        if step_verify_ms > 1.0 && step_verify_ms < 500.0 {
+            self.verify_ms[b] = 0.75 * self.verify_ms[b] + 0.25 * step_verify_ms;
+        }
+        if step_commit_ms > 0.05 && step_commit_ms < 100.0 {
+            self.commit_ms = 0.8 * self.commit_ms + 0.2 * step_commit_ms;
         }
     }
 
@@ -8523,6 +8704,9 @@ impl Dflash2AdaptiveController {
         if step_commit_ms > 0.05 && step_commit_ms < 100.0 {
             self.commit_ms = 0.8 * self.commit_ms + 0.2 * step_commit_ms;
         }
+        let step_total = (step_draft_ms + step_verify_ms + step_commit_ms).max(1.0);
+        let step_tps = (1.0 + n_acc as f64) / step_total;
+        self.dflash_tok_per_ms = 0.80 * self.dflash_tok_per_ms + 0.20 * step_tps;
         if k_use > 0 && confs.len() >= k_use {
             let mut p_cum = 1.0f64;
             let mut pred_acc = 0.0f64;

@@ -757,10 +757,10 @@ kernel void df2_hidden_proj_fp16(
 //     Grid: (256, 1, 1), TG: (256, 1, 1)
 // ============================================================================
 struct DfLmArgs {
-    uint vocab_size;
-    uint D1; // <= 7
-    uint top_k; // 16
-    uint _pad;
+    uint vocab_size; // base contiguous prefix [0..vocab_size)
+    uint D1;         // <= 7
+    uint top_k;      // 16
+    uint supp_count; // 0..=512 per-sequence supplement IDs >= vocab_size
 };
 
 inline void df2_insert_top16(
@@ -791,7 +791,7 @@ inline void df2_unpack_q4_h4(uint w, thread half4& qa, thread half4& qb) {
 kernel void df2_lm_head_top16(
     device const uchar*  packed   [[buffer(0)]],
     device const half*   x_half   [[buffer(1)]], // [D1, 2048]
-    device const float*  x_gsum   [[buffer(2)]], // unused by MMA
+    device const uint*   supp_ids [[buffer(2)]], // [supp_count] per-sequence vocab supplement IDs
     device float*        part_val [[buffer(3)]], // [D1, 256, 16]
     device uint*         part_idx [[buffer(4)]], // [D1, 256, 16]
     constant DfLmArgs&   args     [[buffer(5)]],
@@ -801,13 +801,15 @@ kernel void df2_lm_head_top16(
     uint sg                       [[simdgroup_index_in_threadgroup]],
     uint lane                     [[thread_index_in_simdgroup]]
 ) {
-    (void)x_gsum;
     threadgroup half  As[8 * 264];
     threadgroup half  Bs[8 * 264];
     threadgroup float s_tv[7 * 16];
     threadgroup uint  s_ti[7 * 16];
+    threadgroup uint  s_ids[8];
 
     const uint D1 = args.D1;
+    const uint base_v = args.vocab_size;
+    const uint total_n = base_v + args.supp_count;
     if (tid < 7u * 16u) {
         s_tv[tid] = -INFINITY;
         s_ti[tid] = 0u;
@@ -822,7 +824,18 @@ kernel void df2_lm_head_top16(
     const uint gl = lane >> 3;
     const uint ks = sg * 32u;
 
-    for (uint n_base = tgid * 8u; n_base < args.vocab_size; n_base += num_tgs * 8u) {
+    for (uint n_base = tgid * 8u; n_base < total_n; n_base += num_tgs * 8u) {
+        const uint gn = n_base + sg;
+        uint real_id = 0u;
+        if (gn < base_v) {
+            real_id = gn;
+        } else if (gn < total_n) {
+            real_id = supp_ids[gn - base_v];
+        }
+        if (lane == 0u) {
+            s_ids[sg] = real_id;
+        }
+
         simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint k0 = 0u; k0 < 2048u; k0 += 256u) {
             {
@@ -837,10 +850,9 @@ kernel void df2_lm_head_top16(
                 }
             }
             {
-                const uint gn = n_base + sg;
                 threadgroup half4* dst4 = (threadgroup half4*)(Bs + sg * 264u + lane * 8u);
-                if (gn < args.vocab_size) {
-                    device const uchar* p = packed + (ulong)gn * row_bytes;
+                if (gn < total_n) {
+                    device const uchar* p = packed + (ulong)real_id * row_bytes;
                     float sc = 0.0f, bi = 0.0f;
                     if (lane < 4u) {
                         bfloat2 sb = ((device const bfloat2*)p)[(k0 >> 6) + lane];
@@ -886,12 +898,12 @@ kernel void df2_lm_head_top16(
             const uint base = d * 16u;
             #pragma unroll
             for (uint lc = 0u; lc < 8u; ++lc) {
-                const uint gn = n_base + lc;
-                if (gn < args.vocab_size) {
+                const uint idx = n_base + lc;
+                if (idx < total_n) {
                     threadgroup const float* bp = (threadgroup const float*)Bs + (d * 8u + lc);
                     float val = (bp[0] + bp[64]) + (bp[128] + bp[192])
                               + (bp[256] + bp[320]) + (bp[384] + bp[448]);
-                    df2_insert_top16(val, gn, s_tv + base, s_ti + base, min_v, min_p);
+                    df2_insert_top16(val, s_ids[lc], s_tv + base, s_ti + base, min_v, min_p);
                 }
             }
         }

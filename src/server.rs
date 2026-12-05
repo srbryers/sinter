@@ -23,7 +23,7 @@ use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
 use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
-use crate::speculate::{RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
+use crate::speculate::{PromptLookup, RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
 use crate::tokenizer::{
     apply_chat_template, detect_chat_format, detect_thinking_default, ChatFormat, ChatMessage,
     ChatTemplateOptions, QwenTokenizer, StreamTextSplitter,
@@ -406,6 +406,7 @@ pub struct ServerConfig {
     pub mtp_dir: Option<PathBuf>,
     pub mtp_explicit: bool,
     pub dflash_dir: Option<PathBuf>,
+    pub dflash_full_head: bool,
     pub model_id: String,
     pub max_seq: usize,
     pub max_batch: usize,
@@ -675,6 +676,7 @@ struct ActiveSlot {
     full_content_so_far: String,
     json_guard: JsonObjectGuard,
     drafter: RequestDrafter,
+    prompt_lookup: PromptLookup,
     eco: crate::mtp::EcoSpecEstimator,
     df_ctrl: crate::qwen4::Dflash2AdaptiveController,
     mtp_vocab_limit: u32,
@@ -700,6 +702,7 @@ impl ActiveSlot {
 
         self.generated_ids.push(tok);
         self.drafter.push_token(tok);
+        self.prompt_lookup.push_token(tok);
         let (r_delta, mut c_delta) = self.splitter.push(tokenizer, tok);
 
         let mut hit_stop = false;
@@ -986,16 +989,17 @@ fn admit_job_into_slot(
 
     let eos_ids = eng.eos_token_ids().to_vec();
     let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
-    if slot_id == 0 {
-        match &mut *eng {
-            SinterEngine::Hybrid(hyb) => {
-                mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
-            }
-            SinterEngine::Qwen4(q4) => {
+    match &mut *eng {
+        SinterEngine::Hybrid(hyb) if slot_id == 0 => {
+            mtp_vocab_limit = hyb.prepare_mtp_dvocab(&job.prompt_tokens, mtp_vocab_limit);
+        }
+        SinterEngine::Qwen4(q4) => {
+            if slot_id == 0 {
                 let _ = q4.prepare_mtp_dvocab(&job.prompt_tokens, &eos_ids);
             }
-            _ => {}
+            let _ = q4.prepare_dflash2_vocab_slot(slot_id, &job.prompt_tokens, &eos_ids);
         }
+        _ => {}
     }
 
     let mut sampler = Sampler::new(job.sampling.clone());
@@ -1010,6 +1014,7 @@ fn admit_job_into_slot(
     let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5;
     let started_in_thinking = job.started_in_thinking;
     let drafter = RequestDrafter::new(&job.prompt_tokens);
+    let prompt_lookup = PromptLookup::new(&job.prompt_tokens);
 
     let mut slot = ActiveSlot {
         slot_id,
@@ -1025,6 +1030,7 @@ fn admit_job_into_slot(
         full_content_so_far: String::new(),
         json_guard,
         drafter,
+        prompt_lookup,
         eco: crate::mtp::EcoSpecEstimator::new(eng.top_k()),
         df_ctrl: crate::qwen4::Dflash2AdaptiveController::new(),
         mtp_vocab_limit,
@@ -1165,15 +1171,35 @@ fn step_single_slot_quantum(
         };
 
         let mut used_mtp = false;
+        let mut used_dflash_lookup = false;
         let mut mtp_aborted = false;
         let mut tree_mode = 0u32;
         let mut df_step_meta: Option<(f64, Vec<f32>)> = None;
         draft_buf.clear();
 
+        let q4_has_dflash2 = matches!(eng, SinterEngine::Qwen4(q4) if q4.dflash2.is_some());
         let plan = if max_k > 0 {
-            let k_ng = slot
-                .drafter
-                .propose(session_bank, max_k, allow_mtp && eng.has_mtp(), &eos_ids, &mut draft_buf);
+            let k_ng = if allow_mtp && q4_has_dflash2 {
+                // Cost-model Prompt Lookup vs DFlash2 arbitration (0 ms draft cost on high-confidence matches!)
+                let (lkp_k, lkp_prob, lkp_conf) =
+                    slot.prompt_lookup.propose(max_k, &eos_ids, &mut draft_buf);
+                if let Some(ku) = slot.df_ctrl.choose_lookup_k(lkp_prob, lkp_k, lkp_conf) {
+                    draft_buf.truncate(ku);
+                    used_dflash_lookup = true;
+                    ku
+                } else {
+                    draft_buf.clear();
+                    0
+                }
+            } else {
+                slot.drafter.propose(
+                    session_bank,
+                    max_k,
+                    allow_mtp && eng.has_mtp(),
+                    &eos_ids,
+                    &mut draft_buf,
+                )
+            };
             if k_ng > 0 {
                 crate::mtp::SpecPlan::Linear(k_ng)
             } else if allow_mtp {
@@ -1525,6 +1551,15 @@ fn step_single_slot_quantum(
         let commit_ms_step = tc_spec.elapsed().as_secs_f64() * 1000.0;
         if let Some((d_ms, confs)) = df_step_meta {
             slot.df_ctrl.observe(k, accepted_drafts, &confs, d_ms, verify_ms_step, commit_ms_step);
+        } else if used_dflash_lookup {
+            slot.df_ctrl.observe_lookup(k, verify_ms_step, commit_ms_step);
+        }
+        let mut step_emitted = Vec::with_capacity(accepted_toks.len() + 1);
+        step_emitted.extend_from_slice(&accepted_toks);
+        step_emitted.push(next_after_batch);
+        slot.prompt_lookup.observe(&step_emitted);
+        if let SinterEngine::Qwen4(q4) = eng {
+            q4.observe_dflash2_tokens_slot(0, &step_emitted);
         }
         if let SinterEngine::Hybrid(hyb) = eng {
             hyb.mtp_record_spec_path(&batch_buf, &path_slots, used_mtp);
@@ -1635,13 +1670,17 @@ fn spawn_gpu_worker(
                             }
                             if let Some(df_dir) = &cfg.dflash_dir {
                                 eng.attach_dflash2(df_dir)?;
+                                if cfg.dflash_full_head {
+                                    eng.set_dflash2_full_head(true);
+                                }
                                 let df = eng.dflash2.as_ref().unwrap();
                                 eprintln!(
-                                    "[sinter] Loaded DFlash2 block-diffusion drafter: {:.1} MB in {:.2}s (block={}, W={})",
+                                    "[sinter] Loaded DFlash2 block-diffusion drafter: {:.1} MB in {:.2}s (block={}, W={}, head={})",
                                     df.total_weight_bytes as f64 / 1e6,
                                     df.load_seconds,
                                     df.cfg.block_size,
                                     df.cfg.sliding_window,
+                                    if df.full_head { "full-248k" } else { "65k+512supp" },
                                 );
                             } else if let Some(mtp_dir) = &cfg.mtp_dir {
                                 match eng.attach_mtp(mtp_dir) {
@@ -1894,24 +1933,31 @@ fn spawn_gpu_worker(
                             toks.push(slot.next_tok);
                             let want_draft = max_g.saturating_sub(1);
                             if want_draft > 0 {
-                                match q4.dflash2_draft_slot(
-                                    slot.slot_id,
-                                    slot.next_tok,
-                                    Some(slot.mtp_vocab_limit),
-                                ) {
-                                    Ok((drafts, confs)) if !drafts.is_empty() => {
-                                        let k_lim = want_draft.min(drafts.len());
-                                        // Use confidence-gated width (at least 1 draft when budget >= 2)
-                                        let k_use = slot
-                                            .df_ctrl
-                                            .choose_k(&confs[..k_lim], k_lim)
-                                            .clamp(1, k_lim);
-                                        toks.extend_from_slice(&drafts[..k_use]);
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        draft_err = Some(e);
-                                        break;
+                                let mut lkp_tmp = Vec::with_capacity(want_draft);
+                                let (lk_k, lk_p, lk_c) =
+                                    slot.prompt_lookup.propose(want_draft, &eos_ids, &mut lkp_tmp);
+                                if let Some(ku) = slot.df_ctrl.choose_lookup_k(lk_p, lk_k, lk_c) {
+                                    toks.extend_from_slice(&lkp_tmp[..ku.min(want_draft)]);
+                                } else {
+                                    match q4.dflash2_draft_slot(
+                                        slot.slot_id,
+                                        slot.next_tok,
+                                        Some(slot.mtp_vocab_limit),
+                                    ) {
+                                        Ok((drafts, confs)) if !drafts.is_empty() => {
+                                            let k_lim = want_draft.min(drafts.len());
+                                            // Use confidence-gated width (at least 1 draft when budget >= 2)
+                                            let k_use = slot
+                                                .df_ctrl
+                                                .choose_k(&confs[..k_lim], k_lim)
+                                                .clamp(1, k_lim);
+                                            toks.extend_from_slice(&drafts[..k_use]);
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            draft_err = Some(e);
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1982,6 +2028,8 @@ fn spawn_gpu_worker(
                                             );
                                         }
                                         emit_list.push(bonus_or_corr);
+                                        slot.prompt_lookup.observe(&emit_list);
+                                        q4.observe_dflash2_tokens_slot(slot.slot_id, &emit_list);
                                         commits.push((slot.slot_id, g_start, accepted_in));
                                         for &em in &emit_list {
                                             if slot.emit_verified(em, &eos_ids, &tokenizer) {

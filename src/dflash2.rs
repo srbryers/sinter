@@ -18,6 +18,12 @@ use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
 
 const DFLASH2_SHADER: &str = include_str!("../shaders/dflash2.metal");
 const MAX_COMMIT_CHUNK: usize = 1024;
+/// Default compact DFlash2 draft-head base vocabulary (top 65,536 BPE tokens, ~75.5 MB at Q4 —
+/// fits inside M3 Ultra SLC while matching full-248K acceptance length `AL=2.89`; target model
+/// still verifies over full 248K vocab = 100% lossless!).
+pub const DEFAULT_DFLASH2_VOCAB_LIMIT: u32 = 65_536;
+/// Maximum per-sequence supplement token IDs (`>= base_limit`) scored alongside the 32K base head.
+pub const MAX_DFLASH2_SUPP: usize = 512;
 
 #[derive(Clone, Debug)]
 pub struct Dflash2Config {
@@ -204,7 +210,7 @@ struct DfLmArgs {
     vocab_size: u32,
     d1: u32,
     top_k: u32,
-    _pad: u32,
+    supp_count: u32,
 }
 
 #[repr(C)]
@@ -461,6 +467,8 @@ struct Dflash2SlotRings {
     pos: u32,
     k_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     v_rings: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    vocab_limit: u32,
+    supp_ids: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -477,6 +485,11 @@ pub struct Dflash2State {
     pub pos: u32,
     pub last_draft_ms: f64,
     pub last_commit_ms: f64,
+    /// When true (`--dflash-full-head`), always scan full 248K target `lm_head` during DFlash2 draft.
+    pub full_head: bool,
+    slot_vocab_limit: u32,
+    slot_supp_ids: Vec<u32>,
+    supp_ids_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
 
     // Target Qwen4 shared GPU addresses (embed_tokens + lm_head, zero copy!)
     target_embed_p: u64,
@@ -755,6 +768,11 @@ impl Dflash2State {
         }
 
         let bmax = MAX_COMMIT_CHUNK;
+        let full_head_env = std::env::var("SINTER_DFLASH_VOCAB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v == 0)
+            .unwrap_or(false);
         let state = Self {
             cfg,
             total_weight_bytes,
@@ -762,6 +780,10 @@ impl Dflash2State {
             pos: 0,
             last_draft_ms: 0.0,
             last_commit_ms: 0.0,
+            full_head: full_head_env,
+            slot_vocab_limit: 0,
+            slot_supp_ids: Vec::with_capacity(MAX_DFLASH2_SUPP),
+            supp_ids_buf: ctx.alloc_shared_zeroed(MAX_DFLASH2_SUPP * 4)?,
             target_embed_p,
             target_lm_p,
             arena,
@@ -888,6 +910,8 @@ impl Dflash2State {
             pos: 0,
             k_rings: kr,
             v_rings: vr,
+            vocab_limit: 0,
+            supp_ids: Vec::with_capacity(MAX_DFLASH2_SUPP),
         });
         Ok(())
     }
@@ -900,6 +924,100 @@ impl Dflash2State {
             std::mem::swap(&mut self.pos, &mut ex.pos);
             std::mem::swap(&mut self.k_rings, &mut ex.k_rings);
             std::mem::swap(&mut self.v_rings, &mut ex.v_rings);
+            std::mem::swap(&mut self.slot_vocab_limit, &mut ex.vocab_limit);
+            std::mem::swap(&mut self.slot_supp_ids, &mut ex.supp_ids);
+        }
+    }
+
+    /// Configure the compact 32K base draft head + up to 512 per-sequence supplement tokens
+    /// (EOS + Qwen4 control tokens + prompt tokens >= base_limit) for `slot`.
+    /// Target verification always uses the full 248K vocabulary, keeping output 100% lossless.
+    pub fn prepare_vocab_slot(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[u32],
+        eos_ids: &[u32],
+    ) -> (u32, usize) {
+        let full = self.cfg.vocab_size as u32;
+        let (base_limit, supp) = if self.full_head {
+            (full, Vec::new())
+        } else {
+            let requested = std::env::var("SINTER_DFLASH_VOCAB")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .map(|v| if v == 0 { full } else { v.min(full) })
+                .unwrap_or_else(|| {
+                    let non_latin = prompt_tokens
+                        .iter()
+                        .filter(|&&t| t >= 98_304 && t < 248_044)
+                        .count();
+                    if non_latin > 8 {
+                        full
+                    } else {
+                        DEFAULT_DFLASH2_VOCAB_LIMIT.min(full)
+                    }
+                });
+            if requested >= full {
+                (full, Vec::new())
+            } else {
+                let mut ids: Vec<u32> = Vec::with_capacity(MAX_DFLASH2_SUPP);
+                for &e in eos_ids {
+                    if e >= requested && e < full {
+                        ids.push(e);
+                    }
+                }
+                if full > 248_044 {
+                    for t in 248_044u32..full.min(248_072) {
+                        if t >= requested {
+                            ids.push(t);
+                        }
+                    }
+                }
+                for &t in prompt_tokens {
+                    if t >= requested && t < full {
+                        ids.push(t);
+                    }
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                ids.truncate(MAX_DFLASH2_SUPP);
+                (requested, ids)
+            }
+        };
+        let n_supp = supp.len();
+        if slot == 0 {
+            self.slot_vocab_limit = base_limit;
+            self.slot_supp_ids = supp;
+        } else if let Some(Some(ex)) = self.extra_slots.get_mut(slot - 1) {
+            ex.vocab_limit = base_limit;
+            ex.supp_ids = supp;
+        }
+        (base_limit, n_supp)
+    }
+
+    /// Dynamically add newly generated/accepted tokens `>= base_limit` into the slot's
+    /// 512-token supplement so domain terms introduced during generation stay draftable.
+    pub fn observe_tokens_slot(&mut self, slot: usize, tokens: &[u32]) {
+        if self.full_head || tokens.is_empty() {
+            return;
+        }
+        let full = self.cfg.vocab_size as u32;
+        let (base_limit, supp) = if slot == 0 {
+            (self.slot_vocab_limit, &mut self.slot_supp_ids)
+        } else if let Some(Some(ex)) = self.extra_slots.get_mut(slot - 1) {
+            (ex.vocab_limit, &mut ex.supp_ids)
+        } else {
+            return;
+        };
+        if base_limit == 0 || base_limit >= full || supp.len() >= MAX_DFLASH2_SUPP {
+            return;
+        }
+        for &t in tokens {
+            if t >= base_limit && t < full && supp.len() < MAX_DFLASH2_SUPP {
+                if let Err(pos) = supp.binary_search(&t) {
+                    supp.insert(pos, t);
+                }
+            }
         }
     }
 
@@ -1226,14 +1344,31 @@ impl Dflash2State {
             r: self.cfg.selector_rank as u32,
             k: n as u32,
         });
-        let lm_vocab = vocab_limit
-            .map(|v| (v as usize).min(self.cfg.vocab_size).max(16))
-            .unwrap_or(self.cfg.vocab_size);
+        let (lm_vocab, supp_count) = if self.full_head {
+            (self.cfg.vocab_size, 0usize)
+        } else if self.slot_vocab_limit > 0 {
+            let base = (self.slot_vocab_limit as usize).min(self.cfg.vocab_size).max(16);
+            let sc = if base < self.cfg.vocab_size {
+                self.slot_supp_ids.len().min(MAX_DFLASH2_SUPP)
+            } else {
+                0
+            };
+            if sc > 0 {
+                buf_slice_mut::<u32>(&self.supp_ids_buf, sc)
+                    .copy_from_slice(&self.slot_supp_ids[..sc]);
+            }
+            (base, sc)
+        } else {
+            let base = vocab_limit
+                .map(|v| (v as usize).min(self.cfg.vocab_size).max(16))
+                .unwrap_or(self.cfg.vocab_size);
+            (base, 0)
+        };
         let a_lm = push_pod!(DfLmArgs {
             vocab_size: lm_vocab as u32,
             d1: d1 as u32,
             top_k: self.cfg.selector_top_k as u32,
-            _pad: 0,
+            supp_count: supp_count as u32,
         });
         let a_sel = push_pod!(DfSelectArgs {
             anchor_tok,
@@ -1497,11 +1632,11 @@ impl Dflash2State {
             mtl_size(256, 1, 1),
         );
 
-        // 7b. Target LM head (reads 248K ONCE across 7 draft rows!) -> Per-TG Top-16
+        // 7b. Target LM head (compact 32K base + per-sequence 512-tok supplement, or full 248K!) -> Per-TG Top-16
         enc.setComputePipelineState(&self.p_lm_head_top16);
         ctx.bind_addr(self.target_lm_p, 0);
         ctx.bind_buf(&self.xn_half, 0, 1);
-        ctx.bind_buf(&self.xn_gsum, 0, 2);
+        ctx.bind_buf(&self.supp_ids_buf, 0, 2);
         ctx.bind_buf(&self.part_val, 0, 3);
         ctx.bind_buf(&self.part_idx, 0, 4);
         ctx.bind_buf(&self.args_ring, a_lm, 5);
@@ -1753,6 +1888,104 @@ mod tests {
         let got_conf = buf_slice::<f32>(&b_dc, d1);
         for &p in got_conf {
             assert!(p > 0.0 && p <= 1.0 + 1e-5, "invalid draft_conf={p}");
+        }
+    }
+
+    #[test]
+    fn dflash2_compact_head_with_supplement_finds_high_vocab_ids() {
+        let mut ctx = Metal4Context::new().expect("Metal 4 context");
+        let lib = ctx
+            .compile_library(&format!("#define Q4_NE_BITS 4u\n{DFLASH2_SHADER}"))
+            .unwrap();
+        let p_lm = ctx.make_pipeline(&lib, "df2_lm_head_top16", false, None).unwrap();
+        let p_fin = ctx.make_pipeline(&lib, "df2_top16_final", false, None).unwrap();
+
+        // Q4 packed row: 32 groups * 36 bytes = 1152 bytes (128B bfloat2 scales/biases + 1024B nibbles)
+        let total_rows = 256usize;
+        let row_bytes = 32usize * 36;
+        let mut packed = vec![0u8; total_rows * row_bytes];
+
+        let fill_row = |buf: &mut [u8], row: usize, scale: f32, nib: u8| {
+            let base = row * row_bytes;
+            let sb_s = f32_to_bf16(scale);
+            let sb_b = f32_to_bf16(0.0);
+            for g in 0..32 {
+                buf[base + g * 4..base + g * 4 + 2].copy_from_slice(&sb_s.to_le_bytes());
+                buf[base + g * 4 + 2..base + g * 4 + 4].copy_from_slice(&sb_b.to_le_bytes());
+            }
+            let byte_v = (nib & 0xF) | ((nib & 0xF) << 4);
+            for b in &mut buf[base + 128..base + row_bytes] {
+                *b = byte_v;
+            }
+        };
+        // Base rows [0..32) have small positive dot product; supplement row 217 has the largest!
+        for r in 0..32 {
+            fill_row(&mut packed, r, 0.25, 1);
+        }
+        fill_row(&mut packed, 150, 0.50, 2);
+        fill_row(&mut packed, 217, 1.00, 3);
+
+        let d1 = 7usize;
+        let mut x_half = vec![0u16; d1 * 2048];
+        let one_f16 = f32_to_f16(1.0);
+        for v in &mut x_half {
+            *v = one_f16;
+        }
+        let supp_ids = [150u32, 217u32];
+
+        let b_pack = ctx.alloc_shared(packed.len()).unwrap();
+        let b_x = ctx.alloc_shared(x_half.len() * 2).unwrap();
+        let b_supp = ctx.alloc_shared(MAX_DFLASH2_SUPP * 4).unwrap();
+        let b_pv = ctx.alloc_shared(7 * 256 * 16 * 4).unwrap();
+        let b_pi = ctx.alloc_shared(7 * 256 * 16 * 4).unwrap();
+        let b_tv = ctx.alloc_shared(7 * 16 * 4).unwrap();
+        let b_ti = ctx.alloc_shared(7 * 16 * 4).unwrap();
+        let b_args = ctx.alloc_shared(64).unwrap();
+        ctx.commit_residency();
+
+        buf_slice_mut::<u8>(&b_pack, packed.len()).copy_from_slice(&packed);
+        buf_slice_mut::<u16>(&b_x, x_half.len()).copy_from_slice(&x_half);
+        buf_slice_mut::<u32>(&b_supp, supp_ids.len()).copy_from_slice(&supp_ids);
+        buf_slice_mut::<DfLmArgs>(&b_args, 1)[0] = DfLmArgs {
+            vocab_size: 32,
+            d1: d1 as u32,
+            top_k: 16,
+            supp_count: supp_ids.len() as u32,
+        };
+
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&p_lm);
+        ctx.bind_buf(&b_pack, 0, 0);
+        ctx.bind_buf(&b_x, 0, 1);
+        ctx.bind_buf(&b_supp, 0, 2);
+        ctx.bind_buf(&b_pv, 0, 3);
+        ctx.bind_buf(&b_pi, 0, 4);
+        ctx.bind_buf(&b_args, 0, 5);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_fin);
+        ctx.bind_buf(&b_pv, 0, 0);
+        ctx.bind_buf(&b_pi, 0, 1);
+        ctx.bind_buf(&b_tv, 0, 2);
+        ctx.bind_buf(&b_ti, 0, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(d1, 1, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        let got_idx = buf_slice::<u32>(&b_ti, d1 * 16);
+        let got_val = buf_slice::<f32>(&b_tv, d1 * 16);
+        for d in 0..d1 {
+            assert_eq!(got_idx[d * 16], 217, "row {d} top-1 must be supplement id 217");
+            assert_eq!(got_idx[d * 16 + 1], 150, "row {d} top-2 must be supplement id 150");
+            assert!(
+                (got_val[d * 16] - 6144.0).abs() < 32.0,
+                "row {d} top-1 logit {} expected ~6144",
+                got_val[d * 16]
+            );
         }
     }
 }

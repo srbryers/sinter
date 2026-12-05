@@ -58,6 +58,7 @@ fn apply_lora_if_requested(args: &[String], mut base_dir: PathBuf, default_id: S
             include_experts: args.iter().any(|a| a == "--abliterate-experts"),
             norm_preserve: !args.iter().any(|a| a == "--no-norm-preserve"),
             hardlink_unchanged: true,
+            surgical: args.iter().any(|a| a == "--abliterate-surgical" || a == "--surgical"),
         };
         match abliterate::resolve_or_cache_abliterated(&base_dir, &opts) {
             Ok(abl_dir) => base_dir = abl_dir,
@@ -147,7 +148,7 @@ fn print_usage() {
          \tsinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range\n\
          \tsinter merge-lora --model <base> --lora <adapter> --out <dir>\n\
          \t                                         Fuse a PEFT or MLX LoRA adapter permanently into an MLX directory\n\
-         \tsinter abliterate --model <base> --out <dir> [--strength <f>] [--include-experts]\n\
+         \tsinter abliterate --model <base> --out <dir> [--surgical] [--strength <f>] [--include-experts]\n\
          \t                                         Local Metal 4 biprojected refusal-direction abliteration (0 ms overhead)\n\
          \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI/Anthropic HTTP server (auto-downloads repo IDs)\n\
          \tsinter --bench-qwen4 --model <repo>      Verify & benchmark Qwen4-35B-A3B (pass --mtp <repo-or-dir>)\n\
@@ -163,11 +164,13 @@ fn print_usage() {
          \t--model <path-or-repo>   Local snapshot directory or HF repo ID (default: {})\n\
          \t--lora <path-or-repo>    PEFT or MLX LoRA adapter dir/repo (load-time fused, 0 ms runtime overhead)\n\
          \t--abliterate             Auto-abliterate MLX model on Metal 4 & cache (0 ms runtime overhead)\n\
+         \t--abliterate-surgical    Surgical 6-matrix Qwen4 Heretic abliteration (minimal KL drift)\n\
          \t--abliterate-strength <f> Refusal orthogonalization strength (default: 1.0)\n\
          \t--abliterate-experts     Also orthogonalize 3D MoE expert down_proj weights during abliteration\n\
          \t--system-prompt <text>   Default system prompt injected when a request omits a system message\n\
          \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
          \t--dflash <path-or-repo>  DFlash2 block-diffusion drafter dir or HF repo (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)\n\
+         \t--dflash-full-head       Use full 248K DFlash2 draft head instead of compact 65K + 512-tok supplement\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
          \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=8 (default: 4; 1..=4 on Qwen3.6)\n\
@@ -317,7 +320,8 @@ fn main() {
             layer_end: flag_val(&args, "--layer-end").and_then(|s| s.parse().ok()),
             include_experts: args.iter().any(|a| a == "--include-experts" || a == "--abliterate-experts"),
             norm_preserve: !args.iter().any(|a| a == "--no-norm-preserve"),
-            hardlink_unchanged: false,
+            hardlink_unchanged: args.iter().any(|a| a == "--hardlink"),
+            surgical: args.iter().any(|a| a == "--surgical" || a == "--abliterate-surgical"),
         };
         let out_dir = PathBuf::from(&out_dir_str);
         match abliterate::abliterate_model_to_dir(&base_dir, &out_dir, &opts) {
@@ -430,6 +434,7 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(8);
 
+        let dflash_full_head = args.iter().any(|a| a == "--dflash-full-head");
         let cfg = server::ServerConfig {
             host,
             port,
@@ -437,6 +442,7 @@ fn main() {
             mtp_dir,
             mtp_explicit,
             dflash_dir,
+            dflash_full_head,
             model_id,
             max_seq,
             max_batch,
@@ -593,6 +599,9 @@ fn main() {
             if let Err(e) = eng.attach_dflash2(&df_dir) {
                 eprintln!("Qwen4 attach_dflash2 failed: {e}");
                 std::process::exit(1);
+            }
+            if args.iter().any(|a| a == "--dflash-full-head") {
+                eng.set_dflash2_full_head(true);
             }
         } else if !args.iter().any(|a| a == "--no-mtp") {
             let (mtp_opt, _) = resolve_mtp_dir(&args, true);

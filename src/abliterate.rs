@@ -31,6 +31,11 @@ pub struct AbliterateOptions {
     pub include_experts: bool,
     pub norm_preserve: bool,
     pub hardlink_unchanged: bool,
+    /// Surgical Heretic-style mode: on Qwen4-35B-A3B (40L), edits ONLY the 6 DeltaNet
+    /// `linear_attn.out_proj` matrices at layers `{24, 25, 26, 36, 37, 38}` using per-layer
+    /// biprojected refusal directions and calibrated weights, leaving all 30,720 MoE experts,
+    /// QSA layers, and 34 other layers 100% byte-identical (minimal KL divergence).
+    pub surgical: bool,
 }
 
 impl Default for AbliterateOptions {
@@ -42,9 +47,21 @@ impl Default for AbliterateOptions {
             include_experts: false,
             norm_preserve: true,
             hardlink_unchanged: false,
+            surgical: false,
         }
     }
 }
+
+/// Surgical Qwen4-35B-A3B Heretic target profile: `(layer_idx, calibrated_weight)` for the
+/// 6 DeltaNet `linear_attn.out_proj` matrices.
+pub const QWEN4_SURGICAL_TARGETS: &[(usize, f32)] = &[
+    (24, 2.955),
+    (25, 2.955),
+    (26, 2.758),
+    (36, 2.364),
+    (37, 2.364),
+    (38, 2.364),
+];
 
 pub struct AbliterateStats {
     pub modified_tensors: usize,
@@ -193,9 +210,23 @@ fn encode_calib_prompt(
     }
 }
 
-/// Run the local Metal 4 model on contrastive calibration prompts to extract the exact
-/// biprojected refusal direction in residual-stream space (`[hidden_size]`).
-fn collect_refusal_direction(base_dir: &Path) -> Result<(Vec<f32>, f32, usize, usize), String> {
+struct CollectedDirections {
+    global_dir: Vec<f32>,
+    per_layer_dirs: HashMap<usize, Vec<f32>>,
+    per_layer_weights: HashMap<usize, f32>,
+    separation: f32,
+    hidden_size: usize,
+    num_layers: usize,
+    is_qwen4_surgical: bool,
+}
+
+/// Run the local Metal 4 model on contrastive calibration prompts to extract biprojected
+/// refusal direction(s) in residual-stream space (`[hidden_size]`). When `surgical` is set on
+/// 40-layer Qwen4, extracts exact per-layer refusal directions at the 6 surgical DeltaNet layers.
+fn collect_refusal_directions(
+    base_dir: &Path,
+    surgical: bool,
+) -> Result<CollectedDirections, String> {
     let family = detect_model_family(base_dir)?;
     let tok = QwenTokenizer::load(base_dir)?;
     let chat_fmt = detect_chat_format(base_dir);
@@ -208,6 +239,53 @@ fn collect_refusal_direction(base_dir: &Path) -> Result<(Vec<f32>, f32, usize, u
         .iter()
         .map(|p| encode_calib_prompt(&tok, chat_fmt, p))
         .collect::<Result<_, _>>()?;
+
+    if surgical {
+        if let ModelFamily::Qwen4Moe(ref cfg) = family {
+            if cfg.num_layers == 40 {
+                let hs = cfg.hidden_size;
+                let nl = cfg.num_layers;
+                let target_layers: Vec<usize> =
+                    QWEN4_SURGICAL_TARGETS.iter().map(|&(l, _)| l).collect();
+                let ctx = Metal4Context::new()?;
+                let mut eng = Qwen4Engine::new(ctx, base_dir, cfg.clone(), 512)?;
+                let mut h_by_l: Vec<Vec<Vec<f32>>> = vec![Vec::new(); target_layers.len()];
+                let mut r_by_l: Vec<Vec<Vec<f32>>> = vec![Vec::new(); target_layers.len()];
+                for ids in &harmless_toks {
+                    let vecs = eng.extract_post_layer_hiddens(ids, &target_layers)?;
+                    for (i, v) in vecs.into_iter().enumerate() {
+                        h_by_l[i].push(v);
+                    }
+                }
+                for ids in &refusal_toks {
+                    let vecs = eng.extract_post_layer_hiddens(ids, &target_layers)?;
+                    for (i, v) in vecs.into_iter().enumerate() {
+                        r_by_l[i].push(v);
+                    }
+                }
+                let mut per_layer_dirs = HashMap::new();
+                let mut per_layer_weights = HashMap::new();
+                let mut sep_sum = 0.0f32;
+                let mut last_dir = Vec::new();
+                for (i, &(l, w)) in QWEN4_SURGICAL_TARGETS.iter().enumerate() {
+                    let (dir, sep) = compute_biprojected_refusal_direction(&r_by_l[i], &h_by_l[i])?;
+                    sep_sum += sep;
+                    last_dir = dir.clone();
+                    per_layer_dirs.insert(l, dir);
+                    per_layer_weights.insert(l, w);
+                }
+                return Ok(CollectedDirections {
+                    global_dir: last_dir,
+                    per_layer_dirs,
+                    per_layer_weights,
+                    separation: sep_sum / (QWEN4_SURGICAL_TARGETS.len() as f32),
+                    hidden_size: hs,
+                    num_layers: nl,
+                    is_qwen4_surgical: true,
+                });
+            }
+        }
+    }
 
     let mut refusal_vecs = Vec::with_capacity(refusal_toks.len());
     let mut harmless_vecs = Vec::with_capacity(harmless_toks.len());
@@ -265,37 +343,61 @@ fn collect_refusal_direction(base_dir: &Path) -> Result<(Vec<f32>, f32, usize, u
     };
 
     let (dir, sep) = compute_biprojected_refusal_direction(&refusal_vecs, &harmless_vecs)?;
-    Ok((dir, sep, hidden_size, num_layers))
+    Ok(CollectedDirections {
+        global_dir: dir,
+        per_layer_dirs: HashMap::new(),
+        per_layer_weights: HashMap::new(),
+        separation: sep,
+        hidden_size,
+        num_layers,
+        is_qwen4_surgical: false,
+    })
 }
 
-/// Parse layer index from a canonical module key like `layers.12.self_attn.o_proj` and check
-/// whether it is a residual-stream output projection within `[layer_start, layer_end)`.
+/// Extract the layer index from a canonical module key like `layers.24.linear_attn.out_proj`.
+fn parse_layer_and_suffix(raw_prefix: &str) -> Option<(usize, String)> {
+    let canon = canonical_module_key(raw_prefix);
+    let rest = canon.strip_prefix("layers.")?;
+    let (idx_str, suffix) = rest.split_once('.')?;
+    let layer_idx = idx_str.parse::<usize>().ok()?;
+    Some((layer_idx, suffix.to_string()))
+}
+
+/// Check whether `raw_prefix` is a target matrix under the active abliteration mode.
 fn is_abliteration_target(
     raw_prefix: &str,
     layer_start: usize,
     layer_end: usize,
     include_experts: bool,
-) -> bool {
-    let canon = canonical_module_key(raw_prefix);
-    let Some(rest) = canon.strip_prefix("layers.") else {
-        return false;
-    };
-    let Some((idx_str, suffix)) = rest.split_once('.') else {
-        return false;
-    };
-    let Ok(layer_idx) = idx_str.parse::<usize>() else {
-        return false;
-    };
-    if layer_idx < layer_start || layer_idx >= layer_end {
-        return false;
+    surgical: bool,
+    is_qwen4_surgical: bool,
+) -> Option<usize> {
+    let (layer_idx, suffix) = parse_layer_and_suffix(raw_prefix)?;
+    if is_qwen4_surgical {
+        let is_target_layer = QWEN4_SURGICAL_TARGETS.iter().any(|&(l, _)| l == layer_idx);
+        return if is_target_layer && suffix == "linear_attn.out_proj" {
+            Some(layer_idx)
+        } else {
+            None
+        };
     }
-    match suffix {
+    if layer_idx < layer_start || layer_idx >= layer_end {
+        return None;
+    }
+    if surgical {
+        // Non-Qwen4 surgical fallback: edit attention output projections only (skip MLP/experts)
+        return match suffix.as_str() {
+            "self_attn.o_proj" | "linear_attn.out_proj" => Some(layer_idx),
+            _ => None,
+        };
+    }
+    match suffix.as_str() {
         "self_attn.o_proj"
         | "linear_attn.out_proj"
         | "mlp.down_proj"
-        | "mlp.shared_expert.down_proj" => true,
-        "mlp.switch_mlp.down_proj" | "mlp.experts.down_proj" => include_experts,
-        _ => false,
+        | "mlp.shared_expert.down_proj" => Some(layer_idx),
+        "mlp.switch_mlp.down_proj" | "mlp.experts.down_proj" if include_experts => Some(layer_idx),
+        _ => None,
     }
 }
 
@@ -584,21 +686,40 @@ pub fn abliterate_model_to_dir(
         "[sinter] Measuring biprojected refusal direction on Metal 4 ({} contrastive prompt pairs) ...",
         HARMLESS_PROMPTS.len()
     );
-    let (refusal_dir, refusal_separation, hidden_size, num_layers) =
-        collect_refusal_direction(base_dir)?;
+    let collected = collect_refusal_directions(base_dir, opts.surgical)?;
+    let hidden_size = collected.hidden_size;
+    let num_layers = collected.num_layers;
+    let refusal_separation = collected.separation;
 
-    let layer_start = opts
-        .layer_start
-        .unwrap_or_else(|| (num_layers / 5).max(1))
-        .min(num_layers);
-    let layer_end = opts
-        .layer_end
-        .unwrap_or_else(|| ((num_layers * 85) / 100).max(layer_start + 1))
-        .min(num_layers);
-    eprintln!(
-        "[sinter] Refusal direction extracted (H={hidden_size}, separation={refusal_separation:.2}). Orthogonalizing layers {layer_start}..{layer_end} (strength={:.2}, norm_preserve={}, experts={}) ...",
-        opts.strength, opts.norm_preserve, opts.include_experts
-    );
+    let (layer_start, layer_end) = if collected.is_qwen4_surgical {
+        (24usize, 39usize)
+    } else {
+        let ls = opts
+            .layer_start
+            .unwrap_or_else(|| (num_layers / 5).max(1))
+            .min(num_layers);
+        let le = opts
+            .layer_end
+            .unwrap_or_else(|| ((num_layers * 85) / 100).max(ls + 1))
+            .min(num_layers);
+        (ls, le)
+    };
+    let effective_norm_preserve = if collected.is_qwen4_surgical {
+        false
+    } else {
+        opts.norm_preserve
+    };
+    if collected.is_qwen4_surgical {
+        eprintln!(
+            "[sinter] Surgical Qwen4 Heretic mode: per-layer refusal directions extracted (H={hidden_size}, mean sep={refusal_separation:.2}). Editing ONLY 6 DeltaNet out_proj matrices {{24,25,26,36,37,38}} (strength_scale={:.2}) ...",
+            opts.strength
+        );
+    } else {
+        eprintln!(
+            "[sinter] Refusal direction extracted (H={hidden_size}, separation={refusal_separation:.2}). Orthogonalizing layers {layer_start}..{layer_end} (strength={:.2}, norm_preserve={}, surgical={}, experts={}) ...",
+            opts.strength, effective_norm_preserve, opts.surgical, opts.include_experts
+        );
+    }
 
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("create output dir {}: {e}", out_dir.display()))?;
@@ -657,11 +778,18 @@ pub fn abliterate_model_to_dir(
         let dst_path = out_dir.join(shard_name);
         let (data_start, metas, metadata) = parse_safetensors_header(&real_src)?;
 
-        let mut target_prefixes: Vec<String> = Vec::new();
+        let mut target_prefixes: Vec<(String, usize)> = Vec::new();
         for key in metas.keys() {
             if let Some(pfx) = key.strip_suffix(".weight") {
-                if is_abliteration_target(pfx, layer_start, layer_end, opts.include_experts) {
-                    target_prefixes.push(pfx.to_string());
+                if let Some(l_idx) = is_abliteration_target(
+                    pfx,
+                    layer_start,
+                    layer_end,
+                    opts.include_experts,
+                    opts.surgical,
+                    collected.is_qwen4_surgical,
+                ) {
+                    target_prefixes.push((pfx.to_string(), l_idx));
                 }
             }
         }
@@ -687,7 +815,18 @@ pub fn abliterate_model_to_dir(
             File::open(&real_src).map_err(|e| format!("open shard {shard_name}: {e}"))?;
         let mut overrides: HashMap<String, Vec<u8>> = HashMap::new();
 
-        for pfx in &target_prefixes {
+        for (pfx, l_idx) in &target_prefixes {
+            let dir_for_layer: &[f32] = collected
+                .per_layer_dirs
+                .get(l_idx)
+                .map(|v| v.as_slice())
+                .unwrap_or(collected.global_dir.as_slice());
+            let w_for_layer = collected
+                .per_layer_weights
+                .get(l_idx)
+                .copied()
+                .unwrap_or(1.0)
+                * opts.strength;
             let wk = format!("{pfx}.weight");
             let sk = format!("{pfx}.scales");
             let bk = format!("{pfx}.biases");
@@ -713,9 +852,9 @@ pub fn abliterate_model_to_dir(
                     &wm.shape,
                     &sm.shape,
                     &sm.dtype,
-                    &refusal_dir,
-                    opts.strength,
-                    opts.norm_preserve,
+                    dir_for_layer,
+                    w_for_layer,
+                    effective_norm_preserve,
                 )?;
                 overrides.insert(wk, nw);
                 overrides.insert(sk, ns);
@@ -726,9 +865,9 @@ pub fn abliterate_model_to_dir(
                     &w_raw,
                     &wm.dtype,
                     &wm.shape,
-                    &refusal_dir,
-                    opts.strength,
-                    opts.norm_preserve,
+                    dir_for_layer,
+                    w_for_layer,
+                    effective_norm_preserve,
                 )?;
                 overrides.insert(wk, nw);
                 modified_tensors += 1;
@@ -835,7 +974,14 @@ pub fn resolve_or_cache_abliterated(
     h = fnv1a_update(h, b"sinter-abliterate-v1|");
     h = fnv1a_update(h, canon_base.to_string_lossy().as_bytes());
     h = fnv1a_update(h, &opts.strength.to_bits().to_le_bytes());
-    h = fnv1a_update(h, &[opts.include_experts as u8, opts.norm_preserve as u8]);
+    h = fnv1a_update(
+        h,
+        &[
+            opts.include_experts as u8,
+            opts.norm_preserve as u8,
+            opts.surgical as u8,
+        ],
+    );
     if let Some(ls) = opts.layer_start {
         h = fnv1a_update(h, &ls.to_le_bytes());
     }
@@ -1019,5 +1165,34 @@ mod tests {
                 "bits={bits} refusal projection not eliminated: max_proj={max_proj} (tol={tol})"
             );
         }
+    }
+
+    #[test]
+    fn qwen4_surgical_mode_selects_only_six_deltanet_out_proj_matrices() {
+        let mut matched = Vec::new();
+        for l in 0..40usize {
+            for suffix in [
+                "linear_attn.out_proj",
+                "self_attn.o_proj",
+                "mlp.shared_expert.down_proj",
+                "mlp.switch_mlp.down_proj",
+            ] {
+                let key = format!("model.layers.{l}.{suffix}");
+                if let Some(li) = is_abliteration_target(&key, 24, 39, true, true, true) {
+                    matched.push((li, suffix));
+                }
+            }
+        }
+        assert_eq!(
+            matched,
+            vec![
+                (24, "linear_attn.out_proj"),
+                (25, "linear_attn.out_proj"),
+                (26, "linear_attn.out_proj"),
+                (36, "linear_attn.out_proj"),
+                (37, "linear_attn.out_proj"),
+                (38, "linear_attn.out_proj"),
+            ]
+        );
     }
 }

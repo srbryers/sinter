@@ -132,6 +132,9 @@ fn print_usage() {
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
          \t--moe-budget <n>         Optional MoE-Spec max unique experts/layer (0 = 100% exact lossless; e.g. 16)\n\
          \t--moe-3bit               Opt-in 3-bit MoE weight compression\n\
+         \t--loop-adapter <repo>    Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. sliderforthewin/Looped-Qwen4-35B-A3B)\n\
+         \t--loop-depth <n>         Recurrent loop depth T for --loop-adapter: 2 or 3 (default: 3)\n\
+         \t--loopcd-omega <f>       Optional LoopCD-Hidden extrapolation weight (default: 0.0; e.g. 0.15)\n\
          \t--tgs <n>                Override auto-scaled persistent threadgroup count",
         weights::DEFAULT_MODEL_REPO
     );
@@ -225,6 +228,27 @@ fn main() {
         } else {
             resolve_mtp_dir(&args, is_qwen4)
         };
+        let qwen4_loop = flag_val(&args, "--loop-adapter").map(|spec| {
+            let depth: usize = flag_val(&args, "--loop-depth")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3)
+                .clamp(1, 3);
+            let cd_omega: f32 = flag_val(&args, "--loopcd-omega")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            let adapter_dir = match download::resolve_or_download_qwen4_loop_adapter(&spec, depth.max(2)) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error resolving --loop-adapter `{spec}`: {e}");
+                    std::process::exit(1);
+                }
+            };
+            qwen4::Qwen4LoopOptions {
+                adapter_dir,
+                depth,
+                cd_omega,
+            }
+        });
 
         let cfg = server::ServerConfig {
             host,
@@ -241,6 +265,7 @@ fn main() {
             moe_3bit,
             moe_budget,
             tgs_override,
+            qwen4_loop,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");
@@ -335,11 +360,31 @@ fn main() {
             eprintln!("Qwen4Config error: {e}");
             std::process::exit(1);
         });
-        let ctx = metal4::Metal4Context::new().expect("Metal4Context");
-        let mut eng = qwen4::Qwen4Engine::new(ctx, &model_dir, cfg, max_seq).unwrap_or_else(|e| {
-            eprintln!("Qwen4Engine::new failed: {e}");
-            std::process::exit(1);
+        let qwen4_loop = flag_val(&args, "--loop-adapter").map(|spec| {
+            let depth: usize = flag_val(&args, "--loop-depth")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3)
+                .clamp(1, 3);
+            let cd_omega: f32 = flag_val(&args, "--loopcd-omega")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            let adapter_dir = download::resolve_or_download_qwen4_loop_adapter(&spec, depth.max(2))
+                .unwrap_or_else(|e| {
+                    eprintln!("Error resolving --loop-adapter `{spec}`: {e}");
+                    std::process::exit(1);
+                });
+            qwen4::Qwen4LoopOptions {
+                adapter_dir,
+                depth,
+                cd_omega,
+            }
         });
+        let ctx = metal4::Metal4Context::new().expect("Metal4Context");
+        let mut eng = qwen4::Qwen4Engine::new_with_loop(ctx, &model_dir, cfg, max_seq, qwen4_loop.as_ref())
+            .unwrap_or_else(|e| {
+                eprintln!("Qwen4Engine::new_with_loop failed: {e}");
+                std::process::exit(1);
+            });
         if let Some(tgs) = flag_val(&args, "--tgs").and_then(|s| s.parse::<usize>().ok()) {
             eng.ctx.persistent_tgs = (tgs & !1).max(16);
         }

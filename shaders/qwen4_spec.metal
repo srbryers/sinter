@@ -266,8 +266,33 @@ struct Qwen4SpecRunArgs {
     uint  stage_mask; // bit 0=PLE, 1=HC, 2=A, 3=B, 4=C, 5=D+E, 6=F, 7=G, 8=H (0x1FF=all)
 };
 
+struct Qwen4SpecLoopStep {
+    uint pre_op;      // 0 = none, 1 = WorkspaceEntry, 2 = CrossPassMixer
+    uint post_flags;  // bit 0 = save anchor, bit 1 = save m_prev, bit 2 = save m0, bit 3 = LoopCD
+    uint delta_rms;   // 1 = v4 delta_rms_match, 0 = v3
+    float cd_omega;
+
+    device const float*  norm_a; // [8192] F32 (Entry only)
+    device const float*  norm_s; // [8192] F32 (Entry: norm_s, Mixer: norm)
+    device const bfloat* mat_a;  // Entry: [128, 16384] BF16; Mixer: [128, 8192] BF16
+    device const bfloat* mat_b;  // [8192, 128] BF16
+    device const float*  gate0;  // Entry: gs_tanh; Mixer: one_plus_dkappa_eff
+    device const float*  gate1;  // Entry: gm_eff;  Mixer: gamma_eff
+};
+
+struct Qwen4SpecLoopState {
+    device const Qwen4SpecLoopStep* steps;    // [num_exec_layers]
+    device coherent(device) float*  anchor;   // [5, 8192]
+    device coherent(device) float*  m_prev;   // [5, 8192]
+    device coherent(device) float*  m0;       // [5, 8192]
+    device coherent(device) float*  norm_cat; // [5, 16384]
+    device coherent(device) float*  low;      // [5, 128]
+    device coherent(device) float*  delta;    // [5, 8192]
+    device coherent(device) float*  rms_buf;  // [5, 4]
+};
+
 // ============================================================================
-// 1. PERSISTENT SINGLE-DISPATCH B=1..5 SPECULATIVE VERIFIER (ALL 40 LAYERS!)
+// 1. PERSISTENT SINGLE-DISPATCH B=1..5 SPECULATIVE VERIFIER (ALL 40/56/72 LAYERS!)
 //    TG memory: s_xh[5 * 2048] (20,480 B) + s_gs[5 * 32] (640 B) + small aux (~1.5 KB) = ~22.6 KB!
 // ============================================================================
 struct Qwen4MultiSlotMeta {
@@ -278,13 +303,14 @@ struct Qwen4MultiSlotMeta {
     uint  slot_pos[4];  // current pos for each active sequence b=0..B-1
 };
 
-template<bool MULTI_SLOT = false>
+template<bool MULTI_SLOT = false, bool HAS_LOOP = false>
 kernel void qwen4_persistent_verify_b5_tpl(
     device const Qwen4SpecLayerDesc*     layers     [[buffer(0)]],
     device const Qwen4SpecScratch*       sc_ptr     [[buffer(1)]],
     device coherent(device) GridBarrier* bar        [[buffer(2)]],
     constant Qwen4SpecRunArgs&           args       [[buffer(3)]],
     device const Qwen4MultiSlotMeta*     slot_metas [[buffer(4)]],
+    device const Qwen4SpecLoopState*     loop_ptr   [[buffer(5)]],
     uint tgid                                   [[threadgroup_position_in_grid]],
     uint num_tgs                                [[threadgroups_per_grid]],
     uint tid                                    [[thread_index_in_threadgroup]],
@@ -346,6 +372,142 @@ kernel void qwen4_persistent_verify_b5_tpl(
         const uint layer = is_final ? 0u : (step >> 1);
         const bool is_mlp = (!is_final) && ((step & 1u) != 0u);
         device const Qwen4SpecLayerDesc& L = layers[layer];
+
+        // --------------------------------------------------------------------
+        // OPTIONAL LOOP ADAPTER PRE-OP (WorkspaceEntry / CrossPassMixer, B=1..5)
+        // --------------------------------------------------------------------
+        if constexpr (HAS_LOOP) {
+            if (!is_final && !is_mlp) {
+                device const Qwen4SpecLoopState& LS = loop_ptr[0];
+                device const Qwen4SpecLoopStep& ST = LS.steps[layer];
+                if (ST.pre_op != 0u) {
+                    const bool is_entry = (ST.pre_op == 1u);
+                    // 1. Per-stream RMSNorm of m_prev (+ anchor if Entry) across B*4 streams
+                    for (uint work = tgid; work < B * 4u; work += num_tgs) {
+                        const uint b = work >> 2;
+                        const uint s = work & 3u;
+                        const uint ch_off = s * 2048u + tid * 8u;
+                        const ulong b8 = (ulong)b * 8192ul + (ulong)ch_off;
+                        const ulong b16 = (ulong)b * 16384ul + (ulong)ch_off;
+
+                        device const coherent(device) float4* mp = (device const coherent(device) float4*)(LS.m_prev + b8);
+                        float4 m0v = mp[0], m1v = mp[1];
+                        float msq = simd_sum(dot(m0v, m0v) + dot(m1v, m1v));
+                        if (lane == 0u) s_aux[sg] = msq;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (sg == 0u) {
+                            float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                            if (lane == 0u) s_aux[0] = rsqrt(t / 2048.0f + 1e-6f);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        const float inv_s = s_aux[0];
+                        device const float4* nsp = (device const float4*)(ST.norm_s + ch_off);
+                        ((device coherent(device) float4*)(LS.norm_cat + b16))[0] = m0v * inv_s * nsp[0];
+                        ((device coherent(device) float4*)(LS.norm_cat + b16))[1] = m1v * inv_s * nsp[1];
+
+                        device const coherent(device) float4* refp = (device const coherent(device) float4*)((is_entry ? LS.anchor : sc.hidden_hc) + b8);
+                        float4 r0v = refp[0], r1v = refp[1];
+                        float rsq = simd_sum(dot(r0v, r0v) + dot(r1v, r1v));
+                        if (lane == 0u) s_aux[sg] = rsq;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (sg == 0u) {
+                            float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                            if (lane == 0u) {
+                                float rms_ref = sqrt(t / 2048.0f + 1e-6f);
+                                LS.rms_buf[b * 4u + s] = rms_ref;
+                                s_aux[0] = 1.0f / rms_ref;
+                            }
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (is_entry) {
+                            const float inv_a = s_aux[0];
+                            device const float4* nap = (device const float4*)(ST.norm_a + ch_off);
+                            ((device coherent(device) float4*)(LS.norm_cat + b16 + 8192ul))[0] = r0v * inv_a * nap[0];
+                            ((device coherent(device) float4*)(LS.norm_cat + b16 + 8192ul))[1] = r1v * inv_a * nap[1];
+                        }
+                    }
+                    grid_barrier(bar, tid, num_tgs, expected_epoch);
+
+                    // 2. low[B, 128] = mat_a[128, K] @ norm_cat[B, K] (reads mat_a ONCE across B tokens!)
+                    {
+                        const uint k_dim = is_entry ? 16384u : 8192u;
+                        const uint k4 = k_dim >> 2;
+                        for (uint r = global_sg; r < 128u; r += total_sgs) {
+                            device const bfloat4* wp = (device const bfloat4*)(ST.mat_a + (ulong)r * (ulong)k_dim);
+                            float acc[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                            for (uint i = lane; i < k4; i += 32u) {
+                                float4 wv = float4(wp[i]);
+                                for (uint b = 0u; b < B; ++b) {
+                                    device const coherent(device) float4* xp = (device const coherent(device) float4*)(LS.norm_cat + (ulong)b * 16384ul);
+                                    acc[b] += dot(wv, xp[i]);
+                                }
+                            }
+                            for (uint b = 0u; b < B; ++b) {
+                                float v = simd_sum(acc[b]);
+                                if (lane == 0u) LS.low[b * 128u + r] = v;
+                            }
+                        }
+                    }
+                    grid_barrier(bar, tid, num_tgs, expected_epoch);
+
+                    // 3. delta[B, 8192] = mat_b[8192, 128] @ low[B, 128] (reads mat_b ONCE across B tokens!)
+                    {
+                        threadgroup float* s_low = (threadgroup float*)s_xh;
+                        for (uint idx = tid; idx < B * 128u; idx += 256u) s_low[idx] = LS.low[idx];
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        for (uint c = global_sg; c < 8192u; c += total_sgs) {
+                            device const bfloat4* wp = (device const bfloat4*)(ST.mat_b + (ulong)c * 128ul);
+                            float4 wv = float4(wp[lane]);
+                            for (uint b = 0u; b < B; ++b) {
+                                float4 lv = ((threadgroup const float4*)(s_low + b * 128u))[lane];
+                                float v = simd_sum(dot(wv, lv));
+                                if (lane == 0u) LS.delta[(ulong)b * 8192ul + c] = v;
+                            }
+                        }
+                    }
+                    grid_barrier(bar, tid, num_tgs, expected_epoch);
+
+                    // 4. Per-stream delta_rms_match + gated write into sc.hidden_hc[B, 8192]
+                    for (uint work = tgid; work < B * 4u; work += num_tgs) {
+                        const uint b = work >> 2;
+                        const uint s = work & 3u;
+                        const uint ch_off = s * 2048u + tid * 8u;
+                        const ulong b8 = (ulong)b * 8192ul + (ulong)ch_off;
+                        const ulong b16 = (ulong)b * 16384ul + (ulong)ch_off;
+                        device const coherent(device) float4* dp = (device const coherent(device) float4*)(LS.delta + b8);
+                        float4 d0v = dp[0], d1v = dp[1];
+                        const float rms_ref = LS.rms_buf[b * 4u + s];
+                        float d_scale = 1.0f;
+                        if (ST.delta_rms != 0u) {
+                            float dsq = simd_sum(dot(d0v, d0v) + dot(d1v, d1v));
+                            if (lane == 0u) s_aux[sg] = dsq;
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (sg == 0u) {
+                                float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                                if (lane == 0u) s_aux[0] = rms_ref * rsqrt(t / 2048.0f + 1e-6f);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            d_scale = s_aux[0];
+                        }
+                        device const float4* g0p = (device const float4*)(ST.gate0 + ch_off);
+                        device const float4* g1p = (device const float4*)(ST.gate1 + ch_off);
+                        if (is_entry) {
+                            device const coherent(device) float4* ap = (device const coherent(device) float4*)(LS.anchor + b8);
+                            device const coherent(device) float4* nsp = (device const coherent(device) float4*)(LS.norm_cat + b16);
+                            float4 a0 = ap[0], a1 = ap[1];
+                            float4 sh0 = nsp[0] * rms_ref, sh1 = nsp[1] * rms_ref;
+                            ((device coherent(device) float4*)(sc.hidden_hc + b8))[0] = fma(g0p[0], sh0 - a0, fma(g1p[0], d0v * d_scale, a0));
+                            ((device coherent(device) float4*)(sc.hidden_hc + b8))[1] = fma(g0p[1], sh1 - a1, fma(g1p[1], d1v * d_scale, a1));
+                        } else {
+                            device coherent(device) float4* xp = (device coherent(device) float4*)(sc.hidden_hc + b8);
+                            xp[0] = fma(g0p[0], xp[0], g1p[0] * (d0v * d_scale));
+                            xp[1] = fma(g0p[1], xp[1], g1p[1] * (d1v * d_scale));
+                        }
+                    }
+                    grid_barrier(bar, tid, num_tgs, expected_epoch);
+                }
+            }
+        }
 
         // --------------------------------------------------------------------
         // OPTIONAL PLE LAYER (layer == 1, before attn_hc) — NON-MUTATING!
@@ -1728,6 +1890,80 @@ kernel void qwen4_persistent_verify_b5_tpl(
             }
             grid_barrier(bar, tid, num_tgs, expected_epoch);
             }
+            if constexpr (HAS_LOOP) {
+                device const Qwen4SpecLoopState& LS = loop_ptr[0];
+                device const Qwen4SpecLoopStep& ST = LS.steps[layer];
+                if (ST.post_flags != 0u) {
+                    const uint pf = ST.post_flags;
+                    if ((pf & 7u) != 0u) {
+                        const uint total4 = B * 2048u;
+                        device const coherent(device) float4* src = (device const coherent(device) float4*)sc.hidden_hc;
+                        for (uint idx = tgid * 256u + tid; idx < total4; idx += num_tgs * 256u) {
+                            float4 v = src[idx];
+                            if (pf & 1u) ((device coherent(device) float4*)LS.anchor)[idx] = v;
+                            if (pf & 2u) ((device coherent(device) float4*)LS.m_prev)[idx] = v;
+                            if (pf & 4u) ((device coherent(device) float4*)LS.m0)[idx]     = v;
+                        }
+                    }
+                    if ((pf & 8u) != 0u && ST.cd_omega != 0.0f) {
+                        for (uint work = tgid; work < B * 4u; work += num_tgs) {
+                            const uint b = work >> 2;
+                            const uint s = work & 3u;
+                            const ulong b8 = (ulong)b * 8192ul + (ulong)(s * 2048u + tid * 8u);
+                            device coherent(device) float4* mp = (device coherent(device) float4*)(sc.hidden_hc + b8);
+                            device const coherent(device) float4* rp = (device const coherent(device) float4*)(LS.m0 + b8);
+                            float4 m0v = mp[0], m1v = mp[1];
+                            float4 r0v = rp[0], r1v = rp[1];
+                            float msq = simd_sum(dot(m0v, m0v) + dot(m1v, m1v));
+                            if (lane == 0u) s_aux[sg] = msq;
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (sg == 0u) {
+                                float t = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                                if (lane == 0u) s_aux[0] = 8.0f * sqrt(t / 2048.0f + 1e-6f);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            const float lim = s_aux[0];
+                            const float om = ST.cd_omega;
+                            float ma[8] = { m0v.x, m0v.y, m0v.z, m0v.w, m1v.x, m1v.y, m1v.z, m1v.w };
+                            float ra[8] = { r0v.x, r0v.y, r0v.z, r0v.w, r1v.x, r1v.y, r1v.z, r1v.w };
+                            float ca[8];
+                            bool  ka[8];
+                            float cnt_l = 0.0f, src_sq = 0.0f, ref_sq = 0.0f;
+                            #pragma unroll
+                            for (uint i = 0u; i < 8u; ++i) {
+                                bool k = (fabs(ma[i]) <= lim);
+                                ka[i] = k;
+                                float c = k ? fma(om, ma[i] - ra[i], ma[i]) : ma[i];
+                                ca[i] = c;
+                                if (k) { cnt_l += 1.0f; src_sq += c * c; ref_sq += ma[i] * ma[i]; }
+                            }
+                            float scnt = simd_sum(cnt_l);
+                            float ssrc = simd_sum(src_sq);
+                            float sref = simd_sum(ref_sq);
+                            if (lane == 0u) { s_aux[sg] = scnt; s_aux[8u + sg] = ssrc; s_aux[16u + sg] = sref; }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (sg == 0u) {
+                                float tc = simd_sum((lane < 8u) ? s_aux[lane] : 0.0f);
+                                float ts = simd_sum((lane < 8u) ? s_aux[8u + lane] : 0.0f);
+                                float tr = simd_sum((lane < 8u) ? s_aux[16u + lane] : 0.0f);
+                                if (lane == 0u) {
+                                    float cs = max(tc, 1.0f);
+                                    s_aux[24] = (tc > 0.0f) ? (sqrt(tr / cs + 1e-6f) * rsqrt(ts / cs + 1e-6f)) : 1.0f;
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            const float scl = s_aux[24];
+                            #pragma unroll
+                            for (uint i = 0u; i < 8u; ++i) {
+                                if (ka[i]) ca[i] *= scl;
+                            }
+                            mp[0] = float4(ca[0], ca[1], ca[2], ca[3]);
+                            mp[1] = float4(ca[4], ca[5], ca[6], ca[7]);
+                        }
+                    }
+                    grid_barrier(bar, tid, num_tgs, expected_epoch);
+                }
+            }
         }
     }
 
@@ -1754,12 +1990,13 @@ kernel void qwen4_persistent_verify_b5_tpl(
 // 2. Fused TG-SRAM Multi-Token Packed Q4 LM Head + Partial Argmax (256 TGs, Reads 248K ONCE!)
 // ============================================================================
 template [[host_name("qwen4_persistent_verify_b5")]]
-kernel void qwen4_persistent_verify_b5_tpl<false>(
+kernel void qwen4_persistent_verify_b5_tpl<false, false>(
     device const Qwen4SpecLayerDesc*     layers     [[buffer(0)]],
     device const Qwen4SpecScratch*       sc_ptr     [[buffer(1)]],
     device coherent(device) GridBarrier* bar        [[buffer(2)]],
     constant Qwen4SpecRunArgs&           args       [[buffer(3)]],
     device const Qwen4MultiSlotMeta*     slot_metas [[buffer(4)]],
+    device const Qwen4SpecLoopState*     loop_ptr   [[buffer(5)]],
     uint tgid                                       [[threadgroup_position_in_grid]],
     uint num_tgs                                    [[threadgroups_per_grid]],
     uint tid                                        [[thread_index_in_threadgroup]],
@@ -1768,12 +2005,43 @@ kernel void qwen4_persistent_verify_b5_tpl<false>(
 );
 
 template [[host_name("qwen4_persistent_multi_slot")]]
-kernel void qwen4_persistent_verify_b5_tpl<true>(
+kernel void qwen4_persistent_verify_b5_tpl<true, false>(
     device const Qwen4SpecLayerDesc*     layers     [[buffer(0)]],
     device const Qwen4SpecScratch*       sc_ptr     [[buffer(1)]],
     device coherent(device) GridBarrier* bar        [[buffer(2)]],
     constant Qwen4SpecRunArgs&           args       [[buffer(3)]],
     device const Qwen4MultiSlotMeta*     slot_metas [[buffer(4)]],
+    device const Qwen4SpecLoopState*     loop_ptr   [[buffer(5)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
+    uint num_tgs                                    [[threadgroups_per_grid]],
+    uint tid                                        [[thread_index_in_threadgroup]],
+    uint sg                                         [[simdgroup_index_in_threadgroup]],
+    uint lane                                       [[thread_index_in_simdgroup]]
+);
+
+template [[host_name("qwen4_persistent_verify_b5_loop")]]
+kernel void qwen4_persistent_verify_b5_tpl<false, true>(
+    device const Qwen4SpecLayerDesc*     layers     [[buffer(0)]],
+    device const Qwen4SpecScratch*       sc_ptr     [[buffer(1)]],
+    device coherent(device) GridBarrier* bar        [[buffer(2)]],
+    constant Qwen4SpecRunArgs&           args       [[buffer(3)]],
+    device const Qwen4MultiSlotMeta*     slot_metas [[buffer(4)]],
+    device const Qwen4SpecLoopState*     loop_ptr   [[buffer(5)]],
+    uint tgid                                       [[threadgroup_position_in_grid]],
+    uint num_tgs                                    [[threadgroups_per_grid]],
+    uint tid                                        [[thread_index_in_threadgroup]],
+    uint sg                                         [[simdgroup_index_in_threadgroup]],
+    uint lane                                       [[thread_index_in_simdgroup]]
+);
+
+template [[host_name("qwen4_persistent_multi_slot_loop")]]
+kernel void qwen4_persistent_verify_b5_tpl<true, true>(
+    device const Qwen4SpecLayerDesc*     layers     [[buffer(0)]],
+    device const Qwen4SpecScratch*       sc_ptr     [[buffer(1)]],
+    device coherent(device) GridBarrier* bar        [[buffer(2)]],
+    constant Qwen4SpecRunArgs&           args       [[buffer(3)]],
+    device const Qwen4MultiSlotMeta*     slot_metas [[buffer(4)]],
+    device const Qwen4SpecLoopState*     loop_ptr   [[buffer(5)]],
     uint tgid                                       [[threadgroup_position_in_grid]],
     uint num_tgs                                    [[threadgroups_per_grid]],
     uint tid                                        [[thread_index_in_threadgroup]],

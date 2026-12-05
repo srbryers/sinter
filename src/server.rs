@@ -21,7 +21,7 @@ use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
 use crate::metal4::Metal4Context;
 use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
-use crate::qwen4::{Qwen4Engine, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
+use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculate::{RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
 use crate::tokenizer::{
@@ -263,6 +263,7 @@ pub struct ServerConfig {
     pub moe_3bit: bool,
     pub moe_budget: u32,
     pub tgs_override: Option<usize>,
+    pub qwen4_loop: Option<Qwen4LoopOptions>,
 }
 
 struct StatusMetrics {
@@ -1374,7 +1375,13 @@ fn spawn_gpu_worker(
                         }
                         ModelFamily::Qwen4Moe(q4cfg) => {
                             let ctx = Metal4Context::new()?;
-                            let mut eng = Qwen4Engine::new(ctx, &cfg.model_dir, q4cfg, cfg.max_seq)?;
+                            let mut eng = Qwen4Engine::new_with_loop(
+                                ctx,
+                                &cfg.model_dir,
+                                q4cfg,
+                                cfg.max_seq,
+                                cfg.qwen4_loop.as_ref(),
+                            )?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !3).max(16);

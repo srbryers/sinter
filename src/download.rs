@@ -826,6 +826,120 @@ pub fn resolve_or_download_qwen4_mtp(spec: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// Download (or return cached) ~24 MB Qwen4 recurrent-depth loop adapter (`mlx/default_t{depth}` or `loop/`).
+pub fn ensure_qwen4_loop_adapter_repo(repo_id: &str, depth: usize) -> Result<PathBuf, String> {
+    let depth = depth.clamp(2, 3);
+    let hub_dir = hf_hub_dir().ok_or("Could not determine HF Hub cache directory")?;
+    let out_dir = hub_dir
+        .join("sinter-cache")
+        .join(format!("loop--{}--t{depth}", repo_id.replace('/', "--")));
+    let json_dst = out_dir.join("loop_adapter_mlx.json");
+    let sf_dst = out_dir.join("loop_adapter_mlx.safetensors");
+    if json_dst.is_file() && sf_dst.is_file() {
+        return Ok(out_dir);
+    }
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create loop cache dir {}: {e}", out_dir.display()))?;
+
+    let token = std::env::var("HF_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let fetch = |remote_rel: &str, dst: &Path| -> Result<(), String> {
+        let url = format!("https://huggingface.co/{repo_id}/resolve/main/{remote_rel}");
+        let tmp = dst.with_extension("tmp");
+        let mut cmd = Command::new("curl");
+        cmd.args(["-fsSL", "--retry", "3", "-o"]);
+        cmd.arg(&tmp);
+        if let Some(ref tok) = token {
+            cmd.arg("-H");
+            cmd.arg(format!("Authorization: Bearer {tok}"));
+        }
+        cmd.arg(&url);
+        let status = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("spawn curl for {url}: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("curl failed ({status}) for {url}"));
+        }
+        std::fs::rename(&tmp, dst)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), dst.display()))?;
+        Ok(())
+    };
+
+    // Prefer full Open-Channel v4 `mlx/default_t{depth}/` bundle (includes *_tanh + delta_rms_match),
+    // falling back to `sushi/default_t{depth}/` and root `loop/` if absent.
+    let prefixes = [
+        format!("mlx/default_t{depth}"),
+        format!("sushi/default_t{depth}"),
+        "loop".to_string(),
+    ];
+    let mut last_err = String::new();
+    for pfx in &prefixes {
+        eprintln!("[sinter] Downloading Qwen4 loop adapter `{repo_id}/{pfx}` (~24 MB) ...");
+        match fetch(&format!("{pfx}/loop_adapter_mlx.json"), &json_dst)
+            .and_then(|_| fetch(&format!("{pfx}/loop_adapter_mlx.safetensors"), &sf_dst))
+        {
+            Ok(()) => {
+                let mb = std::fs::metadata(&sf_dst)
+                    .map(|m| m.len() as f64 / 1e6)
+                    .unwrap_or(0.0);
+                eprintln!(
+                    "[sinter] Cached Qwen4 loop adapter: {} ({:.1} MB)",
+                    out_dir.display(),
+                    mb
+                );
+                return Ok(out_dir);
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(format!(
+        "Could not download loop_adapter_mlx.{{json,safetensors}} from `{repo_id}`: {last_err}"
+    ))
+}
+
+/// Resolve a `--loop-adapter` spec that may be a local directory, local safetensors file, or HF repo ID.
+pub fn resolve_or_download_qwen4_loop_adapter(spec: &str, depth: usize) -> Result<PathBuf, String> {
+    let as_path = PathBuf::from(spec);
+    if as_path.is_file() {
+        return as_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| format!("Invalid loop adapter file path `{spec}`"));
+    }
+    if as_path.is_dir() {
+        if as_path.join("loop_adapter_mlx.safetensors").is_file() {
+            return Ok(as_path);
+        }
+        for sub in [
+            format!("mlx/default_t{depth}"),
+            format!("sushi/default_t{depth}"),
+            "loop".to_string(),
+        ] {
+            let cand = as_path.join(&sub);
+            if cand.join("loop_adapter_mlx.safetensors").is_file() {
+                return Ok(cand);
+            }
+        }
+        return Err(format!(
+            "Directory `{spec}` does not contain `loop_adapter_mlx.safetensors`."
+        ));
+    }
+    if looks_like_repo_id(spec) {
+        return ensure_qwen4_loop_adapter_repo(spec, depth);
+    }
+    Err(format!(
+        "Loop adapter path `{spec}` does not exist and is not a Hugging Face repo ID (`org/repo`)."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

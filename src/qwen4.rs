@@ -1480,8 +1480,395 @@ struct Qwen4RunArgs {
     num_layers: u32,
     eps: f32,
     stage_mask: u32,
-    _pad1: u32,
+    has_loop: u32,
     _pad2: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Qwen4LoopOptions {
+    pub adapter_dir: std::path::PathBuf,
+    pub depth: usize,
+    pub cd_omega: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Qwen4LoopStepDesc {
+    pre_op: u32,
+    post_flags: u32,
+    delta_rms: u32,
+    cd_omega: f32,
+    norm_a: u64,
+    norm_s: u64,
+    mat_a: u64,
+    mat_b: u64,
+    gate0: u64,
+    gate1: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Qwen4LoopStateDesc {
+    steps: u64,
+    anchor: u64,
+    m_prev: u64,
+    m0: u64,
+    norm_cat: u64,
+    low: u64,
+    delta: u64,
+    rms_buf: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Q4LoopBatchArgs {
+    b: u32,
+    op: u32,
+    delta_rms: u32,
+    flags: u32,
+    m: u32,
+    k: u32,
+    cd_omega: f32,
+    _pad: u32,
+}
+
+struct Qwen4LoopRuntime {
+    pub depth: usize,
+    pub core_start: usize,
+    pub core_end: usize,
+    pub cd_omega: f32,
+    pub adapter_bytes: u64,
+    _weight_bufs: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    steps_cpu: Vec<Qwen4LoopStepDesc>,
+    #[allow(dead_code)]
+    steps_gpu: Retained<ProtocolObject<dyn MTLBuffer>>,
+    state_b1_desc: Retained<ProtocolObject<dyn MTLBuffer>>,
+    state_spec_desc: Retained<ProtocolObject<dyn MTLBuffer>>,
+    // Decode/Spec scratch (B up to QWEN4_MAX_SPEC_B = 5)
+    #[allow(dead_code)]
+    s_anchor: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    s_m_prev: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    s_m0: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    s_norm_cat: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    s_low: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    s_delta: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    s_rms_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    // Prefill scratch (B up to QWEN4_PREFILL_CHUNK = 256)
+    pf_anchor: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pf_m_prev: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pf_m0: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pf_norm_cat: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pf_low: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pf_delta: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pf_rms_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+}
+
+impl Qwen4LoopRuntime {
+    fn load(
+        ctx: &mut Metal4Context,
+        opts: &Qwen4LoopOptions,
+        base_num_layers: usize,
+    ) -> Result<(Self, Vec<usize>), String> {
+        let json_path = opts.adapter_dir.join("loop_adapter_mlx.json");
+        let sf_path = opts.adapter_dir.join("loop_adapter_mlx.safetensors");
+        let meta_txt = std::fs::read_to_string(&json_path)
+            .map_err(|e| format!("read {}: {e}", json_path.display()))?;
+        let meta: Value = serde_json::from_str(&meta_txt)
+            .map_err(|e| format!("parse {}: {e}", json_path.display()))?;
+
+        let core_start = meta["core_start"].as_u64().unwrap_or(12) as usize;
+        let core_end = meta["core_end"].as_u64().unwrap_or(28) as usize;
+        let max_passes = meta["num_passes"]
+            .as_u64()
+            .or_else(|| meta["max_trained_passes"].as_u64())
+            .unwrap_or(3) as usize;
+        let depth = opts.depth.clamp(1, max_passes);
+        let delta_rms = meta["delta_rms_match"].as_bool().unwrap_or(true);
+        let sushi_compat = meta["sushi_compat"].as_bool().unwrap_or(false);
+        let mixer_layers: Vec<usize> = meta["mixer_layers"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_u64()).map(|x| x as usize).collect())
+            .unwrap_or_else(|| vec![15, 19, 23, 27]);
+
+        if core_start >= core_end || core_end > base_num_layers {
+            return Err(format!(
+                "Invalid loop core range [{core_start}, {core_end}) for {base_num_layers} layers"
+            ));
+        }
+
+        let (hdr_base, tensors) = parse_sf_header(&sf_path)?;
+        let file = File::open(&sf_path).map_err(|e| format!("open {}: {e}", sf_path.display()))?;
+
+        let read_raw = |key: &str| -> Result<(&SfMeta, Vec<u8>), String> {
+            let m = tensors
+                .get(key)
+                .ok_or_else(|| format!("Missing loop adapter tensor `{key}` in {}", sf_path.display()))?;
+            let mut raw = vec![0u8; m.end - m.start];
+            file.read_exact_at(&mut raw, (hdr_base + m.start) as u64)
+                .map_err(|e| format!("read `{key}`: {e}"))?;
+            Ok((m, raw))
+        };
+
+        let mut weight_bufs: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
+        let mut adapter_bytes: u64 = 0;
+
+        let upload_f32 = |ctx: &mut Metal4Context,
+                          weight_bufs: &mut Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+                          adapter_bytes: &mut u64,
+                          vals: &[f32]|
+         -> Result<u64, String> {
+            let nbytes = vals.len() * 4;
+            let buf = ctx.alloc_shared(nbytes)?;
+            buf_slice_mut::<f32>(&buf, vals.len()).copy_from_slice(vals);
+            let addr = buf.gpuAddress();
+            *adapter_bytes += nbytes as u64;
+            weight_bufs.push(buf);
+            Ok(addr)
+        };
+
+        // Load a 1D/2D float tensor as F32 Vec (optionally applying tanh or 1+tanh(x-1))
+        let load_f32_vec = |key: &str, mode: u8| -> Result<Vec<f32>, String> {
+            let (m, raw) = read_raw(key)?;
+            let lt = LoadedTensor {
+                raw,
+                dtype: m.dtype.clone(),
+                shape: m.shape.clone(),
+            };
+            let mut v = lt.to_f32_vec(false)?;
+            match mode {
+                1 => {
+                    for x in &mut v {
+                        *x = x.tanh();
+                    }
+                }
+                2 => {
+                    for x in &mut v {
+                        *x = 1.0 + (*x - 1.0).tanh();
+                    }
+                }
+                _ => {}
+            }
+            Ok(v)
+        };
+
+        // Load a [rows_src, cols_src] BF16/F16/F32 matrix and transpose to [cols_src, rows_src] BF16 on GPU!
+        let upload_transposed_bf16 = |ctx: &mut Metal4Context,
+                                      weight_bufs: &mut Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+                                      adapter_bytes: &mut u64,
+                                      key: &str,
+                                      expect_rows: usize,
+                                      expect_cols: usize|
+         -> Result<u64, String> {
+            let (m, raw) = read_raw(key)?;
+            if m.shape.len() != 2 || m.shape[0] != expect_rows || m.shape[1] != expect_cols {
+                return Err(format!(
+                    "Loop tensor `{key}` shape {:?} != expected [{expect_rows}, {expect_cols}]",
+                    m.shape
+                ));
+            }
+            let src_bf16: Vec<u16> = match m.dtype.as_str() {
+                "BF16" => raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect(),
+                "F16" => raw
+                    .chunks_exact(2)
+                    .map(|c| (f16_to_f32(u16::from_le_bytes([c[0], c[1]])).to_bits() >> 16) as u16)
+                    .collect(),
+                "F32" => raw
+                    .chunks_exact(4)
+                    .map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) >> 16) as u16)
+                    .collect(),
+                other => return Err(format!("Unsupported loop matrix dtype `{other}` for `{key}`")),
+            };
+            let mut dst = vec![0u16; expect_rows * expect_cols];
+            for r in 0..expect_rows {
+                let row_off = r * expect_cols;
+                for c in 0..expect_cols {
+                    dst[c * expect_rows + r] = src_bf16[row_off + c];
+                }
+            }
+            let nbytes = dst.len() * 2;
+            let buf = ctx.alloc_shared(nbytes)?;
+            buf_slice_mut::<u16>(&buf, dst.len()).copy_from_slice(&dst);
+            let addr = buf.gpuAddress();
+            *adapter_bytes += nbytes as u64;
+            weight_bufs.push(buf);
+            Ok(addr)
+        };
+
+        // Workspace entry shared weights
+        let we_norm_a = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &load_f32_vec("workspace_entry.norm_a.weight", 0)?)?;
+        let we_norm_s = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &load_f32_vec("workspace_entry.norm_s.weight", 0)?)?;
+        let we_mat_a = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, "workspace_entry.entry_a_t", 16384, 128)?;
+        let we_mat_b = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, "workspace_entry.entry_b_t", 128, 8192)?;
+
+        // Per-mixer shared weights
+        let mut mixer_shared: HashMap<usize, (u64, u64, u64)> = HashMap::new();
+        for &lid in &mixer_layers {
+            let norm_w = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &load_f32_vec(&format!("mixer.{lid}.norm.weight"), 0)?)?;
+            let ma = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, &format!("mixer.{lid}.mix_a_t"), 8192, 128)?;
+            let mb = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, &format!("mixer.{lid}.mix_b_t"), 128, 8192)?;
+            mixer_shared.insert(lid, (norm_w, ma, mb));
+        }
+
+        // Build logical execution layer schedule: Prelude + depth * Core + Coda
+        let core_len = core_end - core_start;
+        let mut exec_layers: Vec<usize> = Vec::with_capacity(base_num_layers + (depth - 1) * core_len);
+        for l in 0..core_start {
+            exec_layers.push(l);
+        }
+        for _ in 0..depth {
+            for l in core_start..core_end {
+                exec_layers.push(l);
+            }
+        }
+        for l in core_end..base_num_layers {
+            exec_layers.push(l);
+        }
+
+        let mut steps_cpu = vec![Qwen4LoopStepDesc::default(); exec_layers.len()];
+        // Save anchor after Prelude (core_start - 1)
+        if core_start > 0 {
+            steps_cpu[core_start - 1].post_flags |= 1;
+        }
+        // Save m_prev & m0 after pass 0 Core (core_end - 1)
+        steps_cpu[core_end - 1].post_flags |= 2 | 4;
+
+        for p in 1..depth {
+            let pass_base = core_start + p * core_len;
+            // WorkspaceEntry before pass `p` core_start
+            let gs = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &load_f32_vec(&format!("pass.{p}.workspace_entry.gs_tanh"), 0)?)?;
+            let gm_tanh_key = format!("pass.{p}.workspace_entry.gm_tanh");
+            let gm_vec = if tensors.contains_key(&gm_tanh_key) {
+                load_f32_vec(&gm_tanh_key, 0)?
+            } else {
+                let mode = if delta_rms && !sushi_compat { 1 } else { 0 };
+                load_f32_vec(&format!("pass.{p}.workspace_entry.gm"), mode)?
+            };
+            let gm = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &gm_vec)?;
+            steps_cpu[pass_base].pre_op = 1;
+            steps_cpu[pass_base].delta_rms = if delta_rms { 1 } else { 0 };
+            steps_cpu[pass_base].norm_a = we_norm_a;
+            steps_cpu[pass_base].norm_s = we_norm_s;
+            steps_cpu[pass_base].mat_a = we_mat_a;
+            steps_cpu[pass_base].mat_b = we_mat_b;
+            steps_cpu[pass_base].gate0 = gs;
+            steps_cpu[pass_base].gate1 = gm;
+
+            // CrossPassMixers before each configured mixer layer in pass `p`
+            for &lid in &mixer_layers {
+                if lid < core_start || lid >= core_end {
+                    continue;
+                }
+                let exec_i = pass_base + (lid - core_start);
+                let &(norm_w, ma, mb) = &mixer_shared[&lid];
+                let opd_tanh_key = format!("pass.{p}.mixer.{lid}.one_plus_dkappa_tanh");
+                let opd_vec = if tensors.contains_key(&opd_tanh_key) {
+                    load_f32_vec(&opd_tanh_key, 0)?
+                } else {
+                    let mode = if delta_rms && !sushi_compat { 2 } else { 0 };
+                    load_f32_vec(&format!("pass.{p}.mixer.{lid}.one_plus_dkappa"), mode)?
+                };
+                let gam_tanh_key = format!("pass.{p}.mixer.{lid}.gamma_tanh");
+                let gam_vec = if tensors.contains_key(&gam_tanh_key) {
+                    load_f32_vec(&gam_tanh_key, 0)?
+                } else {
+                    let mode = if delta_rms && !sushi_compat { 1 } else { 0 };
+                    load_f32_vec(&format!("pass.{p}.mixer.{lid}.gamma"), mode)?
+                };
+                let opd = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &opd_vec)?;
+                let gam = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &gam_vec)?;
+                steps_cpu[exec_i].pre_op = 2;
+                steps_cpu[exec_i].delta_rms = if delta_rms { 1 } else { 0 };
+                steps_cpu[exec_i].norm_s = norm_w;
+                steps_cpu[exec_i].mat_a = ma;
+                steps_cpu[exec_i].mat_b = mb;
+                steps_cpu[exec_i].gate0 = opd;
+                steps_cpu[exec_i].gate1 = gam;
+            }
+
+            let pass_end = pass_base + core_len - 1;
+            if p + 1 < depth {
+                steps_cpu[pass_end].post_flags |= 2; // save m_prev for next pass
+            } else if opts.cd_omega != 0.0 {
+                steps_cpu[pass_end].post_flags |= 8; // apply LoopCD-Hidden against m0
+                steps_cpu[pass_end].cd_omega = opts.cd_omega;
+            }
+        }
+
+        let steps_gpu = ctx.alloc_shared(steps_cpu.len() * std::mem::size_of::<Qwen4LoopStepDesc>())?;
+        buf_slice_mut::<Qwen4LoopStepDesc>(&steps_gpu, steps_cpu.len()).copy_from_slice(&steps_cpu);
+
+        let sb = QWEN4_MAX_SPEC_B;
+        let s_anchor = ctx.alloc_shared(sb * HC_DIM * 4)?;
+        let s_m_prev = ctx.alloc_shared(sb * HC_DIM * 4)?;
+        let s_m0 = ctx.alloc_shared(sb * HC_DIM * 4)?;
+        let s_norm_cat = ctx.alloc_shared(sb * 16384 * 4)?;
+        let s_low = ctx.alloc_shared(sb * 128 * 4)?;
+        let s_delta = ctx.alloc_shared(sb * HC_DIM * 4)?;
+        let s_rms_buf = ctx.alloc_shared(sb * 4 * 4 + 64)?;
+
+        let bmax = QWEN4_PREFILL_CHUNK;
+        let pf_anchor = ctx.alloc_shared(bmax * HC_DIM * 4)?;
+        let pf_m_prev = ctx.alloc_shared(bmax * HC_DIM * 4)?;
+        let pf_m0 = ctx.alloc_shared(bmax * HC_DIM * 4)?;
+        let pf_norm_cat = ctx.alloc_shared(bmax * 16384 * 4)?;
+        let pf_low = ctx.alloc_shared(bmax * 128 * 4)?;
+        let pf_delta = ctx.alloc_shared(bmax * HC_DIM * 4)?;
+        let pf_rms_buf = ctx.alloc_shared(bmax * 4 * 4 + 64)?;
+
+        let state_desc = Qwen4LoopStateDesc {
+            steps: steps_gpu.gpuAddress(),
+            anchor: s_anchor.gpuAddress(),
+            m_prev: s_m_prev.gpuAddress(),
+            m0: s_m0.gpuAddress(),
+            norm_cat: s_norm_cat.gpuAddress(),
+            low: s_low.gpuAddress(),
+            delta: s_delta.gpuAddress(),
+            rms_buf: s_rms_buf.gpuAddress(),
+        };
+        let state_b1_desc = ctx.alloc_shared(std::mem::size_of::<Qwen4LoopStateDesc>())?;
+        buf_slice_mut::<Qwen4LoopStateDesc>(&state_b1_desc, 1)[0] = state_desc;
+        let state_spec_desc = ctx.alloc_shared(std::mem::size_of::<Qwen4LoopStateDesc>())?;
+        buf_slice_mut::<Qwen4LoopStateDesc>(&state_spec_desc, 1)[0] = state_desc;
+
+        Ok((
+            Self {
+                depth,
+                core_start,
+                core_end,
+                cd_omega: opts.cd_omega,
+                adapter_bytes,
+                _weight_bufs: weight_bufs,
+                steps_cpu,
+                steps_gpu,
+                state_b1_desc,
+                state_spec_desc,
+                s_anchor,
+                s_m_prev,
+                s_m0,
+                s_norm_cat,
+                s_low,
+                s_delta,
+                s_rms_buf,
+                pf_anchor,
+                pf_m_prev,
+                pf_m0,
+                pf_norm_cat,
+                pf_low,
+                pf_delta,
+                pf_rms_buf,
+            },
+            exec_layers,
+        ))
+    }
 }
 
 #[repr(C)]
@@ -1777,14 +2164,19 @@ pub struct Qwen4Engine {
     pub pos: u32,
     pub last_ple_ms: f64,
     pub last_gpu_ms: f64,
+    exec_layers: Vec<usize>,
+    num_exec_linear: usize,
+    num_exec_full: usize,
+    loop_rt: Option<Qwen4LoopRuntime>,
+    dummy_loop_desc: Retained<ProtocolObject<dyn MTLBuffer>>,
 
     // Persistent states
-    dn_conv_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>, // 30 x [8192 * 4] f32
-    dn_rec_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,  // 30 x [32 * 128 * 128] f32
-    kv_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,    // 10 x [2 * max_seq * 256] f16
-    kv_v_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,    // 10 x [2 * max_seq * 256] f16
-    idx_raw_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>, // 10 x [max_seq * 128] f16
-    idx_blk_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>, // 10 x [(max_seq/4) * 128] f16
+    dn_conv_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    dn_rec_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    kv_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    kv_v_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    idx_raw_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    idx_blk_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     ple_conv_state: Retained<ProtocolObject<dyn MTLBuffer>>,      // [8192 * 9] f32
     extra_slots: Vec<Option<Qwen4ExtraSlot>>,                     // lazy slots 1..QWEN4_MAX_BATCH_SLOTS
 
@@ -1794,10 +2186,18 @@ pub struct Qwen4Engine {
 
     // Pipelines
     p_persistent: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_persistent_loop: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_lm_head: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_verify: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_spec_verify_loop: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_multi_slot_loop: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_loop_prep: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_loop_bf16_mv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_loop_finish: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_loop_cd: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_loop_copy: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_lm_head: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_argmax_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_dn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1827,14 +2227,51 @@ pub struct Qwen4Engine {
 }
 
 impl Qwen4Engine {
+    #[allow(dead_code)]
     pub fn new(
-        mut ctx: Metal4Context,
+        ctx: Metal4Context,
         model_dir: &Path,
         cfg: Qwen4Config,
         max_seq: usize,
     ) -> Result<Self, String> {
+        Self::new_with_loop(ctx, model_dir, cfg, max_seq, None)
+    }
+
+    pub fn new_with_loop(
+        mut ctx: Metal4Context,
+        model_dir: &Path,
+        cfg: Qwen4Config,
+        max_seq: usize,
+        loop_opts: Option<&Qwen4LoopOptions>,
+    ) -> Result<Self, String> {
         let max_seq = (max_seq.max(256) + 3) & !3;
         let (weights, ple_reader) = Qwen4Weights::load(&mut ctx, model_dir, &cfg)?;
+
+        let (loop_rt, exec_layers) = if let Some(opts) = loop_opts.filter(|o| o.depth > 1) {
+            let (rt, sched) = Qwen4LoopRuntime::load(&mut ctx, opts, cfg.num_layers)?;
+            eprintln!(
+                "[sinter] Loaded Qwen4 recurrent-depth loop adapter: T={} (core L{}..{}, {} exec layers, {:.1} MB, loopcd_omega={:.2})",
+                rt.depth,
+                rt.core_start,
+                rt.core_end,
+                sched.len(),
+                rt.adapter_bytes as f64 / 1e6,
+                rt.cd_omega
+            );
+            (Some(rt), sched)
+        } else {
+            (None, (0..cfg.num_layers).collect::<Vec<usize>>())
+        };
+        let dummy_loop_desc = ctx.alloc_shared(std::mem::size_of::<Qwen4LoopStateDesc>())?;
+
+        let mut num_exec_linear = 0usize;
+        let mut num_exec_full = 0usize;
+        for &phys_i in &exec_layers {
+            match weights.layers[phys_i].attn {
+                Qwen4AttnWeights::Linear { .. } => num_exec_linear += 1,
+                Qwen4AttnWeights::Full { .. } => num_exec_full += 1,
+            }
+        }
 
         let shader_src = format!("{}{}", cfg.shader_header(), QWEN4_SHADER);
         let lib = ctx.compile_library(&shader_src)?;
@@ -1842,10 +2279,18 @@ impl Qwen4Engine {
         let spec_lib = ctx.compile_library(&spec_src)?;
 
         let p_persistent = ctx.make_pipeline(&lib, "qwen4_persistent_step", true, Some(256))?;
+        let p_persistent_loop = ctx.make_pipeline(&lib, "qwen4_persistent_step_loop", true, Some(256))?;
         let p_lm_head = ctx.make_pipeline(&lib, "q4_lm_head_argmax", false, None)?;
         let p_argmax = ctx.make_pipeline(&lib, "q4_argmax_final_256", false, None)?;
         let p_spec_verify = ctx.make_pipeline(&spec_lib, "qwen4_persistent_verify_b5", true, Some(256))?;
+        let p_spec_verify_loop = ctx.make_pipeline(&spec_lib, "qwen4_persistent_verify_b5_loop", true, Some(256))?;
         let p_multi_slot = ctx.make_pipeline(&spec_lib, "qwen4_persistent_multi_slot", true, Some(256))?;
+        let p_multi_slot_loop = ctx.make_pipeline(&spec_lib, "qwen4_persistent_multi_slot_loop", true, Some(256))?;
+        let p_loop_prep = ctx.make_pipeline(&lib, "q4_loop_prep_batch", false, None)?;
+        let p_loop_bf16_mv = ctx.make_pipeline(&lib, "q4_loop_bf16_mv_batch", false, None)?;
+        let p_loop_finish = ctx.make_pipeline(&lib, "q4_loop_finish_batch", false, None)?;
+        let p_loop_cd = ctx.make_pipeline(&lib, "q4_loop_cd_batch", false, None)?;
+        let p_loop_copy = ctx.make_pipeline(&lib, "q4_loop_copy_batch", false, None)?;
         let p_spec_lm_head = ctx.make_pipeline(&spec_lib, "q4_spec_lm_head_b5", false, None)?;
         let p_spec_argmax_final = ctx.make_pipeline(&spec_lib, "q4_spec_argmax_final_b", false, None)?;
         let p_spec_commit_dn = ctx.make_pipeline(&spec_lib, "q4_spec_commit_dn_all30", false, None)?;
@@ -1872,18 +2317,18 @@ impl Qwen4Engine {
         let p_moe_reduce_inj = ctx.make_pipeline(&lib, "q4_moe_reduce_inject_batch", false, None)?;
         let p_prescale_row = ctx.make_pipeline(&lib, "q4_prescale_row", false, None)?;
 
-        let mut dn_conv_states = Vec::with_capacity(cfg.num_linear_layers);
-        let mut dn_rec_states = Vec::with_capacity(cfg.num_linear_layers);
-        let mut kv_k_caches = Vec::with_capacity(cfg.num_full_layers);
-        let mut kv_v_caches = Vec::with_capacity(cfg.num_full_layers);
-        let mut idx_raw_k_caches = Vec::with_capacity(cfg.num_full_layers);
-        let mut idx_blk_k_caches = Vec::with_capacity(cfg.num_full_layers);
+        let mut dn_conv_states = Vec::with_capacity(num_exec_linear);
+        let mut dn_rec_states = Vec::with_capacity(num_exec_linear);
+        let mut kv_k_caches = Vec::with_capacity(num_exec_full);
+        let mut kv_v_caches = Vec::with_capacity(num_exec_full);
+        let mut idx_raw_k_caches = Vec::with_capacity(num_exec_full);
+        let mut idx_blk_k_caches = Vec::with_capacity(num_exec_full);
 
-        for _ in 0..cfg.num_linear_layers {
+        for _ in 0..num_exec_linear {
             dn_conv_states.push(ctx.alloc_shared(8192 * 4 * 4)?);
             dn_rec_states.push(ctx.alloc_shared(32 * 128 * 128 * 4)?);
         }
-        for _ in 0..cfg.num_full_layers {
+        for _ in 0..num_exec_full {
             kv_k_caches.push(ctx.alloc_shared(2 * max_seq * 256 * 2)?);
             kv_v_caches.push(ctx.alloc_shared(2 * max_seq * 256 * 2)?);
             idx_raw_k_caches.push(ctx.alloc_shared(max_seq * 128 * 2)?);
@@ -1928,7 +2373,7 @@ impl Qwen4Engine {
             out_val: ctx.alloc_shared(64)?,
             out_idx: ctx.alloc_shared(64)?,
             grid_bar: ctx.alloc_shared(256)?,
-            layer_descs: ctx.alloc_shared(cfg.num_layers * std::mem::size_of::<Qwen4LayerDesc>())?,
+            layer_descs: ctx.alloc_shared(exec_layers.len() * std::mem::size_of::<Qwen4LayerDesc>())?,
             scratch_desc: ctx.alloc_shared(std::mem::size_of::<Qwen4ScratchDesc>())?,
             run_args: ctx.alloc_shared(64)?,
             lm_args: ctx.alloc_shared(64)?,
@@ -1967,12 +2412,12 @@ impl Qwen4Engine {
             bucket_slot: ctx.alloc_shared(bmax * 8 * 4)?,
             inter: ctx.alloc_shared(bmax * 9 * 512 * 4)?,
             down_tmp: ctx.alloc_shared(bmax * 9 * 2048 * 4)?,
-            args_ring: ctx.alloc_shared(2048 * 64)?,
+            args_ring: ctx.alloc_shared(4096 * 64)?,
         };
 
         let sb = QWEN4_MAX_SPEC_B;
         let max_blocks = (max_seq / 4).max(64);
-        let n_lin = cfg.num_linear_layers;
+        let n_lin = num_exec_linear;
         let spec = SpecBufs {
             hidden_hc: ctx.alloc_shared(sb * HC_DIM * 4)?,
             hc_normed: ctx.alloc_shared(sb * HC_DIM * 4)?,
@@ -2016,7 +2461,7 @@ impl Qwen4Engine {
             lm_args: ctx.alloc_shared(64)?,
             commit_descs: ctx.alloc_shared(n_lin * std::mem::size_of::<Q4CommitLinearDesc>())?,
             commit_args: ctx.alloc_shared(64)?,
-            multi_slot_meta: ctx.alloc_shared(cfg.num_layers * std::mem::size_of::<Qwen4MultiSlotMeta>())?,
+            multi_slot_meta: ctx.alloc_shared(exec_layers.len() * std::mem::size_of::<Qwen4MultiSlotMeta>())?,
             max_blocks,
         };
 
@@ -2025,11 +2470,12 @@ impl Qwen4Engine {
 
         // Populate layer descriptors + commit descriptors + scratch descriptors
         {
-            let descs = buf_slice_mut::<Qwen4LayerDesc>(&sc.layer_descs, cfg.num_layers);
+            let descs = buf_slice_mut::<Qwen4LayerDesc>(&sc.layer_descs, exec_layers.len());
             let cdescs = buf_slice_mut::<Q4CommitLinearDesc>(&spec.commit_descs, n_lin);
             let mut lin_i = 0usize;
             let mut full_i = 0usize;
-            for (i, lw) in weights.layers.iter().enumerate() {
+            for (i, &phys_i) in exec_layers.iter().enumerate() {
+                let lw = &weights.layers[phys_i];
                 let (is_linear, lin_idx_u, in0, in1, in2, in3, out_p, aux0, aux1, aux2, aux3, s0, s1, s2, s3) =
                     match lw.attn {
                         Qwen4AttnWeights::Linear {
@@ -2247,6 +2693,11 @@ impl Qwen4Engine {
             pos: 0,
             last_ple_ms: 0.0,
             last_gpu_ms: 0.0,
+            exec_layers,
+            num_exec_linear,
+            num_exec_full,
+            loop_rt,
+            dummy_loop_desc,
             dn_conv_states,
             dn_rec_states,
             kv_k_caches,
@@ -2259,10 +2710,18 @@ impl Qwen4Engine {
             pf,
             spec,
             p_persistent,
+            p_persistent_loop,
             p_lm_head,
             p_argmax,
             p_spec_verify,
+            p_spec_verify_loop,
             p_multi_slot,
+            p_multi_slot_loop,
+            p_loop_prep,
+            p_loop_bf16_mv,
+            p_loop_finish,
+            p_loop_cd,
+            p_loop_copy,
             p_spec_lm_head,
             p_spec_argmax_final,
             p_spec_commit_dn,
@@ -2301,6 +2760,11 @@ impl Qwen4Engine {
     pub fn total_weight_bytes(&self) -> u64 {
         self.weights.total_weight_bytes
             + self.mtp.as_ref().map_or(0, |m| m.weights.total_weight_bytes)
+            + self.loop_rt.as_ref().map_or(0, |l| l.adapter_bytes)
+    }
+
+    pub fn loop_depth(&self) -> usize {
+        self.loop_rt.as_ref().map_or(1, |l| l.depth)
     }
 
     pub fn load_seconds(&self) -> f64 {
@@ -2527,20 +2991,26 @@ impl Qwen4Engine {
             token_id,
             pos: self.pos,
             max_seq: self.max_seq as u32,
-            num_layers: self.cfg.num_layers as u32,
+            num_layers: self.exec_layers.len() as u32,
             eps: self.cfg.rms_norm_eps,
             stage_mask: 0xFF,
-            _pad1: 0,
+            has_loop: if self.loop_rt.is_some() { 1 } else { 0 },
             _pad2: 0,
         };
 
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 decode encoder failed")?;
 
-        // Dispatch 1: ALL 40 layers + PLE + 81 Hyper-Connections + DeltaNet + QSA FullAttn + MoE in ONE persistent kernel!
+        // Dispatch 1: ALL 40 (or 56/72 looped) layers + PLE + Hyper-Connections + DeltaNet + QSA FullAttn + MoE in ONE persistent kernel!
         // persistent_tgs must be a multiple of 4 for stream-local HC parallelism!
         let dispatch_tgs = (self.ctx.persistent_tgs & !3).max(16);
-        enc.setComputePipelineState(&self.p_persistent);
+        if let Some(ref lrt) = self.loop_rt {
+            enc.setComputePipelineState(&self.p_persistent_loop);
+            self.ctx.bind_buf(&lrt.state_b1_desc, 0, 4);
+        } else {
+            enc.setComputePipelineState(&self.p_persistent);
+            self.ctx.bind_buf(&self.dummy_loop_desc, 0, 4);
+        }
         self.ctx.bind_buf(&self.sc.layer_descs, 0, 0);
         self.ctx.bind_buf(&self.sc.scratch_desc, 0, 1);
         self.ctx.bind_buf(&self.sc.grid_bar, 0, 2);
@@ -2629,12 +3099,13 @@ impl Qwen4Engine {
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 prefill encoder failed")?;
         let args_ptr = self.pf.args_ring.contents().as_ptr() as *mut u8;
-        let mut arg_slot = 0usize;
+        let arg_slot = std::cell::Cell::new(0usize);
 
-        let mut push_args = |m: u32, k: u32, p0: u32| -> u64 {
-            let off = (arg_slot * 64) as u64;
+        let push_args = |m: u32, k: u32, p0: u32| -> u64 {
+            let slot = arg_slot.get();
+            let off = (slot * 64) as u64;
             unsafe {
-                *(args_ptr.add(arg_slot * 64) as *mut BatchArgs) = BatchArgs {
+                *(args_ptr.add(slot * 64) as *mut BatchArgs) = BatchArgs {
                     b: b as u32,
                     m,
                     k,
@@ -2645,7 +3116,16 @@ impl Qwen4Engine {
                     _pad: 0,
                 };
             }
-            arg_slot += 1;
+            arg_slot.set(slot + 1);
+            off
+        };
+        let push_loop_args = |la: Q4LoopBatchArgs| -> u64 {
+            let slot = arg_slot.get();
+            let off = (slot * 64) as u64;
+            unsafe {
+                *(args_ptr.add(slot * 64) as *mut Q4LoopBatchArgs) = la;
+            }
+            arg_slot.set(slot + 1);
             off
         };
 
@@ -2668,7 +3148,91 @@ impl Qwen4Engine {
         let mut lin_i = 0usize;
         let mut full_i = 0usize;
 
-        for lw in &self.weights.layers {
+        for (exec_i, &phys_i) in self.exec_layers.iter().enumerate() {
+            let lw = &self.weights.layers[phys_i];
+
+            // Optional loop adapter pre-op (WorkspaceEntry / CrossPassMixer)
+            if let Some(ref lrt) = self.loop_rt {
+                let st = lrt.steps_cpu[exec_i];
+                if st.pre_op != 0 {
+                    let is_entry = st.pre_op == 1;
+                    let k_in = if is_entry { 16384u32 } else { 8192u32 };
+                    let a_prep = push_loop_args(Q4LoopBatchArgs {
+                        b: b as u32,
+                        op: st.pre_op,
+                        delta_rms: st.delta_rms,
+                        flags: 0,
+                        m: 0,
+                        k: k_in,
+                        cd_omega: 0.0,
+                        _pad: 0,
+                    });
+                    enc.setComputePipelineState(&self.p_loop_prep);
+                    ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
+                    ctx.bind_buf(&lrt.pf_anchor, 0, 1);
+                    ctx.bind_buf(&lrt.pf_m_prev, 0, 2);
+                    ctx.bind_addr(if is_entry { st.norm_a } else { st.norm_s }, 3);
+                    ctx.bind_addr(st.norm_s, 4);
+                    ctx.bind_buf(&lrt.pf_norm_cat, 0, 5);
+                    ctx.bind_buf(&lrt.pf_rms_buf, 0, 6);
+                    ctx.bind_buf(&self.pf.args_ring, a_prep, 7);
+                    enc.setArgumentTable(Some(&ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
+                    ctx.barrier_dispatch(&enc);
+
+                    let a_mva = push_loop_args(Q4LoopBatchArgs {
+                        b: b as u32,
+                        op: st.pre_op,
+                        delta_rms: st.delta_rms,
+                        flags: 16384, // X stride = 16384 in pf_norm_cat
+                        m: 128,
+                        k: k_in,
+                        cd_omega: 0.0,
+                        _pad: 0,
+                    });
+                    enc.setComputePipelineState(&self.p_loop_bf16_mv);
+                    ctx.bind_addr(st.mat_a, 0);
+                    ctx.bind_buf(&lrt.pf_norm_cat, 0, 1);
+                    ctx.bind_buf(&lrt.pf_low, 0, 2);
+                    ctx.bind_buf(&self.pf.args_ring, a_mva, 3);
+                    enc.setArgumentTable(Some(&ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(128 / 8, b, 1), mtl_size(256, 1, 1));
+                    ctx.barrier_dispatch(&enc);
+
+                    let a_mvb = push_loop_args(Q4LoopBatchArgs {
+                        b: b as u32,
+                        op: st.pre_op,
+                        delta_rms: st.delta_rms,
+                        flags: 128, // X stride = 128 in pf_low
+                        m: 8192,
+                        k: 128,
+                        cd_omega: 0.0,
+                        _pad: 0,
+                    });
+                    enc.setComputePipelineState(&self.p_loop_bf16_mv);
+                    ctx.bind_addr(st.mat_b, 0);
+                    ctx.bind_buf(&lrt.pf_low, 0, 1);
+                    ctx.bind_buf(&lrt.pf_delta, 0, 2);
+                    ctx.bind_buf(&self.pf.args_ring, a_mvb, 3);
+                    enc.setArgumentTable(Some(&ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 8, b, 1), mtl_size(256, 1, 1));
+                    ctx.barrier_dispatch(&enc);
+
+                    enc.setComputePipelineState(&self.p_loop_finish);
+                    ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
+                    ctx.bind_buf(&lrt.pf_anchor, 0, 1);
+                    ctx.bind_buf(&lrt.pf_norm_cat, 0, 2);
+                    ctx.bind_buf(&lrt.pf_delta, 0, 3);
+                    ctx.bind_buf(&lrt.pf_rms_buf, 0, 4);
+                    ctx.bind_addr(st.gate0, 5);
+                    ctx.bind_addr(st.gate1, 6);
+                    ctx.bind_buf(&self.pf.args_ring, a_prep, 7);
+                    enc.setArgumentTable(Some(&ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
+                    ctx.barrier_dispatch(&enc);
+                }
+            }
+
             // Optional PLE layer (layer == 1)
             if let Some(p) = lw.ple {
                 // key_proj [8192, 2048] + val_proj [2048, 2048] via MMA GEMM
@@ -3062,6 +3626,54 @@ impl Qwen4Engine {
                 enc.setArgumentTable(Some(&ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, b, 1), mtl_size(256, 1, 1));
                 ctx.barrier_dispatch(&enc);
+            }
+
+            // Optional post-layer loop state save (anchor / m_prev / m0) + LoopCD-Hidden
+            if let Some(ref lrt) = self.loop_rt {
+                let st = lrt.steps_cpu[exec_i];
+                if (st.post_flags & 7) != 0 {
+                    let a_cp = push_loop_args(Q4LoopBatchArgs {
+                        b: b as u32,
+                        op: 0,
+                        delta_rms: 0,
+                        flags: st.post_flags & 7,
+                        m: 0,
+                        k: 0,
+                        cd_omega: 0.0,
+                        _pad: 0,
+                    });
+                    enc.setComputePipelineState(&self.p_loop_copy);
+                    ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
+                    ctx.bind_buf(&lrt.pf_anchor, 0, 1);
+                    ctx.bind_buf(&lrt.pf_m_prev, 0, 2);
+                    ctx.bind_buf(&lrt.pf_m0, 0, 3);
+                    ctx.bind_buf(&self.pf.args_ring, a_cp, 4);
+                    enc.setArgumentTable(Some(&ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size((b * 2048 + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    ctx.barrier_dispatch(&enc);
+                }
+                if (st.post_flags & 8) != 0 && st.cd_omega != 0.0 {
+                    let a_cd = push_loop_args(Q4LoopBatchArgs {
+                        b: b as u32,
+                        op: 0,
+                        delta_rms: 0,
+                        flags: 0,
+                        m: 0,
+                        k: 0,
+                        cd_omega: st.cd_omega,
+                        _pad: 0,
+                    });
+                    enc.setComputePipelineState(&self.p_loop_cd);
+                    ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
+                    ctx.bind_buf(&lrt.pf_m0, 0, 1);
+                    ctx.bind_buf(&self.pf.args_ring, a_cd, 2);
+                    enc.setArgumentTable(Some(&ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
+                    ctx.barrier_dispatch(&enc);
+                }
             }
         }
 
@@ -3462,7 +4074,7 @@ impl Qwen4Engine {
             b: b as u32,
             pos0: self.pos,
             max_seq: self.max_seq as u32,
-            num_layers: self.cfg.num_layers as u32,
+            num_layers: self.exec_layers.len() as u32,
             eps: self.cfg.rms_norm_eps,
             max_blocks: self.spec.max_blocks as u32,
             stage_mask: 0x1FF,
@@ -3476,8 +4088,14 @@ impl Qwen4Engine {
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 spec encoder failed")?;
 
-        // Dispatch 1: ALL 40 layers persistent verify for B=1..5!
-        enc.setComputePipelineState(&self.p_spec_verify);
+        // Dispatch 1: ALL 40 (or 56/72 looped) layers persistent verify for B=1..5!
+        if let Some(ref lrt) = self.loop_rt {
+            enc.setComputePipelineState(&self.p_spec_verify_loop);
+            self.ctx.bind_buf(&lrt.state_spec_desc, 0, 5);
+        } else {
+            enc.setComputePipelineState(&self.p_spec_verify);
+            self.ctx.bind_buf(&self.dummy_loop_desc, 0, 5);
+        }
         self.ctx.bind_buf(&self.sc.layer_descs, 0, 0);
         self.ctx.bind_buf(&self.spec.scratch_desc, 0, 1);
         self.ctx.bind_buf(&self.sc.grid_bar, 0, 2);
@@ -3543,8 +4161,8 @@ impl Qwen4Engine {
         if self.extra_slots[idx].is_some() {
             return Ok(());
         }
-        let n_lin = self.cfg.num_linear_layers;
-        let n_full = self.cfg.num_full_layers;
+        let n_lin = self.num_exec_linear;
+        let n_full = self.num_exec_full;
         let mut dn_conv_states = Vec::with_capacity(n_lin);
         let mut dn_rec_states = Vec::with_capacity(n_lin);
         let mut kv_k_caches = Vec::with_capacity(n_full);
@@ -3727,11 +4345,12 @@ impl Qwen4Engine {
         {
             let metas = buf_slice_mut::<Qwen4MultiSlotMeta>(
                 &self.spec.multi_slot_meta,
-                self.cfg.num_layers,
+                self.exec_layers.len(),
             );
             let mut lin_i = 0usize;
             let mut full_i = 0usize;
-            for (l_idx, lw) in self.weights.layers.iter().enumerate() {
+            for (l_idx, &phys_i) in self.exec_layers.iter().enumerate() {
+                let lw = &self.weights.layers[phys_i];
                 let mut m = Qwen4MultiSlotMeta::default();
                 match lw.attn {
                     Qwen4AttnWeights::Linear { .. } => {
@@ -3793,7 +4412,7 @@ impl Qwen4Engine {
             b: b as u32,
             pos0: 0,
             max_seq: self.max_seq as u32,
-            num_layers: self.cfg.num_layers as u32,
+            num_layers: self.exec_layers.len() as u32,
             eps: self.cfg.rms_norm_eps,
             max_blocks: self.spec.max_blocks as u32,
             stage_mask: 0x1FF,
@@ -3807,8 +4426,14 @@ impl Qwen4Engine {
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 multi-slot encoder failed")?;
 
-        // Dispatch 1: ALL 40 layers persistent multi-slot decode!
-        enc.setComputePipelineState(&self.p_multi_slot);
+        // Dispatch 1: ALL 40 (or 56/72 looped) layers persistent multi-slot decode!
+        if let Some(ref lrt) = self.loop_rt {
+            enc.setComputePipelineState(&self.p_multi_slot_loop);
+            self.ctx.bind_buf(&lrt.state_spec_desc, 0, 5);
+        } else {
+            enc.setComputePipelineState(&self.p_multi_slot);
+            self.ctx.bind_buf(&self.dummy_loop_desc, 0, 5);
+        }
         self.ctx.bind_buf(&self.sc.layer_descs, 0, 0);
         self.ctx.bind_buf(&self.spec.scratch_desc, 0, 1);
         self.ctx.bind_buf(&self.sc.grid_bar, 0, 2);
@@ -3885,7 +4510,7 @@ impl Qwen4Engine {
         self.ctx.bind_buf(&self.spec.commit_args, 0, 1);
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            mtl_size(32, self.cfg.num_linear_layers, 1),
+            mtl_size(32, self.num_exec_linear, 1),
             mtl_size(256, 1, 1),
         );
         self.ctx.barrier_dispatch(&enc);
@@ -3896,7 +4521,7 @@ impl Qwen4Engine {
         self.ctx.bind_buf(&self.spec.commit_args, 0, 1);
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            mtl_size(16, self.cfg.num_linear_layers, 1),
+            mtl_size(16, self.num_exec_linear, 1),
             mtl_size(128, 1, 1),
         );
         self.ctx.barrier_dispatch(&enc);
@@ -4099,17 +4724,23 @@ impl Qwen4Engine {
                     token_id: 760,
                     pos: eng.pos,
                     max_seq: eng.max_seq as u32,
-                    num_layers: eng.cfg.num_layers as u32,
+                    num_layers: eng.exec_layers.len() as u32,
                     eps: eng.cfg.rms_norm_eps,
                     stage_mask: mask,
-                    _pad1: 0,
+                    has_loop: if eng.loop_rt.is_some() { 1 } else { 0 },
                     _pad2: 0,
                 };
                 let t0 = Instant::now();
                 let cb = eng.ctx.new_command_buffer4()?;
                 let enc = cb.computeCommandEncoder().ok_or("xray enc")?;
                 if mask != 0 {
-                    enc.setComputePipelineState(&eng.p_persistent);
+                    if let Some(ref lrt) = eng.loop_rt {
+                        enc.setComputePipelineState(&eng.p_persistent_loop);
+                        eng.ctx.bind_buf(&lrt.state_b1_desc, 0, 4);
+                    } else {
+                        enc.setComputePipelineState(&eng.p_persistent);
+                        eng.ctx.bind_buf(&eng.dummy_loop_desc, 0, 4);
+                    }
                     eng.ctx.bind_buf(&eng.sc.layer_descs, 0, 0);
                     eng.ctx.bind_buf(&eng.sc.scratch_desc, 0, 1);
                     eng.ctx.bind_buf(&eng.sc.grid_bar, 0, 2);
@@ -4182,7 +4813,7 @@ impl Qwen4Engine {
                     b: b as u32,
                     pos0: eng.pos,
                     max_seq: eng.max_seq as u32,
-                    num_layers: eng.cfg.num_layers as u32,
+                    num_layers: eng.exec_layers.len() as u32,
                     eps: eng.cfg.rms_norm_eps,
                     max_blocks: eng.spec.max_blocks as u32,
                     stage_mask: mask,
@@ -4195,7 +4826,13 @@ impl Qwen4Engine {
                 let cb = eng.ctx.new_command_buffer4()?;
                 let enc = cb.computeCommandEncoder().ok_or("spec xray enc")?;
                 if mask != 0 {
-                    enc.setComputePipelineState(&eng.p_spec_verify);
+                    if let Some(ref lrt) = eng.loop_rt {
+                        enc.setComputePipelineState(&eng.p_spec_verify_loop);
+                        eng.ctx.bind_buf(&lrt.state_spec_desc, 0, 5);
+                    } else {
+                        enc.setComputePipelineState(&eng.p_spec_verify);
+                        eng.ctx.bind_buf(&eng.dummy_loop_desc, 0, 5);
+                    }
                     eng.ctx.bind_buf(&eng.sc.layer_descs, 0, 0);
                     eng.ctx.bind_buf(&eng.spec.scratch_desc, 0, 1);
                     eng.ctx.bind_buf(&eng.sc.grid_bar, 0, 2);
@@ -4261,10 +4898,12 @@ impl Qwen4Engine {
     pub fn bench_qwen4(&mut self, model_dir: &Path, ref_json: Option<&Path>) -> Result<(), String> {
         println!(
             "=== sinter Qwen4-35B-A3B Native Metal 4 Benchmark ===\n\
-             Config: {}\n\
+             Config: {} (loop T={}, {} exec layers)\n\
              Loaded GPU backbone: {:.2} GB in {:.2}s (PLE n-gram tables zero-copy mmap'd — ~12 GB RAM saved!)\n\
              Persistent kernel: max_threads={} persistent_tgs={}",
             self.cfg.summary_line(),
+            self.loop_depth(),
+            self.exec_layers.len(),
             self.total_weight_bytes() as f64 / 1e9,
             self.load_seconds(),
             self.p_persistent.maxTotalThreadsPerThreadgroup(),
@@ -4522,6 +5161,7 @@ mod tests {
             .expect("compile qwen4.metal");
         for (name, persistent) in [
             ("qwen4_persistent_step", true),
+            ("qwen4_persistent_step_loop", true),
             ("q4_lm_head_argmax", false),
             ("q4_argmax_final_256", false),
             ("q4_gemm_mma", false),
@@ -4529,6 +5169,11 @@ mod tests {
             ("q4_moe_gate_up_bucket_mma", false),
             ("q4_moe_down_bucket_mma", false),
             ("q4_prescale_row", false),
+            ("q4_loop_prep_batch", false),
+            ("q4_loop_bf16_mv_batch", false),
+            ("q4_loop_finish_batch", false),
+            ("q4_loop_cd_batch", false),
+            ("q4_loop_copy_batch", false),
         ] {
             let _ = ctx
                 .make_pipeline(&main_lib, name, persistent, if persistent { Some(256) } else { None })
@@ -4540,7 +5185,9 @@ mod tests {
             .expect("compile qwen4_spec.metal");
         for (name, persistent) in [
             ("qwen4_persistent_verify_b5", true),
+            ("qwen4_persistent_verify_b5_loop", true),
             ("qwen4_persistent_multi_slot", true),
+            ("qwen4_persistent_multi_slot_loop", true),
             ("q4_spec_lm_head_b5", false),
             ("q4_spec_argmax_final_b", false),
             ("q4_spec_commit_dn_all30", false),
@@ -4567,5 +5214,193 @@ mod tests {
                 .make_pipeline(&mtp_lib, name, persistent, if persistent { Some(256) } else { None })
                 .expect(name);
         }
+    }
+
+    #[test]
+    fn qwen4_loop_ops_match_fp32_reference() {
+        let mut ctx = Metal4Context::new().expect("Metal4Context::new");
+        let mut freqs = String::new();
+        for i in 0..32usize {
+            let inv = 1.0f64 / 10_000_000.0f64.powf((2 * i) as f64 / 64.0);
+            freqs.push_str(&format!("{:.10e}f, ", inv));
+        }
+        let hdr = format!(
+            "#define Q4_OUTPUT_GATE_SIGMOID 1\n\
+             #define Q4_ROTARY_DIM 64u\n\
+             #define Q4_ROPE_HALF 32u\n\
+             #define Q4_IDX_BUDGET 2048u\n\
+             #define Q4_IDX_COMPRESS 4u\n\
+             #define Q4_IDX_TOPK 512u\n\
+             constant float Q4_ROPE_INV_FREQ[32] = {{ {freqs} }};\n"
+        );
+        let lib = ctx
+            .compile_library(&format!("{hdr}{}", include_str!("../shaders/qwen4.metal")))
+            .expect("compile qwen4.metal");
+        let p_prep = ctx.make_pipeline(&lib, "q4_loop_prep_batch", false, None).unwrap();
+        let p_mv = ctx.make_pipeline(&lib, "q4_loop_bf16_mv_batch", false, None).unwrap();
+        let p_fin = ctx.make_pipeline(&lib, "q4_loop_finish_batch", false, None).unwrap();
+        let p_cd = ctx.make_pipeline(&lib, "q4_loop_cd_batch", false, None).unwrap();
+
+        let f32_to_bf16_u16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+        let mut anchor_v = vec![0.0f32; 8192];
+        let mut mprev_v = vec![0.0f32; 8192];
+        let mut norm_a_v = vec![0.0f32; 8192];
+        let mut norm_s_v = vec![0.0f32; 8192];
+        let mut gs_v = vec![0.0f32; 8192];
+        let mut gm_v = vec![0.0f32; 8192];
+        for i in 0..8192 {
+            let f = i as f32;
+            anchor_v[i] = (f * 0.013 + 0.3).sin() * 1.4;
+            mprev_v[i] = (f * 0.019 - 0.7).cos() * 1.8;
+            norm_a_v[i] = 0.9 + 0.2 * (f * 0.007).sin();
+            norm_s_v[i] = 1.1 - 0.15 * (f * 0.011).cos();
+            gs_v[i] = 0.03 * (f * 0.005).sin();
+            gm_v[i] = 0.004 * (f * 0.009).cos();
+        }
+        // Inject a massive outlier channel (> 8 * rms) in stream 2 to verify LoopCD outlier guard
+        mprev_v[2 * 2048 + 77] = 55.0;
+
+        let mut mat_a_bf = vec![0u16; 128 * 16384];
+        let mut mat_b_bf = vec![0u16; 8192 * 128];
+        for r in 0..128 {
+            for k in 0..16384 {
+                let v = (((r * 31 + k * 7) % 97) as f32 - 48.0) * 0.0005;
+                mat_a_bf[r * 16384 + k] = f32_to_bf16_u16(v);
+            }
+        }
+        for c in 0..8192 {
+            for r in 0..128 {
+                let v = (((c * 13 + r * 19) % 89) as f32 - 44.0) * 0.001;
+                mat_b_bf[c * 128 + r] = f32_to_bf16_u16(v);
+            }
+        }
+
+        // Exact FP32 reference for HCWorkspaceEntry (delta_rms_match = true)
+        let mut ns = vec![0.0f32; 8192];
+        let mut na = vec![0.0f32; 8192];
+        let mut rms_a = [0.0f32; 4];
+        for s in 0..4 {
+            let base = s * 2048;
+            let ms_m: f32 = mprev_v[base..base + 2048].iter().map(|x| x * x).sum::<f32>() / 2048.0;
+            let inv_s = 1.0 / (ms_m + 1e-6f32).sqrt();
+            let ms_a: f32 = anchor_v[base..base + 2048].iter().map(|x| x * x).sum::<f32>() / 2048.0;
+            rms_a[s] = (ms_a + 1e-6f32).sqrt();
+            let inv_a = 1.0 / rms_a[s];
+            for i in 0..2048 {
+                ns[base + i] = mprev_v[base + i] * inv_s * norm_s_v[base + i];
+                na[base + i] = anchor_v[base + i] * inv_a * norm_a_v[base + i];
+            }
+        }
+        let mut cat = Vec::with_capacity(16384);
+        cat.extend_from_slice(&ns);
+        cat.extend_from_slice(&na);
+        let mut low_ref = vec![0.0f32; 128];
+        for r in 0..128 {
+            let mut acc = 0.0f32;
+            for k in 0..16384 {
+                acc += bf16_to_f32(mat_a_bf[r * 16384 + k]) * cat[k];
+            }
+            low_ref[r] = acc;
+        }
+        let mut delta_ref = vec![0.0f32; 8192];
+        for c in 0..8192 {
+            let mut acc = 0.0f32;
+            for r in 0..128 {
+                acc += bf16_to_f32(mat_b_bf[c * 128 + r]) * low_ref[r];
+            }
+            delta_ref[c] = acc;
+        }
+        let mut out_ref = vec![0.0f32; 8192];
+        for s in 0..4 {
+            let base = s * 2048;
+            let ms_d: f32 = delta_ref[base..base + 2048].iter().map(|x| x * x).sum::<f32>() / 2048.0;
+            let d_scl = rms_a[s] / (ms_d + 1e-6f32).sqrt();
+            for i in 0..2048 {
+                let idx = base + i;
+                let sh = ns[idx] * rms_a[s];
+                out_ref[idx] = anchor_v[idx] + gs_v[idx] * (sh - anchor_v[idx]) + gm_v[idx] * (delta_ref[idx] * d_scl);
+            }
+        }
+
+        // Run GPU WorkspaceEntry
+        let b_hid = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_anc = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_mpr = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_na = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_ns = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_cat = ctx.alloc_shared(16384 * 4).unwrap();
+        let b_rms = ctx.alloc_shared(64).unwrap();
+        let b_ma = ctx.alloc_shared(mat_a_bf.len() * 2).unwrap();
+        let b_mb = ctx.alloc_shared(mat_b_bf.len() * 2).unwrap();
+        let b_low = ctx.alloc_shared(128 * 4).unwrap();
+        let b_del = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_g0 = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_g1 = ctx.alloc_shared(8192 * 4).unwrap();
+        let b_args = ctx.alloc_shared(4 * 64).unwrap();
+        ctx.commit_residency();
+
+        buf_slice_mut::<f32>(&b_anc, 8192).copy_from_slice(&anchor_v);
+        buf_slice_mut::<f32>(&b_mpr, 8192).copy_from_slice(&mprev_v);
+        buf_slice_mut::<f32>(&b_na, 8192).copy_from_slice(&norm_a_v);
+        buf_slice_mut::<f32>(&b_ns, 8192).copy_from_slice(&norm_s_v);
+        buf_slice_mut::<u16>(&b_ma, mat_a_bf.len()).copy_from_slice(&mat_a_bf);
+        buf_slice_mut::<u16>(&b_mb, mat_b_bf.len()).copy_from_slice(&mat_b_bf);
+        buf_slice_mut::<f32>(&b_g0, 8192).copy_from_slice(&gs_v);
+        buf_slice_mut::<f32>(&b_g1, 8192).copy_from_slice(&gm_v);
+
+        let ap = b_args.contents().as_ptr() as *mut u8;
+        unsafe {
+            *(ap.add(0) as *mut Q4LoopBatchArgs) = Q4LoopBatchArgs { b: 1, op: 1, delta_rms: 1, flags: 0, m: 0, k: 16384, cd_omega: 0.0, _pad: 0 };
+            *(ap.add(64) as *mut Q4LoopBatchArgs) = Q4LoopBatchArgs { b: 1, op: 1, delta_rms: 1, flags: 16384, m: 128, k: 16384, cd_omega: 0.0, _pad: 0 };
+            *(ap.add(128) as *mut Q4LoopBatchArgs) = Q4LoopBatchArgs { b: 1, op: 1, delta_rms: 1, flags: 128, m: 8192, k: 128, cd_omega: 0.0, _pad: 0 };
+            *(ap.add(192) as *mut Q4LoopBatchArgs) = Q4LoopBatchArgs { b: 1, op: 0, delta_rms: 0, flags: 0, m: 0, k: 0, cd_omega: 0.15, _pad: 0 };
+        }
+
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&p_prep);
+        ctx.bind_buf(&b_hid, 0, 0); ctx.bind_buf(&b_anc, 0, 1); ctx.bind_buf(&b_mpr, 0, 2);
+        ctx.bind_buf(&b_na, 0, 3); ctx.bind_buf(&b_ns, 0, 4); ctx.bind_buf(&b_cat, 0, 5);
+        ctx.bind_buf(&b_rms, 0, 6); ctx.bind_buf(&b_args, 0, 7);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_mv);
+        ctx.bind_buf(&b_ma, 0, 0); ctx.bind_buf(&b_cat, 0, 1); ctx.bind_buf(&b_low, 0, 2); ctx.bind_buf(&b_args, 64, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(128 / 8, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        ctx.bind_buf(&b_mb, 0, 0); ctx.bind_buf(&b_low, 0, 1); ctx.bind_buf(&b_del, 0, 2); ctx.bind_buf(&b_args, 128, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 8, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_fin);
+        ctx.bind_buf(&b_hid, 0, 0); ctx.bind_buf(&b_anc, 0, 1); ctx.bind_buf(&b_cat, 0, 2);
+        ctx.bind_buf(&b_del, 0, 3); ctx.bind_buf(&b_rms, 0, 4); ctx.bind_buf(&b_g0, 0, 5);
+        ctx.bind_buf(&b_g1, 0, 6); ctx.bind_buf(&b_args, 0, 7);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, 1, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        let got = buf_slice::<f32>(&b_hid, 8192);
+        let max_err = got.iter().zip(out_ref.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "HCWorkspaceEntry GPU vs FP32 max_err={max_err}");
+
+        // Verify LoopCD-Hidden outlier preservation on stream 2 index 77 (value = 55.0)
+        buf_slice_mut::<f32>(&b_hid, 8192).copy_from_slice(&mprev_v);
+        let cb2 = ctx.new_command_buffer4().unwrap();
+        let enc2 = cb2.computeCommandEncoder().unwrap();
+        enc2.setComputePipelineState(&p_cd);
+        ctx.bind_buf(&b_hid, 0, 0); ctx.bind_buf(&b_anc, 0, 1); ctx.bind_buf(&b_args, 192, 2);
+        enc2.setArgumentTable(Some(&ctx.arg_table));
+        enc2.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, 1, 1), mtl_size(256, 1, 1));
+        enc2.endEncoding();
+        ctx.submit_and_wait4(&cb2).unwrap();
+        let cd_got = buf_slice::<f32>(&b_hid, 8192);
+        assert_eq!(cd_got[2 * 2048 + 77], 55.0, "LoopCD must preserve outlier channel untouched");
     }
 }

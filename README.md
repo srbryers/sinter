@@ -53,6 +53,17 @@ Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `m
 
 > **Live streaming comparison (`stream_generate`):** On the exact same 114-token structured JSON prompt (`temperature=0`, uncontended sequential runs, zero prefix cache), `sinter serve` completes 367 tokens in **4.40s (96.8 tok/s decode, 20.2 GB GPU RAM)** vs Apple `mlx-lm 0.32.3.dev26` `stream_generate` at **12.28s (31.2 tok/s decode, 31.3 GB active / 31.6 GB peak GPU RAM)** — **3.1x faster decode, 2.8x faster wall-clock, 35% less GPU RAM**. ([1x real-time 60 FPS video](https://x.com/srbryers/status/2128926575663972442))
 
+#### Looped Qwen4 Recurrent-Depth (`--loop-adapter sliderforthewin/Looped-Qwen4-35B-A3B`)
+
+Supports the 24 MB MIT-licensed recurrent-depth adapter (`HCWorkspaceEntry` + `HCCrossPassMixer` with exact `v4` `delta_rms_match` + optional outlier-guarded `LoopCD-Hidden`), looping `L12..L27` inside the same single persistent Metal 4 dispatch with **0 GB extra base weights** and full compatibility with prefill, `B = 1..4` multi-slot batching, and lossless MTP speculative decoding:
+
+| Mode | Exec Layers | Weight Footprint | Live HTTP Decode (MTP) | Notes |
+|---|---:|---:|---:|---|
+| **Stock `T = 1`** | 40 | 20.23 GB | **93.3 tok/s** (`86.6–97.6`) | Unchanged stock pipeline |
+| **Looped `T = 2`** | 56 (`1.40x`) | 20.26 GB | **70.0 tok/s** (`67.0–74.0`) | 3.2x faster than `mlx-lm` stock `T = 1` (`21.88 tok/s`) |
+| **Looped `T = 3`** | 72 (`1.80x`) | 20.26 GB | **56.3 tok/s** (`54.0–59.6`) | Base `48.25 tok/s`; stock MTP `67.5–73.9%` acc (`lossless_vs_b1=true`, `55.4 tok/s` 4-task avg) |
+| **Looped `T = 3` + `LoopCD 0.15`** | 72 (`1.80x`) | 20.26 GB | **51.3 tok/s** (`46.6–57.4`) | Per-stream `8 * rms` outlier-guarded extrapolation |
+
 ### Qwen3.6-35B-A3B (`mlx-community/Qwen3.6-35B-A3B-4bit`)
 
 Measured cold-first over live OpenAI-compatible HTTP streaming (`temperature=0`, default lossless 4-bit mode) on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx_lm` serving the exact same `mlx-community/Qwen3.6-35B-A3B-4bit` weights:
@@ -113,6 +124,12 @@ cargo build --release
 # Serve Qwen4-35B-A3B with one-command MTP (auto-extracts ONLY the 484 MB MTP head via HTTP Range!)
 sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
   --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
+  --port 8089
+
+# Or serve Looped Qwen4-35B-A3B (auto-downloads the 24 MB recurrent-depth adapter, T=2 or T=3)
+sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
+  --loop-adapter sliderforthewin/Looped-Qwen4-35B-A3B \
+  --loop-depth 3 \
   --port 8089
 
 # Or pre-pull just the 484 MB Qwen4 MTP head once (auto-discovered on future Qwen4 runs)
@@ -240,6 +257,9 @@ Key server flags:
 | `--no-speculative` | off | Disable speculative decoding (`B = 1` persistent only) |
 | `--moe-budget <n>` | `0` (exact) | Optional MoE-Spec max unique switch experts/layer during verification (e.g. `16`) |
 | `--moe-3bit` | off | Opt-in 3-bit MoE weight compression |
+| `--loop-adapter <path-or-repo>` | off | Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. `sliderforthewin/Looped-Qwen4-35B-A3B`) |
+| `--loop-depth <n>` | `3` | Recurrent loop depth `T` (`2` or `3`) when `--loop-adapter` is set |
+| `--loopcd-omega <f>` | `0.0` | Optional `LoopCD-Hidden` extrapolation weight (e.g. `0.15`) |
 | `--tgs <n>` | auto | Override auto-scaled persistent threadgroup count |
 
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/unload`.

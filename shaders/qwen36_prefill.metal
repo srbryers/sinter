@@ -25,6 +25,9 @@ using namespace metal;
 #ifndef Q36_EXP_BITS
 #define Q36_EXP_BITS 4u
 #endif
+#ifndef Q36_KV_INT8
+#define Q36_KV_INT8 0
+#endif
 #define Q36_NE_GB  ((Q36_NE_BITS  == 8u) ? 68ul : 36ul)
 #define Q36_EXP_GB ((Q36_EXP_BITS == 8u) ? 68ul : 36ul)
 
@@ -579,8 +582,45 @@ kernel void attn_qk_norm_rope_kv_batch(
         q_rope[(ulong)b * 4096 + h * 256 + tid] = out_v;
     } else {
         const ulong coff = ((ulong)h * (ulong)args.max_seq + (ulong)pos) * 256 + (ulong)tid;
+#if Q36_KV_INT8
+        if (args.add_residual != 2u) {
+            float vv = v_proj_out[(ulong)b * 512 + h * 256 + tid];
+            float k_am = simd_max(fabs(out_v));
+            if (lane == 0) sg_sq[sg] = k_am;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                float km = simd_max((lane < 8) ? sg_sq[lane] : 0.0f);
+                if (lane == 0) g_inv = km;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float k_max = g_inv;
+            float v_am = simd_max(fabs(vv));
+            if (lane == 0) sg_sq[sg] = v_am;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                float vm = simd_max((lane < 8) ? sg_sq[lane] : 0.0f);
+                if (lane == 0) g_inv = vm;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float v_max = g_inv;
+            float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+            float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+            ((device char*)k_cache)[coff] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
+            ((device char*)v_cache)[coff] = (char)rint(clamp(vv * v_inv, -127.0f, 127.0f));
+            if (tid == 0) {
+                const ulong sc_base = 2ul * (ulong)args.max_seq * 256ul;
+                const ulong soff = (ulong)h * (ulong)args.max_seq + (ulong)pos;
+                ((device float*)((device uchar*)k_cache + sc_base))[soff] = k_max * (1.0f / 127.0f);
+                ((device float*)((device uchar*)v_cache + sc_base))[soff] = v_max * (1.0f / 127.0f);
+            }
+        } else {
+            k_cache[coff] = half(out_v);
+            v_cache[coff] = half(v_proj_out[(ulong)b * 512 + h * 256 + tid]);
+        }
+#else
         k_cache[coff] = half(out_v);
         v_cache[coff] = half(v_proj_out[(ulong)b * 512 + h * 256 + tid]);
+#endif
     }
 }
 
@@ -622,8 +662,27 @@ kernel void attn_gqa_prefill_batch(
     float4 a0 = float4(0.0f), a1 = float4(0.0f);
 
     const ulong kv_head_base = (ulong)hkv * (ulong)args.max_seq * 256;
+#if Q36_KV_INT8
+    const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 256ul;
+    device const float* k_scales = (device const float*)((device const uchar*)k_cache + kv_sc_base);
+    device const float* v_scales = (device const float*)((device const uchar*)v_cache + kv_sc_base);
+#endif
     for (uint t = sg; t < seq_len; t += 8u) {
         const ulong t_off = kv_head_base + (ulong)t * 256 + (ulong)(lane * 8);
+#if Q36_KV_INT8
+        device const char4* kp = (device const char4*)((device const char*)k_cache + t_off);
+        device const char4* vp = (device const char4*)((device const char*)v_cache + t_off);
+        const ulong soff = (ulong)hkv * (ulong)args.max_seq + (ulong)t;
+        float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_scales[soff]);
+        float m_new = max(m_local, score);
+        float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
+        float p = exp(score - m_new);
+        l_local = l_local * alpha + p;
+        float pv = p * v_scales[soff];
+        a0 = a0 * alpha + float4(vp[0]) * pv;
+        a1 = a1 * alpha + float4(vp[1]) * pv;
+        m_local = m_new;
+#else
         device const half4* kp = (device const half4*)(k_cache + t_off);
         device const half4* vp = (device const half4*)(v_cache + t_off);
         float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * scale;
@@ -634,6 +693,7 @@ kernel void attn_gqa_prefill_batch(
         a0 = a0 * alpha + float4(vp[0]) * p;
         a1 = a1 * alpha + float4(vp[1]) * p;
         m_local = m_new;
+#endif
     }
 
     if (lane == 0) { sg_m[sg] = m_local; sg_l[sg] = l_local; }

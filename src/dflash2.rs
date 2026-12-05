@@ -519,6 +519,7 @@ pub struct Dflash2State {
     top16_val: Retained<ProtocolObject<dyn MTLBuffer>>, // [7, 16] f32
     top16_idx: Retained<ProtocolObject<dyn MTLBuffer>>, // [7, 16] u32
     draft_out: Retained<ProtocolObject<dyn MTLBuffer>>, // [8] u32
+    draft_conf: Retained<ProtocolObject<dyn MTLBuffer>>, // [8] f32
     args_ring: Retained<ProtocolObject<dyn MTLBuffer>>, // [256 * 64] u8
 
     // Pipelines
@@ -792,6 +793,7 @@ impl Dflash2State {
             top16_val: ctx.alloc_shared(7 * 16 * 4)?,
             top16_idx: ctx.alloc_shared(7 * 16 * 4)?,
             draft_out: ctx.alloc_shared(64)?,
+            draft_conf: ctx.alloc_shared(64)?,
             args_ring: ctx.alloc_shared(256 * 64)?,
             p_embed_gather,
             p_rmsnorm_batch,
@@ -1018,13 +1020,15 @@ impl Dflash2State {
         Ok(())
     }
 
-    /// Draft `block_size - 1` (7) tokens in parallel conditioned on `anchor_tok` at position `pos`!
-    pub fn draft(
+    /// Draft `block_size - 1` (7) tokens + per-position Top-16 bilinear softmax confidences `[7]`,
+    /// optionally trimming the draft LM head scan to `vocab_limit` (100% lossless via target verify!).
+    pub fn draft_with_conf(
         &mut self,
         ctx: &mut Metal4Context,
         anchor_tok: u32,
         pos: u32,
-    ) -> Result<Vec<u32>, String> {
+        vocab_limit: Option<u32>,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
         let t0 = Instant::now();
         let b = self.cfg.block_size; // 8
         let d1 = b - 1; // 7
@@ -1131,8 +1135,11 @@ impl Dflash2State {
             r: self.cfg.selector_rank as u32,
             k: n as u32,
         });
+        let lm_vocab = vocab_limit
+            .map(|v| (v as usize).min(self.cfg.vocab_size).max(16))
+            .unwrap_or(self.cfg.vocab_size);
         let a_lm = push_pod!(DfLmArgs {
-            vocab_size: self.cfg.vocab_size as u32,
+            vocab_size: lm_vocab as u32,
             d1: d1 as u32,
             top_k: self.cfg.selector_top_k as u32,
             _pad: 0,
@@ -1421,7 +1428,7 @@ impl Dflash2State {
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(d1, 1, 1), mtl_size(256, 1, 1));
         ctx.barrier_dispatch(&enc);
 
-        // 9. Rank-256 7-step Bilinear Candidate Selector -> draft_out[7]!
+        // 9. Rank-256 7-step Bilinear Candidate Selector -> draft_out[7] + draft_conf[7]!
         enc.setComputePipelineState(&self.p_bilinear_select);
         ctx.bind_addr(self.pred_cb_p, 0);
         ctx.bind_addr(self.succ_cb_p, 1);
@@ -1429,14 +1436,18 @@ impl Dflash2State {
         ctx.bind_buf(&self.top16_val, 0, 3);
         ctx.bind_buf(&self.top16_idx, 0, 4);
         ctx.bind_buf(&self.draft_out, 0, 5);
-        ctx.bind_buf(&self.args_ring, a_sel, 6);
+        ctx.bind_buf(&self.draft_conf, 0, 6);
+        ctx.bind_buf(&self.args_ring, a_sel, 7);
         enc.setArgumentTable(Some(&ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
 
         enc.endEncoding();
         ctx.submit_and_wait4(&cb)?;
         self.last_draft_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(buf_slice::<u32>(&self.draft_out, d1).to_vec())
+        Ok((
+            buf_slice::<u32>(&self.draft_out, d1).to_vec(),
+            buf_slice::<f32>(&self.draft_conf, d1).to_vec(),
+        ))
     }
 }
 
@@ -1574,6 +1585,7 @@ mod tests {
         let b_tv = ctx.alloc_shared(d1 * 16 * 4).unwrap();
         let b_ti = ctx.alloc_shared(d1 * 16 * 4).unwrap();
         let b_do = ctx.alloc_shared(64).unwrap();
+        let b_dc = ctx.alloc_shared(64).unwrap();
         let b_sa = ctx.alloc_shared(64).unwrap();
         ctx.commit_residency();
 
@@ -1630,7 +1642,8 @@ mod tests {
         ctx.bind_buf(&b_tv, 0, 3);
         ctx.bind_buf(&b_ti, 0, 4);
         ctx.bind_buf(&b_do, 0, 5);
-        ctx.bind_buf(&b_sa, 0, 6);
+        ctx.bind_buf(&b_dc, 0, 6);
+        ctx.bind_buf(&b_sa, 0, 7);
         enc.setArgumentTable(Some(&ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
         enc.endEncoding();
@@ -1646,5 +1659,9 @@ mod tests {
 
         let got_draft = buf_slice::<u32>(&b_do, d1);
         assert_eq!(got_draft, &ref_draft[..], "df2_bilinear_select mismatch");
+        let got_conf = buf_slice::<f32>(&b_dc, d1);
+        for &p in got_conf {
+            assert!(p > 0.0 && p <= 1.0 + 1e-5, "invalid draft_conf={p}");
+        }
     }
 }

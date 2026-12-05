@@ -520,6 +520,7 @@ struct ActiveSlot {
     json_guard: JsonObjectGuard,
     drafter: RequestDrafter,
     eco: crate::mtp::EcoSpecEstimator,
+    df_ctrl: crate::qwen4::Dflash2AdaptiveController,
     mtp_vocab_limit: u32,
     /// Last emitted token (already sent to client, waiting to be fed into the next decode step).
     next_tok: u32,
@@ -831,6 +832,7 @@ fn admit_job_into_slot(
         json_guard,
         drafter,
         eco: crate::mtp::EcoSpecEstimator::new(eng.top_k()),
+        df_ctrl: crate::qwen4::Dflash2AdaptiveController::new(),
         mtp_vocab_limit,
         next_tok,
         ttft_ms,
@@ -971,6 +973,7 @@ fn step_single_slot_quantum(
         let mut used_mtp = false;
         let mut mtp_aborted = false;
         let mut tree_mode = 0u32;
+        let mut df_step_meta: Option<(f64, Vec<f32>)> = None;
         draft_buf.clear();
 
         let plan = if max_k > 0 {
@@ -1038,11 +1041,15 @@ fn step_single_slot_quantum(
                     }
                 } else if let SinterEngine::Qwen4(q4) = eng {
                     if q4.dflash2.is_some() {
-                        match q4.dflash2_draft(slot.next_tok) {
-                            Ok(drafts) if !drafts.is_empty() => {
-                                let k_use = max_k.min(drafts.len());
+                        let td_df = Instant::now();
+                        match q4.dflash2_draft_with_conf(slot.next_tok, Some(slot.mtp_vocab_limit)) {
+                            Ok((drafts, confs)) if !drafts.is_empty() => {
+                                let d_ms = td_df.elapsed().as_secs_f64() * 1000.0;
+                                let k_lim = max_k.min(drafts.len());
+                                let k_use = slot.df_ctrl.choose_k(&confs[..k_lim], k_lim);
                                 draft_buf.clear();
                                 draft_buf.extend_from_slice(&drafts[..k_use]);
+                                df_step_meta = Some((d_ms, confs[..k_use].to_vec()));
                                 crate::mtp::SpecPlan::Linear(k_use)
                             }
                             Ok(_) => crate::mtp::SpecPlan::Abort,
@@ -1167,6 +1174,7 @@ fn step_single_slot_quantum(
         batch_buf.push(slot.next_tok);
         batch_buf.extend_from_slice(&draft_buf[..k]);
 
+        let tv_spec = Instant::now();
         let argmaxes = match eng.verify_spec_tree(&batch_buf, tree_mode) {
             Ok(v) => v,
             Err(e) => {
@@ -1176,6 +1184,7 @@ fn step_single_slot_quantum(
                 break;
             }
         };
+        let verify_ms_step = tv_spec.elapsed().as_secs_f64() * 1000.0;
         if let SinterEngine::Hybrid(hyb) = eng {
             slot.eco.observe(batch_buf.len(), hyb.last_avg_unique_switch_experts());
         }
@@ -1312,11 +1321,16 @@ fn step_single_slot_quantum(
         }
 
         let accepted_drafts = accepted_toks.len();
+        let tc_spec = Instant::now();
         if let Err(e) = eng.commit_spec_path(&batch_buf, tree_mode, &path_slots, used_mtp) {
             let _ = slot.job.event_tx.send(GenEvent::Error(e));
             slot.client_disconnected = true;
             slot.done = true;
             break;
+        }
+        let commit_ms_step = tc_spec.elapsed().as_secs_f64() * 1000.0;
+        if let Some((d_ms, confs)) = df_step_meta {
+            slot.df_ctrl.observe(k, accepted_drafts, &confs, d_ms, verify_ms_step, commit_ms_step);
         }
         if let SinterEngine::Hybrid(hyb) = eng {
             hyb.mtp_record_spec_path(&batch_buf, &path_slots, used_mtp);
@@ -1376,7 +1390,7 @@ fn spawn_gpu_worker(
                     let t0 = Instant::now();
                     let (wrapped, wbytes, dev_name, gpu_cores, ptgs, mtgs) = match detect_model_family(&cfg.model_dir)? {
                         ModelFamily::HybridMoe(_) => {
-                            let mut eng = Qwen36Engine::load_with_opts(&cfg.model_dir, cfg.max_seq, cfg.moe_3bit)?;
+                            let mut eng = Qwen36Engine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.moe_3bit, cfg.kv_int8)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             eng.moe_budget = cfg.moe_budget;
                             if let Some(tgs) = cfg.tgs_override {
@@ -1455,7 +1469,7 @@ fn spawn_gpu_worker(
                             (SinterEngine::Qwen4(eng), wb, dev, gc, pt, mt)
                         }
                         ModelFamily::StandardMoe(_) => {
-                            let mut eng = MoeEngine::load(&cfg.model_dir, cfg.max_seq)?;
+                            let mut eng = MoeEngine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.kv_int8)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -1467,7 +1481,7 @@ fn spawn_gpu_worker(
                             (SinterEngine::StandardMoe(eng), wb, dev, gc, pt, 0)
                         }
                         ModelFamily::Dense(_) => {
-                            let mut eng = DenseEngine::load(&cfg.model_dir, cfg.max_seq)?;
+                            let mut eng = DenseEngine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.kv_int8)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -1528,10 +1542,7 @@ fn spawn_gpu_worker(
                 }
             };
 
-            let max_supported = DENSE_MAX_BATCH_SLOTS
-                .min(MOE_MAX_BATCH_SLOTS)
-                .min(QWEN36_MAX_BATCH_SLOTS)
-                .min(QWEN4_MAX_BATCH_SLOTS);
+            let max_supported = max_supported_batch_for_dir(&cfg.model_dir);
             let max_batch = cfg.max_batch.clamp(1, max_supported);
             let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_batch);
             let mut pending_jobs: VecDeque<GenerateJob> = VecDeque::new();
@@ -2495,12 +2506,22 @@ async fn handle_completions(
     .into_response()
 }
 
+fn max_supported_batch_for_dir(model_dir: &std::path::Path) -> usize {
+    match detect_model_family(model_dir) {
+        Ok(ModelFamily::Qwen4Moe(_)) => QWEN4_MAX_BATCH_SLOTS,
+        Ok(ModelFamily::StandardMoe(_)) => MOE_MAX_BATCH_SLOTS,
+        Ok(ModelFamily::Dense(_)) => DENSE_MAX_BATCH_SLOTS,
+        Ok(ModelFamily::HybridMoe(_)) => QWEN36_MAX_BATCH_SLOTS,
+        Err(_) => QWEN36_MAX_BATCH_SLOTS,
+    }
+}
+
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let tokenizer = Arc::new(QwenTokenizer::load(&cfg.model_dir)?);
     let chat_format = detect_chat_format(&cfg.model_dir);
     let thinking_default = detect_thinking_default(&cfg.model_dir, chat_format);
     let lazy_load = cfg.lazy_load;
-    let max_batch = cfg.max_batch.clamp(1, DENSE_MAX_BATCH_SLOTS);
+    let max_batch = cfg.max_batch.clamp(1, max_supported_batch_for_dir(&cfg.model_dir));
     let metrics = Arc::new(StatusMetrics {
         initializing: AtomicBool::new(!lazy_load),
         load_failed: AtomicBool::new(false),

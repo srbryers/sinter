@@ -28,6 +28,9 @@ using namespace metal;
 #ifndef SHARED_SLOTS_PACKED
 #define SHARED_SLOTS_PACKED (TOP_K * 0x111111u)
 #endif
+#ifndef Q36_KV_INT8
+#define Q36_KV_INT8 0
+#endif
 #ifndef Q36_NE_BITS
 #define Q36_NE_BITS 4u
 #endif
@@ -1074,8 +1077,40 @@ kernel void qwen36_persistent_verify_tpl(
                     sc.q_rope[(ulong)b * 4096u + h * 256u + tid] = out_v;
                 } else {
                     const ulong coff = ((ulong)h * (ulong)args.max_seq + (ulong)cache_pos) * 256u + (ulong)tid;
+#if Q36_KV_INT8
+                    float vv = sc.v_tmp[(ulong)b * 512u + h * 256u + tid];
+                    float k_am = simd_max(fabs(out_v));
+                    if (lane == 0u) s_aux[sg] = k_am;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+                        if (lane == 0u) s_scalar = km;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float k_max = s_scalar;
+                    float v_am = simd_max(fabs(vv));
+                    if (lane == 0u) s_aux[sg] = v_am;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        float vm = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+                        if (lane == 0u) s_scalar = vm;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float v_max = s_scalar;
+                    float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+                    float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+                    ((device coherent(device) char*)k_cache)[coff] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
+                    ((device coherent(device) char*)v_cache)[coff] = (char)rint(clamp(vv * v_inv, -127.0f, 127.0f));
+                    if (tid == 0u) {
+                        const ulong sc_base = 2ul * (ulong)args.max_seq * 256ul;
+                        const ulong soff = (ulong)h * (ulong)args.max_seq + (ulong)cache_pos;
+                        ((device coherent(device) float*)((device coherent(device) uchar*)k_cache + sc_base))[soff] = k_max * (1.0f / 127.0f);
+                        ((device coherent(device) float*)((device coherent(device) uchar*)v_cache + sc_base))[soff] = v_max * (1.0f / 127.0f);
+                    }
+#else
                     k_cache[coff] = half(out_v);
                     v_cache[coff] = half(sc.v_tmp[(ulong)b * 512u + h * 256u + tid]);
+#endif
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -1097,6 +1132,11 @@ kernel void qwen36_persistent_verify_tpl(
                 float l_local = 0.0f;
                 float4 a0 = float4(0.0f), a1 = float4(0.0f);
                 const ulong kv_base = (ulong)hkv * (ulong)args.max_seq * 256u;
+#if Q36_KV_INT8
+                const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 256ul;
+                device const coherent(device) float* k_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)k_cache + kv_sc_base);
+                device const coherent(device) float* v_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)v_cache + kv_sc_base);
+#endif
 
                 for (uint t = sg; t < seq_len; t += 8u) {
                     if constexpr (IS_TREE) {
@@ -1105,6 +1145,20 @@ kernel void qwen36_persistent_verify_tpl(
                         }
                     }
                     const ulong toff = kv_base + (ulong)t * 256u + (ulong)(lane * 8u);
+#if Q36_KV_INT8
+                    device const coherent(device) char4* kp = (device const coherent(device) char4*)((device const coherent(device) char*)k_cache + toff);
+                    device const coherent(device) char4* vp = (device const coherent(device) char4*)((device const coherent(device) char*)v_cache + toff);
+                    const ulong soff = (ulong)hkv * (ulong)args.max_seq + (ulong)t;
+                    float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_scales[soff]);
+                    float m_new = max(m_local, score);
+                    float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
+                    float p = exp(score - m_new);
+                    l_local = l_local * alpha + p;
+                    float pv = p * v_scales[soff];
+                    a0 = a0 * alpha + float4(vp[0]) * pv;
+                    a1 = a1 * alpha + float4(vp[1]) * pv;
+                    m_local = m_new;
+#else
                     device const coherent(device) half4* kp = (device const coherent(device) half4*)(k_cache + toff);
                     device const coherent(device) half4* vp = (device const coherent(device) half4*)(v_cache + toff);
                     float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * scale;
@@ -1115,6 +1169,7 @@ kernel void qwen36_persistent_verify_tpl(
                     a0 = a0 * alpha + float4(vp[0]) * p;
                     a1 = a1 * alpha + float4(vp[1]) * p;
                     m_local = m_new;
+#endif
                 }
                 if (lane == 0u) { s_aux[sg] = m_local; s_aux[8u + sg] = l_local; }
                 ((threadgroup float4*)(s_flt + sg * 256u + lane * 8u))[0] = a0;
@@ -2140,8 +2195,40 @@ kernel void qwen36_persistent_verify_b6_tpl(
                     sc.q_rope[(ulong)b * 4096u + h * 256u + tid] = out_v;
                 } else {
                     const ulong coff = ((ulong)h * (ulong)args.max_seq + (ulong)cache_pos) * 256u + (ulong)tid;
+#if Q36_KV_INT8
+                    float vv = sc.v_tmp[(ulong)b * 512u + h * 256u + tid];
+                    float k_am = simd_max(fabs(out_v));
+                    if (lane == 0u) s_aux[sg] = k_am;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+                        if (lane == 0u) s_scalar = km;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float k_max = s_scalar;
+                    float v_am = simd_max(fabs(vv));
+                    if (lane == 0u) s_aux[sg] = v_am;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        float vm = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+                        if (lane == 0u) s_scalar = vm;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float v_max = s_scalar;
+                    float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+                    float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+                    ((device coherent(device) char*)k_cache)[coff] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
+                    ((device coherent(device) char*)v_cache)[coff] = (char)rint(clamp(vv * v_inv, -127.0f, 127.0f));
+                    if (tid == 0u) {
+                        const ulong sc_base = 2ul * (ulong)args.max_seq * 256ul;
+                        const ulong soff = (ulong)h * (ulong)args.max_seq + (ulong)cache_pos;
+                        ((device coherent(device) float*)((device coherent(device) uchar*)k_cache + sc_base))[soff] = k_max * (1.0f / 127.0f);
+                        ((device coherent(device) float*)((device coherent(device) uchar*)v_cache + sc_base))[soff] = v_max * (1.0f / 127.0f);
+                    }
+#else
                     k_cache[coff] = half(out_v);
                     v_cache[coff] = half(sc.v_tmp[(ulong)b * 512u + h * 256u + tid]);
+#endif
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -2161,9 +2248,28 @@ kernel void qwen36_persistent_verify_b6_tpl(
                 float l_local = 0.0f;
                 float4 a0 = float4(0.0f), a1 = float4(0.0f);
                 const ulong kv_base = (ulong)hkv * (ulong)args.max_seq * 256u;
+#if Q36_KV_INT8
+                const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 256ul;
+                device const coherent(device) float* k_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)k_cache + kv_sc_base);
+                device const coherent(device) float* v_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)v_cache + kv_sc_base);
+#endif
 
                 for (uint t = sg; t < seq_len; t += 8u) {
                     const ulong toff = kv_base + (ulong)t * 256u + (ulong)(lane * 8u);
+#if Q36_KV_INT8
+                    device const coherent(device) char4* kp = (device const coherent(device) char4*)((device const coherent(device) char*)k_cache + toff);
+                    device const coherent(device) char4* vp = (device const coherent(device) char4*)((device const coherent(device) char*)v_cache + toff);
+                    const ulong soff = (ulong)hkv * (ulong)args.max_seq + (ulong)t;
+                    float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_scales[soff]);
+                    float m_new = max(m_local, score);
+                    float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
+                    float p = exp(score - m_new);
+                    l_local = l_local * alpha + p;
+                    float pv = p * v_scales[soff];
+                    a0 = a0 * alpha + float4(vp[0]) * pv;
+                    a1 = a1 * alpha + float4(vp[1]) * pv;
+                    m_local = m_new;
+#else
                     device const coherent(device) half4* kp = (device const coherent(device) half4*)(k_cache + toff);
                     device const coherent(device) half4* vp = (device const coherent(device) half4*)(v_cache + toff);
                     float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * scale;
@@ -2174,6 +2280,7 @@ kernel void qwen36_persistent_verify_b6_tpl(
                     a0 = a0 * alpha + float4(vp[0]) * p;
                     a1 = a1 * alpha + float4(vp[1]) * p;
                     m_local = m_new;
+#endif
                 }
                 if (lane == 0u) { s_aux[sg] = m_local; s_aux[8u + sg] = l_local; }
                 ((threadgroup float4*)(s_flt + sg * 256u + lane * 8u))[0] = a0;

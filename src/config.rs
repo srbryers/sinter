@@ -39,6 +39,7 @@ pub struct DenseConfig {
     pub eos_token_ids: Vec<u32>,
     pub quant_bits: usize,
     pub quant_group_size: usize,
+    pub kv_int8: bool,
 }
 
 pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
@@ -157,6 +158,7 @@ impl DenseConfig {
             eos_token_ids,
             quant_bits,
             quant_group_size,
+            kv_int8: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -283,6 +285,7 @@ impl DenseConfig {
              #define DENSE_TG_XH_LEN {}u\n\
              #define DENSE_TG_GSUM_LEN {}u\n\
              #define DENSE_QUANT_BITS {}\n\
+             #define DENSE_KV_INT8 {}\n\
              #define SB_TYPE {}\n\
              #define SB2_TYPE {}\n\
              constant float DENSE_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
@@ -308,6 +311,7 @@ impl DenseConfig {
             tg_xh_len,
             tg_gsum_len,
             self.quant_bits,
+            if self.kv_int8 { 1 } else { 0 },
             sb_type,
             sb2_type,
             rope_half,
@@ -317,8 +321,9 @@ impl DenseConfig {
 
     pub fn summary_line(&self) -> String {
         format!(
-            "{} (dense) | {}L | H={} | I={} | GQA {}/{} (hd={}) | V={} | rope_theta={:.0}{}",
+            "{} (dense{}) | {}L | H={} | I={} | GQA {}/{} (hd={}) | V={} | rope_theta={:.0}{}",
             self.model_type,
+            if self.kv_int8 { ", KV-int8" } else { "" },
             self.num_layers,
             self.hidden_size,
             self.intermediate_size,
@@ -356,6 +361,7 @@ pub struct StandardMoeConfig {
     pub eos_token_ids: Vec<u32>,
     pub quant_bits: usize,
     pub quant_group_size: usize,
+    pub kv_int8: bool,
 }
 
 impl StandardMoeConfig {
@@ -468,6 +474,7 @@ impl StandardMoeConfig {
             eos_token_ids,
             quant_bits,
             quant_group_size,
+            kv_int8: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -620,6 +627,7 @@ impl StandardMoeConfig {
              #define MOE_TG_XH_LEN {}u\n\
              #define MOE_TG_GSUM_LEN {}u\n\
              #define MOE_QUANT_BITS {}\n\
+             #define MOE_KV_INT8 {}\n\
              #if MOE_QUANT_BITS == 8\n\
              #define MOE_GROUP_BYTES 68ul\n\
              #define MOE_W_STRIDE 64ul\n\
@@ -658,6 +666,7 @@ impl StandardMoeConfig {
             tg_xh_len,
             tg_gsum_len,
             self.quant_bits,
+            if self.kv_int8 { 1 } else { 0 },
             sb_type,
             sb2_type,
             rope_half,
@@ -667,8 +676,9 @@ impl StandardMoeConfig {
 
     pub fn summary_line(&self) -> String {
         format!(
-            "{} (moe) | {}L | H={} | I={} | E={} (top-{}{}) | GQA {}/{} (hd={}) | V={} | rope_theta={:.0}",
+            "{} (moe{}) | {}L | H={} | I={} | E={} (top-{}{}) | GQA {}/{} (hd={}) | V={} | rope_theta={:.0}",
             self.model_type,
+            if self.kv_int8 { ", KV-int8" } else { "" },
             self.num_layers,
             self.hidden_size,
             self.moe_intermediate_size,
@@ -717,6 +727,7 @@ pub struct ModelConfig {
     pub quant_group_size: usize,
     pub non_expert_bits: usize,
     pub expert_bits: usize,
+    pub kv_int8: bool,
 }
 
 fn read_usize(obj: &Value, key: &str, default: Option<usize>) -> Result<usize, String> {
@@ -895,6 +906,7 @@ impl ModelConfig {
             quant_group_size,
             non_expert_bits,
             expert_bits,
+            kv_int8: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -980,6 +992,7 @@ impl ModelConfig {
             "#define USE_MOE_Q3 {}\n\
              #define Q36_NE_BITS {}u\n\
              #define Q36_EXP_BITS {}u\n\
+             #define Q36_KV_INT8 {}\n\
              #define NUM_EXPERTS {}u\n\
              #define ROUTER_ROWS {}u\n\
              #define TOP_K {}u\n\
@@ -994,6 +1007,7 @@ impl ModelConfig {
             if moe_3bit && self.expert_bits == 4 { 1 } else { 0 },
             self.non_expert_bits,
             self.expert_bits,
+            if self.kv_int8 { 1 } else { 0 },
             self.num_experts,
             self.num_experts + 1,
             self.top_k,

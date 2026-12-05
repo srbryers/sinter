@@ -28,6 +28,9 @@ using namespace metal;
 #ifndef Q36_EXP_BITS
 #define Q36_EXP_BITS 4u
 #endif
+#ifndef Q36_KV_INT8
+#define Q36_KV_INT8 0
+#endif
 #define Q36_NE_GB   ((Q36_NE_BITS  == 8u) ? 68ul : 36ul)
 #define Q36_NE_WS   ((Q36_NE_BITS  == 8u) ? 64u  : 32u)
 #define Q36_EXP_GB  ((Q36_EXP_BITS == 8u) ? 68ul : 36ul)
@@ -965,8 +968,40 @@ kernel void attn_qk_norm_rope_kv(
         q_rope[h * 256 + tid] = out_v;
     } else {
         const ulong cache_off = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 256 + (ulong)tid;
+#if Q36_KV_INT8
+        float vv = v_proj_out[h * 256 + tid];
+        float k_am = simd_max(fabs(out_v));
+        if (lane == 0) sg_sq[sg] = k_am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float km = simd_max((lane < 8) ? sg_sq[lane] : 0.0f);
+            if (lane == 0) sg_sq[0] = km;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k_max = sg_sq[0];
+        float v_am = simd_max(fabs(vv));
+        if (lane == 0) sg_sq[sg] = v_am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float vm = simd_max((lane < 8) ? sg_sq[lane] : 0.0f);
+            if (lane == 0) sg_sq[0] = vm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v_max = sg_sq[0];
+        float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+        float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+        ((device char*)k_cache)[cache_off] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
+        ((device char*)v_cache)[cache_off] = (char)rint(clamp(vv * v_inv, -127.0f, 127.0f));
+        if (tid == 0) {
+            const ulong sc_base = 2ul * (ulong)args.max_seq * 256ul;
+            const ulong soff = (ulong)h * (ulong)args.max_seq + (ulong)args.pos;
+            ((device float*)((device uchar*)k_cache + sc_base))[soff] = k_max * (1.0f / 127.0f);
+            ((device float*)((device uchar*)v_cache + sc_base))[soff] = v_max * (1.0f / 127.0f);
+        }
+#else
         k_cache[cache_off] = half(out_v);
         v_cache[cache_off] = half(v_proj_out[h * 256 + tid]);
+#endif
     }
 }
 
@@ -1004,9 +1039,29 @@ kernel void attn_gqa_decode_gated(
     float4 a1 = float4(0.0f);
 
     const ulong kv_head_base = (ulong)hkv * (ulong)args.max_seq * 256;
+#if Q36_KV_INT8
+    const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 256ul;
+    device const float* k_scales = (device const float*)((device const uchar*)k_cache + kv_sc_base);
+    device const float* v_scales = (device const float*)((device const uchar*)v_cache + kv_sc_base);
+#endif
 
     for (uint t = sg; t < seq_len; t += 8) {
         const ulong t_off = kv_head_base + (ulong)t * 256 + (ulong)(lane * 8);
+#if Q36_KV_INT8
+        device const char4* kp = (device const char4*)((device const char*)k_cache + t_off);
+        device const char4* vp = (device const char4*)((device const char*)v_cache + t_off);
+        const ulong soff = (ulong)hkv * (ulong)args.max_seq + (ulong)t;
+        float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_scales[soff]);
+        float m_new = max(m_local, score);
+        float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
+        float p = exp(score - m_new);
+
+        l_local = l_local * alpha + p;
+        float pv = p * v_scales[soff];
+        a0 = a0 * alpha + float4(vp[0]) * pv;
+        a1 = a1 * alpha + float4(vp[1]) * pv;
+        m_local = m_new;
+#else
         device const half4* kp = (device const half4*)(k_cache + t_off);
         device const half4* vp = (device const half4*)(v_cache + t_off);
 
@@ -1019,6 +1074,7 @@ kernel void attn_gqa_decode_gated(
         a0 = a0 * alpha + float4(vp[0]) * p;
         a1 = a1 * alpha + float4(vp[1]) * p;
         m_local = m_new;
+#endif
     }
 
     if (lane == 0) {
@@ -1838,8 +1894,40 @@ kernel void qwen36_persistent_40layers(
                     sc.q_rope[h * 256 + tid] = out_v;
                 } else {
                     const ulong coff = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 256 + (ulong)tid;
+#if Q36_KV_INT8
+                    float vv = sc.v_tmp[h * 256 + tid];
+                    float k_am = simd_max(fabs(out_v));
+                    if (lane == 0) s_aux[sg] = k_am;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        float km = simd_max((lane < 8) ? s_aux[lane] : 0.0f);
+                        if (lane == 0) s_aux[0] = km;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float k_max = s_aux[0];
+                    float v_am = simd_max(fabs(vv));
+                    if (lane == 0) s_aux[sg] = v_am;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        float vm = simd_max((lane < 8) ? s_aux[lane] : 0.0f);
+                        if (lane == 0) s_aux[0] = vm;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float v_max = s_aux[0];
+                    float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+                    float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+                    ((device coherent(device) char*)k_cache)[coff] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
+                    ((device coherent(device) char*)v_cache)[coff] = (char)rint(clamp(vv * v_inv, -127.0f, 127.0f));
+                    if (tid == 0) {
+                        const ulong sc_base = 2ul * (ulong)args.max_seq * 256ul;
+                        const ulong soff = (ulong)h * (ulong)args.max_seq + (ulong)args.pos;
+                        ((device coherent(device) float*)((device coherent(device) uchar*)k_cache + sc_base))[soff] = k_max * (1.0f / 127.0f);
+                        ((device coherent(device) float*)((device coherent(device) uchar*)v_cache + sc_base))[soff] = v_max * (1.0f / 127.0f);
+                    }
+#else
                     k_cache[coff] = half(out_v);
                     v_cache[coff] = half(sc.v_tmp[h * 256 + tid]);
+#endif
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -1860,9 +1948,28 @@ kernel void qwen36_persistent_40layers(
                 float l_local = 0.0f;
                 float4 a0 = float4(0.0f), a1 = float4(0.0f);
                 const ulong kv_base = (ulong)hkv * (ulong)args.max_seq * 256;
+#if Q36_KV_INT8
+                const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 256ul;
+                device const coherent(device) float* k_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)k_cache + kv_sc_base);
+                device const coherent(device) float* v_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)v_cache + kv_sc_base);
+#endif
 
                 for (uint t = sg; t < seq_len; t += 8u) {
                     const ulong toff = kv_base + (ulong)t * 256 + (ulong)(lane * 8);
+#if Q36_KV_INT8
+                    device const coherent(device) char4* kp = (device const coherent(device) char4*)((device const coherent(device) char*)k_cache + toff);
+                    device const coherent(device) char4* vp = (device const coherent(device) char4*)((device const coherent(device) char*)v_cache + toff);
+                    const ulong soff = (ulong)hkv * (ulong)args.max_seq + (ulong)t;
+                    float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_scales[soff]);
+                    float m_new = max(m_local, score);
+                    float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
+                    float p = exp(score - m_new);
+                    l_local = l_local * alpha + p;
+                    float pv = p * v_scales[soff];
+                    a0 = a0 * alpha + float4(vp[0]) * pv;
+                    a1 = a1 * alpha + float4(vp[1]) * pv;
+                    m_local = m_new;
+#else
                     device const coherent(device) half4* kp = (device const coherent(device) half4*)(k_cache + toff);
                     device const coherent(device) half4* vp = (device const coherent(device) half4*)(v_cache + toff);
                     float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * scale;
@@ -1873,6 +1980,7 @@ kernel void qwen36_persistent_40layers(
                     a0 = a0 * alpha + float4(vp[0]) * p;
                     a1 = a1 * alpha + float4(vp[1]) * p;
                     m_local = m_new;
+#endif
                 }
                 if (lane == 0) { s_gsum[sg] = m_local; s_gsum[8 + sg] = l_local; }
                 ((threadgroup float4*)(s_buf + sg * 256 + lane * 8))[0] = a0;

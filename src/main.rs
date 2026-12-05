@@ -170,14 +170,14 @@ fn print_usage() {
          \t--dflash <path-or-repo>  DFlash2 block-diffusion drafter dir or HF repo (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
-         \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=4 (default: 4)\n\
+         \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=8 (default: 4; 1..=4 on Qwen3.6)\n\
          \t--idle-unload-secs <n>   Unload GPU weights after idle seconds; 0 disables (default: 300)\n\
          \t--lazy                   Defer weight load until first request\n\
          \t--no-mtp                 Disable MTP neural drafter\n\
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
          \t--moe-budget <n>         Optional MoE-Spec max unique experts/layer (0 = 100% exact lossless; e.g. 16)\n\
          \t--moe-3bit               Opt-in 3-bit MoE weight compression\n\
-         \t--kv-int8                Quantize Qwen4 Full Attention KV cache to int8 (~49% smaller KV)\n\
+         \t--kv-int8                Quantize KV cache to int8 across all engines (~49% smaller KV)\n\
          \t--loop-adapter <repo>    Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. sliderforthewin/Looped-Qwen4-35B-A3B)\n\
          \t--loop-depth <n>         Recurrent loop depth T for --loop-adapter: 2 or 3 (default: 3)\n\
          \t--loopcd-omega <f>       Optional LoopCD-Hidden extrapolation weight (default: 0.0; e.g. 0.15)\n\
@@ -352,8 +352,8 @@ fn main() {
             .unwrap_or(8192);
         let max_batch: usize = flag_val(&args, "--max-batch")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(dense::DENSE_MAX_BATCH_SLOTS)
-            .clamp(1, dense::DENSE_MAX_BATCH_SLOTS);
+            .unwrap_or(4)
+            .clamp(1, 8);
         let idle_unload_secs: u64 = flag_val(&args, "--idle-unload-secs")
             .and_then(|s| s.parse().ok())
             .unwrap_or(300);

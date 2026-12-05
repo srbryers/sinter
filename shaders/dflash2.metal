@@ -984,12 +984,14 @@ kernel void df2_bilinear_select(
     device const float*  top16_val [[buffer(3)]], // [D1, 16] f32
     device const uint*   top16_idx [[buffer(4)]], // [D1, 16] u32
     device uint*         draft_out [[buffer(5)]], // [D1] u32
-    constant DfSelectArgs& args    [[buffer(6)]],
+    device float*        draft_conf [[buffer(6)]], // [D1] f32 top-1 softmax prob over Top-16
+    constant DfSelectArgs& args    [[buffer(7)]],
     uint tid                       [[thread_index_in_threadgroup]],
     uint sg                        [[simdgroup_index_in_threadgroup]],
     uint lane                      [[thread_index_in_simdgroup]]
 ) {
     threadgroup float s_red[8];
+    threadgroup float s_sc[16];
     threadgroup uint  s_prev;
     if (tid == 0u) s_prev = args.anchor_tok;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1011,6 +1013,7 @@ kernel void df2_bilinear_select(
                 float dot_v = simd_sum((lane < 8u) ? s_red[lane] : 0.0f);
                 if (lane == 0u) {
                     float score = top16_val[d * 16u + c] + dot_v;
+                    s_sc[c] = score;
                     if (score > best_score || (score == best_score && cid < best_cid)) {
                         best_score = score;
                         best_cid = cid;
@@ -1020,7 +1023,12 @@ kernel void df2_bilinear_select(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (tid == 0u) {
+            float denom = 0.0f;
+            for (uint c = 0u; c < args.top_k; ++c) {
+                denom += exp(s_sc[c] - best_score);
+            }
             draft_out[d] = best_cid;
+            draft_conf[d] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
             s_prev = best_cid;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

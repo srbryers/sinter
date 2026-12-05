@@ -23,7 +23,7 @@ const DENSE_SHADER: &str = include_str!("../shaders/dense.metal");
 
 pub const DENSE_PREFILL_CHUNK: usize = 128;
 pub const DENSE_MAX_SPEC_B: usize = 4;
-pub const DENSE_MAX_BATCH_SLOTS: usize = 4;
+pub const DENSE_MAX_BATCH_SLOTS: usize = 8;
 pub const DENSE_BURST_CHUNK: usize = 32;
 
 #[repr(C)]
@@ -1228,6 +1228,8 @@ pub struct DenseEngine {
     p_prescale_inter: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_attn_prep_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gqa_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_attn_prep_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gqa_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_persistent_multi_slot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 
     kv_caches: Vec<DenseKvCache>,
@@ -1311,8 +1313,12 @@ impl Drop for DenseEngine {
 
 impl DenseEngine {
     pub fn load(model_dir: &Path, max_seq: usize) -> Result<Self, String> {
+        Self::load_with_kv_int8(model_dir, max_seq, false)
+    }
+
+    pub fn load_with_kv_int8(model_dir: &Path, max_seq: usize, kv_int8: bool) -> Result<Self, String> {
         let mut ctx = Metal4Context::new()?;
-        let (cfg, weights) = if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
+        let (mut cfg, weights) = if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
             let gf = crate::gguf::GgufFile::open(&gguf_path)?;
             let cfg = gf.to_dense_config()?;
             let weights = DenseWeights::load_gguf(&mut ctx, &gguf_path, &cfg)?;
@@ -1322,6 +1328,7 @@ impl DenseEngine {
             let weights = DenseWeights::load(&mut ctx, model_dir, &cfg)?;
             (cfg, weights)
         };
+        cfg.kv_int8 = kv_int8;
 
         let hdr = cfg.shader_header(weights.is_f16, weights.has_qk_norm, weights.has_qkv_bias);
         let src = format!("{hdr}{DENSE_SHADER}");
@@ -1343,6 +1350,8 @@ impl DenseEngine {
         let p_prescale_inter = ctx.make_pipeline(&lib, "dense_prescale_inter_batch", false, None)?;
         let p_attn_prep_batch = ctx.make_pipeline(&lib, "dense_attn_prep_batch", false, None)?;
         let p_gqa_batch = ctx.make_pipeline(&lib, "dense_gqa_batch", false, None)?;
+        let p_attn_prep_multi_slot = ctx.make_pipeline(&lib, "dense_attn_prep_multi_slot", false, None)?;
+        let p_gqa_multi_slot = ctx.make_pipeline(&lib, "dense_gqa_multi_slot", false, None)?;
         let p_persistent_multi_slot = ctx.make_pipeline(&lib, "dense_persistent_multi_slot", true, Some(256))?;
 
         let h = cfg.hidden_size;
@@ -1351,13 +1360,18 @@ impl DenseEngine {
         let kv_dim = cfg.kv_dim();
         let v = cfg.vocab_size;
         let c = DENSE_PREFILL_CHUNK;
-        let sb = DENSE_MAX_SPEC_B;
+        let sb = DENSE_MAX_SPEC_B.max(DENSE_MAX_BATCH_SLOTS);
+        let kv_bytes = if cfg.kv_int8 {
+            cfg.num_key_value_heads * max_seq * (cfg.head_dim + 4)
+        } else {
+            cfg.num_key_value_heads * max_seq * cfg.head_dim * 2
+        };
 
         let mut kv_caches = Vec::with_capacity(cfg.num_layers);
         for _ in 0..cfg.num_layers {
             kv_caches.push(DenseKvCache {
-                k_cache: ctx.alloc_shared_zeroed(cfg.num_key_value_heads * max_seq * cfg.head_dim * 2)?,
-                v_cache: ctx.alloc_shared_zeroed(cfg.num_key_value_heads * max_seq * cfg.head_dim * 2)?,
+                k_cache: ctx.alloc_shared_zeroed(kv_bytes)?,
+                v_cache: ctx.alloc_shared_zeroed(kv_bytes)?,
             });
         }
 
@@ -1521,6 +1535,8 @@ impl DenseEngine {
             p_prescale_inter,
             p_attn_prep_batch,
             p_gqa_batch,
+            p_attn_prep_multi_slot,
+            p_gqa_multi_slot,
             p_persistent_multi_slot,
             kv_caches,
             extra_kv_slots: (0..DENSE_MAX_BATCH_SLOTS - 1).map(|_| None).collect(),
@@ -1594,33 +1610,76 @@ impl DenseEngine {
         let kv_len = self.pos as usize;
         let nkv = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
-        let head_stride = self.max_seq * hd * 2;
-        let head_copy = kv_len * hd * 2;
         let mut kv_k = Vec::with_capacity(self.cfg.num_layers);
         let mut kv_v = Vec::with_capacity(self.cfg.num_layers);
-        for kv in &self.kv_caches {
-            let mut kb = vec![0u8; nkv * head_copy];
-            let mut vb = vec![0u8; nkv * head_copy];
-            if kv_len > 0 {
-                unsafe {
-                    let ksrc = kv.k_cache.contents().as_ptr() as *const u8;
-                    let vsrc = kv.v_cache.contents().as_ptr() as *const u8;
-                    for h in 0..nkv {
-                        std::ptr::copy_nonoverlapping(
-                            ksrc.add(h * head_stride),
-                            kb.as_mut_ptr().add(h * head_copy),
-                            head_copy,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            vsrc.add(h * head_stride),
-                            vb.as_mut_ptr().add(h * head_copy),
-                            head_copy,
-                        );
+        if self.cfg.kv_int8 {
+            let head_stride = self.max_seq * hd;
+            let head_copy = kv_len * hd;
+            let sc_base = nkv * self.max_seq * hd;
+            let sc_head_stride = self.max_seq * 4;
+            let sc_head_copy = kv_len * 4;
+            let total_copy = nkv * (head_copy + sc_head_copy);
+            for kv in &self.kv_caches {
+                let mut kb = vec![0u8; total_copy];
+                let mut vb = vec![0u8; total_copy];
+                if kv_len > 0 {
+                    unsafe {
+                        let ksrc = kv.k_cache.contents().as_ptr() as *const u8;
+                        let vsrc = kv.v_cache.contents().as_ptr() as *const u8;
+                        for h in 0..nkv {
+                            std::ptr::copy_nonoverlapping(
+                                ksrc.add(h * head_stride),
+                                kb.as_mut_ptr().add(h * head_copy),
+                                head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vsrc.add(h * head_stride),
+                                vb.as_mut_ptr().add(h * head_copy),
+                                head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                ksrc.add(sc_base + h * sc_head_stride),
+                                kb.as_mut_ptr().add(nkv * head_copy + h * sc_head_copy),
+                                sc_head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vsrc.add(sc_base + h * sc_head_stride),
+                                vb.as_mut_ptr().add(nkv * head_copy + h * sc_head_copy),
+                                sc_head_copy,
+                            );
+                        }
                     }
                 }
+                kv_k.push(kb);
+                kv_v.push(vb);
             }
-            kv_k.push(kb);
-            kv_v.push(vb);
+        } else {
+            let head_stride = self.max_seq * hd * 2;
+            let head_copy = kv_len * hd * 2;
+            for kv in &self.kv_caches {
+                let mut kb = vec![0u8; nkv * head_copy];
+                let mut vb = vec![0u8; nkv * head_copy];
+                if kv_len > 0 {
+                    unsafe {
+                        let ksrc = kv.k_cache.contents().as_ptr() as *const u8;
+                        let vsrc = kv.v_cache.contents().as_ptr() as *const u8;
+                        for h in 0..nkv {
+                            std::ptr::copy_nonoverlapping(
+                                ksrc.add(h * head_stride),
+                                kb.as_mut_ptr().add(h * head_copy),
+                                head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vsrc.add(h * head_stride),
+                                vb.as_mut_ptr().add(h * head_copy),
+                                head_copy,
+                            );
+                        }
+                    }
+                }
+                kv_k.push(kb);
+                kv_v.push(vb);
+            }
         }
         StateSnapshot::new_dense(tokens, kv_len, kv_k, kv_v)
     }
@@ -1629,24 +1688,61 @@ impl DenseEngine {
         self.pos = snap.kv_len() as u32;
         let nkv = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
-        let head_stride = self.max_seq * hd * 2;
-        let head_copy = snap.kv_len() * hd * 2;
         if snap.kv_len() > 0 {
-            for (kv, (kb, vb)) in self.kv_caches.iter().zip(snap.kv_slices()) {
-                unsafe {
-                    let kdst = kv.k_cache.contents().as_ptr() as *mut u8;
-                    let vdst = kv.v_cache.contents().as_ptr() as *mut u8;
-                    for h in 0..nkv {
-                        std::ptr::copy_nonoverlapping(
-                            kb.as_ptr().add(h * head_copy),
-                            kdst.add(h * head_stride),
-                            head_copy,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            vb.as_ptr().add(h * head_copy),
-                            vdst.add(h * head_stride),
-                            head_copy,
-                        );
+            if self.cfg.kv_int8 {
+                let kv_len = snap.kv_len();
+                let head_stride = self.max_seq * hd;
+                let head_copy = kv_len * hd;
+                let sc_base = nkv * self.max_seq * hd;
+                let sc_head_stride = self.max_seq * 4;
+                let sc_head_copy = kv_len * 4;
+                for (kv, (kb, vb)) in self.kv_caches.iter().zip(snap.kv_slices()) {
+                    unsafe {
+                        let kdst = kv.k_cache.contents().as_ptr() as *mut u8;
+                        let vdst = kv.v_cache.contents().as_ptr() as *mut u8;
+                        for h in 0..nkv {
+                            std::ptr::copy_nonoverlapping(
+                                kb.as_ptr().add(h * head_copy),
+                                kdst.add(h * head_stride),
+                                head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vb.as_ptr().add(h * head_copy),
+                                vdst.add(h * head_stride),
+                                head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                kb.as_ptr().add(nkv * head_copy + h * sc_head_copy),
+                                kdst.add(sc_base + h * sc_head_stride),
+                                sc_head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vb.as_ptr().add(nkv * head_copy + h * sc_head_copy),
+                                vdst.add(sc_base + h * sc_head_stride),
+                                sc_head_copy,
+                            );
+                        }
+                    }
+                }
+            } else {
+                let head_stride = self.max_seq * hd * 2;
+                let head_copy = snap.kv_len() * hd * 2;
+                for (kv, (kb, vb)) in self.kv_caches.iter().zip(snap.kv_slices()) {
+                    unsafe {
+                        let kdst = kv.k_cache.contents().as_ptr() as *mut u8;
+                        let vdst = kv.v_cache.contents().as_ptr() as *mut u8;
+                        for h in 0..nkv {
+                            std::ptr::copy_nonoverlapping(
+                                kb.as_ptr().add(h * head_copy),
+                                kdst.add(h * head_stride),
+                                head_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vb.as_ptr().add(h * head_copy),
+                                vdst.add(h * head_stride),
+                                head_copy,
+                            );
+                        }
                     }
                 }
             }
@@ -1839,15 +1935,20 @@ impl DenseEngine {
     }
 
     fn run_batch_forward(&mut self, tokens: &[u32], logits_mode: u32) -> Result<Vec<(u32, f32)>, String> {
-        // logits_mode: 0 = none (prefill body), 1 = last token only (prefill final), 2 = all B tokens (spec verify)
+        self.run_batch_forward_inner(tokens, logits_mode, false)
+    }
+
+    fn run_batch_forward_inner(&mut self, tokens: &[u32], logits_mode: u32, multi_slot: bool) -> Result<Vec<(u32, f32)>, String> {
+        // logits_mode: 0 = none (prefill body), 1 = last token only (prefill final), 2 = all B tokens (spec verify / multi-slot)
         let b = tokens.len();
         if b == 0 || b > DENSE_PREFILL_CHUNK {
             return Err(format!("Dense batch size {b} out of range 1..={DENSE_PREFILL_CHUNK}"));
         }
-        if logits_mode == 2 && b > DENSE_MAX_SPEC_B {
-            return Err(format!("Dense spec verify size {b} exceeds max {DENSE_MAX_SPEC_B}"));
+        let max_b2 = DENSE_MAX_SPEC_B.max(DENSE_MAX_BATCH_SLOTS);
+        if logits_mode == 2 && b > max_b2 {
+            return Err(format!("Dense spec/batch verify size {b} exceeds max {max_b2}"));
         }
-        if (self.pos as usize) + b > self.max_seq {
+        if !multi_slot && (self.pos as usize) + b > self.max_seq {
             return Err(format!("Batch length {} exceeds max_seq={}", (self.pos as usize) + b, self.max_seq));
         }
 
@@ -1967,37 +2068,70 @@ impl DenseEngine {
             self.ctx.barrier_dispatch(&enc);
 
             // 3. QK-Norm + RoPE + KV Cache write
-            enc.setComputePipelineState(&self.p_attn_prep_batch);
-            self.ctx.bind_buf(&self.b_q_tmp, 0, 0);
-            self.ctx.bind_buf(&self.b_k_tmp, 0, 1);
-            self.ctx.bind_buf(&self.b_v_tmp, 0, 2);
-            self.ctx.bind_addr(if lw.q_norm != 0 { lw.q_norm } else { dummy_addr }, 3);
-            self.ctx.bind_addr(if lw.k_norm != 0 { lw.k_norm } else { dummy_addr }, 4);
-            self.ctx.bind_buf(&self.b_q_rope, 0, 5);
-            self.ctx.bind_buf(&kv.k_cache, 0, 6);
-            self.ctx.bind_buf(&kv.v_cache, 0, 7);
-            self.ctx.bind_buf(&self.b_args_attn, 0, 8);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
-                mtl_size(256, 1, 1),
-            );
-            self.ctx.barrier_dispatch(&enc);
+            if multi_slot {
+                let meta_off = (l * std::mem::size_of::<DenseMultiSlotMeta>()) as u64;
+                enc.setComputePipelineState(&self.p_attn_prep_multi_slot);
+                self.ctx.bind_buf(&self.b_q_tmp, 0, 0);
+                self.ctx.bind_buf(&self.b_k_tmp, 0, 1);
+                self.ctx.bind_buf(&self.b_v_tmp, 0, 2);
+                self.ctx.bind_addr(if lw.q_norm != 0 { lw.q_norm } else { dummy_addr }, 3);
+                self.ctx.bind_addr(if lw.k_norm != 0 { lw.k_norm } else { dummy_addr }, 4);
+                self.ctx.bind_buf(&self.b_q_rope, 0, 5);
+                self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 6);
+                self.ctx.bind_buf(&self.b_args_attn, 0, 7);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
+                    mtl_size(256, 1, 1),
+                );
+                self.ctx.barrier_dispatch(&enc);
 
-            // 4. Causal GQA
-            enc.setComputePipelineState(&self.p_gqa_batch);
-            self.ctx.bind_buf(&self.b_q_rope, 0, 0);
-            self.ctx.bind_buf(&kv.k_cache, 0, 1);
-            self.ctx.bind_buf(&kv.v_cache, 0, 2);
-            self.ctx.bind_buf(&self.b_attn_scaled, 0, 3);
-            self.ctx.bind_buf(&self.b_attn_gsum, 0, 4);
-            self.ctx.bind_buf(norm_args, 0, 5);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size(self.cfg.num_attention_heads, b, 1),
-                mtl_size(256, 1, 1),
-            );
-            self.ctx.barrier_dispatch(&enc);
+                // 4. Multi-slot Causal GQA
+                enc.setComputePipelineState(&self.p_gqa_multi_slot);
+                self.ctx.bind_buf(&self.b_q_rope, 0, 0);
+                self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 1);
+                self.ctx.bind_buf(&self.b_attn_scaled, 0, 2);
+                self.ctx.bind_buf(&self.b_attn_gsum, 0, 3);
+                self.ctx.bind_buf(norm_args, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(self.cfg.num_attention_heads, b, 1),
+                    mtl_size(256, 1, 1),
+                );
+                self.ctx.barrier_dispatch(&enc);
+            } else {
+                enc.setComputePipelineState(&self.p_attn_prep_batch);
+                self.ctx.bind_buf(&self.b_q_tmp, 0, 0);
+                self.ctx.bind_buf(&self.b_k_tmp, 0, 1);
+                self.ctx.bind_buf(&self.b_v_tmp, 0, 2);
+                self.ctx.bind_addr(if lw.q_norm != 0 { lw.q_norm } else { dummy_addr }, 3);
+                self.ctx.bind_addr(if lw.k_norm != 0 { lw.k_norm } else { dummy_addr }, 4);
+                self.ctx.bind_buf(&self.b_q_rope, 0, 5);
+                self.ctx.bind_buf(&kv.k_cache, 0, 6);
+                self.ctx.bind_buf(&kv.v_cache, 0, 7);
+                self.ctx.bind_buf(&self.b_args_attn, 0, 8);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
+                    mtl_size(256, 1, 1),
+                );
+                self.ctx.barrier_dispatch(&enc);
+
+                // 4. Causal GQA
+                enc.setComputePipelineState(&self.p_gqa_batch);
+                self.ctx.bind_buf(&self.b_q_rope, 0, 0);
+                self.ctx.bind_buf(&kv.k_cache, 0, 1);
+                self.ctx.bind_buf(&kv.v_cache, 0, 2);
+                self.ctx.bind_buf(&self.b_attn_scaled, 0, 3);
+                self.ctx.bind_buf(&self.b_attn_gsum, 0, 4);
+                self.ctx.bind_buf(norm_args, 0, 5);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(self.cfg.num_attention_heads, b, 1),
+                    mtl_size(256, 1, 1),
+                );
+                self.ctx.barrier_dispatch(&enc);
+            }
 
             // 5. O-proj + residual
             if use_mma {
@@ -2182,7 +2316,7 @@ impl DenseEngine {
         enc.endEncoding();
         self.ctx.submit_and_wait4(&cb)?;
 
-        if logits_mode != 2 {
+        if logits_mode != 2 && !multi_slot {
             self.pos += b as u32;
         }
         if logits_mode == 1 {
@@ -2240,7 +2374,11 @@ impl DenseEngine {
         if self.extra_kv_slots[idx].is_some() {
             return Ok(());
         }
-        let kv_bytes = self.cfg.num_key_value_heads * self.max_seq * self.cfg.head_dim * 2;
+        let kv_bytes = if self.cfg.kv_int8 {
+            self.cfg.num_key_value_heads * self.max_seq * (self.cfg.head_dim + 4)
+        } else {
+            self.cfg.num_key_value_heads * self.max_seq * self.cfg.head_dim * 2
+        };
         let mut caches = Vec::with_capacity(self.cfg.num_layers);
         for _ in 0..self.cfg.num_layers {
             caches.push(DenseKvCache {
@@ -2390,37 +2528,42 @@ impl DenseEngine {
             }
         }
 
-        buf_slice_mut::<GridBarrier>(&self.grid_bar, 1)[0] = GridBarrier::ZERO;
-        buf_slice_mut::<DenseMultiSlotRunArgs>(&self.b_multi_slot_run_args, 1)[0] = DenseMultiSlotRunArgs {
-            token_ids,
-            b: b as u32,
-            max_seq: self.max_seq as u32,
-            num_layers: self.cfg.num_layers as u32,
-            vocab_size: self.cfg.vocab_size as u32,
-            eps: self.cfg.rms_norm_eps,
-            pad0: 0,
-        };
+        if b <= 4 {
+            buf_slice_mut::<GridBarrier>(&self.grid_bar, 1)[0] = GridBarrier::ZERO;
+            buf_slice_mut::<DenseMultiSlotRunArgs>(&self.b_multi_slot_run_args, 1)[0] = DenseMultiSlotRunArgs {
+                token_ids,
+                b: b as u32,
+                max_seq: self.max_seq as u32,
+                num_layers: self.cfg.num_layers as u32,
+                vocab_size: self.cfg.vocab_size as u32,
+                eps: self.cfg.rms_norm_eps,
+                pad0: 0,
+            };
 
-        // 1-DISPATCH persistent all-layer multi-slot megakernel (embedding + all layers + LM head + argmax)!
-        self.decode_allocator.reset();
-        self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
-        let enc = self
-            .decode_cb
-            .computeCommandEncoder()
-            .ok_or("Dense multi-slot encoder failed")?;
-        enc.setComputePipelineState(&self.p_persistent_multi_slot);
-        self.ctx.bind_buf(&self.persist_layers, 0, 0);
-        self.ctx.bind_buf(&self.b_multi_slot_meta, 0, 1);
-        self.ctx.bind_buf(&self.b_multi_slot_scratch, 0, 2);
-        self.ctx.bind_buf(&self.grid_bar, 0, 3);
-        self.ctx.bind_buf(&self.b_multi_slot_run_args, 0, 4);
-        enc.setArgumentTable(Some(&self.ctx.arg_table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            mtl_size(self.decode_tgs, 1, 1),
-            mtl_size(256, 1, 1),
-        );
-        enc.endEncoding();
-        self.ctx.submit_and_wait4_fast(&self.decode_cb)?;
+            // 1-DISPATCH persistent all-layer multi-slot megakernel (embedding + all layers + LM head + argmax)!
+            self.decode_allocator.reset();
+            self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
+            let enc = self
+                .decode_cb
+                .computeCommandEncoder()
+                .ok_or("Dense multi-slot encoder failed")?;
+            enc.setComputePipelineState(&self.p_persistent_multi_slot);
+            self.ctx.bind_buf(&self.persist_layers, 0, 0);
+            self.ctx.bind_buf(&self.b_multi_slot_meta, 0, 1);
+            self.ctx.bind_buf(&self.b_multi_slot_scratch, 0, 2);
+            self.ctx.bind_buf(&self.grid_bar, 0, 3);
+            self.ctx.bind_buf(&self.b_multi_slot_run_args, 0, 4);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(self.decode_tgs, 1, 1),
+                mtl_size(256, 1, 1),
+            );
+            enc.endEncoding();
+            self.ctx.submit_and_wait4_fast(&self.decode_cb)?;
+        } else {
+            // B = 5..=8: standalone MMA + multi-slot GQA path (zero register/TG-SRAM spill)
+            self.run_batch_forward_inner(&token_ids[..b], 2, true)?;
+        }
 
         for &(slot, _) in active {
             if slot == 0 {
@@ -2585,7 +2728,8 @@ impl DenseEngine {
 
     pub fn spec_logits_slice(&self, b_idx: usize) -> &[f32] {
         let v = self.cfg.vocab_size;
-        let all = buf_slice::<f32>(&self.b_logits, DENSE_MAX_SPEC_B * v);
+        let max_b = DENSE_MAX_SPEC_B.max(DENSE_MAX_BATCH_SLOTS);
+        let all = buf_slice::<f32>(&self.b_logits, max_b * v);
         &all[b_idx * v..(b_idx + 1) * v]
     }
 

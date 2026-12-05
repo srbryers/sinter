@@ -30,6 +30,10 @@ using namespace metal;
 constant float DENSE_ROPE_INV_FREQ[32] = { 1.0f };
 #endif
 
+#ifndef DENSE_KV_INT8
+#define DENSE_KV_INT8 0
+#endif
+
 #ifndef DENSE_QUANT_BITS
 #define DENSE_QUANT_BITS 4
 #endif
@@ -813,6 +817,152 @@ kernel void dense_persistent_decode(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const ulong kv_head_off = (ulong)kvh * (ulong)max_seq * (ulong)DENSE_HD;
+#if DENSE_KV_INT8
+            const ulong kv_sc_base = (ulong)DENSE_NKV * (ulong)max_seq * (ulong)DENSE_HD;
+            if (write_kv) {
+                float k_am = simd_max((tid < DENSE_HD) ? fabs(s_kcur[tid]) : 0.0f);
+                float v_am = simd_max((tid < DENSE_HD) ? fabs(s_vcur[tid]) : 0.0f);
+                if (lane == 0u) { s_aux[sg] = k_am; s_l[sg] = v_am; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+                    float vm = simd_max((lane < 8u) ? s_l[lane] : 0.0f);
+                    if (lane == 0u) { s_w[0] = km; s_w[1] = vm; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float k_max = s_w[0], v_max = s_w[1];
+                float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+                float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+                if (tid < DENSE_HD) {
+                    char kq = (char)rint(clamp(s_kcur[tid] * k_inv, -127.0f, 127.0f));
+                    char vq = (char)rint(clamp(s_vcur[tid] * v_inv, -127.0f, 127.0f));
+                    ((device coherent(device) char*)L.k_cache)[kv_head_off + (ulong)pos * DENSE_HD + tid] = kq;
+                    ((device coherent(device) char*)L.v_cache)[kv_head_off + (ulong)pos * DENSE_HD + tid] = vq;
+                    s_kcur[tid] = float(kq) * (k_max * (1.0f / 127.0f));
+                    s_vcur[tid] = float(vq) * (v_max * (1.0f / 127.0f));
+                }
+                if (tid == 0u) {
+                    const ulong soff = (ulong)kvh * (ulong)max_seq + (ulong)pos;
+                    ((device coherent(device) float*)((device coherent(device) uchar*)L.k_cache + kv_sc_base))[soff] = k_max * (1.0f / 127.0f);
+                    ((device coherent(device) float*)((device coherent(device) uchar*)L.v_cache + kv_sc_base))[soff] = v_max * (1.0f / 127.0f);
+                }
+            } else {
+                float k_am = simd_max((tid < DENSE_HD) ? fabs(s_kcur[tid]) : 0.0f);
+                float v_am = simd_max((tid < DENSE_HD) ? fabs(s_vcur[tid]) : 0.0f);
+                if (lane == 0u) { s_aux[sg] = k_am; s_l[sg] = v_am; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+                    float vm = simd_max((lane < 8u) ? s_l[lane] : 0.0f);
+                    if (lane == 0u) { s_w[0] = km; s_w[1] = vm; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float k_max = s_w[0], v_max = s_w[1];
+                float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+                float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+                if (tid < DENSE_HD) {
+                    s_kcur[tid] = float((char)rint(clamp(s_kcur[tid] * k_inv, -127.0f, 127.0f))) * (k_max * (1.0f / 127.0f));
+                    s_vcur[tid] = float((char)rint(clamp(s_vcur[tid] * v_inv, -127.0f, 127.0f))) * (v_max * (1.0f / 127.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            device const coherent(device) float* k_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)L.k_cache + kv_sc_base);
+            device const coherent(device) float* v_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)L.v_cache + kv_sc_base);
+#if DENSE_HD == 128u
+            float4 q4 = ((threadgroup float4*)s_q)[lane];
+            float4 o4 = float4(0.0f);
+            float m_sg = -INFINITY;
+            float l_sg = 0.0f;
+
+            for (uint t = sg; t <= pos; t += 8u) {
+                const ulong soff = (ulong)kvh * (ulong)max_seq + (ulong)t;
+                float4 k4 = (t < pos)
+                    ? (float4(((device const coherent(device) char4*)((device const coherent(device) char*)L.k_cache + kv_head_off + (ulong)t * DENSE_HD))[lane]) * k_scales[soff])
+                    : ((threadgroup float4*)s_kcur)[lane];
+                float score = simd_sum(dot(q4, k4)) * attn_scale;
+                float m_new = max(m_sg, score);
+                float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - m_new);
+                float w = exp(score - m_new);
+                l_sg = fma(l_sg, alpha, w);
+                float4 v4 = (t < pos)
+                    ? (float4(((device const coherent(device) char4*)((device const coherent(device) char*)L.v_cache + kv_head_off + (ulong)t * DENSE_HD))[lane]) * v_scales[soff])
+                    : ((threadgroup float4*)s_vcur)[lane];
+                o4 = fma(o4, float4(alpha), float4(w) * v4);
+                m_sg = m_new;
+            }
+#elif DENSE_HD == 64u
+            float2 q2 = ((threadgroup float2*)s_q)[lane];
+            float2 o2 = float2(0.0f);
+            float m_sg = -INFINITY;
+            float l_sg = 0.0f;
+
+            for (uint t = sg; t <= pos; t += 8u) {
+                const ulong soff = (ulong)kvh * (ulong)max_seq + (ulong)t;
+                float2 k2 = (t < pos)
+                    ? (float2(((device const coherent(device) char2*)((device const coherent(device) char*)L.k_cache + kv_head_off + (ulong)t * DENSE_HD))[lane]) * k_scales[soff])
+                    : ((threadgroup float2*)s_kcur)[lane];
+                float score = simd_sum(dot(q2, k2)) * attn_scale;
+                float m_new = max(m_sg, score);
+                float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - m_new);
+                float w = exp(score - m_new);
+                l_sg = fma(l_sg, alpha, w);
+                float2 v2 = (t < pos)
+                    ? (float2(((device const coherent(device) char2*)((device const coherent(device) char*)L.v_cache + kv_head_off + (ulong)t * DENSE_HD))[lane]) * v_scales[soff])
+                    : ((threadgroup float2*)s_vcur)[lane];
+                o2 = fma(o2, float2(alpha), float2(w) * v2);
+                m_sg = m_new;
+            }
+#else
+            const uint ELEMS = DENSE_HD / 32u;
+            float q_reg[8];
+            float out_reg[8];
+            #pragma unroll
+            for (uint e = 0; e < ELEMS; ++e) {
+                q_reg[e] = s_q[e * 32u + lane];
+                out_reg[e] = 0.0f;
+            }
+            float m_sg = -INFINITY;
+            float l_sg = 0.0f;
+
+            for (uint t = sg; t <= pos; t += 8u) {
+                const ulong soff = (ulong)kvh * (ulong)max_seq + (ulong)t;
+                float dot_qk = 0.0f;
+                if (t < pos) {
+                    device const coherent(device) char* kp = (device const coherent(device) char*)L.k_cache + kv_head_off + (ulong)t * DENSE_HD;
+                    float ks = k_scales[soff];
+                    #pragma unroll
+                    for (uint e = 0; e < ELEMS; ++e) {
+                        dot_qk = fma(q_reg[e], float(kp[e * 32u + lane]) * ks, dot_qk);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint e = 0; e < ELEMS; ++e) {
+                        dot_qk = fma(q_reg[e], s_kcur[e * 32u + lane], dot_qk);
+                    }
+                }
+                float score = simd_sum(dot_qk) * attn_scale;
+                float m_new = max(m_sg, score);
+                float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - m_new);
+                float w = exp(score - m_new);
+                l_sg = fma(l_sg, alpha, w);
+                if (t < pos) {
+                    device const coherent(device) char* vp = (device const coherent(device) char*)L.v_cache + kv_head_off + (ulong)t * DENSE_HD;
+                    float wv = w * v_scales[soff];
+                    #pragma unroll
+                    for (uint e = 0; e < ELEMS; ++e) {
+                        out_reg[e] = fma(out_reg[e], alpha, wv * float(vp[e * 32u + lane]));
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint e = 0; e < ELEMS; ++e) {
+                        out_reg[e] = fma(out_reg[e], alpha, w * s_vcur[e * 32u + lane]);
+                    }
+                }
+                m_sg = m_new;
+            }
+#endif
+#else
             if (write_kv && tid < DENSE_HD) {
                 L.k_cache[kv_head_off + (ulong)pos * DENSE_HD + tid] = half(s_kcur[tid]);
                 L.v_cache[kv_head_off + (ulong)pos * DENSE_HD + tid] = half(s_vcur[tid]);
@@ -913,6 +1063,7 @@ kernel void dense_persistent_decode(
                 }
                 m_sg = m_new;
             }
+#endif
 #endif
 
             if (lane == 0u) {
@@ -1661,7 +1812,7 @@ kernel void dense_lm_head_batch(
     uint sg                            [[simdgroup_index_in_threadgroup]],
     uint lane                          [[thread_index_in_simdgroup]]
 ) {
-    // 256 threads = 8 SGs, 1 row/SG, reads each vocab weight ONCE across B <= 4 tokens!
+    // 256 threads = 8 SGs, 1 row/SG, reads each vocab weight ONCE across B <= 8 tokens!
     const uint row = tgid * 8u + sg;
     if (row >= args.vocab_size) return;
     const uint B = args.b;
@@ -1671,7 +1822,7 @@ kernel void dense_lm_head_batch(
     device const SB2_TYPE* sbp = (device const SB2_TYPE*)rp;
     device const uchar* wp = rp + sb_bytes;
 
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     for (uint g = lane; g < DENSE_H_GROUPS; g += 32u) {
         device const uchar* gwp = wp + g * DENSE_W_STRIDE;
         SB2_TYPE sb = sbp[g];
@@ -2395,10 +2546,44 @@ kernel void dense_attn_prep_batch(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const ulong kv_off = ((ulong)kvh * (ulong)args.max_seq + (ulong)pos) * (ulong)DENSE_HD;
+#if DENSE_KV_INT8
+        float kv_v = (tid < DENSE_HD) ? v_tmp[(ulong)b * DENSE_KV_DIM + kvh * DENSE_HD + tid] : 0.0f;
+        float k_am = simd_max((tid < DENSE_HD) ? fabs(buf[tid]) : 0.0f);
+        float v_am = simd_max(fabs(kv_v));
+        if (lane == 0u) { s_aux[sg] = k_am; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+            if (lane == 0u) s_scalar = km;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k_max = s_scalar;
+        if (lane == 0u) { s_aux[sg] = v_am; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float vm = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+            if (lane == 0u) s_scalar = vm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v_max = s_scalar;
+        float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+        float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+        if (tid < DENSE_HD) {
+            ((device char*)k_cache)[kv_off + tid] = (char)rint(clamp(buf[tid] * k_inv, -127.0f, 127.0f));
+            ((device char*)v_cache)[kv_off + tid] = (char)rint(clamp(kv_v * v_inv, -127.0f, 127.0f));
+        }
+        if (tid == 0u) {
+            const ulong sc_base = (ulong)DENSE_NKV * (ulong)args.max_seq * (ulong)DENSE_HD;
+            const ulong soff = (ulong)kvh * (ulong)args.max_seq + (ulong)pos;
+            ((device float*)((device uchar*)k_cache + sc_base))[soff] = k_max * (1.0f / 127.0f);
+            ((device float*)((device uchar*)v_cache + sc_base))[soff] = v_max * (1.0f / 127.0f);
+        }
+#else
         if (tid < DENSE_HD) {
             k_cache[kv_off + tid] = half(buf[tid]);
             v_cache[kv_off + tid] = half(v_tmp[(ulong)b * DENSE_KV_DIM + kvh * DENSE_HD + tid]);
         }
+#endif
     }
 }
 
@@ -2441,7 +2626,33 @@ kernel void dense_gqa_batch(
     float m_sg = -INFINITY;
     float l_sg = 0.0f;
 
+#if DENSE_KV_INT8
+    const ulong kv_sc_base = (ulong)DENSE_NKV * (ulong)args.max_seq * (ulong)DENSE_HD;
+    device const float* k_scales = (device const float*)((device const uchar*)k_cache + kv_sc_base);
+    device const float* v_scales = (device const float*)((device const uchar*)v_cache + kv_sc_base);
+#endif
     for (uint t = sg; t <= cur_pos; t += 8u) {
+#if DENSE_KV_INT8
+        device const char* kp = (device const char*)k_cache + kv_head_off + (ulong)t * DENSE_HD;
+        const ulong soff = (ulong)kvh * (ulong)args.max_seq + (ulong)t;
+        float dot_qk = 0.0f;
+        #pragma unroll
+        for (uint e = 0; e < ELEMS; ++e) {
+            dot_qk = fma(q_reg[e], float(kp[e * 32u + lane]), dot_qk);
+        }
+        float score = simd_sum(dot_qk) * (attn_scale * k_scales[soff]);
+        float m_new = max(m_sg, score);
+        float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - m_new);
+        float w = exp(score - m_new);
+        l_sg = fma(l_sg, alpha, w);
+        device const char* vp = (device const char*)v_cache + kv_head_off + (ulong)t * DENSE_HD;
+        float wv = w * v_scales[soff];
+        #pragma unroll
+        for (uint e = 0; e < ELEMS; ++e) {
+            out_reg[e] = fma(out_reg[e], alpha, wv * float(vp[e * 32u + lane]));
+        }
+        m_sg = m_new;
+#else
         device const half* kp = k_cache + kv_head_off + (ulong)t * DENSE_HD;
         float dot_qk = 0.0f;
         #pragma unroll
@@ -2459,6 +2670,7 @@ kernel void dense_gqa_batch(
             out_reg[e] = fma(out_reg[e], alpha, w * float(vp[e * 32u + lane]));
         }
         m_sg = m_new;
+#endif
     }
 
     if (lane == 0u) { s_m[sg] = m_sg; s_l[sg] = l_sg; }
@@ -2516,9 +2728,9 @@ kernel void dense_gqa_batch(
 // Multi-Slot Continuous Batching Kernels (B <= 4 independent sequences/KV caches)
 // ============================================================================
 struct DenseMultiSlotMeta {
-    ulong k_caches[4];
-    ulong v_caches[4];
-    uint  slot_pos[4];
+    ulong k_caches[8];
+    ulong v_caches[8];
+    uint  slot_pos[8];
 };
 
 kernel void dense_attn_prep_multi_slot(
@@ -2606,10 +2818,44 @@ kernel void dense_attn_prep_multi_slot(
         device half* k_cache = (device half*)meta.k_caches[b];
         device half* v_cache = (device half*)meta.v_caches[b];
         const ulong kv_off = ((ulong)kvh * (ulong)args.max_seq + (ulong)pos) * (ulong)DENSE_HD;
+#if DENSE_KV_INT8
+        float kv_v = (tid < DENSE_HD) ? v_tmp[(ulong)b * DENSE_KV_DIM + kvh * DENSE_HD + tid] : 0.0f;
+        float k_am = simd_max((tid < DENSE_HD) ? fabs(buf[tid]) : 0.0f);
+        float v_am = simd_max(fabs(kv_v));
+        if (lane == 0u) { s_aux[sg] = k_am; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+            if (lane == 0u) s_scalar = km;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k_max = s_scalar;
+        if (lane == 0u) { s_aux[sg] = v_am; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float vm = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+            if (lane == 0u) s_scalar = vm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v_max = s_scalar;
+        float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+        float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+        if (tid < DENSE_HD) {
+            ((device char*)k_cache)[kv_off + tid] = (char)rint(clamp(buf[tid] * k_inv, -127.0f, 127.0f));
+            ((device char*)v_cache)[kv_off + tid] = (char)rint(clamp(kv_v * v_inv, -127.0f, 127.0f));
+        }
+        if (tid == 0u) {
+            const ulong sc_base = (ulong)DENSE_NKV * (ulong)args.max_seq * (ulong)DENSE_HD;
+            const ulong soff = (ulong)kvh * (ulong)args.max_seq + (ulong)pos;
+            ((device float*)((device uchar*)k_cache + sc_base))[soff] = k_max * (1.0f / 127.0f);
+            ((device float*)((device uchar*)v_cache + sc_base))[soff] = v_max * (1.0f / 127.0f);
+        }
+#else
         if (tid < DENSE_HD) {
             k_cache[kv_off + tid] = half(buf[tid]);
             v_cache[kv_off + tid] = half(v_tmp[(ulong)b * DENSE_KV_DIM + kvh * DENSE_HD + tid]);
         }
+#endif
     }
 }
 
@@ -2653,7 +2899,33 @@ kernel void dense_gqa_multi_slot(
     float m_sg = -INFINITY;
     float l_sg = 0.0f;
 
+#if DENSE_KV_INT8
+    const ulong kv_sc_base = (ulong)DENSE_NKV * (ulong)args.max_seq * (ulong)DENSE_HD;
+    device const float* k_scales = (device const float*)((device const uchar*)k_cache + kv_sc_base);
+    device const float* v_scales = (device const float*)((device const uchar*)v_cache + kv_sc_base);
+#endif
     for (uint t = sg; t <= cur_pos; t += 8u) {
+#if DENSE_KV_INT8
+        device const char* kp = (device const char*)k_cache + kv_head_off + (ulong)t * DENSE_HD;
+        const ulong soff = (ulong)kvh * (ulong)args.max_seq + (ulong)t;
+        float dot_qk = 0.0f;
+        #pragma unroll
+        for (uint e = 0; e < ELEMS; ++e) {
+            dot_qk = fma(q_reg[e], float(kp[e * 32u + lane]), dot_qk);
+        }
+        float score = simd_sum(dot_qk) * (attn_scale * k_scales[soff]);
+        float m_new = max(m_sg, score);
+        float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - m_new);
+        float w = exp(score - m_new);
+        l_sg = fma(l_sg, alpha, w);
+        device const char* vp = (device const char*)v_cache + kv_head_off + (ulong)t * DENSE_HD;
+        float wv = w * v_scales[soff];
+        #pragma unroll
+        for (uint e = 0; e < ELEMS; ++e) {
+            out_reg[e] = fma(out_reg[e], alpha, wv * float(vp[e * 32u + lane]));
+        }
+        m_sg = m_new;
+#else
         device const half* kp = k_cache + kv_head_off + (ulong)t * DENSE_HD;
         float dot_qk = 0.0f;
         #pragma unroll
@@ -2671,6 +2943,7 @@ kernel void dense_gqa_multi_slot(
             out_reg[e] = fma(out_reg[e], alpha, w * float(vp[e * 32u + lane]));
         }
         m_sg = m_new;
+#endif
     }
 
     if (lane == 0u) { s_m[sg] = m_sg; s_l[sg] = l_sg; }
@@ -2699,22 +2972,28 @@ kernel void dense_gqa_multi_slot(
     }
 
     const uint hd_groups = DENSE_HD >> 6;
+    const bool raw_mode = (args.add_residual != 0u);
     if (sg < hd_groups) {
         uint idx0 = sg * 64u + lane * 2u;
         float v0 = s_q[idx0];
         float v1 = s_q[idx0 + 1u];
         ulong out_base = (ulong)b * DENSE_Q_DIM + h * DENSE_HD + idx0;
-        float gsum = simd_sum(v0 + v1);
+        if (raw_mode) {
+            attn_scaled[out_base]      = v0;
+            attn_scaled[out_base + 1u] = v1;
+        } else {
+            float gsum = simd_sum(v0 + v1);
 #if DENSE_QUANT_BITS == 8
-        float p0 = 1.0f;
-        float p1 = 1.0f;
+            float p0 = 1.0f;
+            float p1 = 1.0f;
 #else
-        float p0 = ((lane & 1u) == 0u) ? 1.0f : (1.0f / 256.0f);
-        float p1 = ((lane & 1u) == 0u) ? (1.0f / 16.0f) : (1.0f / 4096.0f);
+            float p0 = ((lane & 1u) == 0u) ? 1.0f : (1.0f / 256.0f);
+            float p1 = ((lane & 1u) == 0u) ? (1.0f / 16.0f) : (1.0f / 4096.0f);
 #endif
-        attn_scaled[out_base]      = v0 * p0;
-        attn_scaled[out_base + 1u] = v1 * p1;
-        if (lane == 0u) attn_gsum[(ulong)b * DENSE_Q_GROUPS + h * hd_groups + sg] = gsum;
+            attn_scaled[out_base]      = v0 * p0;
+            attn_scaled[out_base + 1u] = v1 * p1;
+            if (lane == 0u) attn_gsum[(ulong)b * DENSE_Q_GROUPS + h * hd_groups + sg] = gsum;
+        }
     }
 }
 
@@ -2746,7 +3025,7 @@ struct DenseMultiSlotScratch {
 };
 
 struct DenseMultiSlotRunArgs {
-    uint  token_ids[4];
+    uint  token_ids[8];
     uint  b;
     uint  max_seq;
     uint  num_layers;
@@ -3146,6 +3425,42 @@ kernel void dense_persistent_multi_slot(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const ulong kv_head_off = (ulong)kvh * (ulong)max_seq * (ulong)DENSE_HD;
+#if DENSE_KV_INT8
+            const ulong kv_sc_base = (ulong)DENSE_NKV * (ulong)max_seq * (ulong)DENSE_HD;
+            {
+                float k_am = simd_max((tid < DENSE_HD) ? fabs(s_kcur[tid]) : 0.0f);
+                float v_am = simd_max((tid < DENSE_HD) ? fabs(s_vcur[tid]) : 0.0f);
+                if (lane == 0u) { s_aux[sg] = k_am; s_l[sg] = v_am; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
+                    float vm = simd_max((lane < 8u) ? s_l[lane] : 0.0f);
+                    if (lane == 0u) { s_w[0] = km; s_w[1] = vm; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float k_max = s_w[0], v_max = s_w[1];
+                float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
+                float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
+                if (tid < DENSE_HD) {
+                    char kq = (char)rint(clamp(s_kcur[tid] * k_inv, -127.0f, 127.0f));
+                    char vq = (char)rint(clamp(s_vcur[tid] * v_inv, -127.0f, 127.0f));
+                    if (write_kv) {
+                        ((device coherent(device) char*)k_cache)[kv_head_off + (ulong)pos * DENSE_HD + tid] = kq;
+                        ((device coherent(device) char*)v_cache)[kv_head_off + (ulong)pos * DENSE_HD + tid] = vq;
+                    }
+                    s_kcur[tid] = float(kq) * (k_max * (1.0f / 127.0f));
+                    s_vcur[tid] = float(vq) * (v_max * (1.0f / 127.0f));
+                }
+                if (write_kv && tid == 0u) {
+                    const ulong soff = (ulong)kvh * (ulong)max_seq + (ulong)pos;
+                    ((device coherent(device) float*)((device coherent(device) uchar*)k_cache + kv_sc_base))[soff] = k_max * (1.0f / 127.0f);
+                    ((device coherent(device) float*)((device coherent(device) uchar*)v_cache + kv_sc_base))[soff] = v_max * (1.0f / 127.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device const coherent(device) float* k_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)k_cache + kv_sc_base);
+            device const coherent(device) float* v_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)v_cache + kv_sc_base);
+#else
             if (write_kv && tid < DENSE_HD) {
                 k_cache[kv_head_off + (ulong)pos * DENSE_HD + tid] = half(s_kcur[tid]);
                 v_cache[kv_head_off + (ulong)pos * DENSE_HD + tid] = half(s_vcur[tid]);
@@ -3155,6 +3470,7 @@ kernel void dense_persistent_multi_slot(
                 s_vcur[tid] = float(half(s_vcur[tid]));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
             const uint ELEMS = DENSE_HD / 32u;
             float q_reg[8];
@@ -3170,11 +3486,21 @@ kernel void dense_persistent_multi_slot(
             for (uint t = sg; t <= pos; t += 8u) {
                 float dot_qk = 0.0f;
                 if (t < pos) {
+#if DENSE_KV_INT8
+                    const ulong soff = (ulong)kvh * (ulong)max_seq + (ulong)t;
+                    device const coherent(device) char* kp = (device const coherent(device) char*)k_cache + kv_head_off + (ulong)t * DENSE_HD;
+                    float ks = k_scales[soff];
+                    #pragma unroll
+                    for (uint e = 0u; e < ELEMS; ++e) {
+                        dot_qk = fma(q_reg[e], float(kp[e * 32u + lane]) * ks, dot_qk);
+                    }
+#else
                     device const coherent(device) half* kp = k_cache + kv_head_off + (ulong)t * DENSE_HD;
                     #pragma unroll
                     for (uint e = 0u; e < ELEMS; ++e) {
                         dot_qk = fma(q_reg[e], float(kp[e * 32u + lane]), dot_qk);
                     }
+#endif
                 } else {
                     #pragma unroll
                     for (uint e = 0u; e < ELEMS; ++e) {
@@ -3187,11 +3513,21 @@ kernel void dense_persistent_multi_slot(
                 float w = exp(score - m_new);
                 l_sg = fma(l_sg, alpha, w);
                 if (t < pos) {
+#if DENSE_KV_INT8
+                    const ulong soff = (ulong)kvh * (ulong)max_seq + (ulong)t;
+                    device const coherent(device) char* vp = (device const coherent(device) char*)v_cache + kv_head_off + (ulong)t * DENSE_HD;
+                    float wv = w * v_scales[soff];
+                    #pragma unroll
+                    for (uint e = 0u; e < ELEMS; ++e) {
+                        out_reg[e] = fma(out_reg[e], alpha, wv * float(vp[e * 32u + lane]));
+                    }
+#else
                     device const coherent(device) half* vp = v_cache + kv_head_off + (ulong)t * DENSE_HD;
                     #pragma unroll
                     for (uint e = 0u; e < ELEMS; ++e) {
                         out_reg[e] = fma(out_reg[e], alpha, w * float(vp[e * 32u + lane]));
                     }
+#endif
                 } else {
                     #pragma unroll
                     for (uint e = 0u; e < ELEMS; ++e) {

@@ -28,12 +28,92 @@ using namespace metal;
 #ifndef SHARED_SLOTS_PACKED
 #define SHARED_SLOTS_PACKED (TOP_K * 0x111111u)
 #endif
+#ifndef Q36_NE_BITS
+#define Q36_NE_BITS 4u
+#endif
+#ifndef Q36_EXP_BITS
+#define Q36_EXP_BITS 4u
+#endif
+#define Q36_NE_GB   ((Q36_NE_BITS  == 8u) ? 68ul : 36ul)
+#define Q36_NE_WS   ((Q36_NE_BITS  == 8u) ? 64u  : 32u)
+#define Q36_EXP_GB  ((Q36_EXP_BITS == 8u) ? 68ul : 36ul)
+#define Q36_EXP_WS  ((Q36_EXP_BITS == 8u) ? 64u  : 32u)
 
 // ============================================================================
 // sinter Speculative Verification Kernels v5 (Config-Driven Qwen3.5/3.6/Next MoE, B = 1..6)
 // ============================================================================
 
 constant float4 INV_NIB_POW = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+
+inline void acc_q8_2rows_b4_h4_tg(
+    device const uchar* gp0, device const uchar* gp1,
+    threadgroup const half* s_xh, uint g_off, uint B, uint mask,
+    thread float (&d0)[4], thread float (&d1)[4]
+) {
+    d0[0] = 0.0f; d0[1] = 0.0f; d0[2] = 0.0f; d0[3] = 0.0f;
+    d1[0] = 0.0f; d1[1] = 0.0f; d1[2] = 0.0f; d1[3] = 0.0f;
+    const bool b0 = (mask & 1u) != 0u;
+    const bool b1 = (B > 1u) && ((mask & 2u) != 0u);
+    const bool b2 = (B > 2u) && ((mask & 4u) != 0u);
+    const bool b3 = (B > 3u) && ((mask & 8u) != 0u);
+    device const uchar4* q0 = (device const uchar4*)gp0;
+    device const uchar4* q1 = (device const uchar4*)gp1;
+    threadgroup const half4* xp0 = (threadgroup const half4*)(s_xh + 0u * 2048u + g_off);
+    threadgroup const half4* xp1 = (threadgroup const half4*)(s_xh + 1u * 2048u + g_off);
+    threadgroup const half4* xp2 = (threadgroup const half4*)(s_xh + 2u * 2048u + g_off);
+    threadgroup const half4* xp3 = (threadgroup const half4*)(s_xh + 3u * 2048u + g_off);
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        float4 q0v = float4(q0[i]);
+        float4 q1v = float4(q1[i]);
+        if (b0) { float4 xv = float4(xp0[i]); d0[0] += dot(q0v, xv); d1[0] += dot(q1v, xv); }
+        if (b1) { float4 xv = float4(xp1[i]); d0[1] += dot(q0v, xv); d1[1] += dot(q1v, xv); }
+        if (b2) { float4 xv = float4(xp2[i]); d0[2] += dot(q0v, xv); d1[2] += dot(q1v, xv); }
+        if (b3) { float4 xv = float4(xp3[i]); d0[3] += dot(q0v, xv); d1[3] += dot(q1v, xv); }
+    }
+}
+
+inline void acc_q8_2rows_b6_h4_tg(
+    device const uchar* gp0, device const uchar* gp1,
+    threadgroup const half* s_xh, uint g_off, uint B, uint mask,
+    thread float (&d0)[6], thread float (&d1)[6]
+) {
+    d0[0] = 0.0f; d0[1] = 0.0f; d0[2] = 0.0f; d0[3] = 0.0f; d0[4] = 0.0f; d0[5] = 0.0f;
+    d1[0] = 0.0f; d1[1] = 0.0f; d1[2] = 0.0f; d1[3] = 0.0f; d1[4] = 0.0f; d1[5] = 0.0f;
+    const bool b0 = (mask & 1u) != 0u;
+    const bool b1 = (B > 1u) && ((mask & 2u) != 0u);
+    const bool b2 = (B > 2u) && ((mask & 4u) != 0u);
+    const bool b3 = (B > 3u) && ((mask & 8u) != 0u);
+    const bool b4 = (B > 4u) && ((mask & 16u) != 0u);
+    const bool b5 = (B > 5u) && ((mask & 32u) != 0u);
+    device const uchar4* q0 = (device const uchar4*)gp0;
+    device const uchar4* q1 = (device const uchar4*)gp1;
+    threadgroup const half4* xp0 = (threadgroup const half4*)(s_xh + 0u * 2048u + g_off);
+    threadgroup const half4* xp1 = (threadgroup const half4*)(s_xh + 1u * 2048u + g_off);
+    threadgroup const half4* xp2 = (threadgroup const half4*)(s_xh + 2u * 2048u + g_off);
+    threadgroup const half4* xp3 = (threadgroup const half4*)(s_xh + 3u * 2048u + g_off);
+    threadgroup const half4* xp4 = (threadgroup const half4*)(s_xh + 4u * 2048u + g_off);
+    threadgroup const half4* xp5 = (threadgroup const half4*)(s_xh + 5u * 2048u + g_off);
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        float4 q0v = float4(q0[i]);
+        float4 q1v = float4(q1[i]);
+        if (b0) { float4 xv = float4(xp0[i]); d0[0] += dot(q0v, xv); d1[0] += dot(q1v, xv); }
+        if (b1) { float4 xv = float4(xp1[i]); d0[1] += dot(q0v, xv); d1[1] += dot(q1v, xv); }
+        if (b2) { float4 xv = float4(xp2[i]); d0[2] += dot(q0v, xv); d1[2] += dot(q1v, xv); }
+        if (b3) { float4 xv = float4(xp3[i]); d0[3] += dot(q0v, xv); d1[3] += dot(q1v, xv); }
+        if (b4) { float4 xv = float4(xp4[i]); d0[4] += dot(q0v, xv); d1[4] += dot(q1v, xv); }
+        if (b5) { float4 xv = float4(xp5[i]); d0[5] += dot(q0v, xv); d1[5] += dot(q1v, xv); }
+    }
+}
+
+inline float acc_q8_group_f4_tg(device const uchar* gp, threadgroup const float4* xp) {
+    device const uchar4* q = (device const uchar4*)gp;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) acc += dot(float4(q[i]), xp[i]);
+    return acc;
+}
 
 #ifndef SINTER_CUSTOM_ROPE
 constant float ROPE_INV_FREQ[32] = {
@@ -214,6 +294,19 @@ inline float acc_8words_f4_tg(uint4 wa, uint4 wb, threadgroup const float4* xp) 
     d += acc_word_prescaled(wb.z, xp[12], xp[13]);
     d += acc_word_prescaled(wb.w, xp[14], xp[15]);
     return d;
+}
+
+inline float acc_q4_group_unscaled_f4_tg(device const uchar* gp, threadgroup const float4* xp) {
+    uint4 wa = *(device const uint4*)gp;
+    uint4 wb = *(device const uint4*)(gp + 16u);
+    return acc_word_prescaled(wa.x, xp[0] * INV_NIB_POW, xp[1] * INV_NIB_POW)
+         + acc_word_prescaled(wa.y, xp[2] * INV_NIB_POW, xp[3] * INV_NIB_POW)
+         + acc_word_prescaled(wa.z, xp[4] * INV_NIB_POW, xp[5] * INV_NIB_POW)
+         + acc_word_prescaled(wa.w, xp[6] * INV_NIB_POW, xp[7] * INV_NIB_POW)
+         + acc_word_prescaled(wb.x, xp[8] * INV_NIB_POW, xp[9] * INV_NIB_POW)
+         + acc_word_prescaled(wb.y, xp[10] * INV_NIB_POW, xp[11] * INV_NIB_POW)
+         + acc_word_prescaled(wb.z, xp[12] * INV_NIB_POW, xp[13] * INV_NIB_POW)
+         + acc_word_prescaled(wb.w, xp[14] * INV_NIB_POW, xp[15] * INV_NIB_POW);
 }
 
 #if USE_MOE_Q3
@@ -489,12 +582,17 @@ kernel void qwen36_persistent_verify_tpl(
         const uint g = tid >> 3;
         const uint sub = tid & 7u;
         const uint off = g * 64u + sub * 8u;
-        device const uchar* ep = sc.embed_p + tok * 1152u;
-        const uint word = ((device const uint*)(ep + 128u))[tid];
+        device const uchar* ep = sc.embed_p + tok * (32ul * Q36_NE_GB);
         const bfloat2 sb = ((device const bfloat2*)ep)[g];
         const float sv = float(sb.x);
         const float bv = float(sb.y);
 
+#if Q36_NE_BITS == 8u
+        device const uchar4* qp = (device const uchar4*)(ep + 128u + tid * 8u);
+        float4 v0 = fma(float4(qp[0]), float4(sv), float4(bv));
+        float4 v1 = fma(float4(qp[1]), float4(sv), float4(bv));
+#else
+        const uint word = ((device const uint*)(ep + 128u))[tid];
         float4 v0 = float4(
             fma(float((word      ) & 0xFu), sv, bv),
             fma(float((word >>  4) & 0xFu), sv, bv),
@@ -507,6 +605,7 @@ kernel void qwen36_persistent_verify_tpl(
             fma(float((word >> 24) & 0xFu), sv, bv),
             fma(float((word >> 28) & 0xFu), sv, bv)
         );
+#endif
         device coherent(device) float4* hp = (device coherent(device) float4*)(sc.hidden + (ulong)b * 2048u + off);
         hp[0] = v0; hp[1] = v1;
 
@@ -583,19 +682,23 @@ kernel void qwen36_persistent_verify_tpl(
                     }
                 }
 
-                device const uchar* p0 = p_base + (ulong)row0 * 1152u;
-                device const uchar* p1 = p0 + 1152u;
-                uint4 w0a = *(device const uint4*)(p0 + w_off);
-                uint4 w1a = *(device const uint4*)(p1 + w_off);
-                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
-                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
+                device const uchar* p0 = p_base + (ulong)row0 * (32ul * Q36_NE_GB);
+                device const uchar* p1 = p0 + (32ul * Q36_NE_GB);
                 bfloat2 sb0 = ((device const bfloat2*)p0)[g];
                 bfloat2 sb1 = ((device const bfloat2*)p1)[g];
                 const float sc0 = float(sb0.x), bi0 = float(sb0.y);
                 const float sc1 = float(sb1.x), bi1 = float(sb1.y);
 
                 float d0[4], d1[4];
+#if Q36_NE_BITS == 8u
+                acc_q8_2rows_b4_h4_tg(p0 + 128u + g * 64u, p1 + 128u + g * 64u, s_xh, g * 64u, B, 0xFu, d0, d1);
+#else
+                uint4 w0a = *(device const uint4*)(p0 + w_off);
+                uint4 w1a = *(device const uint4*)(p1 + w_off);
+                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
+                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
                 acc_8words_2rows_b4_h4_tg(w0a, w0b, w1a, w1b, s_xh, g * 64u, B, 0xFu, d0, d1);
+#endif
                 for (uint b = 0; b < B; ++b) {
                     const float sum_x = s_gsum[b * 32u + g];
                     float o0 = simd_sum(fma(sc0, d0[b], bi0 * sum_x));
@@ -1058,19 +1161,23 @@ kernel void qwen36_persistent_verify_tpl(
             const uint g = half_k * 32u + lane;
             const uint w_off = 256u + g * 32u;
             for (uint row0 = global_sg * 2u; row0 < 2048u; row0 += total_sgs * 2u) {
-                device const uchar* p0 = L.out_p + (ulong)row0 * 2304u;
-                device const uchar* p1 = p0 + 2304u;
-                uint4 w0a = *(device const uint4*)(p0 + w_off);
-                uint4 w1a = *(device const uint4*)(p1 + w_off);
-                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
-                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
+                device const uchar* p0 = L.out_p + (ulong)row0 * (64ul * Q36_NE_GB);
+                device const uchar* p1 = p0 + (64ul * Q36_NE_GB);
                 bfloat2 sb0 = ((device const bfloat2*)p0)[g];
                 bfloat2 sb1 = ((device const bfloat2*)p1)[g];
                 const float sc0 = float(sb0.x), bi0 = float(sb0.y);
                 const float sc1 = float(sb1.x), bi1 = float(sb1.y);
 
                 float d0[4], d1[4];
+#if Q36_NE_BITS == 8u
+                acc_q8_2rows_b4_h4_tg(p0 + 256u + g * 64u, p1 + 256u + g * 64u, s_xh, lane * 64u, B, 0xFu, d0, d1);
+#else
+                uint4 w0a = *(device const uint4*)(p0 + w_off);
+                uint4 w1a = *(device const uint4*)(p1 + w_off);
+                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
+                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
                 acc_8words_2rows_b4_h4_tg(w0a, w0b, w1a, w1b, s_xh, lane * 64u, B, 0xFu, d0, d1);
+#endif
                 for (uint b = 0; b < B; ++b) {
                     const float sum_x = s_gsum[b * 32u + lane];
                     float o0 = simd_sum(fma(sc0, d0[b], bi0 * sum_x));
@@ -1337,8 +1444,24 @@ kernel void qwen36_persistent_verify_tpl(
                 const ulong erow = is_sh ? (ulong)row : ((ulong)eid * 512ul + (ulong)row);
                 float gd[4], ud[4];
                 float gsc, gbi, usc, ubi;
+                if (is_sh) {
+                    device const uchar* pg = L.sh_gate_up_p + erow * (64ul * Q36_NE_GB);
+                    device const uchar* pu = pg + (32ul * Q36_NE_GB);
+                    bfloat2 gsb = ((device const bfloat2*)pg)[g];
+                    gsc = float(gsb.x); gbi = float(gsb.y);
+                    bfloat2 usb = ((device const bfloat2*)pu)[g];
+                    usc = float(usb.x); ubi = float(usb.y);
+#if Q36_NE_BITS == 8u
+                    acc_q8_2rows_b4_h4_tg(pg + 128u + g * 64u, pu + 128u + g * 64u, s_xh, g * 64u, B, mask, gd, ud);
+#else
+                    uint4 gwa = *(device const uint4*)(pg + w_off);
+                    uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
+                    uint4 uwa = *(device const uint4*)(pu + w_off);
+                    uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
+                    acc_8words_2rows_b4_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
+#endif
+                } else {
 #if USE_MOE_Q3
-                if (!is_sh) {
                     device const uchar* pg = L.sw_gate_up_p + erow * 1792u;
                     device const uchar* pu = pg + 896u;
                     uint4 glo = *(device const uint4*)(pg + 128u + g * 16u);
@@ -1350,35 +1473,24 @@ kernel void qwen36_persistent_verify_tpl(
                     bfloat2 usb = ((device const bfloat2*)pu)[g];
                     usc = float(usb.x); ubi = float(usb.y);
                     acc_q3_2rows_b4_h4_tg(glo, ghi, ulo, uhi, s_xh, g * 64u, B, mask, gd, ud);
-                } else {
-                    device const uchar* pg = L.sh_gate_up_p + erow * 2304u;
-                    device const uchar* pu = pg + 1152u;
-                    uint4 gwa = *(device const uint4*)(pg + w_off);
-                    uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
+#else
+                    device const uchar* pg = L.sw_gate_up_p + erow * (64ul * Q36_EXP_GB);
+                    device const uchar* pu = pg + (32ul * Q36_EXP_GB);
                     bfloat2 gsb = ((device const bfloat2*)pg)[g];
                     gsc = float(gsb.x); gbi = float(gsb.y);
-                    uint4 uwa = *(device const uint4*)(pu + w_off);
-                    uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
                     bfloat2 usb = ((device const bfloat2*)pu)[g];
                     usc = float(usb.x); ubi = float(usb.y);
-                    acc_8words_2rows_b4_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
-                }
+#if Q36_EXP_BITS == 8u
+                    acc_q8_2rows_b4_h4_tg(pg + 128u + g * 64u, pu + 128u + g * 64u, s_xh, g * 64u, B, mask, gd, ud);
 #else
-                device const uchar* pg = (is_sh ? L.sh_gate_up_p : L.sw_gate_up_p) + erow * 2304u;
-                device const uchar* pu = pg + 1152u;
-
-                uint4 gwa = *(device const uint4*)(pg + w_off);
-                uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
-                bfloat2 gsb = ((device const bfloat2*)pg)[g];
-                gsc = float(gsb.x); gbi = float(gsb.y);
-
-                uint4 uwa = *(device const uint4*)(pu + w_off);
-                uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
-                bfloat2 usb = ((device const bfloat2*)pu)[g];
-                usc = float(usb.x); ubi = float(usb.y);
-
-                acc_8words_2rows_b4_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
+                    uint4 gwa = *(device const uint4*)(pg + w_off);
+                    uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
+                    uint4 uwa = *(device const uint4*)(pu + w_off);
+                    uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
+                    acc_8words_2rows_b4_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
 #endif
+#endif
+                }
                 for (uint b = 0; b < B; ++b) {
                     if ((mask & (1u << b)) == 0u) continue;
                     const float sum_x = s_gsum[b * 32u + g];
@@ -1422,7 +1534,11 @@ kernel void qwen36_persistent_verify_tpl(
                         device const coherent(device) half4* src =
                             (device const coherent(device) half4*)(sc.inter_half + ((ulong)(b * NUM_SLOTS + k_slot)) * 512u);
                         float4 v = float4(src[tid]);
+#if (Q36_NE_BITS == 4u) && (Q36_EXP_BITS == 4u)
                         ((threadgroup float4*)(s_inter + b * 512u))[tid] = v * INV_NIB_POW;
+#else
+                        ((threadgroup float4*)(s_inter + b * 512u))[tid] = v;
+#endif
                         float s = (v.x + v.y) + (v.z + v.w);
                         s += simd_shuffle_xor(s, 1);
                         s += simd_shuffle_xor(s, 2);
@@ -1462,17 +1578,35 @@ kernel void qwen36_persistent_verify_tpl(
                         continue;
                     }
 #endif
-                    device const uchar* dp = dn_base + erow * 288u;
-                    uint4 dwa = *(device const uint4*)(dp + w_off);
-                    uint4 dwb = *(device const uint4*)(dp + w_off + 16u);
+                    device const uchar* dp = dn_base + erow * (is_sh ? (8ul * Q36_NE_GB) : (8ul * Q36_EXP_GB));
                     bfloat2 dsb = ((device const bfloat2*)dp)[g_down];
                     const float dsc = float(dsb.x), dbi = float(dsb.y);
-
+#if (Q36_NE_BITS == 4u) && (Q36_EXP_BITS == 4u)
+                    uint4 dwa = *(device const uint4*)(dp + w_off);
+                    uint4 dwb = *(device const uint4*)(dp + w_off + 16u);
+#endif
                     for (uint b = 0; b < B; ++b) {
                         if ((mask & (1u << b)) == 0u) continue;
                         const uint k_slot = (slots >> (b * 4u)) & 0xFu;
                         threadgroup const float4* ip = (threadgroup const float4*)(s_inter + b * 512u + g_down * 64u);
-                        float d = acc_8words_f4_tg(dwa, dwb, ip);
+                        float d;
+#if (Q36_NE_BITS == 4u) && (Q36_EXP_BITS == 4u)
+                        d = acc_8words_f4_tg(dwa, dwb, ip);
+#else
+                        if (is_sh) {
+#if Q36_NE_BITS == 8u
+                            d = acc_q8_group_f4_tg(dp + 32u + g_down * 64u, ip);
+#else
+                            d = acc_q4_group_unscaled_f4_tg(dp + 32u + g_down * 32u, ip);
+#endif
+                        } else {
+#if Q36_EXP_BITS == 8u
+                            d = acc_q8_group_f4_tg(dp + 32u + g_down * 64u, ip);
+#else
+                            d = acc_q4_group_unscaled_f4_tg(dp + 32u + g_down * 32u, ip);
+#endif
+                        }
+#endif
                         float val = fma(dsc, d, dbi * s_igsum[b * 8u + g_down]);
                         val += simd_shuffle_xor(val, 1);
                         val += simd_shuffle_xor(val, 2);
@@ -1668,12 +1802,17 @@ kernel void qwen36_persistent_verify_b6_tpl(
         const uint g = tid >> 3;
         const uint sub = tid & 7u;
         const uint off = g * 64u + sub * 8u;
-        device const uchar* ep = sc.embed_p + tok * 1152u;
-        const uint word = ((device const uint*)(ep + 128u))[tid];
+        device const uchar* ep = sc.embed_p + tok * (32ul * Q36_NE_GB);
         const bfloat2 sb = ((device const bfloat2*)ep)[g];
         const float sv = float(sb.x);
         const float bv = float(sb.y);
 
+#if Q36_NE_BITS == 8u
+        device const uchar4* qp = (device const uchar4*)(ep + 128u + tid * 8u);
+        float4 v0 = fma(float4(qp[0]), float4(sv), float4(bv));
+        float4 v1 = fma(float4(qp[1]), float4(sv), float4(bv));
+#else
+        const uint word = ((device const uint*)(ep + 128u))[tid];
         float4 v0 = float4(
             fma(float((word      ) & 0xFu), sv, bv),
             fma(float((word >>  4) & 0xFu), sv, bv),
@@ -1686,6 +1825,7 @@ kernel void qwen36_persistent_verify_b6_tpl(
             fma(float((word >> 24) & 0xFu), sv, bv),
             fma(float((word >> 28) & 0xFu), sv, bv)
         );
+#endif
         device coherent(device) float4* hp = (device coherent(device) float4*)(sc.hidden + (ulong)b * 2048u + off);
         hp[0] = v0; hp[1] = v1;
 
@@ -1759,19 +1899,23 @@ kernel void qwen36_persistent_verify_b6_tpl(
                     }
                 }
 
-                device const uchar* p0 = p_base + (ulong)row0 * 1152u;
-                device const uchar* p1 = p0 + 1152u;
-                uint4 w0a = *(device const uint4*)(p0 + w_off);
-                uint4 w1a = *(device const uint4*)(p1 + w_off);
-                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
-                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
+                device const uchar* p0 = p_base + (ulong)row0 * (32ul * Q36_NE_GB);
+                device const uchar* p1 = p0 + (32ul * Q36_NE_GB);
                 bfloat2 sb0 = ((device const bfloat2*)p0)[g];
                 bfloat2 sb1 = ((device const bfloat2*)p1)[g];
                 const float sc0 = float(sb0.x), bi0 = float(sb0.y);
                 const float sc1 = float(sb1.x), bi1 = float(sb1.y);
 
                 float d0[6], d1[6];
+#if Q36_NE_BITS == 8u
+                acc_q8_2rows_b6_h4_tg(p0 + 128u + g * 64u, p1 + 128u + g * 64u, s_xh, g * 64u, B, 0x3Fu, d0, d1);
+#else
+                uint4 w0a = *(device const uint4*)(p0 + w_off);
+                uint4 w1a = *(device const uint4*)(p1 + w_off);
+                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
+                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
                 acc_8words_2rows_b6_h4_tg(w0a, w0b, w1a, w1b, s_xh, g * 64u, B, 0x3Fu, d0, d1);
+#endif
                 for (uint b = 0u; b < B; ++b) {
                     const float sum_x = s_gsum[b * 32u + g];
                     float o0 = simd_sum(fma(sc0, d0[b], bi0 * sum_x));
@@ -2076,19 +2220,23 @@ kernel void qwen36_persistent_verify_b6_tpl(
             const uint g = half_k * 32u + lane;
             const uint w_off = 256u + g * 32u;
             for (uint row0 = global_sg * 2u; row0 < 2048u; row0 += total_sgs * 2u) {
-                device const uchar* p0 = L.out_p + (ulong)row0 * 2304u;
-                device const uchar* p1 = p0 + 2304u;
-                uint4 w0a = *(device const uint4*)(p0 + w_off);
-                uint4 w1a = *(device const uint4*)(p1 + w_off);
-                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
-                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
+                device const uchar* p0 = L.out_p + (ulong)row0 * (64ul * Q36_NE_GB);
+                device const uchar* p1 = p0 + (64ul * Q36_NE_GB);
                 bfloat2 sb0 = ((device const bfloat2*)p0)[g];
                 bfloat2 sb1 = ((device const bfloat2*)p1)[g];
                 const float sc0 = float(sb0.x), bi0 = float(sb0.y);
                 const float sc1 = float(sb1.x), bi1 = float(sb1.y);
 
                 float d0[6], d1[6];
+#if Q36_NE_BITS == 8u
+                acc_q8_2rows_b6_h4_tg(p0 + 256u + g * 64u, p1 + 256u + g * 64u, s_xh, lane * 64u, B, 0x3Fu, d0, d1);
+#else
+                uint4 w0a = *(device const uint4*)(p0 + w_off);
+                uint4 w1a = *(device const uint4*)(p1 + w_off);
+                uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
+                uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
                 acc_8words_2rows_b6_h4_tg(w0a, w0b, w1a, w1b, s_xh, lane * 64u, B, 0x3Fu, d0, d1);
+#endif
                 for (uint b = 0u; b < B; ++b) {
                     const float sum_x = s_gsum[b * 32u + lane];
                     float o0 = simd_sum(fma(sc0, d0[b], bi0 * sum_x));
@@ -2350,8 +2498,24 @@ kernel void qwen36_persistent_verify_b6_tpl(
 
                 float gd[6], ud[6];
                 float gsc, gbi, usc, ubi;
+                if (is_sh) {
+                    device const uchar* pg = L.sh_gate_up_p + erow * (64ul * Q36_NE_GB);
+                    device const uchar* pu = pg + (32ul * Q36_NE_GB);
+                    bfloat2 gsb = ((device const bfloat2*)pg)[g];
+                    gsc = float(gsb.x); gbi = float(gsb.y);
+                    bfloat2 usb = ((device const bfloat2*)pu)[g];
+                    usc = float(usb.x); ubi = float(usb.y);
+#if Q36_NE_BITS == 8u
+                    acc_q8_2rows_b6_h4_tg(pg + 128u + g * 64u, pu + 128u + g * 64u, s_xh, g * 64u, B, mask, gd, ud);
+#else
+                    uint4 gwa = *(device const uint4*)(pg + w_off);
+                    uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
+                    uint4 uwa = *(device const uint4*)(pu + w_off);
+                    uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
+                    acc_8words_2rows_b6_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
+#endif
+                } else {
 #if USE_MOE_Q3
-                if (!is_sh) {
                     device const uchar* pg = L.sw_gate_up_p + erow * 1792u;
                     device const uchar* pu = pg + 896u;
                     uint4 glo = *(device const uint4*)(pg + 128u + g * 16u);
@@ -2363,32 +2527,24 @@ kernel void qwen36_persistent_verify_b6_tpl(
                     bfloat2 usb = ((device const bfloat2*)pu)[g];
                     usc = float(usb.x); ubi = float(usb.y);
                     acc_q3_2rows_b6_h4_tg(glo, ghi, ulo, uhi, s_xh, g * 64u, B, mask, gd, ud);
-                } else {
-                    device const uchar* pg = L.sh_gate_up_p + erow * 2304u;
-                    device const uchar* pu = pg + 1152u;
-                    uint4 gwa = *(device const uint4*)(pg + w_off);
-                    uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
+#else
+                    device const uchar* pg = L.sw_gate_up_p + erow * (64ul * Q36_EXP_GB);
+                    device const uchar* pu = pg + (32ul * Q36_EXP_GB);
                     bfloat2 gsb = ((device const bfloat2*)pg)[g];
                     gsc = float(gsb.x); gbi = float(gsb.y);
-                    uint4 uwa = *(device const uint4*)(pu + w_off);
-                    uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
                     bfloat2 usb = ((device const bfloat2*)pu)[g];
                     usc = float(usb.x); ubi = float(usb.y);
-                    acc_8words_2rows_b6_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
-                }
+#if Q36_EXP_BITS == 8u
+                    acc_q8_2rows_b6_h4_tg(pg + 128u + g * 64u, pu + 128u + g * 64u, s_xh, g * 64u, B, mask, gd, ud);
 #else
-                device const uchar* pg = (is_sh ? L.sh_gate_up_p : L.sw_gate_up_p) + erow * 2304u;
-                device const uchar* pu = pg + 1152u;
-                uint4 gwa = *(device const uint4*)(pg + w_off);
-                uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
-                bfloat2 gsb = ((device const bfloat2*)pg)[g];
-                gsc = float(gsb.x); gbi = float(gsb.y);
-                uint4 uwa = *(device const uint4*)(pu + w_off);
-                uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
-                bfloat2 usb = ((device const bfloat2*)pu)[g];
-                usc = float(usb.x); ubi = float(usb.y);
-                acc_8words_2rows_b6_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
+                    uint4 gwa = *(device const uint4*)(pg + w_off);
+                    uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
+                    uint4 uwa = *(device const uint4*)(pu + w_off);
+                    uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
+                    acc_8words_2rows_b6_h4_tg(gwa, gwb, uwa, uwb, s_xh, g * 64u, B, mask, gd, ud);
 #endif
+#endif
+                }
                 for (uint b = 0u; b < B; ++b) {
                     if ((mask & (1u << b)) == 0u) continue;
                     const float sum_x = s_gsum[b * 32u + g];
@@ -2432,7 +2588,11 @@ kernel void qwen36_persistent_verify_b6_tpl(
                         device const coherent(device) half4* src =
                             (device const coherent(device) half4*)(sc.inter_half + ((ulong)(b * NUM_SLOTS + k_slot)) * 512u);
                         float4 v = float4(src[tid]);
+#if (Q36_NE_BITS == 4u) && (Q36_EXP_BITS == 4u)
                         ((threadgroup float4*)(s_inter + b * 512u))[tid] = v * INV_NIB_POW;
+#else
+                        ((threadgroup float4*)(s_inter + b * 512u))[tid] = v;
+#endif
                         float s = (v.x + v.y) + (v.z + v.w);
                         s += simd_shuffle_xor(s, 1);
                         s += simd_shuffle_xor(s, 2);
@@ -2472,17 +2632,35 @@ kernel void qwen36_persistent_verify_b6_tpl(
                         continue;
                     }
 #endif
-                    device const uchar* dp = dn_base + erow * 288u;
-                    uint4 dwa = *(device const uint4*)(dp + w_off);
-                    uint4 dwb = *(device const uint4*)(dp + w_off + 16u);
+                    device const uchar* dp = dn_base + erow * (is_sh ? (8ul * Q36_NE_GB) : (8ul * Q36_EXP_GB));
                     bfloat2 dsb = ((device const bfloat2*)dp)[g_down];
                     const float dsc = float(dsb.x), dbi = float(dsb.y);
-
+#if (Q36_NE_BITS == 4u) && (Q36_EXP_BITS == 4u)
+                    uint4 dwa = *(device const uint4*)(dp + w_off);
+                    uint4 dwb = *(device const uint4*)(dp + w_off + 16u);
+#endif
                     for (uint b = 0u; b < B; ++b) {
                         if ((mask & (1u << b)) == 0u) continue;
                         const uint k_slot = (slots >> (b * 4u)) & 0xFu;
                         threadgroup const float4* ip = (threadgroup const float4*)(s_inter + b * 512u + g_down * 64u);
-                        float d = acc_8words_f4_tg(dwa, dwb, ip);
+                        float d;
+#if (Q36_NE_BITS == 4u) && (Q36_EXP_BITS == 4u)
+                        d = acc_8words_f4_tg(dwa, dwb, ip);
+#else
+                        if (is_sh) {
+#if Q36_NE_BITS == 8u
+                            d = acc_q8_group_f4_tg(dp + 32u + g_down * 64u, ip);
+#else
+                            d = acc_q4_group_unscaled_f4_tg(dp + 32u + g_down * 32u, ip);
+#endif
+                        } else {
+#if Q36_EXP_BITS == 8u
+                            d = acc_q8_group_f4_tg(dp + 32u + g_down * 64u, ip);
+#else
+                            d = acc_q4_group_unscaled_f4_tg(dp + 32u + g_down * 32u, ip);
+#endif
+                        }
+#endif
                         float val = fma(dsc, d, dbi * s_igsum[b * 8u + g_down]);
                         val += simd_shuffle_xor(val, 1);
                         val += simd_shuffle_xor(val, 2);
@@ -2615,9 +2793,7 @@ kernel void q4_lm_head_prescaled_tpl(
     if (row >= args.vocab_size) return;
 
     const uint g = lane;
-    device const uchar* p = packed + (ulong)row * 1152u;
-    uint4 wa = *(device const uint4*)(p + 128u + g * 32u);
-    uint4 wb = *(device const uint4*)(p + 128u + g * 32u + 16u);
+    device const uchar* p = packed + (ulong)row * (32ul * Q36_NE_GB);
     bfloat2 sb = ((device const bfloat2*)p)[g];
     const float sc_w = float(sb.x), bi_w = float(sb.y);
 
@@ -2629,6 +2805,23 @@ kernel void q4_lm_head_prescaled_tpl(
     #pragma unroll
     for (uint b = 0u; b < MAX_B; ++b) ds[b] = 0.0f;
 
+#if Q36_NE_BITS == 8u
+    device const uchar4* q = (device const uchar4*)(p + 128u + g * 64u);
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        float4 qv = float4(q[i]);
+        ds[0] += dot(qv, float4(xb0[i]));
+        if (B > 1u) ds[1] += dot(qv, float4(xb0[512u + i]));
+        if (B > 2u) ds[2] += dot(qv, float4(xb0[1024u + i]));
+        if (B > 3u) ds[3] += dot(qv, float4(xb0[1536u + i]));
+        if constexpr (MAX_B > 4u) {
+            if (B > 4u) ds[4] += dot(qv, float4(xb0[2048u + i]));
+            if (B > 5u) ds[5] += dot(qv, float4(xb0[2560u + i]));
+        }
+    }
+#else
+    uint4 wa = *(device const uint4*)(p + 128u + g * 32u);
+    uint4 wb = *(device const uint4*)(p + 128u + g * 32u + 16u);
     uint ws[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
     #pragma unroll
     for (uint j = 0; j < 8u; ++j) {
@@ -2645,6 +2838,7 @@ kernel void q4_lm_head_prescaled_tpl(
             if (B > 5u) ds[5] += float(dot(qa, xb0[2560u + k0]) + dot(qb, xb0[2560u + k1]));
         }
     }
+#endif
 
     for (uint b = 0; b < B; ++b) {
         float o = simd_sum(fma(sc_w, ds[b], bi_w * x_gsum[b * 32u + g]));

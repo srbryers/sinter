@@ -1343,7 +1343,7 @@ impl DenseEngine {
         let p_prescale_inter = ctx.make_pipeline(&lib, "dense_prescale_inter_batch", false, None)?;
         let p_attn_prep_batch = ctx.make_pipeline(&lib, "dense_attn_prep_batch", false, None)?;
         let p_gqa_batch = ctx.make_pipeline(&lib, "dense_gqa_batch", false, None)?;
-        let p_persistent_multi_slot = ctx.make_pipeline(&lib, "dense_persistent_multi_slot", true, None)?;
+        let p_persistent_multi_slot = ctx.make_pipeline(&lib, "dense_persistent_multi_slot", true, Some(256))?;
 
         let h = cfg.hidden_size;
         let i_dim = cfg.intermediate_size;

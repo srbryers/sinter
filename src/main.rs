@@ -3,6 +3,7 @@ mod config;
 mod dense;
 mod download;
 mod gguf;
+mod lora;
 mod metal4;
 mod model;
 mod moe;
@@ -35,6 +36,20 @@ fn serve_positional_model(args: &[String]) -> Option<String> {
     }
 }
 
+fn apply_lora_if_requested(args: &[String], base_dir: PathBuf, default_id: String) -> (PathBuf, String) {
+    if let Some(lora_spec) = flag_val(args, "--lora") {
+        match lora::resolve_or_cache_merged_lora(&base_dir, &lora_spec) {
+            Ok(merged_dir) => (merged_dir, default_id),
+            Err(e) => {
+                eprintln!("Error fusing --lora `{lora_spec}`: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        (base_dir, default_id)
+    }
+}
+
 fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, String) {
     let explicit_spec = flag_val(args, "--model").or_else(|| serve_positional_model(args));
     if let Some(spec) = explicit_spec {
@@ -48,7 +63,7 @@ fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, St
                         .unwrap_or(weights::DEFAULT_MODEL_REPO)
                         .to_string()
                 };
-                return (dir, default_id);
+                return apply_lora_if_requested(args, dir, default_id);
             }
             Err(e) => {
                 eprintln!("Error: {e}");
@@ -57,11 +72,11 @@ fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, St
         }
     }
     if let Some(p) = download::find_cached_snapshot(weights::DEFAULT_MODEL_REPO) {
-        return (p, weights::DEFAULT_MODEL_REPO.to_string());
+        return apply_lora_if_requested(args, p, weights::DEFAULT_MODEL_REPO.to_string());
     }
     if allow_auto_download {
         match download::ensure_hf_repo(weights::DEFAULT_MODEL_REPO) {
-            Ok(p) => return (p, weights::DEFAULT_MODEL_REPO.to_string()),
+            Ok(p) => return apply_lora_if_requested(args, p, weights::DEFAULT_MODEL_REPO.to_string()),
             Err(e) => {
                 eprintln!("Failed to download default model `{}`: {e}", weights::DEFAULT_MODEL_REPO);
                 std::process::exit(1);
@@ -110,6 +125,8 @@ fn print_usage() {
          USAGE:\n\
          \tsinter pull <org/repo>                   Download a Hugging Face model into the local HF cache\n\
          \tsinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range\n\
+         \tsinter merge-lora --model <base> --lora <adapter> --out <dir>\n\
+         \t                                         Fuse a PEFT or MLX LoRA adapter permanently into an MLX directory\n\
          \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)\n\
          \tsinter --bench-qwen4 --model <repo>      Verify & benchmark Qwen4-35B-A3B (pass --mtp <repo-or-dir>)\n\
          \tsinter --bench-dense --model <repo>      Verify & benchmark a dense model (persistent B=1 + prefill + spec)\n\
@@ -122,6 +139,7 @@ fn print_usage() {
          \t--host <addr>            Bind address (default: 127.0.0.1)\n\
          \t--port <port>            Bind port (default: 8089)\n\
          \t--model <path-or-repo>   Local snapshot directory or HF repo ID (default: {})\n\
+         \t--lora <path-or-repo>    PEFT or MLX LoRA adapter dir/repo (load-time fused, 0 ms runtime overhead)\n\
          \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
@@ -135,6 +153,7 @@ fn print_usage() {
          \t--loop-adapter <repo>    Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. sliderforthewin/Looped-Qwen4-35B-A3B)\n\
          \t--loop-depth <n>         Recurrent loop depth T for --loop-adapter: 2 or 3 (default: 3)\n\
          \t--loopcd-omega <f>       Optional LoopCD-Hidden extrapolation weight (default: 0.0; e.g. 0.15)\n\
+         \t--echolock-thresh <f>    Optional EchoLock adaptive T=2/T=3 halting threshold (default: 0.0; e.g. 0.25)\n\
          \t--tgs <n>                Override auto-scaled persistent threadgroup count",
         weights::DEFAULT_MODEL_REPO
     );
@@ -194,6 +213,54 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(|s| s.as_str()) == Some("merge-lora") {
+        let Some(base_spec) = flag_val(&args, "--model") else {
+            eprintln!("Usage: sinter merge-lora --model <base-dir-or-repo> --lora <adapter-dir-or-repo> --out <out-dir>");
+            std::process::exit(1);
+        };
+        let Some(lora_spec) = flag_val(&args, "--lora") else {
+            eprintln!("Usage: sinter merge-lora --model <base-dir-or-repo> --lora <adapter-dir-or-repo> --out <out-dir>");
+            std::process::exit(1);
+        };
+        let Some(out_dir_str) = flag_val(&args, "--out") else {
+            eprintln!("Usage: sinter merge-lora --model <base-dir-or-repo> --lora <adapter-dir-or-repo> --out <out-dir>");
+            std::process::exit(1);
+        };
+        let base_dir = match download::resolve_or_download_model(&base_spec) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error resolving --model `{base_spec}`: {e}");
+                std::process::exit(1);
+            }
+        };
+        let lora_dir = match download::resolve_or_download_model(&lora_spec) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error resolving --lora `{lora_spec}`: {e}");
+                std::process::exit(1);
+            }
+        };
+        let out_dir = PathBuf::from(&out_dir_str);
+        match lora::merge_lora_to_dir(&base_dir, &lora_dir, &out_dir, false) {
+            Ok(st) => {
+                println!(
+                    "Merged LoRA into {} ({}/{} modules fused, {} shard(s) rewritten, {} copied in {:.2}s)",
+                    out_dir.display(),
+                    st.fused_modules,
+                    st.total_adapter_modules,
+                    st.rewritten_shards,
+                    st.linked_shards,
+                    st.elapsed_secs
+                );
+            }
+            Err(e) => {
+                eprintln!("sinter merge-lora failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.get(1).map(|s| s.as_str()) == Some("serve") || args.iter().any(|a| a == "--serve") {
         let host = flag_val(&args, "--host").unwrap_or_else(|| "127.0.0.1".into());
         let port: u16 = flag_val(&args, "--port")
@@ -236,6 +303,9 @@ fn main() {
             let cd_omega: f32 = flag_val(&args, "--loopcd-omega")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0);
+            let echolock_thresh: f32 = flag_val(&args, "--echolock-thresh")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
             let adapter_dir = match download::resolve_or_download_qwen4_loop_adapter(&spec, depth.max(2)) {
                 Ok(p) => p,
                 Err(e) => {
@@ -247,6 +317,7 @@ fn main() {
                 adapter_dir,
                 depth,
                 cd_omega,
+                echolock_thresh,
             }
         });
 
@@ -368,6 +439,9 @@ fn main() {
             let cd_omega: f32 = flag_val(&args, "--loopcd-omega")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0);
+            let echolock_thresh: f32 = flag_val(&args, "--echolock-thresh")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
             let adapter_dir = download::resolve_or_download_qwen4_loop_adapter(&spec, depth.max(2))
                 .unwrap_or_else(|e| {
                     eprintln!("Error resolving --loop-adapter `{spec}`: {e}");
@@ -377,6 +451,7 @@ fn main() {
                 adapter_dir,
                 depth,
                 cd_omega,
+                echolock_thresh,
             }
         });
         let ctx = metal4::Metal4Context::new().expect("Metal4Context");

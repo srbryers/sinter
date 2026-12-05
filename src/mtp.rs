@@ -629,9 +629,11 @@ impl MtpState {
         mtp_dir: &Path,
         embed_packed: u64,
         max_seq: usize,
+        backbone_ne_bits: usize,
     ) -> Result<Self, String> {
         let weights = MtpWeights::load(ctx, mtp_dir)?;
-        let lib = ctx.compile_library(MTP_SHADER)?;
+        let mtp_src = format!("#define Q36_NE_BITS {backbone_ne_bits}u\n{MTP_SHADER}");
+        let lib = ctx.compile_library(&mtp_src)?;
         let p_step = ctx.make_pipeline(&lib, "mtp_step_persistent", true, None)?;
         let p_prep_batch = ctx.make_pipeline(&lib, "mtp_prep_concat_batch", false, None)?;
         let p_router_batch = ctx.make_pipeline(&lib, "mtp_q4_router_batch", false, None)?;

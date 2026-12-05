@@ -8,11 +8,12 @@ A pure Rust + hand-fused **Metal 4** persistent LLM inference engine for Apple S
 
 ### Qwen4 Hybrid MoE (`qwen4_moe`)
 
-Native Metal 4 persistent kernels for Qwen4's 4-stream Hyper-Connections, zero-copy mmap PLE n-gram tables (saves ~12 GB GPU RAM), QSA sparse attention, and official MTP neural drafter with trimmed 65K draft vocabulary:
+Native Metal 4 persistent kernels for Qwen4's 4-stream Hyper-Connections, zero-copy mmap PLE n-gram tables (saves ~12 GB GPU RAM), QSA sparse attention, fused single-dispatch 248K LM head, 2-branch speculative trees (`RootSplit` / `Depth1Split`), official MTP neural drafter with trimmed 65K draft vocabulary, and native **mixed-precision (`8-bit / 5-bit / 4-bit`)** MLX weights (including Unsloth's high-accuracy `8-bit non-expert + 5-bit expert down_proj + 4-bit gate/up` dynamic quant):
 
-| Model | Layers | Experts | Routing | Vocab | Status |
+| Model | Layers | Experts | Precision | Vocab | Status |
 |---|---|---|---|---|---|
-| `mlx-community/Qwen4-35B-A3B-4bit-text` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 | Top-8 | 248,320 | Verified M3 Ultra benchmarks + HTTP serve |
+| `mlx-community/Qwen4-35B-A3B-4bit-text` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | 4-bit uniform | 248,320 | Verified M3 Ultra benchmarks + HTTP serve |
+| `unsloth/Qwen4-35B-A3B-MLX-4bit` (+ Qwen4 MTP 4-bit) | 40 (30 DN + 10 FA, PLE L1) | 256 + 1 (Top-8) | Mixed 8b NE / 4b GU / 5b down | 248,320 | Native mixed-precision kernels + GPU test verified |
 
 ### Hybrid MoE Models (`qwen3_5_moe`, `qwen3_next`)
 
@@ -33,36 +34,36 @@ Supports both 4-bit MLX affine (`group_size=64`, `BF16` or `F16`) checkpoints **
 |---|---|---|---|---|---|---|
 | `mlx-community/Qwen3-0.6B-4bit` | 28L, H=1024, I=3072, GQA 16/8, QK-norm (`BF16`) | 179.9 tok/s | **301.5–446.3 tok/s** | **457.4 tok/s** (peak **507.3**, **2.54x–2.82x**) | 1,056 tok/s | Exact (`prefill` + `spec B=4` + `burst` exact; step-1 18.5/18.5 tie) |
 | `mlx-community/Llama-3.2-1B-Instruct-4bit` | 16L, H=2048, I=8192, GQA 32/8, Llama 3 RoPE (`F16`) | 218.5 tok/s | **320.9–383.9 tok/s** | **423.7 tok/s** (peak **449.4**, **417.5** live HTTP, **1.94x–2.06x**) | 778 tok/s | **32/32 exact** + live HTTP chat verified |
+| `mlx-community/Qwen3-4B-4bit` | 36L, H=2560, I=9728, GQA 32/8, 40-group TG-SRAM (`BF16`) | — | **155.0 tok/s** | **174.9 tok/s** | **1,177.2 tok/s** | Exact (`prefill` + `spec B=4` + `burst` exact) |
 | `bartowski/OLMoE-1B-7B-0924-Instruct-GGUF:OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf` | 16L, H=2048, I=1024, E=64 top-8, full QK-norm (`Q4_K`) | — | **174–179 tok/s** | **56.5 ms** TTFT (2.80s GGUF load, 3.90 GB weights) | — | Live HF MoE GGUF verified end-to-end via `sinter serve` |
 
 ## Verified M3 Ultra Benchmarks
 
 ### Qwen4-35B-A3B (`mlx-community/Qwen4-35B-A3B-4bit-text`)
 
-Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx-lm 0.32.3.dev26` on the same 4-bit checkpoint (speculative column uses the 484 MB official Qwen4 MTP head auto-extracted via HTTP Range from `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` with trimmed 65K draft vocab):
+Measured on an **Apple M3 Ultra (60-core GPU, 96 GB unified memory)** against `mlx-lm 0.32.3.dev26` on the same 4-bit checkpoint (speculative column uses the 484 MB official Qwen4 MTP head auto-extracted via HTTP Range from `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` with trimmed 65K draft vocab, fused single-dispatch LM head, 2-branch speculative trees, and 128-TG 8-token TG-SRAM DeltaNet prefill):
 
 | Metric | Apple `mlx-lm 0.32.3.dev26` | `sinter` Base (`B=1`) | `sinter` MTP Speculative (Lossless) | Delta vs `mlx-lm` |
 |---|---|---|---|---|
-| **Decode (4-task avg / tg128)** | 21.88 tok/s | **81.7–83.6 tok/s** | **92.14 tok/s** (508 tok) | **3.8x raw / 4.21x spec** |
-| **JSON (128 tok)** | 21.88 tok/s | 83.62 tok/s | **107.25 tok/s** (71.9% acc) | **4.90x** |
-| **Math (128 tok)** | 21.88 tok/s | 83.62 tok/s | **105.39 tok/s** (72.0% acc) | **4.82x** |
-| **Code (128 tok)** | 21.88 tok/s | 83.62 tok/s | **82.43–88.72 tok/s** | **3.8x–4.05x** |
-| **Prose (128 tok)** | 21.88 tok/s | 83.62 tok/s | **80.21 tok/s** (65.9% acc) | **3.67x** |
-| **Prompt prefill (`pp256`)** | 578.3 tok/s | **811.5–879.2 tok/s** | **811.5–879.2 tok/s** | **+40% to +52%** |
+| **Decode (4-task avg / tg128)** | 21.88 tok/s | **107.13 tok/s** (`9.33 ms/tok`) | **121.93 tok/s** (508 tok) | **4.90x raw / 5.57x spec** |
+| **JSON (128 tok)** | 21.88 tok/s | 107.13 tok/s | **135.83 tok/s** (76.4% acc) | **6.21x** |
+| **Math (128 tok)** | 21.88 tok/s | 107.13 tok/s | **129.00 tok/s** (71.8% acc) | **5.90x** |
+| **Code (128 tok)** | 21.88 tok/s | 107.13 tok/s | **113.28 tok/s** (72.4% acc) | **5.18x** |
+| **Prose (128 tok)** | 21.88 tok/s | 107.13 tok/s | **112.81 tok/s** (68.8% acc) | **5.16x** |
+| **Prompt prefill (`pp256`)** | 578.3 tok/s | **1,057.5 tok/s** (`242.1 ms`) | **1,057.5 tok/s** | **+82.9%** |
 | **GPU weight RAM** | 31.50 GB | **19.75 GB** | **20.23 GB** | **36% less RAM** |
 
 > **Live streaming comparison (`stream_generate`):** On the exact same 114-token structured JSON prompt (`temperature=0`, uncontended sequential runs, zero prefix cache), `sinter serve` completes 367 tokens in **4.40s (96.8 tok/s decode, 20.2 GB GPU RAM)** vs Apple `mlx-lm 0.32.3.dev26` `stream_generate` at **12.28s (31.2 tok/s decode, 31.3 GB active / 31.6 GB peak GPU RAM)** — **3.1x faster decode, 2.8x faster wall-clock, 35% less GPU RAM**. ([1x real-time 60 FPS video](https://x.com/srbryers/status/2128926575663972442))
 
 #### Looped Qwen4 Recurrent-Depth (`--loop-adapter sliderforthewin/Looped-Qwen4-35B-A3B`)
 
-Supports the 24 MB MIT-licensed recurrent-depth adapter (`HCWorkspaceEntry` + `HCCrossPassMixer` with exact `v4` `delta_rms_match` + optional outlier-guarded `LoopCD-Hidden`), looping `L12..L27` inside the same single persistent Metal 4 dispatch with **0 GB extra base weights** and full compatibility with prefill, `B = 1..4` multi-slot batching, and lossless MTP speculative decoding:
+Supports the 24 MB MIT-licensed recurrent-depth adapter (`HCWorkspaceEntry` + `HCCrossPassMixer` with exact `v4` `delta_rms_match`, thinking-only outlier-guarded `LoopCD-Hidden`, and optional **EchoLock** adaptive `T=2/T=3` halting via `--echolock-thresh`), looping `L12..L27` inside the same single persistent Metal 4 dispatch with **0 GB extra base weights** and full compatibility with prefill, `B = 1..4` multi-slot batching, and lossless 2-branch MTP speculative decoding:
 
-| Mode | Exec Layers | Weight Footprint | Live HTTP Decode (MTP) | Notes |
+| Mode | Exec Layers | Weight Footprint | Direct MTP 4-Task Avg (`B=1` Base) | Notes |
 |---|---:|---:|---:|---|
-| **Stock `T = 1`** | 40 | 20.23 GB | **93.3 tok/s** (`86.6–97.6`) | Unchanged stock pipeline |
-| **Looped `T = 2`** | 56 (`1.40x`) | 20.26 GB | **70.0 tok/s** (`67.0–74.0`) | 3.2x faster than `mlx-lm` stock `T = 1` (`21.88 tok/s`) |
-| **Looped `T = 3`** | 72 (`1.80x`) | 20.26 GB | **56.3 tok/s** (`54.0–59.6`) | Base `48.25 tok/s`; stock MTP `67.5–73.9%` acc (`lossless_vs_b1=true`, `55.4 tok/s` 4-task avg) |
-| **Looped `T = 3` + `LoopCD 0.15`** | 72 (`1.80x`) | 20.26 GB | **51.3 tok/s** (`46.6–57.4`) | Per-stream `8 * rms` outlier-guarded extrapolation |
+| **Stock `T = 1`** | 40 | 20.23 GB | **121.93 tok/s** (`107.13 tok/s`) | Fused single-dispatch LM head + 2-branch MTP trees |
+| **Looped `T = 2`** | 56 (`1.40x`) | 20.26 GB | **70.0 tok/s** (HTTP) | 3.2x faster than `mlx-lm` stock `T = 1` (`21.88 tok/s`) |
+| **Looped `T = 3` + EchoLock 0.25 + LoopCD 0.15** | 72 (`1.80x`) | 20.26 GB | **71.70 tok/s** (`73.96 tok/s` `B=1` EchoLock) | Math **76.67** (77.0% acc), JSON **76.68**; thinking-only LoopCD |
 
 ### Qwen3.6-35B-A3B (`mlx-community/Qwen3.6-35B-A3B-4bit`)
 
@@ -233,6 +234,9 @@ In **Settings -> Connections -> OpenAI API**:
 
 ```text
 sinter pull <org/repo>                   Download a Hugging Face model into the local HF cache
+sinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range
+sinter merge-lora --model <base> --lora <adapter> --out <dir>
+                                         Fuse a PEFT or MLX LoRA adapter permanently into an MLX directory
 sinter serve [model-or-repo] [OPTIONS]   Start OpenAI-compatible HTTP server (auto-downloads repo IDs)
 sinter --bench-autoresearch              Run 4-workload speculative benchmark
 sinter --xray                            Stage-by-stage GPU timing X-ray
@@ -247,6 +251,7 @@ Key server flags:
 | `--host <addr>` | `127.0.0.1` | Bind address |
 | `--port <port>` | `8089` | Bind port |
 | `--model <path-or-repo>` | `mlx-community/Qwen3.6-35B-A3B-4bit` | Local snapshot directory or HF repo ID (auto-downloads if needed) |
+| `--lora <path-or-repo>` | off | PEFT or MLX LoRA adapter dir/repo (load-time fused & cached, 0.00 ms runtime overhead) |
 | `--mtp <path-or-repo>` | HF cache auto | Local snapshot or HF repo ID for MTP draft head |
 | `--model-id <name>` | repo ID / folder name | Model name returned by `/v1/models` |
 | `--max-seq <n>` | `8192` | Maximum context length |
@@ -259,7 +264,8 @@ Key server flags:
 | `--moe-3bit` | off | Opt-in 3-bit MoE weight compression |
 | `--loop-adapter <path-or-repo>` | off | Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. `sliderforthewin/Looped-Qwen4-35B-A3B`) |
 | `--loop-depth <n>` | `3` | Recurrent loop depth `T` (`2` or `3`) when `--loop-adapter` is set |
-| `--loopcd-omega <f>` | `0.0` | Optional `LoopCD-Hidden` extrapolation weight (e.g. `0.15`) |
+| `--loopcd-omega <f>` | `0.0` | Optional thinking-only `LoopCD-Hidden` extrapolation weight (e.g. `0.15`) |
+| `--echolock-thresh <f>` | `0.0` | Optional EchoLock adaptive `T=2/T=3` loop halting threshold (e.g. `0.25`) |
 | `--tgs <n>` | auto | Override auto-scaled persistent threadgroup count |
 
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/unload`.
@@ -283,7 +289,7 @@ Run the direct engine 4-workload benchmark (with strict exact-match gate in loss
 
 ## Roadmap
 
-- **Qwen4 GGUF support & native 8-bit Hybrid MoE kernels:** Add GGUF loading for `qwen4_moe` once upstream Qwen4 GGUF exports stabilize, and extend native 8-bit (`Q8_0`) kernels to Hybrid MoE (`qwen3_5_moe` / `qwen3_next`).
+- **Qwen4 GGUF support:** Add GGUF loading for `qwen4_moe` once upstream Qwen4 GGUF exports stabilize.
 - **Higher-concurrency batching (`B = 8..16`) & paged KV caches:** Scale continuous batching past 4 concurrent slots with paged block tables for multi-agent coding workloads.
 - **Apple M5 / Metal 4 TensorOps (`MTLTensor` / neural accelerators):** Add a TensorOps matmul path for prefill and `B >= 4` verification once M5 hardware is available.
 

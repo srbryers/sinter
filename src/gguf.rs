@@ -667,6 +667,26 @@ impl GgufFile {
             .meta_f64(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-6) as f32;
         let tie_word_embeddings = !self.tensors.contains_key("output.weight");
+        let is_hi = |ty: u32| {
+            matches!(
+                ty,
+                GGML_TYPE_Q8_0 | GGML_TYPE_Q6_K | GGML_TYPE_F16 | GGML_TYPE_BF16 | GGML_TYPE_F32
+            )
+        };
+        let ne_ty = self
+            .tensors
+            .get("blk.0.attn_qkv.weight")
+            .or_else(|| self.tensors.get("blk.0.attn_q.weight"))
+            .or_else(|| self.tensors.get("token_embd.weight"))
+            .map(|t| t.ggml_type)
+            .unwrap_or(GGML_TYPE_Q4_K);
+        let exp_ty = self
+            .tensors
+            .get("blk.0.ffn_gate_exps.weight")
+            .map(|t| t.ggml_type)
+            .unwrap_or(ne_ty);
+        let non_expert_bits = if is_hi(ne_ty) { 8 } else { 4 };
+        let expert_bits = if is_hi(exp_ty) { 8 } else { 4 };
 
         let cfg = ModelConfig {
             model_type,
@@ -694,8 +714,10 @@ impl GgufFile {
             rms_norm_eps,
             tie_word_embeddings,
             eos_token_ids: self.collect_eos_ids(),
-            quant_bits: 4,
+            quant_bits: expert_bits,
             quant_group_size: 64,
+            non_expert_bits,
+            expert_bits,
         };
         cfg.validate()?;
         Ok(cfg)

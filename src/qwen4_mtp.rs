@@ -1146,7 +1146,7 @@ impl Qwen4MtpState {
                     vocab_size: eff_vocab,
                     step_idx: d as u32,
                     min_cont_prob: min_cont_probs[d],
-                    min_tree_sum: 2.0,
+                    min_tree_sum: 0.74,
                     use_dvocab: if self.dvocab_active { 1 } else { 0 },
                     _pad0: 0,
                     _pad1: 0,

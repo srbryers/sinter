@@ -13,6 +13,11 @@ using namespace metal;
 //   - Shared target lm_head with Trimmed Draft Vocab (65,536) + GPU Indirect Early Stop!
 // ============================================================================
 
+#ifndef Q4_NE_BITS
+#define Q4_NE_BITS 4u
+#endif
+#define Q4_NE_GB ((Q4_NE_BITS == 8u) ? 68ul : 36ul)
+
 constant float4 INV_NIB_POW = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
 
 inline float silu_f(float x) { return x / (1.0f + exp(-x)); }
@@ -184,10 +189,15 @@ kernel void q4_mtp_step_persistent(
         const uint g = tid >> 3;
         const uint sub = tid & 7u;
         const uint off = g * 64u + sub * 8u;
-        device const uchar* ep = M.embed_p + tok * 1152ul;
-        const uint word = ((device const uint*)(ep + 128u))[tid];
+        device const uchar* ep = M.embed_p + tok * (32ul * Q4_NE_GB);
         const bfloat2 sb = ((device const bfloat2*)ep)[g];
         const float sv = float(sb.x), bv = float(sb.y);
+#if Q4_NE_BITS == 8u
+        device const uchar4* qp = (device const uchar4*)(ep + 128u + tid * 8u);
+        float4 v0 = fma(float4(qp[0]), float4(sv), float4(bv));
+        float4 v1 = fma(float4(qp[1]), float4(sv), float4(bv));
+#else
+        const uint word = ((device const uint*)(ep + 128u))[tid];
         float4 v0 = float4(
             fma(float((word      ) & 0xFu), sv, bv),
             fma(float((word >>  4) & 0xFu), sv, bv),
@@ -200,6 +210,7 @@ kernel void q4_mtp_step_persistent(
             fma(float((word >> 24) & 0xFu), sv, bv),
             fma(float((word >> 28) & 0xFu), sv, bv)
         );
+#endif
         float s_sq = simd_sum(dot(v0, v0) + dot(v1, v1));
         if (lane == 0u) s_aux[sg] = s_sq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1112,10 +1123,15 @@ kernel void q4_mtp_prep_batch(
     // 1. Embedding path -> e_norm[b, 0..2048]
     {
         const ulong tok = (ulong)token_ids[b];
-        device const uchar* ep = embed_p + tok * 1152ul;
-        const uint word = ((device const uint*)(ep + 128u))[tid];
+        device const uchar* ep = embed_p + tok * (32ul * Q4_NE_GB);
         const bfloat2 sb = ((device const bfloat2*)ep)[g];
         const float sv = float(sb.x), bv = float(sb.y);
+#if Q4_NE_BITS == 8u
+        device const uchar4* qp = (device const uchar4*)(ep + 128u + tid * 8u);
+        float4 v0 = fma(float4(qp[0]), float4(sv), float4(bv));
+        float4 v1 = fma(float4(qp[1]), float4(sv), float4(bv));
+#else
+        const uint word = ((device const uint*)(ep + 128u))[tid];
         float4 v0 = float4(
             fma(float((word      ) & 0xFu), sv, bv),
             fma(float((word >>  4) & 0xFu), sv, bv),
@@ -1128,6 +1144,7 @@ kernel void q4_mtp_prep_batch(
             fma(float((word >> 24) & 0xFu), sv, bv),
             fma(float((word >> 28) & 0xFu), sv, bv)
         );
+#endif
         float s_sq = simd_sum(dot(v0, v0) + dot(v1, v1));
         if (lane == 0u) sg_sq[sg] = s_sq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1253,12 +1270,28 @@ kernel void q4_mtp_lm_head_h4(
     const ulong r2 = (args.use_dvocab != 0u) ? (ulong)dvocab_ids[i2] : (ulong)i2;
     const ulong r3 = (args.use_dvocab != 0u) ? (ulong)dvocab_ids[i3] : (ulong)i3;
 
-    device const uchar* p0 = packed + r0 * 1152ul;
-    device const uchar* p1 = packed + r1 * 1152ul;
-    device const uchar* p2 = packed + r2 * 1152ul;
-    device const uchar* p3 = packed + r3 * 1152ul;
+    device const uchar* p0 = packed + r0 * (32ul * Q4_NE_GB);
+    device const uchar* p1 = packed + r1 * (32ul * Q4_NE_GB);
+    device const uchar* p2 = packed + r2 * (32ul * Q4_NE_GB);
+    device const uchar* p3 = packed + r3 * (32ul * Q4_NE_GB);
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#if Q4_NE_BITS == 8u
+    const uint w_off = 128u + g * 64u;
+    device const uchar4* q0 = (device const uchar4*)(p0 + w_off);
+    device const uchar4* q1 = (device const uchar4*)(p1 + w_off);
+    device const uchar4* q2 = (device const uchar4*)(p2 + w_off);
+    device const uchar4* q3 = (device const uchar4*)(p3 + w_off);
+    device const half4* xp = (device const half4*)(x_half + g * 64u);
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        float4 xv = float4(xp[i]);
+        d0 += dot(float4(q0[i]), xv);
+        d1 += dot(float4(q1[i]), xv);
+        d2 += dot(float4(q2[i]), xv);
+        d3 += dot(float4(q3[i]), xv);
+    }
+#else
     #pragma unroll
     for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
         const uint w_off = 128u + g * 32u + half_idx * 16u;
@@ -1281,6 +1314,7 @@ kernel void q4_mtp_lm_head_h4(
         d0 += acc_word_h4(w0.w, xa, xb); d1 += acc_word_h4(w1.w, xa, xb);
         d2 += acc_word_h4(w2.w, xa, xb); d3 += acc_word_h4(w3.w, xa, xb);
     }
+#endif
 
     const float sum_x = x_gsum[g];
     bfloat2 sb0 = ((device const bfloat2*)p0)[g];
@@ -1418,15 +1452,25 @@ kernel void q4_mtp_argmax_prob_final(
 
         if (args.step_idx == 0u) {
             if (p1 < args.min_cont_prob) {
-                state->abort_flag = 1u;
-                for (uint s = 0u; s < 16u; ++s) {
-                    indirect_args[s * 4u + 0u] = 0u;
-                    indirect_args[s * 4u + 1u] = 0u;
-                    indirect_args[s * 4u + 2u] = 0u;
+                // Keep d=1 alive when top-2 sum qualifies for a RootSplit tree!
+                if ((p1 + p2) >= args.min_tree_sum && p2 >= 0.14f) {
+                    state->tree_ready = 1u;
+                    for (uint s = 4u; s < 16u; ++s) {
+                        indirect_args[s * 4u + 0u] = 0u;
+                        indirect_args[s * 4u + 1u] = 0u;
+                        indirect_args[s * 4u + 2u] = 0u;
+                    }
+                } else {
+                    state->abort_flag = 1u;
+                    for (uint s = 0u; s < 16u; ++s) {
+                        indirect_args[s * 4u + 0u] = 0u;
+                        indirect_args[s * 4u + 1u] = 0u;
+                        indirect_args[s * 4u + 2u] = 0u;
+                    }
                 }
             }
         } else if (args.step_idx < 4u) {
-            if (cp < args.min_cont_prob) {
+            if (cp < args.min_cont_prob && state->tree_ready == 0u) {
                 state->abort_flag = 1u;
                 const uint start_s = args.step_idx * 4u;
                 for (uint s = start_s; s < 16u; ++s) {

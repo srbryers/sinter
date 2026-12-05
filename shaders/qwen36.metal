@@ -22,8 +22,50 @@ using namespace metal;
 #ifndef B1_SBUF_FLOATS
 #define B1_SBUF_FLOATS 2304u
 #endif
+#ifndef Q36_NE_BITS
+#define Q36_NE_BITS 4u
+#endif
+#ifndef Q36_EXP_BITS
+#define Q36_EXP_BITS 4u
+#endif
+#define Q36_NE_GB   ((Q36_NE_BITS  == 8u) ? 68ul : 36ul)
+#define Q36_NE_WS   ((Q36_NE_BITS  == 8u) ? 64u  : 32u)
+#define Q36_EXP_GB  ((Q36_EXP_BITS == 8u) ? 68ul : 36ul)
+#define Q36_EXP_WS  ((Q36_EXP_BITS == 8u) ? 64u  : 32u)
 
 constant float4 INV_NIB_POW = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+
+inline float q8_dot_group_f4_tg(device const uchar* gp, threadgroup const float4* xp) {
+    device const uchar4* q = (device const uchar4*)gp;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) acc += dot(float4(q[i]), xp[i]);
+    return acc;
+}
+
+inline float q8_dot_group_f4_dev(device const uchar* gp, device const float4* xp) {
+    device const uchar4* q = (device const uchar4*)gp;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) acc += dot(float4(q[i]), xp[i]);
+    return acc;
+}
+
+inline float q8_dot_group_h4_tg(device const uchar* gp, threadgroup const half4* xp) {
+    device const uchar4* q = (device const uchar4*)gp;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) acc += dot(float4(q[i]), float4(xp[i]));
+    return acc;
+}
+
+inline float q8_dot_32_f4(device const uchar* hp, float4 xa0, float4 xb0, float4 xa1, float4 xb1, float4 xa2, float4 xb2, float4 xa3, float4 xb3) {
+    device const uchar4* q = (device const uchar4*)hp;
+    return dot(float4(q[0]), xa0) + dot(float4(q[1]), xb0)
+         + dot(float4(q[2]), xa1) + dot(float4(q[3]), xb1)
+         + dot(float4(q[4]), xa2) + dot(float4(q[5]), xb2)
+         + dot(float4(q[6]), xa3) + dot(float4(q[7]), xb3);
+}
 #if USE_MOE_Q3
 constant float4 NIB_POW = float4(1.0f, 16.0f, 256.0f, 4096.0f);
 
@@ -204,8 +246,13 @@ kernel void rmsnorm_prescale(
 
     ((device float4*)(x_norm + off))[0] = n0;
     ((device float4*)(x_norm + off))[1] = n1;
+#if Q36_NE_BITS == 8u
+    ((device float4*)(x_scaled + off))[0] = n0;
+    ((device float4*)(x_scaled + off))[1] = n1;
+#else
     ((device float4*)(x_scaled + off))[0] = n0 * INV_NIB_POW;
     ((device float4*)(x_scaled + off))[1] = n1 * INV_NIB_POW;
+#endif
 
     float4 s4 = n0 + n1;
     float gpart = (s4.x + s4.y) + (s4.z + s4.w);
@@ -513,12 +560,19 @@ kernel void q4_lm_head_packed_argmax(
     uint best_i = 0u;
 
     for (uint row0 = slice_start + sg * 4u; row0 < slice_end; row0 += 16u) {
-        device const uchar* p0 = packed + (ulong)row0 * 1152u;
-        device const uchar* p1 = p0 + 1152u;
-        device const uchar* p2 = p0 + 2304u;
-        device const uchar* p3 = p0 + 3456u;
+        device const uchar* p0 = packed + (ulong)row0 * (32ul * Q36_NE_GB);
+        device const uchar* p1 = p0 + (32ul * Q36_NE_GB);
+        device const uchar* p2 = p1 + (32ul * Q36_NE_GB);
+        device const uchar* p3 = p2 + (32ul * Q36_NE_GB);
 
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#if Q36_NE_BITS == 8u
+        const uint w_off = 128u + g * 64u;
+        d0 = q8_dot_group_f4_dev(p0 + w_off, xp);
+        d1 = q8_dot_group_f4_dev(p1 + w_off, xp);
+        d2 = q8_dot_group_f4_dev(p2 + w_off, xp);
+        d3 = q8_dot_group_f4_dev(p3 + w_off, xp);
+#else
         #pragma unroll
         for (uint half_idx = 0; half_idx < 2u; ++half_idx) {
             const uint w_off = 128u + g * 32u + half_idx * 16u;
@@ -544,6 +598,7 @@ kernel void q4_lm_head_packed_argmax(
             d0 += acc_word_prescaled(w0.w, xa, xb); d1 += acc_word_prescaled(w1.w, xa, xb);
             d2 += acc_word_prescaled(w2.w, xa, xb); d3 += acc_word_prescaled(w3.w, xa, xb);
         }
+#endif
 
         bfloat2 sb0 = ((device const bfloat2*)p0)[g];
         bfloat2 sb1 = ((device const bfloat2*)p1)[g];
@@ -1488,17 +1543,25 @@ kernel void qwen36_persistent_40layers(
     // 0. Packed Embedding Lookup (tgid == 0, 256 threads = 2048 outputs)
     if (tgid == 0) {
         const ulong tok = (ulong)args.token_id;
-        device const uchar* ep = sc.embed_p + tok * 1152u;
-        const uint word = ((device const uint*)(ep + 128u))[tid];
+        device const uchar* ep = sc.embed_p + tok * (32ul * Q36_NE_GB);
         const uint g = tid >> 3;
         const bfloat2 sb = ((device const bfloat2*)ep)[g];
         const float sv = float(sb.x);
         const float bv = float(sb.y);
         device coherent(device) float* dst = sc.hidden + tid * 8;
+#if Q36_NE_BITS == 8u
+        device const uchar* qp = ep + 128u + tid * 8u;
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            dst[i] = fma(float(qp[i]), sv, bv);
+        }
+#else
+        const uint word = ((device const uint*)(ep + 128u))[tid];
         #pragma unroll
         for (uint i = 0; i < 8; ++i) {
             dst[i] = fma(float((word >> (i * 4)) & 0xFu), sv, bv);
         }
+#endif
     }
     grid_barrier(bar, tid, num_tgs, expected_epoch);
 
@@ -1529,8 +1592,13 @@ kernel void qwen36_persistent_40layers(
             device const bfloat4* wp = (device const bfloat4*)(L.input_layernorm + off);
             float4 n0 = v0 * inv_rms * float4(wp[0]);
             float4 n1 = v1 * inv_rms * float4(wp[1]);
+#if Q36_NE_BITS == 8u
+            ((threadgroup float4*)(s_buf + off))[0] = n0;
+            ((threadgroup float4*)(s_buf + off))[1] = n1;
+#else
             ((threadgroup float4*)(s_buf + off))[0] = n0 * INV_NIB_POW;
             ((threadgroup float4*)(s_buf + off))[1] = n1 * INV_NIB_POW;
+#endif
 
             float4 s4 = n0 + n1;
             float gpart = (s4.x + s4.y) + (s4.z + s4.w);
@@ -1573,9 +1641,13 @@ kernel void qwen36_persistent_40layers(
                     }
                 }
 
-                device const uchar* p0 = p_base + (ulong)row0 * 1152u;
-                device const uchar* p1 = p0 + 1152u;
-                const uint w_off = 128u + g * 32u;
+                device const uchar* p0 = p_base + (ulong)row0 * (32ul * Q36_NE_GB);
+                device const uchar* p1 = p0 + (32ul * Q36_NE_GB);
+                const uint w_off = 128u + g * Q36_NE_WS;
+#if Q36_NE_BITS == 8u
+                float d0 = q8_dot_group_f4_tg(p0 + w_off, xp);
+                float d1 = q8_dot_group_f4_tg(p1 + w_off, xp);
+#else
                 uint4 w0a = *(device const uint4*)(p0 + w_off);
                 uint4 w1a = *(device const uint4*)(p1 + w_off);
                 uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
@@ -1598,6 +1670,7 @@ kernel void qwen36_persistent_40layers(
                 d0 += acc_word_prescaled(w0b.z, xa, xb); d1 += acc_word_prescaled(w1b.z, xa, xb);
                 xa = xp[14]; xb = xp[15];
                 d0 += acc_word_prescaled(w0b.w, xa, xb); d1 += acc_word_prescaled(w1b.w, xa, xb);
+#endif
 
                 bfloat2 sb0 = ((device const bfloat2*)p0)[g];
                 bfloat2 sb1 = ((device const bfloat2*)p1)[g];
@@ -1875,20 +1948,24 @@ kernel void qwen36_persistent_40layers(
 
         {
             for (uint row0 = global_sg * 2; row0 < 2048u; row0 += total_sgs * 2) {
-                device const uchar* p0 = L.out_p + (ulong)row0 * 2304u;
-                device const uchar* p1 = p0 + 2304u;
+                device const uchar* p0 = L.out_p + (ulong)row0 * (64ul * Q36_NE_GB);
+                device const uchar* p1 = p0 + (64ul * Q36_NE_GB);
                 float acc0 = 0.0f, acc1 = 0.0f;
 
                 #pragma unroll
                 for (uint iter = 0; iter < 2u; ++iter) {
                     const uint g = iter * 32u + lane;
-                    const uint w_off = 256u + g * 32u;
+                    const uint w_off = 256u + g * Q36_NE_WS;
+                    threadgroup const half4* xp = (threadgroup const half4*)(((threadgroup half*)s_buf) + g * 64);
+#if Q36_NE_BITS == 8u
+                    float d0 = q8_dot_group_h4_tg(p0 + w_off, xp);
+                    float d1 = q8_dot_group_h4_tg(p1 + w_off, xp);
+#else
                     uint4 w0a = *(device const uint4*)(p0 + w_off);
                     uint4 w1a = *(device const uint4*)(p1 + w_off);
                     uint4 w0b = *(device const uint4*)(p0 + w_off + 16u);
                     uint4 w1b = *(device const uint4*)(p1 + w_off + 16u);
 
-                    threadgroup const half4* xp = (threadgroup const half4*)(((threadgroup half*)s_buf) + g * 64);
                     float d0 = 0.0f, d1 = 0.0f;
                     uint ws0[8] = { w0a.x, w0a.y, w0a.z, w0a.w, w0b.x, w0b.y, w0b.z, w0b.w };
                     uint ws1[8] = { w1a.x, w1a.y, w1a.z, w1a.w, w1b.x, w1b.y, w1b.z, w1b.w };
@@ -1899,6 +1976,7 @@ kernel void qwen36_persistent_40layers(
                         d0 += acc_word_prescaled(ws0[j], xa, xb);
                         d1 += acc_word_prescaled(ws1[j], xa, xb);
                     }
+#endif
                     const float sum_x = s_gsum[g];
                     bfloat2 sb0 = ((device const bfloat2*)p0)[g];
                     bfloat2 sb1 = ((device const bfloat2*)p1)[g];
@@ -1976,11 +2054,13 @@ kernel void qwen36_persistent_40layers(
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#if (Q36_NE_BITS == 4u) && (Q36_EXP_BITS == 4u)
         {
             threadgroup float4* sp = (threadgroup float4*)s_buf;
             sp[tid]       *= INV_NIB_POW;
             sp[tid + 256] *= INV_NIB_POW;
         }
+#endif
         }
         grid_barrier(bar, tid, num_tgs, expected_epoch);
 
@@ -2094,7 +2174,6 @@ kernel void qwen36_persistent_40layers(
             const uint g = lane;
             const float sum_x = s_gsum[g];
             threadgroup const float4* xp = (threadgroup const float4*)(s_buf + g * 64);
-            const uint w_off = 128u + g * 32u;
 
             for (uint flat = global_sg; flat < (NUM_SLOTS * 512u); flat += total_sgs) {
                 const uint k_slot = flat >> 9;
@@ -2102,10 +2181,46 @@ kernel void qwen36_persistent_40layers(
                 const bool is_shared = (k_slot == TOP_K);
                 const ulong erow = is_shared ? (ulong)row : ((ulong)s_top_ids[k_slot] * 512ul + (ulong)row);
 
-#if USE_MOE_Q3
                 float gd, ud;
                 bfloat2 gsb, usb;
-                if (!is_shared) {
+                if (is_shared) {
+                    const uint w_off = 128u + g * Q36_NE_WS;
+                    device const uchar* pg = L.sh_gate_up_p + erow * (64ul * Q36_NE_GB);
+                    device const uchar* pu = pg + (32ul * Q36_NE_GB);
+                    gsb = ((device const bfloat2*)pg)[g];
+                    usb = ((device const bfloat2*)pu)[g];
+#if Q36_NE_BITS == 8u
+                    gd = q8_dot_group_f4_tg(pg + w_off, xp);
+                    ud = q8_dot_group_f4_tg(pu + w_off, xp);
+#else
+                    uint4 gwa = *(device const uint4*)(pg + w_off);
+                    uint4 uwa = *(device const uint4*)(pu + w_off);
+                    uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
+                    uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
+#if Q36_EXP_BITS == 4u
+                    float4 xa = xp[0], xb = xp[1];
+                    gd = acc_word_prescaled(gwa.x, xa, xb); ud = acc_word_prescaled(uwa.x, xa, xb);
+                    xa = xp[2]; xb = xp[3]; gd += acc_word_prescaled(gwa.y, xa, xb); ud += acc_word_prescaled(uwa.y, xa, xb);
+                    xa = xp[4]; xb = xp[5]; gd += acc_word_prescaled(gwa.z, xa, xb); ud += acc_word_prescaled(uwa.z, xa, xb);
+                    xa = xp[6]; xb = xp[7]; gd += acc_word_prescaled(gwa.w, xa, xb); ud += acc_word_prescaled(uwa.w, xa, xb);
+                    xa = xp[8]; xb = xp[9]; gd += acc_word_prescaled(gwb.x, xa, xb); ud += acc_word_prescaled(uwb.x, xa, xb);
+                    xa = xp[10]; xb = xp[11]; gd += acc_word_prescaled(gwb.y, xa, xb); ud += acc_word_prescaled(uwb.y, xa, xb);
+                    xa = xp[12]; xb = xp[13]; gd += acc_word_prescaled(gwb.z, xa, xb); ud += acc_word_prescaled(uwb.z, xa, xb);
+                    xa = xp[14]; xb = xp[15]; gd += acc_word_prescaled(gwb.w, xa, xb); ud += acc_word_prescaled(uwb.w, xa, xb);
+#else
+                    float4 xa = xp[0] * INV_NIB_POW, xb = xp[1] * INV_NIB_POW;
+                    gd = acc_word_prescaled(gwa.x, xa, xb); ud = acc_word_prescaled(uwa.x, xa, xb);
+                    xa = xp[2] * INV_NIB_POW; xb = xp[3] * INV_NIB_POW; gd += acc_word_prescaled(gwa.y, xa, xb); ud += acc_word_prescaled(uwa.y, xa, xb);
+                    xa = xp[4] * INV_NIB_POW; xb = xp[5] * INV_NIB_POW; gd += acc_word_prescaled(gwa.z, xa, xb); ud += acc_word_prescaled(uwa.z, xa, xb);
+                    xa = xp[6] * INV_NIB_POW; xb = xp[7] * INV_NIB_POW; gd += acc_word_prescaled(gwa.w, xa, xb); ud += acc_word_prescaled(uwa.w, xa, xb);
+                    xa = xp[8] * INV_NIB_POW; xb = xp[9] * INV_NIB_POW; gd += acc_word_prescaled(gwb.x, xa, xb); ud += acc_word_prescaled(uwb.x, xa, xb);
+                    xa = xp[10] * INV_NIB_POW; xb = xp[11] * INV_NIB_POW; gd += acc_word_prescaled(gwb.y, xa, xb); ud += acc_word_prescaled(uwb.y, xa, xb);
+                    xa = xp[12] * INV_NIB_POW; xb = xp[13] * INV_NIB_POW; gd += acc_word_prescaled(gwb.z, xa, xb); ud += acc_word_prescaled(uwb.z, xa, xb);
+                    xa = xp[14] * INV_NIB_POW; xb = xp[15] * INV_NIB_POW; gd += acc_word_prescaled(gwb.w, xa, xb); ud += acc_word_prescaled(uwb.w, xa, xb);
+#endif
+#endif
+                } else {
+#if USE_MOE_Q3
                     device const uchar* pg = L.sw_gate_up_p + erow * 1792u;
                     device const uchar* pu = pg + 896u;
                     uint4 glo = *(device const uint4*)(pg + 128u + g * 16u);
@@ -2122,13 +2237,21 @@ kernel void qwen36_persistent_40layers(
                        + acc_q3_16_prescaled(ulo.w, uhi.y >> 16, xp + 12);
                     gsb = ((device const bfloat2*)pg)[g];
                     usb = ((device const bfloat2*)pu)[g];
-                } else {
-                    device const uchar* pg = L.sh_gate_up_p + erow * 2304u;
-                    device const uchar* pu = pg + 1152u;
+#else
+                    const uint w_off = 128u + g * Q36_EXP_WS;
+                    device const uchar* pg = L.sw_gate_up_p + erow * (64ul * Q36_EXP_GB);
+                    device const uchar* pu = pg + (32ul * Q36_EXP_GB);
+                    gsb = ((device const bfloat2*)pg)[g];
+                    usb = ((device const bfloat2*)pu)[g];
+#if Q36_EXP_BITS == 8u
+                    gd = q8_dot_group_f4_tg(pg + w_off, xp);
+                    ud = q8_dot_group_f4_tg(pu + w_off, xp);
+#else
                     uint4 gwa = *(device const uint4*)(pg + w_off);
                     uint4 uwa = *(device const uint4*)(pu + w_off);
                     uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
                     uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
+#if Q36_NE_BITS == 4u
                     float4 xa = xp[0], xb = xp[1];
                     gd = acc_word_prescaled(gwa.x, xa, xb); ud = acc_word_prescaled(uwa.x, xa, xb);
                     xa = xp[2]; xb = xp[3]; gd += acc_word_prescaled(gwa.y, xa, xb); ud += acc_word_prescaled(uwa.y, xa, xb);
@@ -2138,39 +2261,20 @@ kernel void qwen36_persistent_40layers(
                     xa = xp[10]; xb = xp[11]; gd += acc_word_prescaled(gwb.y, xa, xb); ud += acc_word_prescaled(uwb.y, xa, xb);
                     xa = xp[12]; xb = xp[13]; gd += acc_word_prescaled(gwb.z, xa, xb); ud += acc_word_prescaled(uwb.z, xa, xb);
                     xa = xp[14]; xb = xp[15]; gd += acc_word_prescaled(gwb.w, xa, xb); ud += acc_word_prescaled(uwb.w, xa, xb);
-                    gsb = ((device const bfloat2*)pg)[g];
-                    usb = ((device const bfloat2*)pu)[g];
-                }
 #else
-                device const uchar* pg = (is_shared ? L.sh_gate_up_p : L.sw_gate_up_p) + erow * 2304u;
-                device const uchar* pu = pg + 1152u;
-
-                uint4 gwa = *(device const uint4*)(pg + w_off);
-                uint4 uwa = *(device const uint4*)(pu + w_off);
-                uint4 gwb = *(device const uint4*)(pg + w_off + 16u);
-                uint4 uwb = *(device const uint4*)(pu + w_off + 16u);
-
-                float4 xa = xp[0], xb = xp[1];
-                float gd = acc_word_prescaled(gwa.x, xa, xb);
-                float ud = acc_word_prescaled(uwa.x, xa, xb);
-                xa = xp[2]; xb = xp[3];
-                gd += acc_word_prescaled(gwa.y, xa, xb); ud += acc_word_prescaled(uwa.y, xa, xb);
-                xa = xp[4]; xb = xp[5];
-                gd += acc_word_prescaled(gwa.z, xa, xb); ud += acc_word_prescaled(uwa.z, xa, xb);
-                xa = xp[6]; xb = xp[7];
-                gd += acc_word_prescaled(gwa.w, xa, xb); ud += acc_word_prescaled(uwa.w, xa, xb);
-                xa = xp[8]; xb = xp[9];
-                gd += acc_word_prescaled(gwb.x, xa, xb); ud += acc_word_prescaled(uwb.x, xa, xb);
-                xa = xp[10]; xb = xp[11];
-                gd += acc_word_prescaled(gwb.y, xa, xb); ud += acc_word_prescaled(uwb.y, xa, xb);
-                xa = xp[12]; xb = xp[13];
-                gd += acc_word_prescaled(gwb.z, xa, xb); ud += acc_word_prescaled(uwb.z, xa, xb);
-                xa = xp[14]; xb = xp[15];
-                gd += acc_word_prescaled(gwb.w, xa, xb); ud += acc_word_prescaled(uwb.w, xa, xb);
-
-                bfloat2 gsb = ((device const bfloat2*)pg)[g];
-                bfloat2 usb = ((device const bfloat2*)pu)[g];
+                    float4 xa = xp[0] * INV_NIB_POW, xb = xp[1] * INV_NIB_POW;
+                    gd = acc_word_prescaled(gwa.x, xa, xb); ud = acc_word_prescaled(uwa.x, xa, xb);
+                    xa = xp[2] * INV_NIB_POW; xb = xp[3] * INV_NIB_POW; gd += acc_word_prescaled(gwa.y, xa, xb); ud += acc_word_prescaled(uwa.y, xa, xb);
+                    xa = xp[4] * INV_NIB_POW; xb = xp[5] * INV_NIB_POW; gd += acc_word_prescaled(gwa.z, xa, xb); ud += acc_word_prescaled(uwa.z, xa, xb);
+                    xa = xp[6] * INV_NIB_POW; xb = xp[7] * INV_NIB_POW; gd += acc_word_prescaled(gwa.w, xa, xb); ud += acc_word_prescaled(uwa.w, xa, xb);
+                    xa = xp[8] * INV_NIB_POW; xb = xp[9] * INV_NIB_POW; gd += acc_word_prescaled(gwb.x, xa, xb); ud += acc_word_prescaled(uwb.x, xa, xb);
+                    xa = xp[10] * INV_NIB_POW; xb = xp[11] * INV_NIB_POW; gd += acc_word_prescaled(gwb.y, xa, xb); ud += acc_word_prescaled(uwb.y, xa, xb);
+                    xa = xp[12] * INV_NIB_POW; xb = xp[13] * INV_NIB_POW; gd += acc_word_prescaled(gwb.z, xa, xb); ud += acc_word_prescaled(uwb.z, xa, xb);
+                    xa = xp[14] * INV_NIB_POW; xb = xp[15] * INV_NIB_POW; gd += acc_word_prescaled(gwb.w, xa, xb); ud += acc_word_prescaled(uwb.w, xa, xb);
 #endif
+#endif
+#endif
+                }
                 float g0 = simd_sum(fma(float(gsb.x), gd, float(gsb.y) * sum_x));
                 float u0 = simd_sum(fma(float(usb.x), ud, float(usb.y) * sum_x));
                 if (lane == 0) sc.inter[flat] = half(silu_f(g0) * u0);
@@ -2209,34 +2313,42 @@ kernel void qwen36_persistent_40layers(
                     float4 s4 = ((xa0 + xb0) + (xa1 + xb1)) + ((xa2 + xb2) + (xa3 + xb3));
                     float sum_x32 = (s4.x + s4.y) + (s4.z + s4.w);
 
-#if USE_MOE_Q3
                     bfloat2 sb;
                     float d;
-                    if (!is_shared) {
+                    if (is_shared) {
+                        device const uchar* p = L.sh_down_p + erow * (8ul * Q36_NE_GB);
+                        sb = ((device const bfloat2*)p)[g_dn];
+#if Q36_NE_BITS == 8u
+                        d = q8_dot_32_f4(p + 32u + g_dn * 64u + half_g * 32u, xa0, xb0, xa1, xb1, xa2, xb2, xa3, xb3);
+#else
+                        uint4 w = *(device const uint4*)(p + 32u + g_dn * 32u + half_g * 16u);
+                        d = acc_word_prescaled(w.x, xa0 * INV_NIB_POW, xb0 * INV_NIB_POW)
+                          + acc_word_prescaled(w.y, xa1 * INV_NIB_POW, xb1 * INV_NIB_POW)
+                          + acc_word_prescaled(w.z, xa2 * INV_NIB_POW, xb2 * INV_NIB_POW)
+                          + acc_word_prescaled(w.w, xa3 * INV_NIB_POW, xb3 * INV_NIB_POW);
+#endif
+                    } else {
+#if USE_MOE_Q3
                         device const uchar* p = L.sw_down_p + erow * 224u;
                         sb = ((device const bfloat2*)p)[g_dn];
                         uint2 lo2 = *(device const uint2*)(p + 32u + g_dn * 16u + half_g * 8u);
                         uint  hi1 = *(device const uint*)(p + 160u + g_dn * 8u + half_g * 4u);
                         d = acc_q3_16_raw(lo2.x, hi1,       xa0, xb0, xa1, xb1)
                           + acc_q3_16_raw(lo2.y, hi1 >> 16, xa2, xb2, xa3, xb3);
-                    } else {
-                        device const uchar* p = L.sh_down_p + erow * 288u;
+#elif Q36_EXP_BITS == 8u
+                        device const uchar* p = L.sw_down_p + erow * (8ul * Q36_EXP_GB);
                         sb = ((device const bfloat2*)p)[g_dn];
-                        uint4 w = *(device const uint4*)(p + w_off);
+                        d = q8_dot_32_f4(p + 32u + g_dn * 64u + half_g * 32u, xa0, xb0, xa1, xb1, xa2, xb2, xa3, xb3);
+#else
+                        device const uchar* p = L.sw_down_p + erow * (8ul * Q36_EXP_GB);
+                        sb = ((device const bfloat2*)p)[g_dn];
+                        uint4 w = *(device const uint4*)(p + 32u + g_dn * 32u + half_g * 16u);
                         d = acc_word_prescaled(w.x, xa0 * INV_NIB_POW, xb0 * INV_NIB_POW)
                           + acc_word_prescaled(w.y, xa1 * INV_NIB_POW, xb1 * INV_NIB_POW)
                           + acc_word_prescaled(w.z, xa2 * INV_NIB_POW, xb2 * INV_NIB_POW)
                           + acc_word_prescaled(w.w, xa3 * INV_NIB_POW, xb3 * INV_NIB_POW);
-                    }
-#else
-                    device const uchar* p = (is_shared ? L.sh_down_p : L.sw_down_p) + erow * 288u;
-                    bfloat2 sb = ((device const bfloat2*)p)[g_dn];
-                    uint4 w = *(device const uint4*)(p + w_off);
-                    float d = acc_word_prescaled(w.x, xa0 * INV_NIB_POW, xb0 * INV_NIB_POW)
-                            + acc_word_prescaled(w.y, xa1 * INV_NIB_POW, xb1 * INV_NIB_POW)
-                            + acc_word_prescaled(w.z, xa2 * INV_NIB_POW, xb2 * INV_NIB_POW)
-                            + acc_word_prescaled(w.w, xa3 * INV_NIB_POW, xb3 * INV_NIB_POW);
 #endif
+                    }
 
                     acc += kw * fma(float(sb.x), d, float(sb.y) * sum_x32);
                 }
@@ -2271,8 +2383,13 @@ kernel void qwen36_persistent_40layers(
         device const bfloat4* wp = (device const bfloat4*)(sc.final_norm_w + off);
         float4 n0 = v0 * inv_rms * float4(wp[0]);
         float4 n1 = v1 * inv_rms * float4(wp[1]);
+#if Q36_NE_BITS == 8u
+        ((device coherent(device) float4*)(sc.final_scaled + off))[0] = n0;
+        ((device coherent(device) float4*)(sc.final_scaled + off))[1] = n1;
+#else
         ((device coherent(device) float4*)(sc.final_scaled + off))[0] = n0 * INV_NIB_POW;
         ((device coherent(device) float4*)(sc.final_scaled + off))[1] = n1 * INV_NIB_POW;
+#endif
         float4 s4 = n0 + n1;
         float gpart = (s4.x + s4.y) + (s4.z + s4.w);
         gpart += simd_shuffle_xor(gpart, 1);

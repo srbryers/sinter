@@ -223,6 +223,7 @@ struct NgramHeadTable {
     s_offset: usize,
     b_offset: usize,
     sb_is_f16: bool,
+    bits: u8,
     rows: u64,
     head_dim: usize,
 }
@@ -298,12 +299,20 @@ impl PleNgramReader {
                     expected_rows
                 ));
             }
+            let w_cols = wm.shape.get(1).copied().unwrap_or(head_dim / 8);
+            let bits = ((w_cols * 32) / head_dim) as u8;
+            if bits != 4 && bits != 8 {
+                return Err(format!(
+                    "Unsupported PLE n-gram bit-width {bits} for head {h} (w_cols={w_cols}, head_dim={head_dim})"
+                ));
+            }
             heads.push(NgramHeadTable {
                 file_idx: file_to_idx[fn_w],
                 w_offset: hdr_base + wm.start,
                 s_offset: hdr_base + sm.start,
                 b_offset: hdr_base + bm.start,
                 sb_is_f16: sm.dtype == "F16",
+                bits,
                 rows: expected_rows,
                 head_dim,
             });
@@ -339,7 +348,7 @@ impl PleNgramReader {
         for tbl in &self.heads {
             let p = self._mmaps[tbl.file_idx].path.clone();
             let rows = tbl.rows as usize;
-            let w_len = rows * (tbl.head_dim / 8) * 4;
+            let w_len = rows * ((tbl.head_dim * tbl.bits as usize) / 8);
             let sb_len = rows * (tbl.head_dim / 64) * 2;
             ranges.push((p.clone(), tbl.w_offset, w_len));
             ranges.push((p.clone(), tbl.s_offset, sb_len));
@@ -375,7 +384,7 @@ impl PleNgramReader {
         for tbl in &self.heads {
             let p = self._mmaps[tbl.file_idx].path.clone();
             let rows = tbl.rows as usize;
-            let w_len = rows * (tbl.head_dim / 8) * 4;
+            let w_len = rows * ((tbl.head_dim * tbl.bits as usize) / 8);
             let sb_len = rows * (tbl.head_dim / 64) * 2;
             ranges.push((p.clone(), tbl.w_offset, w_len));
             ranges.push((p.clone(), tbl.s_offset, sb_len));
@@ -462,10 +471,10 @@ impl PleNgramReader {
                     let row = (mixed % tbl.rows) as usize;
                     let hd = tbl.head_dim;
                     let groups = hd / 64;
-                    let words_per_row = hd / 8;
+                    let row_w_bytes = (hd * tbl.bits as usize) / 8;
                     let slice = self._mmaps[tbl.file_idx].as_slice();
 
-                    let w_ptr = &slice[tbl.w_offset + row * words_per_row * 4..];
+                    let w_ptr = &slice[tbl.w_offset + row * row_w_bytes..];
                     let s_ptr = &slice[tbl.s_offset + row * groups * 2..];
                     let b_ptr = &slice[tbl.b_offset + row * groups * 2..];
 
@@ -475,18 +484,26 @@ impl PleNgramReader {
                         let sb_b = u16::from_le_bytes([b_ptr[g * 2], b_ptr[g * 2 + 1]]);
                         let sc = if tbl.sb_is_f16 { f16_to_f32(sb_s) } else { bf16_to_f32(sb_s) };
                         let bi_v = if tbl.sb_is_f16 { f16_to_f32(sb_b) } else { bf16_to_f32(sb_b) };
-                        for wi in 0..8 {
-                            let w_off = (g * 8 + wi) * 4;
-                            let word = u32::from_le_bytes([
-                                w_ptr[w_off],
-                                w_ptr[w_off + 1],
-                                w_ptr[w_off + 2],
-                                w_ptr[w_off + 3],
-                            ]);
-                            let base = g * 64 + wi * 8;
-                            for nib in 0..8 {
-                                let q = ((word >> (nib * 4)) & 0xFu32) as f32;
-                                h_dst[base + nib] = q.mul_add(sc, bi_v);
+                        if tbl.bits == 8 {
+                            let base = g * 64;
+                            for i in 0..64 {
+                                let q = w_ptr[base + i] as f32;
+                                h_dst[base + i] = q.mul_add(sc, bi_v);
+                            }
+                        } else {
+                            for wi in 0..8 {
+                                let w_off = (g * 8 + wi) * 4;
+                                let word = u32::from_le_bytes([
+                                    w_ptr[w_off],
+                                    w_ptr[w_off + 1],
+                                    w_ptr[w_off + 2],
+                                    w_ptr[w_off + 3],
+                                ]);
+                                let base = g * 64 + wi * 8;
+                                for nib in 0..8 {
+                                    let q = ((word >> (nib * 4)) & 0xFu32) as f32;
+                                    h_dst[base + nib] = q.mul_add(sc, bi_v);
+                                }
                             }
                         }
                     }
@@ -525,6 +542,30 @@ impl PleNgramReader {
                 });
             }
         });
+    }
+
+    /// Non-mutating tree-aware PLE n-gram lookup for `tree_mode`:
+    /// `0` = linear, `1` = RootSplit `[0->{1->2,3}]`, `2` = Depth1Split `[0->1->{2,3}]`.
+    fn lookup_speculative_tree(&self, tokens: &[u32], tree_mode: u32, out: &mut [f32]) {
+        if tree_mode == 0 || tokens.len() < 4 {
+            self.lookup_speculative(tokens, out);
+            return;
+        }
+        let emb_dim = self.heads.len() * self.heads[0].head_dim;
+        self.lookup_speculative(&tokens[..3], &mut out[..3 * emb_dim]);
+        let mut alt_hist: Vec<u32> = Vec::with_capacity(self.history.len() + 3);
+        alt_hist.extend_from_slice(&self.history);
+        alt_hist.push(tokens[0]);
+        if tree_mode == 1 {
+            // RootSplit: slot 3 has parent slot 0
+            alt_hist.push(tokens[3]);
+            self.lookup_token_range(&alt_hist, 1, 1, &mut out[3 * emb_dim..4 * emb_dim]);
+        } else {
+            // Depth1Split: slot 3 has parent slot 1
+            alt_hist.push(tokens[1]);
+            alt_hist.push(tokens[3]);
+            self.lookup_token_range(&alt_hist, 2, 1, &mut out[3 * emb_dim..4 * emb_dim]);
+        }
     }
 
     /// Advance n-gram history by `accepted_tokens` after speculative verification commit.
@@ -746,25 +787,79 @@ impl LoadedTensor {
     }
 }
 
-fn dequant_q4_to_f16(w: &LoadedTensor, s: &LoadedTensor, b: &LoadedTensor) -> Result<Vec<u16>, String> {
-    let total_words = w.raw.len() / 4;
-    let total_elems = total_words * 8;
+fn detect_mlx_bits(w: &LoadedTensor, s: &LoadedTensor) -> Result<(usize, usize, u8), String> {
+    let s_cols = *s.shape.last().ok_or("bad scales shape")?;
+    let w_cols = *w.shape.last().ok_or("bad weight shape")?;
+    let k = s_cols * 64;
+    if k == 0 || (w_cols * 32) % k != 0 {
+        return Err(format!(
+            "Cannot infer MLX bit-width: w_shape={:?}, s_shape={:?}",
+            w.shape, s.shape
+        ));
+    }
+    let bits = ((w_cols * 32) / k) as u8;
+    if !matches!(bits, 4 | 5 | 6 | 8) {
+        return Err(format!("Unsupported MLX bit-width {bits} (w_shape={:?}, s_shape={:?})", w.shape, s.shape));
+    }
+    let total_rows: usize = w.shape[..w.shape.len() - 1].iter().product();
+    Ok((total_rows, k, bits))
+}
+
+fn widen_mlx_to_u8(w_raw: &[u8], total_rows: usize, k: usize, bits: u8) -> Vec<u8> {
+    if bits == 8 {
+        return w_raw.to_vec();
+    }
+    let mut out = vec![0u8; total_rows * k];
+    let row_w_bytes = (k * bits as usize) / 8;
+    let mask = (1u32 << bits) - 1;
+    for r in 0..total_rows {
+        let src = &w_raw[r * row_w_bytes..(r + 1) * row_w_bytes];
+        let dst = &mut out[r * k..(r + 1) * k];
+        if bits == 4 {
+            for (i, &byte) in src.iter().enumerate() {
+                dst[i * 2] = byte & 0x0F;
+                dst[i * 2 + 1] = byte >> 4;
+            }
+        } else {
+            let words = row_w_bytes / 4;
+            for i in 0..k {
+                let bit = i * bits as usize;
+                let wi = bit >> 5;
+                let sh = bit & 31;
+                let w0 = u32::from_le_bytes([src[wi * 4], src[wi * 4 + 1], src[wi * 4 + 2], src[wi * 4 + 3]]);
+                let mut v = w0 >> sh;
+                if sh + (bits as usize) > 32 && wi + 1 < words {
+                    let w1 = u32::from_le_bytes([
+                        src[(wi + 1) * 4],
+                        src[(wi + 1) * 4 + 1],
+                        src[(wi + 1) * 4 + 2],
+                        src[(wi + 1) * 4 + 3],
+                    ]);
+                    v |= w1 << (32 - sh);
+                }
+                dst[i] = (v & mask) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn dequant_affine_to_f16(w: &LoadedTensor, s: &LoadedTensor, b: &LoadedTensor) -> Result<Vec<u16>, String> {
+    let (total_rows, k, bits) = detect_mlx_bits(w, s)?;
     let sc = s.to_f32_vec(false)?;
     let bi = b.to_f32_vec(false)?;
-    let mut out = vec![0u16; total_elems];
-    for wi in 0..total_words {
-        let g = wi / 8;
-        let sv = sc[g];
-        let bv = bi[g];
-        let word = u32::from_le_bytes([
-            w.raw[wi * 4],
-            w.raw[wi * 4 + 1],
-            w.raw[wi * 4 + 2],
-            w.raw[wi * 4 + 3],
-        ]);
-        for nib in 0..8 {
-            let q = ((word >> (nib * 4)) & 0xFu32) as f32;
-            out[wi * 8 + nib] = f32_to_f16(q.mul_add(sv, bv));
+    let q_u8 = widen_mlx_to_u8(&w.raw, total_rows, k, bits);
+    let mut out = vec![0u16; total_rows * k];
+    let groups_per_row = k / 64;
+    for r in 0..total_rows {
+        for g in 0..groups_per_row {
+            let gi = r * groups_per_row + g;
+            let sv = sc[gi];
+            let bv = bi[gi];
+            let base = r * k + g * 64;
+            for i in 0..64 {
+                out[base + i] = f32_to_f16((q_u8[base + i] as f32).mul_add(sv, bv));
+            }
         }
     }
     Ok(out)
@@ -778,6 +873,10 @@ struct ArenaLoader<'a> {
     files: HashMap<String, File>,
     p_pack_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_pack_q4_gu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_pack_q5: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_pack_q6_to_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_pack_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_pack_q8_gu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_copy_u32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     private_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     total_weight_bytes: u64,
@@ -795,6 +894,10 @@ impl<'a> ArenaLoader<'a> {
         let lib = ctx.compile_library(PACK_SHADER)?;
         let p_pack_q4 = ctx.make_pipeline(&lib, "pack_q4_rows", false, None)?;
         let p_pack_q4_gu = ctx.make_pipeline(&lib, "pack_q4_gate_up_rows", false, None)?;
+        let p_pack_q5 = ctx.make_pipeline(&lib, "pack_q5_rows", false, None)?;
+        let p_pack_q6_to_q8 = ctx.make_pipeline(&lib, "pack_q6_to_q8_rows", false, None)?;
+        let p_pack_q8 = ctx.make_pipeline(&lib, "pack_q8_rows", false, None)?;
+        let p_pack_q8_gu = ctx.make_pipeline(&lib, "pack_q8_gate_up_rows", false, None)?;
         let p_copy_u32 = ctx.make_pipeline(&lib, "copy_raw_u32", false, None)?;
         let mut files = HashMap::new();
         for fn_name in file_headers.keys() {
@@ -812,6 +915,10 @@ impl<'a> ArenaLoader<'a> {
             files,
             p_pack_q4,
             p_pack_q4_gu,
+            p_pack_q5,
+            p_pack_q6_to_q8,
+            p_pack_q8,
+            p_pack_q8_gu,
             p_copy_u32,
             private_buffers: Vec::new(),
             total_weight_bytes: 0,
@@ -901,11 +1008,17 @@ impl<'a> ArenaLoader<'a> {
             self.ctx.barrier_dispatch(&enc);
         }
 
-        // 2. Pack standard Q4 matrices
-
+        // 2. Pack quantized matrices (Q4 / Q5 / Q6->Q8 / Q8)
         if !b.q4_jobs.is_empty() {
-            enc.setComputePipelineState(&self.p_pack_q4);
             for j in &b.q4_jobs {
+                let pso = match (j.src_bits, j.dst_bits) {
+                    (4, 4) => &self.p_pack_q4,
+                    (5, 5) => &self.p_pack_q5,
+                    (6, 8) => &self.p_pack_q6_to_q8,
+                    (8, 8) => &self.p_pack_q8,
+                    (s, d) => return Err(format!("Unsupported pack job {s}-bit -> {d}-bit")),
+                };
+                enc.setComputePipelineState(pso);
                 unsafe {
                     *(args_ptr.add(job_idx * 64) as *mut PackQ4Args) = PackQ4Args {
                         total_rows: j.total_rows,
@@ -925,8 +1038,13 @@ impl<'a> ArenaLoader<'a> {
         }
 
         if !b.gu_jobs.is_empty() {
-            enc.setComputePipelineState(&self.p_pack_q4_gu);
             for j in &b.gu_jobs {
+                let pso = match j.dst_bits {
+                    4 => &self.p_pack_q4_gu,
+                    8 => &self.p_pack_q8_gu,
+                    d => return Err(format!("Unsupported gate_up pack bit-width {d}")),
+                };
+                enc.setComputePipelineState(pso);
                 unsafe {
                     *(args_ptr.add(job_idx * 64) as *mut PackQ4Args) = PackQ4Args {
                         total_rows: j.total_rows,
@@ -975,6 +1093,8 @@ struct PackQ4Job {
     dst_off: usize,
     total_rows: u32,
     k: u32,
+    src_bits: u8,
+    dst_bits: u8,
 }
 
 struct PackGuJob {
@@ -987,6 +1107,7 @@ struct PackGuJob {
     dst_off: usize,
     total_rows: u32,
     k: u32,
+    dst_bits: u8,
 }
 
 struct ArenaBatchBuilder<'b> {
@@ -1030,7 +1151,7 @@ impl<'b> ArenaBatchBuilder<'b> {
         let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
         let s = self.loader.read_tensor(&format!("{prefix}.scales"))?;
         let b = self.loader.read_tensor(&format!("{prefix}.biases"))?;
-        let vals = dequant_q4_to_f16(&w, &s, &b)?;
+        let vals = dequant_affine_to_f16(&w, &s, &b)?;
         let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 2) };
         Ok(self.stage_raw_bytes(bytes))
     }
@@ -1047,7 +1168,7 @@ impl<'b> ArenaBatchBuilder<'b> {
             let b = self
                 .loader
                 .read_tensor(&format!("{layer_prefix}.mlp.shared_expert_gate.biases"))?;
-            let sh = dequant_q4_to_f16(&w, &s, &b)?;
+            let sh = dequant_affine_to_f16(&w, &s, &b)?;
             fp16.extend_from_slice(&sh);
         } else {
             let w = self.loader.read_tensor(&sg_key)?;
@@ -1058,19 +1179,34 @@ impl<'b> ArenaBatchBuilder<'b> {
         Ok(self.stage_raw_bytes(bytes))
     }
 
-    fn stage_q4(&mut self, prefix: &str) -> Result<QWeight, String> {
+    fn stage_quant(&mut self, prefix: &str, target_bits: usize) -> Result<QWeight, String> {
         let w = self.loader.read_tensor(&format!("{prefix}.weight"))?;
         let s = self.loader.read_tensor(&format!("{prefix}.scales"))?;
         let b = self.loader.read_tensor(&format!("{prefix}.biases"))?;
         if s.dtype != "BF16" || b.dtype != "BF16" {
             return Err(format!("Expected BF16 scales/biases for `{prefix}`, got {}/{}", s.dtype, b.dtype));
         }
-        let k = *w.shape.last().ok_or("bad shape")? * 8;
-        let total_rows: usize = w.shape[..w.shape.len() - 1].iter().product();
-        let w_off = self.push_staging(&w.raw);
+        let (total_rows, k, src_bits) = detect_mlx_bits(&w, &s)?;
+        let dst_bits = target_bits as u8;
+        let (w_off, job_src_bits) = if src_bits == dst_bits || (src_bits == 6 && dst_bits == 8) {
+            (self.push_staging(&w.raw), src_bits)
+        } else if dst_bits == 8 {
+            let widened = widen_mlx_to_u8(&w.raw, total_rows, k, src_bits);
+            (self.push_staging(&widened), 8u8)
+        } else {
+            return Err(format!(
+                "Cannot pack `{prefix}` from {src_bits}-bit into {dst_bits}-bit target slot"
+            ));
+        };
         let s_off = self.push_staging(&s.raw);
         let b_off = self.push_staging(&b.raw);
-        let dst_bytes = total_rows * (k / 64) * 36;
+        let group_bytes = match dst_bits {
+            4 => 36usize,
+            5 => 44usize,
+            8 => 68usize,
+            _ => return Err(format!("Unsupported target_bits {dst_bits}")),
+        };
+        let dst_bytes = total_rows * (k / 64) * group_bytes;
         let dst_off = self.alloc_priv(dst_bytes);
         self.q4_jobs.push(PackQ4Job {
             w_off,
@@ -1079,6 +1215,8 @@ impl<'b> ArenaBatchBuilder<'b> {
             dst_off,
             total_rows: total_rows as u32,
             k: k as u32,
+            src_bits: job_src_bits,
+            dst_bits,
         });
         Ok(QWeight {
             packed: dst_off as u64,
@@ -1087,22 +1225,47 @@ impl<'b> ArenaBatchBuilder<'b> {
         })
     }
 
-    fn stage_q4_gate_up(&mut self, gate_prefix: &str, up_prefix: &str) -> Result<QWeight, String> {
+    fn stage_quant_gate_up(
+        &mut self,
+        gate_prefix: &str,
+        up_prefix: &str,
+        target_bits: usize,
+    ) -> Result<QWeight, String> {
         let gw = self.loader.read_tensor(&format!("{gate_prefix}.weight"))?;
         let gs = self.loader.read_tensor(&format!("{gate_prefix}.scales"))?;
         let gb = self.loader.read_tensor(&format!("{gate_prefix}.biases"))?;
         let uw = self.loader.read_tensor(&format!("{up_prefix}.weight"))?;
         let us = self.loader.read_tensor(&format!("{up_prefix}.scales"))?;
         let ub = self.loader.read_tensor(&format!("{up_prefix}.biases"))?;
-        let k = *gw.shape.last().ok_or("bad shape")? * 8;
-        let total_rows: usize = gw.shape[..gw.shape.len() - 1].iter().product();
-        let gw_off = self.push_staging(&gw.raw);
+        let (total_rows, k, g_bits) = detect_mlx_bits(&gw, &gs)?;
+        let (_, _, u_bits) = detect_mlx_bits(&uw, &us)?;
+        let dst_bits = target_bits as u8;
+        let gw_off = if g_bits == dst_bits {
+            self.push_staging(&gw.raw)
+        } else if dst_bits == 8 {
+            let widened = widen_mlx_to_u8(&gw.raw, total_rows, k, g_bits);
+            self.push_staging(&widened)
+        } else {
+            return Err(format!("Cannot pack gate `{gate_prefix}` ({g_bits}-bit) into {dst_bits}-bit"));
+        };
+        let uw_off = if u_bits == dst_bits {
+            self.push_staging(&uw.raw)
+        } else if dst_bits == 8 {
+            let widened = widen_mlx_to_u8(&uw.raw, total_rows, k, u_bits);
+            self.push_staging(&widened)
+        } else {
+            return Err(format!("Cannot pack up `{up_prefix}` ({u_bits}-bit) into {dst_bits}-bit"));
+        };
         let gs_off = self.push_staging(&gs.raw);
         let gb_off = self.push_staging(&gb.raw);
-        let uw_off = self.push_staging(&uw.raw);
         let us_off = self.push_staging(&us.raw);
         let ub_off = self.push_staging(&ub.raw);
-        let dst_bytes = total_rows * 2 * (k / 64) * 36;
+        let group_bytes = match dst_bits {
+            4 => 36usize,
+            8 => 68usize,
+            _ => return Err(format!("Unsupported gate_up target_bits {dst_bits}")),
+        };
+        let dst_bytes = total_rows * 2 * (k / 64) * group_bytes;
         let dst_off = self.alloc_priv(dst_bytes);
         self.gu_jobs.push(PackGuJob {
             gw_off,
@@ -1114,6 +1277,7 @@ impl<'b> ArenaBatchBuilder<'b> {
             dst_off,
             total_rows: total_rows as u32,
             k: k as u32,
+            dst_bits,
         });
         Ok(QWeight {
             packed: dst_off as u64,
@@ -1122,10 +1286,10 @@ impl<'b> ArenaBatchBuilder<'b> {
         })
     }
 
-    fn stage_hc(&mut self, prefix: &str) -> Result<HcWeights, String> {
+    fn stage_hc(&mut self, prefix: &str, ne_bits: usize) -> Result<HcWeights, String> {
         let hc_norm = self.stage_f32_tensor(&format!("{prefix}.hc_norm.weight"), self.loader.fold_one)?;
-        let down = self.stage_q4(&format!("{prefix}.input_mix_weight_down"))?;
-        let up = self.stage_q4(&format!("{prefix}.input_mix_weight_up"))?;
+        let down = self.stage_quant(&format!("{prefix}.input_mix_weight_down"), ne_bits)?;
+        let up = self.stage_quant(&format!("{prefix}.input_mix_weight_up"), ne_bits)?;
         Ok(HcWeights { hc_norm, down, up })
     }
 }
@@ -1200,12 +1364,16 @@ impl Qwen4Weights {
 
         let mut loader = ArenaLoader::new(ctx, model_dir, &weight_map, &file_headers, fold_one)?;
 
+        let ne_bits = cfg.non_expert_bits;
+        let egu_bits = cfg.expert_gu_bits;
+        let edn_bits = cfg.expert_down_bits;
+
         // Arena 0: embed_tokens + lm_head + final hyper_connection_mixer
         let (embed_tokens, lm_head, final_hc) = {
             let rel = loader.run_arena_batch(|b| {
-                let emb = b.stage_q4("model.embed_tokens")?;
-                let lm = b.stage_q4("lm_head")?;
-                let fhc = b.stage_hc("model.hyper_connection_mixer")?;
+                let emb = b.stage_quant("model.embed_tokens", ne_bits)?;
+                let lm = b.stage_quant("lm_head", ne_bits)?;
+                let fhc = b.stage_hc("model.hyper_connection_mixer", ne_bits)?;
                 Ok((emb, lm, fhc))
             })?;
             let base = loader.private_buffers.last().unwrap().gpuAddress();
@@ -1224,54 +1392,56 @@ impl Qwen4Weights {
                 let mut out = Vec::with_capacity(chunk_end - chunk_start);
                 for i in chunk_start..chunk_end {
                     let lp = format!("model.layers.{i}");
-                    let attn_hc = b.stage_hc(&format!("{lp}.attn_hyper_connection"))?;
-                    let mlp_hc = b.stage_hc(&format!("{lp}.mlp_hyper_connection"))?;
+                    let attn_hc = b.stage_hc(&format!("{lp}.attn_hyper_connection"), ne_bits)?;
+                    let mlp_hc = b.stage_hc(&format!("{lp}.mlp_hyper_connection"), ne_bits)?;
 
                     let attn = if cfg.layer_is_linear[i] {
                         let ap = format!("{lp}.linear_attn");
                         Qwen4AttnWeights::Linear {
-                            in_proj_qkv: b.stage_q4(&format!("{ap}.in_proj_qkv"))?,
-                            in_proj_z: b.stage_q4(&format!("{ap}.in_proj_z"))?,
+                            in_proj_qkv: b.stage_quant(&format!("{ap}.in_proj_qkv"), ne_bits)?,
+                            in_proj_z: b.stage_quant(&format!("{ap}.in_proj_z"), ne_bits)?,
                             in_proj_a_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_a"))?,
                             in_proj_b_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_b"))?,
                             conv_w: b.stage_f32_tensor(&format!("{ap}.conv1d.weight"), false)?,
                             a_log: b.stage_f32_tensor(&format!("{ap}.A_log"), false)?,
                             dt_bias: b.stage_f32_tensor(&format!("{ap}.dt_bias"), false)?,
                             norm_w: b.stage_f32_tensor(&format!("{ap}.norm.weight"), false)?,
-                            out_proj: b.stage_q4(&format!("{ap}.out_proj"))?,
+                            out_proj: b.stage_quant(&format!("{ap}.out_proj"), ne_bits)?,
                         }
                     } else {
                         let ap = format!("{lp}.self_attn");
                         Qwen4AttnWeights::Full {
-                            q_proj: b.stage_q4(&format!("{ap}.q_proj"))?,
-                            k_proj: b.stage_q4(&format!("{ap}.k_proj"))?,
-                            v_proj: b.stage_q4(&format!("{ap}.v_proj"))?,
-                            idx_qk_proj: b.stage_q4(&format!("{ap}.indexer.index_qk_proj"))?,
+                            q_proj: b.stage_quant(&format!("{ap}.q_proj"), ne_bits)?,
+                            k_proj: b.stage_quant(&format!("{ap}.k_proj"), ne_bits)?,
+                            v_proj: b.stage_quant(&format!("{ap}.v_proj"), ne_bits)?,
+                            idx_qk_proj: b.stage_quant(&format!("{ap}.indexer.index_qk_proj"), ne_bits)?,
                             q_norm: b.stage_f32_tensor(&format!("{ap}.q_norm.weight"), b.loader.fold_one)?,
                             k_norm: b.stage_f32_tensor(&format!("{ap}.k_norm.weight"), b.loader.fold_one)?,
                             idx_q_norm: b.stage_f32_tensor(&format!("{ap}.indexer.q_layernorm.weight"), b.loader.fold_one)?,
                             idx_k_norm: b.stage_f32_tensor(&format!("{ap}.indexer.k_layernorm.weight"), b.loader.fold_one)?,
-                            o_proj: b.stage_q4(&format!("{ap}.o_proj"))?,
+                            o_proj: b.stage_quant(&format!("{ap}.o_proj"), ne_bits)?,
                         }
                     };
 
                     let router_fp16 = b.stage_router_fp16(&lp)?;
-                    let sw_gate_up = b.stage_q4_gate_up(
+                    let sw_gate_up = b.stage_quant_gate_up(
                         &format!("{lp}.mlp.switch_mlp.gate_proj"),
                         &format!("{lp}.mlp.switch_mlp.up_proj"),
+                        egu_bits,
                     )?;
-                    let sw_down = b.stage_q4(&format!("{lp}.mlp.switch_mlp.down_proj"))?;
-                    let sh_gate_up = b.stage_q4_gate_up(
+                    let sw_down = b.stage_quant(&format!("{lp}.mlp.switch_mlp.down_proj"), edn_bits)?;
+                    let sh_gate_up = b.stage_quant_gate_up(
                         &format!("{lp}.mlp.shared_expert.gate_proj"),
                         &format!("{lp}.mlp.shared_expert.up_proj"),
+                        ne_bits,
                     )?;
-                    let sh_down = b.stage_q4(&format!("{lp}.mlp.shared_expert.down_proj"))?;
+                    let sh_down = b.stage_quant(&format!("{lp}.mlp.shared_expert.down_proj"), ne_bits)?;
 
                     let ple = if cfg.ple_layer_indices.contains(&i) {
                         let pp = format!("{lp}.ple");
                         Some(PleLayerWeights {
-                            key_proj: b.stage_q4(&format!("{pp}.key_proj"))?,
-                            val_proj: b.stage_q4(&format!("{pp}.value_proj"))?,
+                            key_proj: b.stage_quant(&format!("{pp}.key_proj"), ne_bits)?,
+                            val_proj: b.stage_quant(&format!("{pp}.value_proj"), ne_bits)?,
                             norm_key: b.stage_f32_tensor(&format!("{pp}.norm_key.weight"), b.loader.fold_one)?,
                             norm_qry: b.stage_f32_tensor(&format!("{pp}.norm_query.weight"), b.loader.fold_one)?,
                             norm_conv: b.stage_f32_tensor(&format!("{pp}.norm_conv.weight"), b.loader.fold_one)?,
@@ -1469,6 +1639,13 @@ struct Qwen4ScratchDesc {
 
     final_scaled: u64,
     final_gsum: u64,
+
+    lm_p: u64,
+    logits: u64,
+    part_val: u64,
+    part_idx: u64,
+    out_val: u64,
+    out_idx: u64,
 }
 
 #[repr(C)]
@@ -1481,7 +1658,13 @@ struct Qwen4RunArgs {
     eps: f32,
     stage_mask: u32,
     has_loop: u32,
-    _pad2: u32,
+    vocab_size: u32,
+    cd_mask: u32,
+    echolock_tau_sr: f32,
+    echolock_pass1_end: u32,
+    echolock_coda_start: u32,
+    echolock_core_len: u32,
+    _pad4: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -1489,6 +1672,7 @@ pub struct Qwen4LoopOptions {
     pub adapter_dir: std::path::PathBuf,
     pub depth: usize,
     pub cd_omega: f32,
+    pub echolock_thresh: f32,
 }
 
 #[repr(C)]
@@ -1517,6 +1701,7 @@ struct Qwen4LoopStateDesc {
     low: u64,
     delta: u64,
     rms_buf: u64,
+    echolock_state: u64,
 }
 
 #[repr(C)]
@@ -1537,6 +1722,7 @@ struct Qwen4LoopRuntime {
     pub core_start: usize,
     pub core_end: usize,
     pub cd_omega: f32,
+    pub echolock_thresh: f32,
     pub adapter_bytes: u64,
     _weight_bufs: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     steps_cpu: Vec<Qwen4LoopStepDesc>,
@@ -1559,6 +1745,7 @@ struct Qwen4LoopRuntime {
     s_delta: Retained<ProtocolObject<dyn MTLBuffer>>,
     #[allow(dead_code)]
     s_rms_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    echolock_state: Retained<ProtocolObject<dyn MTLBuffer>>,
     // Prefill scratch (B up to QWEN4_PREFILL_CHUNK = 256)
     pf_anchor: Retained<ProtocolObject<dyn MTLBuffer>>,
     pf_m_prev: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -1567,6 +1754,7 @@ struct Qwen4LoopRuntime {
     pf_low: Retained<ProtocolObject<dyn MTLBuffer>>,
     pf_delta: Retained<ProtocolObject<dyn MTLBuffer>>,
     pf_rms_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pf_think_mask: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
 impl Qwen4LoopRuntime {
@@ -1814,6 +2002,7 @@ impl Qwen4LoopRuntime {
         let s_low = ctx.alloc_shared(sb * 128 * 4)?;
         let s_delta = ctx.alloc_shared(sb * HC_DIM * 4)?;
         let s_rms_buf = ctx.alloc_shared(sb * 4 * 4 + 64)?;
+        let echolock_state = ctx.alloc_shared_zeroed(64)?;
 
         let bmax = QWEN4_PREFILL_CHUNK;
         let pf_anchor = ctx.alloc_shared(bmax * HC_DIM * 4)?;
@@ -1823,6 +2012,7 @@ impl Qwen4LoopRuntime {
         let pf_low = ctx.alloc_shared(bmax * 128 * 4)?;
         let pf_delta = ctx.alloc_shared(bmax * HC_DIM * 4)?;
         let pf_rms_buf = ctx.alloc_shared(bmax * 4 * 4 + 64)?;
+        let pf_think_mask = ctx.alloc_shared(bmax * 4 + 64)?;
 
         let state_desc = Qwen4LoopStateDesc {
             steps: steps_gpu.gpuAddress(),
@@ -1833,6 +2023,7 @@ impl Qwen4LoopRuntime {
             low: s_low.gpuAddress(),
             delta: s_delta.gpuAddress(),
             rms_buf: s_rms_buf.gpuAddress(),
+            echolock_state: echolock_state.gpuAddress(),
         };
         let state_b1_desc = ctx.alloc_shared(std::mem::size_of::<Qwen4LoopStateDesc>())?;
         buf_slice_mut::<Qwen4LoopStateDesc>(&state_b1_desc, 1)[0] = state_desc;
@@ -1845,6 +2036,7 @@ impl Qwen4LoopRuntime {
                 core_start,
                 core_end,
                 cd_omega: opts.cd_omega,
+                echolock_thresh: opts.echolock_thresh.max(0.0),
                 adapter_bytes,
                 _weight_bufs: weight_bufs,
                 steps_cpu,
@@ -1858,6 +2050,7 @@ impl Qwen4LoopRuntime {
                 s_low,
                 s_delta,
                 s_rms_buf,
+                echolock_state,
                 pf_anchor,
                 pf_m_prev,
                 pf_m0,
@@ -1865,6 +2058,7 @@ impl Qwen4LoopRuntime {
                 pf_low,
                 pf_delta,
                 pf_rms_buf,
+                pf_think_mask,
             },
             exec_layers,
         ))
@@ -2026,6 +2220,8 @@ struct Qwen4SpecRunArgs {
     eps: f32,
     max_blocks: u32,
     stage_mask: u32,
+    cd_mask: u32,
+    tree_mode: u32,
 }
 
 #[repr(C)]
@@ -2040,8 +2236,22 @@ struct Q4SpecLmArgs {
 struct Q4CommitArgs {
     num_accept: u32,
     start_pos: u32,
+    max_seq: u32,
+    eps: f32,
+    path_slots: [u32; 5],
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Q4CommitFullDesc {
+    k_cache: u64,
+    v_cache: u64,
+    idx_raw_k: u64,
+    idx_blk_k: u64,
+    idx_k_norm: u64,
 }
 
 #[repr(C)]
@@ -2076,6 +2286,7 @@ struct Qwen4ExtraSlot {
     ple_conv_state: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_history: Vec<u32>,
     pos: u32,
+    in_thinking: bool,
 }
 
 struct SpecBufs {
@@ -2147,6 +2358,7 @@ struct SpecBufs {
     run_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     lm_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     commit_descs: Retained<ProtocolObject<dyn MTLBuffer>>,
+    commit_full_descs: Retained<ProtocolObject<dyn MTLBuffer>>,
     commit_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     multi_slot_meta: Retained<ProtocolObject<dyn MTLBuffer>>,
     max_blocks: usize,
@@ -2169,6 +2381,9 @@ pub struct Qwen4Engine {
     num_exec_full: usize,
     loop_rt: Option<Qwen4LoopRuntime>,
     dummy_loop_desc: Retained<ProtocolObject<dyn MTLBuffer>>,
+    think_start_id: Option<u32>,
+    think_end_id: Option<u32>,
+    in_thinking: bool,
 
     // Persistent states
     dn_conv_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -2203,8 +2418,10 @@ pub struct Qwen4Engine {
     p_spec_commit_dn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_dn_qk: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_spec_commit_ple: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_spec_commit_fa_tree: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gemm_mma_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fp16_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_hc_norm_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_hc_silu_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -2296,8 +2513,10 @@ impl Qwen4Engine {
         let p_spec_commit_dn = ctx.make_pipeline(&spec_lib, "q4_spec_commit_dn_all30", false, None)?;
         let p_spec_commit_dn_qk = ctx.make_pipeline(&spec_lib, "q4_spec_commit_dn_qk_all30", false, None)?;
         let p_spec_commit_ple = ctx.make_pipeline(&spec_lib, "q4_spec_commit_ple", false, None)?;
+        let p_spec_commit_fa_tree = ctx.make_pipeline(&spec_lib, "q4_spec_commit_fa_tree", false, None)?;
         let p_embed_batch = ctx.make_pipeline(&lib, "q4_embed_batch", false, None)?;
         let p_gemm_mma = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None)?;
+        let p_gemm_mma_q4 = ctx.make_pipeline(&lib, "q4_gemm_mma_q4", false, None)?;
         let p_fp16_gemm = ctx.make_pipeline(&lib, "q4_fp16_gemm_batch", false, None)?;
         let p_hc_norm_batch = ctx.make_pipeline(&lib, "q4_hc_norm_batch", false, None)?;
         let p_hc_silu_batch = ctx.make_pipeline(&lib, "q4_hc_silu_inject_batch", false, None)?;
@@ -2368,14 +2587,14 @@ impl Qwen4Engine {
             final_scaled: ctx.alloc_shared(HIDDEN_SIZE * 4)?,
             final_gsum: ctx.alloc_shared(32 * 4)?,
             logits: ctx.alloc_shared(cfg.vocab_size * 4)?,
-            part_val: ctx.alloc_shared(256 * 4)?,
-            part_idx: ctx.alloc_shared(256 * 4)?,
+            part_val: ctx.alloc_shared(512 * 4)?,
+            part_idx: ctx.alloc_shared(512 * 4)?,
             out_val: ctx.alloc_shared(64)?,
             out_idx: ctx.alloc_shared(64)?,
             grid_bar: ctx.alloc_shared(256)?,
             layer_descs: ctx.alloc_shared(exec_layers.len() * std::mem::size_of::<Qwen4LayerDesc>())?,
             scratch_desc: ctx.alloc_shared(std::mem::size_of::<Qwen4ScratchDesc>())?,
-            run_args: ctx.alloc_shared(64)?,
+            run_args: ctx.alloc_shared(128)?,
             lm_args: ctx.alloc_shared(64)?,
         };
 
@@ -2460,7 +2679,8 @@ impl Qwen4Engine {
             run_args: ctx.alloc_shared(128)?,
             lm_args: ctx.alloc_shared(64)?,
             commit_descs: ctx.alloc_shared(n_lin * std::mem::size_of::<Q4CommitLinearDesc>())?,
-            commit_args: ctx.alloc_shared(64)?,
+            commit_full_descs: ctx.alloc_shared(num_exec_full.max(1) * std::mem::size_of::<Q4CommitFullDesc>())?,
+            commit_args: ctx.alloc_shared(128)?,
             multi_slot_meta: ctx.alloc_shared(exec_layers.len() * std::mem::size_of::<Qwen4MultiSlotMeta>())?,
             max_blocks,
         };
@@ -2472,6 +2692,7 @@ impl Qwen4Engine {
         {
             let descs = buf_slice_mut::<Qwen4LayerDesc>(&sc.layer_descs, exec_layers.len());
             let cdescs = buf_slice_mut::<Q4CommitLinearDesc>(&spec.commit_descs, n_lin);
+            let fdescs = buf_slice_mut::<Q4CommitFullDesc>(&spec.commit_full_descs, num_exec_full);
             let mut lin_i = 0usize;
             let mut full_i = 0usize;
             for (i, &phys_i) in exec_layers.iter().enumerate() {
@@ -2531,6 +2752,13 @@ impl Qwen4Engine {
                         } => {
                             let idx = full_i;
                             full_i += 1;
+                            fdescs[idx] = Q4CommitFullDesc {
+                                k_cache: kv_k_caches[idx].gpuAddress(),
+                                v_cache: kv_v_caches[idx].gpuAddress(),
+                                idx_raw_k: idx_raw_k_caches[idx].gpuAddress(),
+                                idx_blk_k: idx_blk_k_caches[idx].gpuAddress(),
+                                idx_k_norm,
+                            };
                             (
                                 0u32,
                                 0u32,
@@ -2639,6 +2867,12 @@ impl Qwen4Engine {
                 inter: sc.inter.gpuAddress(),
                 final_scaled: sc.final_scaled.gpuAddress(),
                 final_gsum: sc.final_gsum.gpuAddress(),
+                lm_p: weights.lm_head.packed,
+                logits: sc.logits.gpuAddress(),
+                part_val: sc.part_val.gpuAddress(),
+                part_idx: sc.part_idx.gpuAddress(),
+                out_val: sc.out_val.gpuAddress(),
+                out_idx: sc.out_idx.gpuAddress(),
             };
 
             buf_slice_mut::<Q4LmArgs>(&sc.lm_args, 1)[0] = Q4LmArgs {
@@ -2684,6 +2918,8 @@ impl Qwen4Engine {
             };
         }
 
+        let (think_start_id, think_end_id) = Self::detect_think_token_ids(model_dir);
+
         let mut eng = Self {
             ctx,
             cfg,
@@ -2698,6 +2934,9 @@ impl Qwen4Engine {
             num_exec_full,
             loop_rt,
             dummy_loop_desc,
+            think_start_id,
+            think_end_id,
+            in_thinking: false,
             dn_conv_states,
             dn_rec_states,
             kv_k_caches,
@@ -2727,8 +2966,10 @@ impl Qwen4Engine {
             p_spec_commit_dn,
             p_spec_commit_dn_qk,
             p_spec_commit_ple,
+            p_spec_commit_fa_tree,
             p_embed_batch,
             p_gemm_mma,
+            p_gemm_mma_q4,
             p_fp16_gemm,
             p_hc_norm_batch,
             p_hc_silu_batch,
@@ -2767,6 +3008,56 @@ impl Qwen4Engine {
         self.loop_rt.as_ref().map_or(1, |l| l.depth)
     }
 
+    fn detect_think_token_ids(model_dir: &Path) -> (Option<u32>, Option<u32>) {
+        let mut ts: Option<u32> = None;
+        let mut te: Option<u32> = None;
+        if let Ok(txt) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(map) = v.get("added_tokens_decoder").and_then(|x| x.as_object()) {
+                    for (id_str, entry) in map {
+                        if let (Ok(id), Some(content)) = (
+                            id_str.parse::<u32>(),
+                            entry.get("content").and_then(|c| c.as_str()),
+                        ) {
+                            if content == "<think>" {
+                                ts = Some(id);
+                            } else if content == "</think>" {
+                                te = Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ts.is_none() || te.is_none() {
+            if let Ok(tok) = crate::tokenizer::QwenTokenizer::load(model_dir) {
+                if ts.is_none() {
+                    ts = tok.token_to_id("<think>");
+                }
+                if te.is_none() {
+                    te = tok.token_to_id("</think>");
+                }
+            }
+        }
+        (ts, te)
+    }
+
+    #[inline]
+    fn next_thinking_state(&self, cur: bool, tok: u32) -> bool {
+        if Some(tok) == self.think_start_id {
+            true
+        } else if Some(tok) == self.think_end_id {
+            false
+        } else {
+            cur
+        }
+    }
+
+    #[inline]
+    fn cd_active_for(&self, in_think: bool) -> bool {
+        in_think || self.think_start_id.is_none()
+    }
+
     pub fn load_seconds(&self) -> f64 {
         self.weights.load_seconds
     }
@@ -2803,6 +3094,12 @@ impl Qwen4Engine {
     pub fn reset_state(&mut self) {
         let prev_pos = (self.pos as usize + 8).min(self.max_seq);
         self.pos = 0;
+        self.in_thinking = false;
+        if let Some(ref lrt) = self.loop_rt {
+            unsafe {
+                std::ptr::write_bytes(lrt.echolock_state.contents().as_ptr() as *mut u8, 0, 64);
+            }
+        }
         if let Some(ref mut pr) = self.ple_reader {
             pr.reset();
         }
@@ -2907,6 +3204,11 @@ impl Qwen4Engine {
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
         let pos = snap.kv_len();
         self.pos = pos as u32;
+        let mut th = false;
+        for &t in &snap.tokens {
+            th = self.next_thinking_state(th, t);
+        }
+        self.in_thinking = th;
         if let Some(ref mut m) = self.mtp {
             if let Some(ms) = snap.mtp_snapshot() {
                 m.restore(ms);
@@ -2984,24 +3286,45 @@ impl Qwen4Engine {
         let t_gpu = Instant::now();
 
         // Zero grid barrier & write run args
+        self.in_thinking = self.next_thinking_state(self.in_thinking, token_id);
+        let cd_mask = if self.cd_active_for(self.in_thinking) { 1u32 } else { 0u32 };
         unsafe {
             std::ptr::write_bytes(self.sc.grid_bar.contents().as_ptr() as *mut u8, 0, 256);
         }
+        let (el_tau, el_p1_end, el_coda, el_core) = match self.loop_rt {
+            Some(ref lrt) if lrt.depth >= 3 && lrt.echolock_thresh > 0.0 => {
+                let cl = lrt.core_end - lrt.core_start;
+                (
+                    lrt.echolock_thresh,
+                    (lrt.core_start + 2 * cl - 1) as u32,
+                    (lrt.core_start + lrt.depth * cl) as u32,
+                    cl as u32,
+                )
+            }
+            _ => (0.0f32, 0u32, 0u32, 0u32),
+        };
         buf_slice_mut::<Qwen4RunArgs>(&self.sc.run_args, 1)[0] = Qwen4RunArgs {
             token_id,
             pos: self.pos,
             max_seq: self.max_seq as u32,
             num_layers: self.exec_layers.len() as u32,
             eps: self.cfg.rms_norm_eps,
-            stage_mask: 0xFF,
+            stage_mask: 0x1FF,
             has_loop: if self.loop_rt.is_some() { 1 } else { 0 },
-            _pad2: 0,
+            vocab_size: self.cfg.vocab_size as u32,
+            cd_mask,
+            echolock_tau_sr: el_tau,
+            echolock_pass1_end: el_p1_end,
+            echolock_coda_start: el_coda,
+            echolock_core_len: el_core,
+            _pad4: 0,
         };
 
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 decode encoder failed")?;
 
-        // Dispatch 1: ALL 40 (or 56/72 looped) layers + PLE + Hyper-Connections + DeltaNet + QSA FullAttn + MoE in ONE persistent kernel!
+        // ONE SINGLE Metal 4 persistent dispatch: ALL 40/56/72 layers + PLE + Hyper-Connections +
+        // DeltaNet + QSA FullAttn + MoE + Fused 248K LM Head + Argmax!
         // persistent_tgs must be a multiple of 4 for stream-local HC parallelism!
         let dispatch_tgs = (self.ctx.persistent_tgs & !3).max(16);
         if let Some(ref lrt) = self.loop_rt {
@@ -3020,29 +3343,6 @@ impl Qwen4Engine {
             mtl_size(dispatch_tgs, 1, 1),
             mtl_size(256, 1, 1),
         );
-        self.ctx.barrier_dispatch(&enc);
-
-        // Dispatch 2: LM Head + partial argmax (256 TGs)
-        enc.setComputePipelineState(&self.p_lm_head);
-        self.ctx.bind_addr(self.weights.lm_head.packed, 0);
-        self.ctx.bind_buf(&self.sc.final_scaled, 0, 1);
-        self.ctx.bind_buf(&self.sc.final_gsum, 0, 2);
-        self.ctx.bind_buf(&self.sc.logits, 0, 3);
-        self.ctx.bind_buf(&self.sc.part_val, 0, 4);
-        self.ctx.bind_buf(&self.sc.part_idx, 0, 5);
-        self.ctx.bind_buf(&self.sc.lm_args, 0, 6);
-        enc.setArgumentTable(Some(&self.ctx.arg_table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
-        self.ctx.barrier_dispatch(&enc);
-
-        // Dispatch 3: Final argmax
-        enc.setComputePipelineState(&self.p_argmax);
-        self.ctx.bind_buf(&self.sc.part_val, 0, 0);
-        self.ctx.bind_buf(&self.sc.part_idx, 0, 1);
-        self.ctx.bind_buf(&self.sc.out_val, 0, 2);
-        self.ctx.bind_buf(&self.sc.out_idx, 0, 3);
-        enc.setArgumentTable(Some(&self.ctx.arg_table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
 
         enc.endEncoding();
         self.ctx.submit_and_wait4(&cb)?;
@@ -3090,6 +3390,21 @@ impl Qwen4Engine {
         let b = chunk.len();
         let pos0 = self.pos;
         buf_slice_mut::<u32>(&self.pf.tokens, b).copy_from_slice(chunk);
+
+        // Track thinking state across prefill chunk for thinking-only LoopCD-Hidden gating
+        let mut any_think = false;
+        let mut think_vec = [0u32; QWEN4_PREFILL_CHUNK];
+        let mut th = self.in_thinking;
+        for (i, &tok) in chunk.iter().enumerate() {
+            th = self.next_thinking_state(th, tok);
+            let act = self.cd_active_for(th);
+            think_vec[i] = if act { 1 } else { 0 };
+            any_think |= act;
+        }
+        self.in_thinking = th;
+        if let Some(ref lrt) = self.loop_rt {
+            buf_slice_mut::<u32>(&lrt.pf_think_mask, b).copy_from_slice(&think_vec[..b]);
+        }
 
         if let Some(ref mut pr) = self.ple_reader {
             let dst = buf_slice_mut::<f32>(&self.pf.ple_emb, b * HIDDEN_SIZE);
@@ -3410,7 +3725,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.attn_out, 0, 6);
                     ctx.bind_buf(&self.pf.args_ring, adn, 7);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(64, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(128, 1, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
                     // Gated RMSNorm (sigmoid!)
@@ -3655,7 +3970,7 @@ impl Qwen4Engine {
                     );
                     ctx.barrier_dispatch(&enc);
                 }
-                if (st.post_flags & 8) != 0 && st.cd_omega != 0.0 {
+                if (st.post_flags & 8) != 0 && st.cd_omega != 0.0 && any_think {
                     let a_cd = push_loop_args(Q4LoopBatchArgs {
                         b: b as u32,
                         op: 0,
@@ -3670,6 +3985,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
                     ctx.bind_buf(&lrt.pf_m0, 0, 1);
                     ctx.bind_buf(&self.pf.args_ring, a_cd, 2);
+                    ctx.bind_buf(&lrt.pf_think_mask, 0, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
@@ -3869,7 +4185,7 @@ impl Qwen4Engine {
         ctx.barrier_dispatch(&enc);
 
         // 2. fc_embedding(e_norm) -> mtp.pf_e_proj[B, 2048] & fc_hidden(h_norm) -> pf.hidden_hc[B*4, 2048]
-        enc.setComputePipelineState(&self.p_gemm_mma);
+        enc.setComputePipelineState(&self.p_gemm_mma_q4);
         let ae = push_args(b as u32, 2048, 2048, pos0);
         ctx.bind_addr(mtp.weights.fc_emb.packed, 0);
         ctx.bind_buf(&mtp.pf_e_norm, 0, 1);
@@ -3909,7 +4225,7 @@ impl Qwen4Engine {
             ctx.barrier_dispatch(&enc);
 
             let a2 = push_args(b as u32, 260, 8192, pos0);
-            enc.setComputePipelineState(&self.p_gemm_mma);
+            enc.setComputePipelineState(&self.p_gemm_mma_q4);
             ctx.bind_addr(mtp.weights.attn_hc_down.packed, 0);
             ctx.bind_buf(&self.pf.hc_normed, 0, 1);
             ctx.bind_buf(&self.pf.hc_down, 0, 2);
@@ -3929,7 +4245,7 @@ impl Qwen4Engine {
             ctx.barrier_dispatch(&enc);
 
             let a4 = push_args(b as u32, 8192, 256, pos0);
-            enc.setComputePipelineState(&self.p_gemm_mma);
+            enc.setComputePipelineState(&self.p_gemm_mma_q4);
             ctx.bind_addr(mtp.weights.attn_hc_up.packed, 0);
             ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
             ctx.bind_buf(&self.pf.hc_w_up, 0, 2);
@@ -3951,7 +4267,7 @@ impl Qwen4Engine {
 
         // 5. K, V, idx_qk projections -> MTP KV & QSA cache write!
         {
-            enc.setComputePipelineState(&self.p_gemm_mma);
+            enc.setComputePipelineState(&self.p_gemm_mma_q4);
             let aq = push_args(b as u32, 8192, 2048, pos0);
             ctx.bind_addr(mtp.weights.q_proj.packed, 0);
             ctx.bind_buf(&self.pf.x_in, 0, 1);
@@ -4043,28 +4359,48 @@ impl Qwen4Engine {
     }
 
     /// Run single-dispatch persistent speculative verification for `B` tokens (`1..=5`) WITHOUT mutating
-    /// DeltaNet or PLE states! Returns `(argmax_ids[B], argmax_vals[B])`.
+    /// DeltaNet or PLE states! Supports linear (`tree_mode=0`), RootSplit (`1`), and Depth1Split (`2`).
     pub fn verify_spec_batch(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, Vec<f32>), String> {
+        self.verify_spec_tree(tokens, 0)
+    }
+
+    pub fn verify_spec_tree(&mut self, tokens: &[u32], tree_mode: u32) -> Result<(Vec<u32>, Vec<f32>), String> {
         let b = tokens.len();
         if b == 0 || b > QWEN4_MAX_SPEC_B {
-            return Err(format!("Qwen4 verify_spec_batch invalid B={b}"));
+            return Err(format!("Qwen4 verify_spec_tree invalid B={b}"));
         }
         if self.pos as usize + b > self.max_seq {
             return Err(format!("Qwen4 max_seq {} exceeded", self.max_seq));
         }
 
-        // 1. Non-mutating PLE n-gram lookup for all B tokens!
+        // 1. Non-mutating tree-aware PLE n-gram lookup for all B tokens!
         let t_ple = Instant::now();
         if let Some(ref pr) = self.ple_reader {
             let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, b * HIDDEN_SIZE);
-            pr.lookup_speculative(tokens, dst);
+            pr.lookup_speculative_tree(tokens, tree_mode, dst);
         }
         self.last_ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
         let t_gpu = Instant::now();
 
         let mut tok_arr = [0u32; QWEN4_MAX_SPEC_B];
+        let mut cd_mask = 0u32;
+        let mut th_slot = [false; QWEN4_MAX_SPEC_B];
         for (i, &t) in tokens.iter().enumerate() {
             tok_arr[i] = t;
+            let parent_th = if i == 0 {
+                self.in_thinking
+            } else if tree_mode == 1 && i == 3 {
+                th_slot[0]
+            } else if tree_mode == 2 && i == 3 {
+                th_slot[1]
+            } else {
+                th_slot[i - 1]
+            };
+            let th = self.next_thinking_state(parent_th, t);
+            th_slot[i] = th;
+            if self.cd_active_for(th) {
+                cd_mask |= 1u32 << i;
+            }
         }
         unsafe {
             std::ptr::write_bytes(self.sc.grid_bar.contents().as_ptr() as *mut u8, 0, 256);
@@ -4078,6 +4414,8 @@ impl Qwen4Engine {
             eps: self.cfg.rms_norm_eps,
             max_blocks: self.spec.max_blocks as u32,
             stage_mask: 0x1FF,
+            cd_mask,
+            tree_mode,
         };
         buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
             vocab_size: self.cfg.vocab_size as u32,
@@ -4204,6 +4542,7 @@ impl Qwen4Engine {
             ple_conv_state,
             ple_history,
             pos: 0,
+            in_thinking: false,
         });
         Ok(())
     }
@@ -4235,6 +4574,7 @@ impl Qwen4Engine {
             std::mem::swap(&mut pr.history, &mut extra.ple_history);
         }
         std::mem::swap(&mut self.pos, &mut extra.pos);
+        std::mem::swap(&mut self.in_thinking, &mut extra.in_thinking);
     }
 
     pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
@@ -4401,8 +4741,22 @@ impl Qwen4Engine {
         }
 
         let mut tok_arr = [0u32; QWEN4_MAX_SPEC_B];
-        for (bi, &(_, tok)) in active.iter().enumerate() {
+        let mut cd_mask = 0u32;
+        for (bi, &(slot, tok)) in active.iter().enumerate() {
             tok_arr[bi] = tok;
+            let th = if slot == 0 {
+                let nxt = self.next_thinking_state(self.in_thinking, tok);
+                self.in_thinking = nxt;
+                nxt
+            } else {
+                let prev = self.extra_slots[slot - 1].as_ref().unwrap().in_thinking;
+                let nxt = self.next_thinking_state(prev, tok);
+                self.extra_slots[slot - 1].as_mut().unwrap().in_thinking = nxt;
+                nxt
+            };
+            if self.cd_active_for(th) {
+                cd_mask |= 1u32 << bi;
+            }
         }
         unsafe {
             std::ptr::write_bytes(self.sc.grid_bar.contents().as_ptr() as *mut u8, 0, 256);
@@ -4416,6 +4770,8 @@ impl Qwen4Engine {
             eps: self.cfg.rms_norm_eps,
             max_blocks: self.spec.max_blocks as u32,
             stage_mask: 0x1FF,
+            cd_mask,
+            tree_mode: 0,
         };
         buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
             vocab_size: self.cfg.vocab_size as u32,
@@ -4488,23 +4844,56 @@ impl Qwen4Engine {
         Ok((0..b).map(|i| (ids[i], vals[i])).collect())
     }
 
-    /// Commit `num_accept` (`1..=B`) accepted tokens into DeltaNet, PLE, FullAttn pos, and MTP sync state!
+    /// Returns `(halted_at_t2, total_evaluated)` EchoLock counters since last `reset_state()`.
+    pub fn echolock_stats(&self) -> (u32, u32) {
+        if let Some(ref lrt) = self.loop_rt {
+            let s = buf_slice::<f32>(&lrt.echolock_state, 8);
+            (s[3] as u32, s[4] as u32)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Commit `num_accept` (`1..=B`) accepted linear tokens into DeltaNet, PLE, FullAttn pos, and MTP sync state!
+    #[allow(dead_code)]
     pub fn commit_spec_batch(&mut self, batch_tokens: &[u32], num_accept: usize, used_mtp: bool) -> Result<(), String> {
         let n = num_accept.min(batch_tokens.len());
+        let path: Vec<usize> = (0..n).collect();
+        self.commit_spec_path(batch_tokens, 0, &path, used_mtp)
+    }
+
+    /// Commit an arbitrary accepted tree path `path_slots` (e.g. `[0, 3]` on RootSplit alt hit)
+    /// into DeltaNet, PLE, FullAttn KV/QSA, thinking state, and MTP sync state!
+    pub fn commit_spec_path(
+        &mut self,
+        batch_tokens: &[u32],
+        tree_mode: u32,
+        path_slots: &[usize],
+        used_mtp: bool,
+    ) -> Result<(), String> {
+        let n = path_slots.len().min(QWEN4_MAX_SPEC_B);
         if n == 0 {
             return Ok(());
+        }
+        let mut slots_u32 = [0u32; 5];
+        for (i, &s) in path_slots.iter().take(n).enumerate() {
+            slots_u32[i] = s as u32;
         }
         buf_slice_mut::<Q4CommitArgs>(&self.spec.commit_args, 1)[0] = Q4CommitArgs {
             num_accept: n as u32,
             start_pos: self.pos,
+            max_seq: self.max_seq as u32,
+            eps: self.cfg.rms_norm_eps,
+            path_slots: slots_u32,
             _pad0: 0,
             _pad1: 0,
+            _pad2: 0,
         };
 
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 commit encoder failed")?;
 
-        // 1. Commit all 30 DeltaNet recurrent states & v conv rings (reads k_st read-only!)
+        // 1. Commit all DeltaNet recurrent states & v conv rings along path_slots (reads k_st read-only!)
         enc.setComputePipelineState(&self.p_spec_commit_dn);
         self.ctx.bind_buf(&self.spec.commit_descs, 0, 0);
         self.ctx.bind_buf(&self.spec.commit_args, 0, 1);
@@ -4526,7 +4915,7 @@ impl Qwen4Engine {
         );
         self.ctx.barrier_dispatch(&enc);
 
-        // 2. Commit PLE dilated conv ring in 1 tiny dispatch!
+        // 2. Commit PLE dilated conv ring along path_slots in 1 tiny dispatch!
         enc.setComputePipelineState(&self.p_spec_commit_ple);
         self.ctx.bind_buf(&self.spec.ple_conv_in, 0, 0);
         self.ctx.bind_buf(&self.ple_conv_state, 0, 1);
@@ -4534,56 +4923,112 @@ impl Qwen4Engine {
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 256, 1, 1), mtl_size(256, 1, 1));
 
+        // 3. When tree_mode != 0, compact alt-branch FullAttn KV/QSA & finalize any completed QSA block!
+        if tree_mode != 0 && self.num_exec_full > 0 {
+            self.ctx.barrier_dispatch(&enc);
+            enc.setComputePipelineState(&self.p_spec_commit_fa_tree);
+            self.ctx.bind_buf(&self.spec.commit_full_descs, 0, 0);
+            self.ctx.bind_buf(&self.spec.commit_args, 0, 1);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(1, self.num_exec_full, 1),
+                mtl_size(256, 1, 1),
+            );
+        }
+
         enc.endEncoding();
         self.ctx.submit_and_wait4(&cb)?;
 
-        // 3. Advance PLE n-gram history & position
+        // 4. Advance PLE n-gram history, thinking state & position along accepted path tokens!
+        let accepted_toks: Vec<u32> = path_slots.iter().take(n).map(|&s| batch_tokens[s]).collect();
         if let Some(ref mut pr) = self.ple_reader {
-            pr.advance_history(&batch_tokens[..n]);
+            pr.advance_history(&accepted_toks);
+        }
+        for &tok in &accepted_toks {
+            self.in_thinking = self.next_thinking_state(self.in_thinking, tok);
         }
         self.pos += n as u32;
 
-        // 4. Sync accepted tokens into MTP (if used_mtp, slot 0 was already synced at d=0 of mtp_draft_chain!)
+        // 5. Sync accepted path into MTP (if used_mtp, slot 0 was already synced at d=0 of mtp_draft_chain!)
         if let Some(ref mut m) = self.mtp {
-            let h_all = buf_slice::<f32>(&self.spec.hidden_hc, n * HC_DIM);
+            let max_slot = path_slots.iter().take(n).copied().max().unwrap_or(0);
+            let h_all = buf_slice::<f32>(&self.spec.hidden_hc, (max_slot + 1) * HC_DIM);
             if !used_mtp && m.has_last_h {
-                m.pending_sync.push((batch_tokens[0], m.last_h_cpu.clone()));
+                m.pending_sync.push((accepted_toks[0], m.last_h_cpu.clone()));
             }
             for i in 1..n {
+                let prev_slot = path_slots[i - 1];
                 m.pending_sync.push((
-                    batch_tokens[i],
-                    h_all[(i - 1) * HC_DIM..i * HC_DIM].to_vec(),
+                    accepted_toks[i],
+                    h_all[prev_slot * HC_DIM..(prev_slot + 1) * HC_DIM].to_vec(),
                 ));
             }
-            m.set_last_h_from_buf(&self.spec.hidden_hc, (n - 1) * HC_DIM);
+            let last_slot = path_slots[n - 1];
+            m.set_last_h_from_buf(&self.spec.hidden_hc, last_slot * HC_DIM);
         }
         Ok(())
     }
 
-    /// Optimal expected-throughput draft length selector (`0..=4`) calibrated for Qwen4 M3 Ultra.
-    pub fn pick_qwen4_draft_k(cands: &[MtpDraftCand], draft_ms: f64, max_k: usize) -> usize {
-        // Calibrated M3 Ultra persistent verify wall times [B=1, B=2, B=3, B=4, B=5] (ms)
-        const VERIFY_MS: [f64; 5] = [12.0, 17.5, 22.5, 24.7, 28.1];
-        const CAL: [f64; 4] = [0.97, 0.92, 0.87, 0.83];
+    /// Optimal expected-throughput speculative plan selector across linear chains (`k=0..4`)
+    /// AND 2-branch B=4 trees (`RootSplit` / `Depth1Split`), calibrated for Qwen4 `T=1`, `T=2`, and `T=3`!
+    pub fn pick_spec_plan(&self, cands: &[MtpDraftCand], draft_ms: f64, max_k: usize) -> crate::mtp::SpecPlan {
+        // Measured M3 Ultra persistent verify wall times [B=1, B=2, B=3, B=4, B=5] (ms)
+        let (verify_ms, cal): ([f64; 5], [f64; 4]) = match self.loop_depth() {
+            1 => ([11.6, 17.5, 22.5, 24.7, 28.1], [0.97, 0.92, 0.87, 0.83]),
+            2 => ([16.3, 24.9, 30.9, 33.8, 38.5], [0.91, 0.85, 0.79, 0.74]),
+            _ => ([20.6, 32.3, 39.3, 43.0, 49.0], [0.86, 0.80, 0.74, 0.68]),
+        };
+        const TREE_EXTRA_MS: f64 = 0.35;
+
         let lim = cands.len().min(max_k).min(4);
-        let mut best_k = 0usize;
-        let mut best_tps = 1.0 / (draft_ms + VERIFY_MS[0]);
+        let mut best_plan = crate::mtp::SpecPlan::Abort;
+        let mut best_tps = 1.0 / (draft_ms + verify_ms[0]);
         let mut exp_toks = 1.0f64;
         let mut cum_p = 1.0f64;
         for k in 1..=lim {
-            let p = (cands[k - 1].p1 as f64 * CAL[k - 1]).clamp(0.0, 0.99);
+            let p = (cands[k - 1].p1 as f64 * cal[k - 1]).clamp(0.0, 0.99);
             cum_p *= p;
             exp_toks += cum_p;
-            let tps = exp_toks / (draft_ms + VERIFY_MS[k]);
+            let tps = exp_toks / (draft_ms + verify_ms[k]);
             if tps > best_tps {
                 best_tps = tps;
-                best_k = k;
+                best_plan = crate::mtp::SpecPlan::Linear(k);
             }
         }
-        best_k
+
+        // Evaluate 4-token 2-branch trees when we have >= 2 draft steps and strong bimodal top-2 mass!
+        if cands.len() >= 2 && max_k >= 3 {
+            let tree_ms = verify_ms[3] + TREE_EXTRA_MS;
+            let c0 = cands[0];
+            let c1 = cands[1];
+            let p0 = (c0.p1 as f64 * cal[0]).clamp(0.0, 0.99);
+            let p1 = (c1.p1 as f64 * cal[1]).clamp(0.0, 0.99);
+
+            // Tree mode 1: RootSplit [t0, d1a, d2a, d1b]
+            if c0.p2 >= 0.20 && (c0.p1 + c0.p2) >= 0.74 && c0.tok2 != c0.tok1 {
+                let p0_alt = (c0.p2 as f64 * cal[0] * 0.92).clamp(0.0, (0.99 - p0).max(0.0));
+                let e_root = 1.0 + p0 + p0 * p1 + p0_alt;
+                let tps_root = e_root / (draft_ms + tree_ms);
+                if tps_root > best_tps {
+                    best_tps = tps_root;
+                    best_plan = crate::mtp::SpecPlan::RootSplit(c0.tok1, c1.tok1, c0.tok2);
+                }
+            }
+
+            // Tree mode 2: Depth1Split [t0, d1a, d2a, d2b]
+            if c1.p2 >= 0.20 && (c1.p1 + c1.p2) >= 0.74 && c1.tok2 != c1.tok1 {
+                let p1_alt = (c1.p2 as f64 * cal[1] * 0.88).clamp(0.0, (0.99 - p1).max(0.0));
+                let e_d1 = 1.0 + p0 + p0 * (p1 + p1_alt);
+                let tps_d1 = e_d1 / (draft_ms + tree_ms);
+                if tps_d1 > best_tps {
+                    best_plan = crate::mtp::SpecPlan::Depth1Split(c0.tok1, c1.tok1, c1.tok2);
+                }
+            }
+        }
+        best_plan
     }
 
-    /// Full 100% lossless Tier-1 N-gram + MTP speculative greedy decode loop (returns generated tokens + stats).
+    /// Full 100% lossless Tier-1 N-gram + MTP 2-branch speculative tree greedy decode loop!
     pub fn generate_speculative_greedy(
         &mut self,
         prompt_tokens: &[u32],
@@ -4625,6 +5070,7 @@ impl Qwen4Engine {
 
             // Tier-1 0.00ms N-gram self-speculation first, falling back to Official Qwen4 MTP neural drafter!
             let k_ng = drafter.propose(&session_bank, max_k, self.mtp.is_some(), eos_ids, &mut draft_buf);
+            let mut tree_mode = 0u32;
             let (k_use, used_mtp) = if k_ng > 0 {
                 (k_ng, false)
             } else if self.mtp.is_some() {
@@ -4633,24 +5079,39 @@ impl Qwen4Engine {
                 let d_ms = td.elapsed().as_secs_f64() * 1000.0;
                 draft_ms_tot += d_ms;
 
-                let k_m = Self::pick_qwen4_draft_k(&cands, d_ms, max_k);
-                if k_m == 0 {
-                    let tv = Instant::now();
-                    let (nt, _) = self.step_decode_inner(cur, false)?;
-                    verify_ms_tot += tv.elapsed().as_secs_f64() * 1000.0;
-                    out.push(nt);
-                    drafter.push_token(nt);
-                    cur = nt;
-                    if eos_ids.contains(&cur) {
-                        break;
+                match self.pick_spec_plan(&cands, d_ms, max_k) {
+                    crate::mtp::SpecPlan::Abort => {
+                        let tv = Instant::now();
+                        let (nt, _) = self.step_decode_inner(cur, false)?;
+                        verify_ms_tot += tv.elapsed().as_secs_f64() * 1000.0;
+                        out.push(nt);
+                        drafter.push_token(nt);
+                        cur = nt;
+                        if eos_ids.contains(&cur) {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
+                    crate::mtp::SpecPlan::Linear(k_m) => {
+                        draft_buf.clear();
+                        for i in 0..k_m {
+                            draft_buf.push(cands[i].tok1);
+                        }
+                        (k_m, true)
+                    }
+                    crate::mtp::SpecPlan::RootSplit(d1a, d2a, d1b) => {
+                        draft_buf.clear();
+                        draft_buf.extend_from_slice(&[d1a, d2a, d1b]);
+                        tree_mode = 1;
+                        (3, true)
+                    }
+                    crate::mtp::SpecPlan::Depth1Split(d1a, d2a, d2b) => {
+                        draft_buf.clear();
+                        draft_buf.extend_from_slice(&[d1a, d2a, d2b]);
+                        tree_mode = 2;
+                        (3, true)
+                    }
                 }
-                draft_buf.clear();
-                for i in 0..k_m {
-                    draft_buf.push(cands[i].tok1);
-                }
-                (k_m, true)
             } else {
                 let tv = Instant::now();
                 let (nt, _) = self.step_decode(cur)?;
@@ -4670,13 +5131,60 @@ impl Qwen4Engine {
             drafted_tot += k_use;
 
             let tv = Instant::now();
-            let (preds, _) = self.verify_spec_batch(&batch)?;
-            let mut n_acc = 0usize;
-            while n_acc < k_use && preds[n_acc] == batch[n_acc + 1] {
-                n_acc += 1;
+            let (preds, _) = self.verify_spec_tree(&batch, tree_mode)?;
+            let mut path_slots: Vec<usize> = Vec::with_capacity(5);
+            path_slots.push(0);
+            let mut emitted: Vec<u32> = Vec::with_capacity(5);
+            if tree_mode == 0 {
+                let mut n_acc = 0usize;
+                while n_acc < k_use && preds[n_acc] == batch[n_acc + 1] {
+                    emitted.push(preds[n_acc]);
+                    n_acc += 1;
+                    path_slots.push(n_acc);
+                }
+                emitted.push(preds[n_acc]);
+            } else if tree_mode == 1 {
+                // RootSplit: [t0, d1a, d2a, d1b]
+                if preds[0] == batch[1] {
+                    emitted.push(preds[0]);
+                    path_slots.push(1);
+                    if preds[1] == batch[2] {
+                        emitted.push(preds[1]);
+                        path_slots.push(2);
+                        emitted.push(preds[2]);
+                    } else {
+                        emitted.push(preds[1]);
+                    }
+                } else if preds[0] == batch[3] {
+                    emitted.push(preds[0]);
+                    path_slots.push(3);
+                    emitted.push(preds[3]);
+                } else {
+                    emitted.push(preds[0]);
+                }
+            } else {
+                // Depth1Split: [t0, d1a, d2a, d2b]
+                if preds[0] == batch[1] {
+                    emitted.push(preds[0]);
+                    path_slots.push(1);
+                    if preds[1] == batch[2] {
+                        emitted.push(preds[1]);
+                        path_slots.push(2);
+                        emitted.push(preds[2]);
+                    } else if preds[1] == batch[3] {
+                        emitted.push(preds[1]);
+                        path_slots.push(3);
+                        emitted.push(preds[3]);
+                    } else {
+                        emitted.push(preds[1]);
+                    }
+                } else {
+                    emitted.push(preds[0]);
+                }
             }
-            let num_commit = n_acc + 1;
-            self.commit_spec_batch(&batch, num_commit, used_mtp)?;
+
+            let n_acc = path_slots.len() - 1;
+            self.commit_spec_path(&batch, tree_mode, &path_slots, used_mtp)?;
             verify_ms_tot += tv.elapsed().as_secs_f64() * 1000.0;
             accepted_tot += n_acc;
             if !used_mtp {
@@ -4684,8 +5192,7 @@ impl Qwen4Engine {
             }
 
             let mut hit_eos = false;
-            for i in 0..num_commit {
-                let emit = preds[i];
+            for emit in emitted {
                 if out.len() < max_gen {
                     out.push(emit);
                     drafter.push_token(emit);
@@ -4728,7 +5235,13 @@ impl Qwen4Engine {
                     eps: eng.cfg.rms_norm_eps,
                     stage_mask: mask,
                     has_loop: if eng.loop_rt.is_some() { 1 } else { 0 },
-                    _pad2: 0,
+                    vocab_size: eng.cfg.vocab_size as u32,
+                    cd_mask: 1,
+                    echolock_tau_sr: 0.0,
+                    echolock_pass1_end: 0,
+                    echolock_coda_start: 0,
+                    echolock_core_len: 0,
+                    _pad4: 0,
                 };
                 let t0 = Instant::now();
                 let cb = eng.ctx.new_command_buffer4()?;
@@ -4817,6 +5330,8 @@ impl Qwen4Engine {
                     eps: eng.cfg.rms_norm_eps,
                     max_blocks: eng.spec.max_blocks as u32,
                     stage_mask: mask,
+                    cd_mask: 0x1F,
+                    tree_mode: 0,
                 };
                 buf_slice_mut::<Q4SpecLmArgs>(&eng.spec.lm_args, 1)[0] = Q4SpecLmArgs {
                     vocab_size: eng.cfg.vocab_size as u32,
@@ -5084,6 +5599,15 @@ impl Qwen4Engine {
             ple_sum / 128.0,
             gpu_sum / 128.0,
         );
+        let (el_h, el_t) = self.echolock_stats();
+        if el_t > 0 {
+            println!(
+                "  [ECHOLOCK] halted {}/{} ({:.1}%) tokens at T=2",
+                el_h,
+                el_t,
+                100.0 * el_h as f64 / el_t as f64
+            );
+        }
 
         // 5. 4-Workload Real-World Speculative Benchmark (Prose, Math, Code, JSON — 128 tokens each!)
         if self.mtp.is_some() {
@@ -5390,17 +5914,258 @@ mod tests {
         let max_err = got.iter().zip(out_ref.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-4, "HCWorkspaceEntry GPU vs FP32 max_err={max_err}");
 
-        // Verify LoopCD-Hidden outlier preservation on stream 2 index 77 (value = 55.0)
+        // Verify LoopCD-Hidden outlier preservation on stream 2 index 77 (value = 55.0) + thinking mask gating!
+        let b_tmask = ctx.alloc_shared(64).unwrap();
+        ctx.commit_residency();
+        buf_slice_mut::<u32>(&b_tmask, 1)[0] = 0; // non-thinking -> must leave hidden_hc untouched!
         buf_slice_mut::<f32>(&b_hid, 8192).copy_from_slice(&mprev_v);
+        let cb_skip = ctx.new_command_buffer4().unwrap();
+        let enc_skip = cb_skip.computeCommandEncoder().unwrap();
+        enc_skip.setComputePipelineState(&p_cd);
+        ctx.bind_buf(&b_hid, 0, 0); ctx.bind_buf(&b_anc, 0, 1); ctx.bind_buf(&b_args, 192, 2); ctx.bind_buf(&b_tmask, 0, 3);
+        enc_skip.setArgumentTable(Some(&ctx.arg_table));
+        enc_skip.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, 1, 1), mtl_size(256, 1, 1));
+        enc_skip.endEncoding();
+        ctx.submit_and_wait4(&cb_skip).unwrap();
+        assert_eq!(buf_slice::<f32>(&b_hid, 8192), &mprev_v[..], "LoopCD must skip non-thinking tokens");
+
+        buf_slice_mut::<u32>(&b_tmask, 1)[0] = 1; // thinking token -> apply LoopCD + preserve outlier
         let cb2 = ctx.new_command_buffer4().unwrap();
         let enc2 = cb2.computeCommandEncoder().unwrap();
         enc2.setComputePipelineState(&p_cd);
-        ctx.bind_buf(&b_hid, 0, 0); ctx.bind_buf(&b_anc, 0, 1); ctx.bind_buf(&b_args, 192, 2);
+        ctx.bind_buf(&b_hid, 0, 0); ctx.bind_buf(&b_anc, 0, 1); ctx.bind_buf(&b_args, 192, 2); ctx.bind_buf(&b_tmask, 0, 3);
         enc2.setArgumentTable(Some(&ctx.arg_table));
         enc2.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, 1, 1), mtl_size(256, 1, 1));
         enc2.endEncoding();
         ctx.submit_and_wait4(&cb2).unwrap();
         let cd_got = buf_slice::<f32>(&b_hid, 8192);
         assert_eq!(cd_got[2 * 2048 + 77], 55.0, "LoopCD must preserve outlier channel untouched");
+        assert_ne!(cd_got[0], mprev_v[0], "LoopCD must modify non-outlier channels on thinking tokens");
+    }
+
+    #[test]
+    fn qwen4_mixed_precision_8_4_5_compiles_and_matches_fp32() {
+        let mut ctx = Metal4Context::new().expect("Metal 4 context");
+        let make_cfg = |ne: usize, egu: usize, edn: usize| Qwen4Config {
+            model_type: "qwen4_moe".to_string(),
+            vocab_size: 248_320,
+            hidden_size: 2048,
+            num_layers: 40,
+            layer_is_linear: (0..40).map(|i| (i + 1) % 4 != 0).collect(),
+            num_linear_layers: 30,
+            num_full_layers: 10,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            rope_theta: 10_000_000.0,
+            partial_rotary_factor: 0.25,
+            rms_norm_eps: 1e-6,
+            eos_token_ids: vec![248044],
+            ple_eos_token_id: 248044,
+            num_experts: 256,
+            top_k: 8,
+            moe_intermediate_size: 512,
+            shared_expert_intermediate_size: 512,
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 32,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            output_gate_sigmoid: true,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+            ngram_size: 5,
+            heads_per_ngram: 4,
+            ngram_vocab_size_base: 100_000,
+            ple_embed_dim: 2048,
+            ple_layer_indices: vec![1],
+            ple_conv_kernel_size: 4,
+            ple_seed: 42,
+            quant_bits: egu,
+            quant_group_size: 64,
+            non_expert_bits: ne,
+            expert_gu_bits: egu,
+            expert_down_bits: edn,
+        };
+        // 1. Verify exact Unsloth recipe (8-bit non-expert, 4-bit expert gate/up, 5-bit expert down)
+        //    AND pure 8-bit compile cleanly across ALL 3 Qwen4 shader suites (decode, spec, MTP)!
+        for (ne, egu, edn) in [(8usize, 4usize, 5usize), (8, 8, 8)] {
+            let cfg = make_cfg(ne, egu, edn);
+            let hdr = cfg.shader_header();
+            let lib_main = ctx
+                .compile_library(&format!("{hdr}{QWEN4_SHADER}"))
+                .unwrap_or_else(|e| panic!("qwen4.metal failed for ({ne},{egu},{edn}): {e}"));
+            ctx.make_pipeline(&lib_main, "qwen4_persistent_step", true, Some(256))
+                .unwrap();
+            ctx.make_pipeline(&lib_main, "q4_gemm_mma", false, None).unwrap();
+            ctx.make_pipeline(&lib_main, "q4_gemm_mma_q4", false, None).unwrap();
+            ctx.make_pipeline(&lib_main, "q4_moe_gate_up_bucket_mma", false, None).unwrap();
+            ctx.make_pipeline(&lib_main, "q4_moe_down_bucket_mma", false, None).unwrap();
+            let lib_spec = ctx
+                .compile_library(&format!("{hdr}{QWEN4_SPEC_SHADER}"))
+                .unwrap_or_else(|e| panic!("qwen4_spec.metal failed for ({ne},{egu},{edn}): {e}"));
+            ctx.make_pipeline(&lib_spec, "qwen4_persistent_verify_b5", true, Some(256))
+                .unwrap();
+            ctx.make_pipeline(&lib_spec, "q4_spec_lm_head_b5", false, None).unwrap();
+            let lib_mtp = ctx
+                .compile_library(&format!("{hdr}{}", include_str!("../shaders/qwen4_mtp.metal")))
+                .unwrap_or_else(|e| panic!("qwen4_mtp.metal failed for ({ne},{egu},{edn}): {e}"));
+            ctx.make_pipeline(&lib_mtp, "q4_mtp_step_persistent", true, Some(256))
+                .unwrap();
+            ctx.make_pipeline(&lib_mtp, "q4_mtp_lm_head_h4", false, None).unwrap();
+        }
+
+        // Also verify Qwen3.6 native 8-bit & mixed-precision (8/4, 8/8) compile across ALL 4 Qwen3.6 shaders!
+        for (ne, exp) in [(8usize, 4usize), (8, 8)] {
+            let q36_hdr = format!(
+                "#define NUM_EXPERTS 256u\n#define TOP_K 8u\n#define Q36_NE_BITS {ne}u\n#define Q36_EXP_BITS {exp}u\n"
+            );
+            let l1 = ctx
+                .compile_library(&format!("{q36_hdr}{}", include_str!("../shaders/qwen36.metal")))
+                .unwrap_or_else(|e| panic!("qwen36.metal failed for ({ne},{exp}): {e}"));
+            ctx.make_pipeline(&l1, "qwen36_persistent_40layers", true, None).unwrap();
+            ctx.make_pipeline(&l1, "q4_lm_head_packed_argmax", false, None).unwrap();
+            let l2 = ctx
+                .compile_library(&format!("{q36_hdr}{}", include_str!("../shaders/qwen36_prefill.metal")))
+                .unwrap_or_else(|e| panic!("qwen36_prefill.metal failed for ({ne},{exp}): {e}"));
+            ctx.make_pipeline(&l2, "q4_gemm_mma_batch", false, None).unwrap();
+            ctx.make_pipeline(&l2, "q4_gemm_mma_batch_q4", false, None).unwrap();
+            ctx.make_pipeline(&l2, "moe_gate_up_bucket_mma", false, None).unwrap();
+            ctx.make_pipeline(&l2, "moe_down_bucket_mma", false, None).unwrap();
+            let l3 = ctx
+                .compile_library(&format!("{q36_hdr}{}", include_str!("../shaders/qwen36_spec.metal")))
+                .unwrap_or_else(|e| panic!("qwen36_spec.metal failed for ({ne},{exp}): {e}"));
+            ctx.make_pipeline(&l3, "qwen36_persistent_verify_b", true, None).unwrap();
+            ctx.make_pipeline(&l3, "qwen36_persistent_verify_b6", true, None).unwrap();
+            ctx.make_pipeline(&l3, "q4_lm_head_prescaled_b", false, None).unwrap();
+            let l4 = ctx
+                .compile_library(&format!("#define Q36_NE_BITS {ne}u\n{}", include_str!("../shaders/qwen36_mtp.metal")))
+                .unwrap_or_else(|e| panic!("qwen36_mtp.metal failed for ({ne},{exp}): {e}"));
+            ctx.make_pipeline(&l4, "mtp_step_persistent", true, None).unwrap();
+            ctx.make_pipeline(&l4, "mtp_lm_head_h4", false, None).unwrap();
+        }
+
+        // 2. Numerically verify pack_q8_rows + q4_gemm_mma (8-bit) and pack_q5_rows + bit round-trip!
+        let pack_lib = ctx.compile_library(PACK_SHADER).unwrap();
+        let p_pack_q8 = ctx.make_pipeline(&pack_lib, "pack_q8_rows", false, None).unwrap();
+        let p_pack_q5 = ctx.make_pipeline(&pack_lib, "pack_q5_rows", false, None).unwrap();
+
+        let cfg = make_cfg(8, 4, 5);
+        let lib = ctx.compile_library(&format!("{}{QWEN4_SHADER}", cfg.shader_header())).unwrap();
+        let p_gemm8 = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None).unwrap();
+
+        let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+        let rows = 64usize;
+        let k = 128usize; // 2 groups of 64
+        let mut w_q8 = vec![0u8; rows * k];
+        let mut s_bf16 = vec![0u16; rows * 2];
+        let mut b_bf16 = vec![0u16; rows * 2];
+        let mut x_vec = vec![0.0f32; k];
+        for i in 0..k {
+            x_vec[i] = ((i as f32 * 0.13).sin()) * 0.75;
+        }
+        let mut ref_y = vec![0.0f32; rows];
+        for r in 0..rows {
+            for g in 0..2 {
+                let sc = 0.01f32 + 0.002 * ((r + g) % 7) as f32;
+                let bi = -0.3f32 + 0.05 * ((r * 3 + g) % 5) as f32;
+                let sc_b = f32_to_bf16(sc);
+                let bi_b = f32_to_bf16(bi);
+                s_bf16[r * 2 + g] = sc_b;
+                b_bf16[r * 2 + g] = bi_b;
+                let sc_r = bf16_to_f32(sc_b);
+                let bi_r = bf16_to_f32(bi_b);
+                for i in 0..64 {
+                    let q = ((r * 31 + g * 17 + i * 7) % 256) as u8;
+                    w_q8[r * k + g * 64 + i] = q;
+                    ref_y[r] += ((q as f32) * sc_r + bi_r) * x_vec[g * 64 + i];
+                }
+            }
+        }
+
+        let b_w = ctx.alloc_shared(w_q8.len()).unwrap();
+        let b_s = ctx.alloc_shared(s_bf16.len() * 2).unwrap();
+        let b_b = ctx.alloc_shared(b_bf16.len() * 2).unwrap();
+        let b_packed = ctx.alloc_shared(rows * 2 * 68).unwrap();
+        let b_pargs = ctx.alloc_shared(64).unwrap();
+        let b_x = ctx.alloc_shared(k * 4).unwrap();
+        let b_y = ctx.alloc_shared(rows * 4).unwrap();
+        let b_gargs = ctx.alloc_shared(64).unwrap();
+        ctx.commit_residency();
+
+        buf_slice_mut::<u8>(&b_w, w_q8.len()).copy_from_slice(&w_q8);
+        buf_slice_mut::<u16>(&b_s, s_bf16.len()).copy_from_slice(&s_bf16);
+        buf_slice_mut::<u16>(&b_b, b_bf16.len()).copy_from_slice(&b_bf16);
+        buf_slice_mut::<PackQ4Args>(&b_pargs, 1)[0] = PackQ4Args { total_rows: rows as u32, k: k as u32 };
+        buf_slice_mut::<f32>(&b_x, k).copy_from_slice(&x_vec);
+        buf_slice_mut::<BatchArgs>(&b_gargs, 1)[0] = BatchArgs {
+            b: 1, m: rows as u32, k: k as u32, pos0: 0, max_seq: 64, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&p_pack_q8);
+        ctx.bind_buf(&b_w, 0, 0); ctx.bind_buf(&b_s, 0, 1); ctx.bind_buf(&b_b, 0, 2);
+        ctx.bind_buf(&b_packed, 0, 3); ctx.bind_buf(&b_pargs, 0, 4);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((rows + 7) / 8, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_gemm8);
+        ctx.bind_buf(&b_packed, 0, 0); ctx.bind_buf(&b_x, 0, 1); ctx.bind_buf(&b_y, 0, 2); ctx.bind_buf(&b_gargs, 0, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        let got_y = buf_slice::<f32>(&b_y, rows);
+        let max_err8 = got_y.iter().zip(ref_y.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err8 < 2e-2, "Q8 pack + MMA GEMM max_err={max_err8}");
+
+        // Verify pack_q5_rows exact bit layout on 64 weights (10 uint32s per group = 44 B/group)!
+        let mut q5_vals = [0u8; 64];
+        let mut raw_u32 = [0u32; 10];
+        for i in 0..64 {
+            let v = ((i * 11 + 5) % 32) as u8;
+            q5_vals[i] = v;
+            let bit = i * 5;
+            let wi = bit >> 5;
+            let sh = bit & 31;
+            raw_u32[wi] |= (v as u32) << sh;
+            if sh > 27 {
+                raw_u32[wi + 1] |= (v as u32) >> (32 - sh);
+            }
+        }
+        let b_w5 = ctx.alloc_shared(40).unwrap();
+        let b_s5 = ctx.alloc_shared(4).unwrap();
+        let b_b5 = ctx.alloc_shared(4).unwrap();
+        let b_p5 = ctx.alloc_shared(44).unwrap();
+        let b_a5 = ctx.alloc_shared(64).unwrap();
+        ctx.commit_residency();
+        buf_slice_mut::<u32>(&b_w5, 10).copy_from_slice(&raw_u32);
+        buf_slice_mut::<u16>(&b_s5, 1)[0] = f32_to_bf16(0.25);
+        buf_slice_mut::<u16>(&b_b5, 1)[0] = f32_to_bf16(-1.5);
+        buf_slice_mut::<PackQ4Args>(&b_a5, 1)[0] = PackQ4Args { total_rows: 1, k: 64 };
+
+        let cb5 = ctx.new_command_buffer4().unwrap();
+        let enc5 = cb5.computeCommandEncoder().unwrap();
+        enc5.setComputePipelineState(&p_pack_q5);
+        ctx.bind_buf(&b_w5, 0, 0); ctx.bind_buf(&b_s5, 0, 1); ctx.bind_buf(&b_b5, 0, 2);
+        ctx.bind_buf(&b_p5, 0, 3); ctx.bind_buf(&b_a5, 0, 4);
+        enc5.setArgumentTable(Some(&ctx.arg_table));
+        enc5.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+        enc5.endEncoding();
+        ctx.submit_and_wait4(&cb5).unwrap();
+
+        let p5 = buf_slice::<u8>(&b_p5, 44);
+        assert_eq!(u16::from_le_bytes([p5[0], p5[1]]), f32_to_bf16(0.25));
+        assert_eq!(u16::from_le_bytes([p5[2], p5[3]]), f32_to_bf16(-1.5));
+        let unpacked = widen_mlx_to_u8(&p5[4..44], 1, 64, 5);
+        assert_eq!(&unpacked[..], &q5_vals[..], "pack_q5_rows bit round-trip mismatch");
     }
 }

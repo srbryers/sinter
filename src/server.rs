@@ -215,7 +215,7 @@ impl SinterEngine {
         match self {
             SinterEngine::Hybrid(e) => e.verify_spec_tree(batch, tree_mode),
             SinterEngine::Qwen4(e) => e
-                .verify_spec_batch(batch)
+                .verify_spec_tree(batch, tree_mode)
                 .map(|(ids, vals)| ids.into_iter().zip(vals).collect()),
             SinterEngine::StandardMoe(e) => e.verify_spec_batch(batch),
             SinterEngine::Dense(e) => e.verify_spec_batch(batch),
@@ -231,7 +231,7 @@ impl SinterEngine {
     ) -> Result<(), String> {
         match self {
             SinterEngine::Hybrid(e) => e.commit_spec_path(batch_tokens.len(), tree_mode, path_slots),
-            SinterEngine::Qwen4(e) => e.commit_spec_batch(batch_tokens, path_slots.len(), used_mtp),
+            SinterEngine::Qwen4(e) => e.commit_spec_path(batch_tokens, tree_mode, path_slots, used_mtp),
             SinterEngine::StandardMoe(e) => {
                 e.commit_spec_batch(path_slots.len());
                 Ok(())
@@ -1040,18 +1040,32 @@ fn step_single_slot_quantum(
                         match q4.mtp_draft_chain(slot.next_tok, ask_k, &Q4_MIN_CONT) {
                             Ok(cands) if !cands.is_empty() => {
                                 let d_ms = td.elapsed().as_secs_f64() * 1000.0;
-                                let k_m = Qwen4Engine::pick_qwen4_draft_k(&cands, d_ms, max_k);
-                                if k_m == 0 {
-                                    mtp_aborted = true;
-                                    crate::mtp::SpecPlan::Abort
-                                } else {
-                                    draft_buf.clear();
-                                    for c in &cands[..k_m] {
-                                        draft_buf.push(c.tok1);
+                                let plan = q4.pick_spec_plan(&cands, d_ms, max_k);
+                                match plan {
+                                    crate::mtp::SpecPlan::Abort => {
+                                        mtp_aborted = true;
                                     }
-                                    used_mtp = true;
-                                    crate::mtp::SpecPlan::Linear(k_m)
+                                    crate::mtp::SpecPlan::Linear(k_m) => {
+                                        draft_buf.clear();
+                                        for c in &cands[..k_m] {
+                                            draft_buf.push(c.tok1);
+                                        }
+                                        used_mtp = true;
+                                    }
+                                    crate::mtp::SpecPlan::RootSplit(d1a, d2a, d1b) => {
+                                        draft_buf.clear();
+                                        draft_buf.extend_from_slice(&[d1a, d2a, d1b]);
+                                        tree_mode = 1;
+                                        used_mtp = true;
+                                    }
+                                    crate::mtp::SpecPlan::Depth1Split(d1a, d2a, d2b) => {
+                                        draft_buf.clear();
+                                        draft_buf.extend_from_slice(&[d1a, d2a, d2b]);
+                                        tree_mode = 2;
+                                        used_mtp = true;
+                                    }
                                 }
+                                plan
                             }
                             Ok(_) => {
                                 mtp_aborted = true;

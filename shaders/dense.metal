@@ -2786,11 +2786,32 @@ inline void dense_acc_group_multi_h4_tg(
 #else
     uint4 wa = *(device const uint4*)wp;
     uint4 wb = *(device const uint4*)(wp + 16u);
-    for (uint bi_idx = 0u; bi_idx < B; ++bi_idx) {
-        const threadgroup half4* xp = (const threadgroup half4*)(s_xh + bi_idx * tile_elems + lg * 64u);
-        float d = acc_8words_h4_tg(wa, wb, xp);
-        acc[bi_idx] += fma(sc, d, bi * s_gsum[bi_idx * tile_groups + lg]);
+    const threadgroup half4* xp0 = (const threadgroup half4*)(s_xh + 0u * tile_elems + lg * 64u);
+    const threadgroup half4* xp1 = (const threadgroup half4*)(s_xh + 1u * tile_elems + lg * 64u);
+    const threadgroup half4* xp2 = (const threadgroup half4*)(s_xh + 2u * tile_elems + lg * 64u);
+    const threadgroup half4* xp3 = (const threadgroup half4*)(s_xh + 3u * tile_elems + lg * 64u);
+    const bool b1 = (B > 1u);
+    const bool b2 = (B > 2u);
+    const bool b3 = (B > 3u);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    uint ws[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        uint w = ws[j];
+        half4 qa = half4(half(w & 0xFu), half((w >> 4) & 0xFu), half((w >> 8) & 0xFu), half((w >> 12) & 0xFu));
+        uint hi = w >> 16;
+        half4 qb = half4(half(hi & 0xFu), half((hi >> 4) & 0xFu), half((hi >> 8) & 0xFu), half((hi >> 12) & 0xFu));
+        uint k0 = j * 2u;
+        uint k1 = k0 + 1u;
+        d0 += float(dot(qa, xp0[k0]) + dot(qb, xp0[k1]));
+        if (b1) d1 += float(dot(qa, xp1[k0]) + dot(qb, xp1[k1]));
+        if (b2) d2 += float(dot(qa, xp2[k0]) + dot(qb, xp2[k1]));
+        if (b3) d3 += float(dot(qa, xp3[k0]) + dot(qb, xp3[k1]));
     }
+    acc[0] += fma(sc, d0, bi * s_gsum[0u * tile_groups + lg]);
+    if (b1) acc[1] += fma(sc, d1, bi * s_gsum[1u * tile_groups + lg]);
+    if (b2) acc[2] += fma(sc, d2, bi * s_gsum[2u * tile_groups + lg]);
+    if (b3) acc[3] += fma(sc, d3, bi * s_gsum[3u * tile_groups + lg]);
 #endif
 }
 
@@ -2879,8 +2900,12 @@ kernel void dense_persistent_multi_slot(
     uint sg                                        [[simdgroup_index_in_threadgroup]],
     uint lane                                      [[thread_index_in_simdgroup]]
 ) {
-    // 16 KB TG SRAM holds up to 4 x 2048 half activations (aliases Stage B scratch: zero extra SRAM!)
+    // Up to 21 KB TG SRAM holds 4 x 2560 (40 groups) or 4 x 2048 (32 groups) half activations
+#if DENSE_H_GROUPS > 32u && DENSE_H_GROUPS <= 40u
+    constexpr uint MS_TILE_G = 40u;
+#else
     constexpr uint MS_TILE_G = 32u;
+#endif
     alignas(16) threadgroup half  s_xh[4u * MS_TILE_G * 64u];
     threadgroup float s_gsum[4u * MS_TILE_G];
     threadgroup float s_aux[8];
@@ -2948,7 +2973,7 @@ kernel void dense_persistent_multi_slot(
         // --------------------------------------------------------------------
         // STAGE A: Local TG-SRAM Input RMSNorm + Fused Q, K, V (1 weight read!)
         // --------------------------------------------------------------------
-#if DENSE_H_GROUPS <= 32u
+#if DENSE_H_GROUPS <= 40u
         dense_load_rmsnorm_multi_tg(sc.hidden, L.input_layernorm, eps, B, tid, sg, lane, s_xh, s_gsum, s_aux, s_scalar);
 #else
         if (tgid < B) {
@@ -2971,7 +2996,7 @@ kernel void dense_persistent_multi_slot(
 #endif
 
         const uint total_qkv = DENSE_Q_DIM + DENSE_KV_DIM + DENSE_KV_DIM;
-#if DENSE_H_GROUPS <= 32u
+#if DENSE_H_GROUPS <= 40u
         for (uint row = global_sg; row < total_qkv; row += total_sgs) {
             device const uchar* r_ptr;
             device coherent(device) float* out_p;
@@ -2997,12 +3022,12 @@ kernel void dense_persistent_multi_slot(
 #endif
             }
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (lane < DENSE_H_GROUPS) {
-                SB2_TYPE sb = ((device const SB2_TYPE*)r_ptr)[lane];
+            for (uint g = lane; g < DENSE_H_GROUPS; g += 32u) {
+                SB2_TYPE sb = ((device const SB2_TYPE*)r_ptr)[g];
                 dense_acc_group_multi_h4_tg(
-                    r_ptr + h_sb_bytes + (ulong)lane * DENSE_W_STRIDE,
+                    r_ptr + h_sb_bytes + (ulong)g * DENSE_W_STRIDE,
                     float(sb.x), float(sb.y),
-                    s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, lane, B, acc
+                    s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, g, B, acc
                 );
             }
             for (uint bi_idx = 0u; bi_idx < B; ++bi_idx) {
@@ -3213,13 +3238,13 @@ kernel void dense_persistent_multi_slot(
             for (uint row = global_sg; row < DENSE_H; row += total_sgs) {
                 device const uchar* r_ptr = L.o_p + (ulong)row * q_row_bytes;
                 float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if (lane < gc) {
-                    uint g = g0 + lane;
+                for (uint lg = lane; lg < gc; lg += 32u) {
+                    uint g = g0 + lg;
                     SB2_TYPE sb = ((device const SB2_TYPE*)r_ptr)[g];
                     dense_acc_group_multi_h4_tg(
                         r_ptr + q_sb_bytes + (ulong)g * DENSE_W_STRIDE,
                         float(sb.x), float(sb.y),
-                        s_xh, s_gsum, gc * 64u, gc, lane, B, acc
+                        s_xh, s_gsum, gc * 64u, gc, lg, B, acc
                     );
                 }
                 for (uint bi_idx = 0u; bi_idx < B; ++bi_idx) {
@@ -3234,7 +3259,7 @@ kernel void dense_persistent_multi_slot(
         // --------------------------------------------------------------------
         // STAGE D: Local TG-SRAM Post-Attn RMSNorm + Fused Gate+Up+SwiGLU
         // --------------------------------------------------------------------
-#if DENSE_H_GROUPS <= 32u
+#if DENSE_H_GROUPS <= 40u
         dense_load_rmsnorm_multi_tg(sc.hidden, L.post_attention_layernorm, eps, B, tid, sg, lane, s_xh, s_gsum, s_aux, s_scalar);
         const ulong gu_row_bytes = h_row_bytes * 2ul;
         for (uint row = global_sg; row < DENSE_INTER; row += total_sgs) {
@@ -3242,18 +3267,18 @@ kernel void dense_persistent_multi_slot(
             device const uchar* u_ptr = g_ptr + h_row_bytes;
             float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (lane < DENSE_H_GROUPS) {
-                SB2_TYPE sbg = ((device const SB2_TYPE*)g_ptr)[lane];
+            for (uint g = lane; g < DENSE_H_GROUPS; g += 32u) {
+                SB2_TYPE sbg = ((device const SB2_TYPE*)g_ptr)[g];
                 dense_acc_group_multi_h4_tg(
-                    g_ptr + h_sb_bytes + (ulong)lane * DENSE_W_STRIDE,
+                    g_ptr + h_sb_bytes + (ulong)g * DENSE_W_STRIDE,
                     float(sbg.x), float(sbg.y),
-                    s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, lane, B, ag
+                    s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, g, B, ag
                 );
-                SB2_TYPE sbu = ((device const SB2_TYPE*)u_ptr)[lane];
+                SB2_TYPE sbu = ((device const SB2_TYPE*)u_ptr)[g];
                 dense_acc_group_multi_h4_tg(
-                    u_ptr + h_sb_bytes + (ulong)lane * DENSE_W_STRIDE,
+                    u_ptr + h_sb_bytes + (ulong)g * DENSE_W_STRIDE,
                     float(sbu.x), float(sbu.y),
-                    s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, lane, B, au
+                    s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, g, B, au
                 );
             }
             for (uint bi_idx = 0u; bi_idx < B; ++bi_idx) {
@@ -3342,13 +3367,13 @@ kernel void dense_persistent_multi_slot(
             for (uint row = global_sg; row < DENSE_H; row += total_sgs) {
                 device const uchar* r_ptr = L.down_p + (ulong)row * i_row_bytes;
                 float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if (lane < gc) {
-                    uint g = g0 + lane;
+                for (uint lg = lane; lg < gc; lg += 32u) {
+                    uint g = g0 + lg;
                     SB2_TYPE sb = ((device const SB2_TYPE*)r_ptr)[g];
                     dense_acc_group_multi_h4_tg(
                         r_ptr + i_sb_bytes + (ulong)g * DENSE_W_STRIDE,
                         float(sb.x), float(sb.y),
-                        s_xh, s_gsum, gc * 64u, gc, lane, B, acc
+                        s_xh, s_gsum, gc * 64u, gc, lg, B, acc
                     );
                 }
                 for (uint bi_idx = 0u; bi_idx < B; ++bi_idx) {
@@ -3368,17 +3393,17 @@ kernel void dense_persistent_multi_slot(
     float best_v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     uint  best_i[4] = {0u, 0u, 0u, 0u};
 
-#if DENSE_H_GROUPS <= 32u
+#if DENSE_H_GROUPS <= 40u
     dense_load_rmsnorm_multi_tg(sc.hidden, sc.final_norm_w, eps, B, tid, sg, lane, s_xh, s_gsum, s_aux, s_scalar);
     for (uint row = global_sg; row < vocab; row += total_sgs) {
         device const uchar* r_ptr = sc.lm_p + (ulong)row * h_row_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (lane < DENSE_H_GROUPS) {
-            SB2_TYPE sb = ((device const SB2_TYPE*)r_ptr)[lane];
+        for (uint g = lane; g < DENSE_H_GROUPS; g += 32u) {
+            SB2_TYPE sb = ((device const SB2_TYPE*)r_ptr)[g];
             dense_acc_group_multi_h4_tg(
-                r_ptr + h_sb_bytes + (ulong)lane * DENSE_W_STRIDE,
+                r_ptr + h_sb_bytes + (ulong)g * DENSE_W_STRIDE,
                 float(sb.x), float(sb.y),
-                s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, lane, B, acc
+                s_xh, s_gsum, DENSE_H, DENSE_H_GROUPS, g, B, acc
             );
         }
         for (uint bi_idx = 0u; bi_idx < B; ++bi_idx) {

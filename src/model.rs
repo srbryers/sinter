@@ -449,6 +449,7 @@ struct PrefillPipelines {
     embed: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     rmsnorm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     q4_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    q4_mma_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dn_conv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dn_recur: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     dn_norm_pre: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -590,6 +591,7 @@ impl Qwen36Engine {
             embed: ctx.make_pipeline(&pf_lib, "embed_q4_batch", false, None)?,
             rmsnorm: ctx.make_pipeline(&pf_lib, "rmsnorm_prescale_batch", false, None)?,
             q4_mma: ctx.make_pipeline(&pf_lib, "q4_gemm_mma_batch", false, None)?,
+            q4_mma_q4: ctx.make_pipeline(&pf_lib, "q4_gemm_mma_batch_q4", false, None)?,
             dn_conv: ctx.make_pipeline(&pf_lib, "deltanet_conv1d_batch", false, None)?,
             dn_recur: ctx.make_pipeline(&pf_lib, "deltanet_recur_batch", false, None)?,
             dn_norm_pre: ctx.make_pipeline(&pf_lib, "deltanet_norm_prescale_batch", false, None)?,
@@ -1000,6 +1002,7 @@ impl Qwen36Engine {
             mtp_dir,
             self.weights.embed_tokens.packed,
             self.max_seq,
+            self.cfg.non_expert_bits,
         )?;
         self.mtp = Some(state);
         Ok(())
@@ -2332,7 +2335,7 @@ impl Qwen36Engine {
 
         // 2. fc: [B, 4096] -> pf_scratch.hidden [B, 2048]
         let tgs_b = (b + 31) / 32;
-        enc.setComputePipelineState(&self.pf_pipe.q4_mma);
+        enc.setComputePipelineState(&self.pf_pipe.q4_mma_q4);
         self.ctx.bind_addr(mtp.weights.fc.packed, 0);
         self.ctx.bind_buf(&mtp.pf_eh, 0, 1);
         self.ctx.bind_buf(&self.pf_scratch.hidden, 0, 2);
@@ -2354,7 +2357,7 @@ impl Qwen36Engine {
         self.ctx.barrier_dispatch(&enc);
 
         // 4. Q, K, V projections
-        enc.setComputePipelineState(&self.pf_pipe.q4_mma);
+        enc.setComputePipelineState(&self.pf_pipe.q4_mma_q4);
         self.ctx.bind_addr(mtp.weights.q_proj.packed, 0);
         self.ctx.bind_buf(&self.pf_scratch.x_norm, 0, 1);
         self.ctx.bind_buf(&self.pf_scratch.qkv, 0, 2);

@@ -428,6 +428,10 @@ impl QwenTokenizer {
             .decode(ids, skip_special_tokens)
             .map_err(|e| format!("Tokenizer decode failed: {e}"))
     }
+
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.inner.token_to_id(token)
+    }
 }
 
 /// UTF-8 safe incremental token stream decoder that splits optional `<think>...</think>` into

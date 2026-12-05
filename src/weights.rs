@@ -122,6 +122,18 @@ fn packed_q4_bytes(total_rows: usize, k: usize) -> usize {
     total_rows * (k / 64) * 36
 }
 
+fn packed_q8_bytes(total_rows: usize, k: usize) -> usize {
+    total_rows * (k / 64) * 68
+}
+
+fn packed_quant_bytes(total_rows: usize, k: usize, bits: usize) -> usize {
+    if bits == 8 {
+        packed_q8_bytes(total_rows, k)
+    } else {
+        packed_q4_bytes(total_rows, k)
+    }
+}
+
 fn packed_q3_bytes(total_rows: usize, k: usize) -> usize {
     total_rows * (k / 64) * 28
 }
@@ -164,8 +176,10 @@ fn find_q4(
     prefix: &str,
     m: usize,
     k: usize,
+    bits: usize,
 ) -> Result<RawQ4, String> {
-    let w = require_tensor(map, &format!("{prefix}.weight"), "U32", &[m, k / 8])?;
+    let w_cols = (k * bits) / 32;
+    let w = require_tensor(map, &format!("{prefix}.weight"), "U32", &[m, w_cols])?;
     let s = require_tensor(map, &format!("{prefix}.scales"), "BF16", &[m, k / 64])?;
     let b = require_tensor(map, &format!("{prefix}.biases"), "BF16", &[m, k / 64])?;
     Ok(RawQ4 {
@@ -184,8 +198,10 @@ fn find_q4_3d(
     e: usize,
     m: usize,
     k: usize,
+    bits: usize,
 ) -> Result<RawQ4, String> {
-    let w = require_tensor(map, &format!("{prefix}.weight"), "U32", &[e, m, k / 8])?;
+    let w_cols = (k * bits) / 32;
+    let w = require_tensor(map, &format!("{prefix}.weight"), "U32", &[e, m, w_cols])?;
     let s = require_tensor(map, &format!("{prefix}.scales"), "BF16", &[e, m, k / 64])?;
     let b = require_tensor(map, &format!("{prefix}.biases"), "BF16", &[e, m, k / 64])?;
     Ok(RawQ4 {
@@ -231,6 +247,15 @@ enum PackJob {
         total_rows: u32,
         k: u32,
     },
+    Q8 {
+        w: u64,
+        s: u64,
+        b: u64,
+        dst_arena: usize,
+        dst_off: usize,
+        total_rows: u32,
+        k: u32,
+    },
     Q3 {
         w: u64,
         s: u64,
@@ -241,6 +266,18 @@ enum PackJob {
         k: u32,
     },
     Q4GateUp {
+        gw: u64,
+        gs: u64,
+        gb: u64,
+        uw: u64,
+        us: u64,
+        ub: u64,
+        dst_arena: usize,
+        dst_off: usize,
+        total_rows: u32,
+        k: u32,
+    },
+    Q8GateUp {
         gw: u64,
         gs: u64,
         gb: u64,
@@ -303,18 +340,30 @@ impl ArenaPlanner {
         off
     }
 
-    fn plan_q4(&mut self, arena: usize, raw: RawQ4) -> (usize, usize, u32, u32) {
-        let bytes = packed_q4_bytes(raw.total_rows, raw.k as usize);
+    fn plan_q4(&mut self, arena: usize, raw: RawQ4, bits: usize) -> (usize, usize, u32, u32) {
+        let bytes = packed_quant_bytes(raw.total_rows, raw.k as usize, bits);
         let off = self.reserve(arena, bytes);
-        self.jobs.push(PackJob::Q4 {
-            w: raw.w,
-            s: raw.s,
-            b: raw.b,
-            dst_arena: arena,
-            dst_off: off,
-            total_rows: raw.total_rows as u32,
-            k: raw.k,
-        });
+        if bits == 8 {
+            self.jobs.push(PackJob::Q8 {
+                w: raw.w,
+                s: raw.s,
+                b: raw.b,
+                dst_arena: arena,
+                dst_off: off,
+                total_rows: raw.total_rows as u32,
+                k: raw.k,
+            });
+        } else {
+            self.jobs.push(PackJob::Q4 {
+                w: raw.w,
+                s: raw.s,
+                b: raw.b,
+                dst_arena: arena,
+                dst_off: off,
+                total_rows: raw.total_rows as u32,
+                k: raw.k,
+            });
+        }
         (arena, off, raw.m, raw.k)
     }
 
@@ -333,23 +382,38 @@ impl ArenaPlanner {
         (arena, off, raw.m, raw.k)
     }
 
-    fn plan_q4_gate_up(&mut self, arena: usize, gate: RawQ4, up: RawQ4) -> (usize, usize, u32, u32) {
+    fn plan_q4_gate_up(&mut self, arena: usize, gate: RawQ4, up: RawQ4, bits: usize) -> (usize, usize, u32, u32) {
         assert_eq!(gate.total_rows, up.total_rows);
         assert_eq!(gate.k, up.k);
-        let bytes = packed_q4_bytes(gate.total_rows, gate.k as usize) * 2;
+        let bytes = packed_quant_bytes(gate.total_rows, gate.k as usize, bits) * 2;
         let off = self.reserve(arena, bytes);
-        self.jobs.push(PackJob::Q4GateUp {
-            gw: gate.w,
-            gs: gate.s,
-            gb: gate.b,
-            uw: up.w,
-            us: up.s,
-            ub: up.b,
-            dst_arena: arena,
-            dst_off: off,
-            total_rows: gate.total_rows as u32,
-            k: gate.k,
-        });
+        if bits == 8 {
+            self.jobs.push(PackJob::Q8GateUp {
+                gw: gate.w,
+                gs: gate.s,
+                gb: gate.b,
+                uw: up.w,
+                us: up.s,
+                ub: up.b,
+                dst_arena: arena,
+                dst_off: off,
+                total_rows: gate.total_rows as u32,
+                k: gate.k,
+            });
+        } else {
+            self.jobs.push(PackJob::Q4GateUp {
+                gw: gate.w,
+                gs: gate.s,
+                gb: gate.b,
+                uw: up.w,
+                us: up.s,
+                ub: up.b,
+                dst_arena: arena,
+                dst_off: off,
+                total_rows: gate.total_rows as u32,
+                k: gate.k,
+            });
+        }
         (arena, off, gate.m, gate.k)
     }
 
@@ -539,8 +603,10 @@ impl Qwen36Weights {
         // (keeps peak RAM during load to ~model_size + ~4 GB instead of 2x model_size!).
         let pack_lib = ctx.compile_library(PACK_SHADER)?;
         let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
+        let p_pack_q8_rows = ctx.make_pipeline(&pack_lib, "pack_q8_rows", false, None)?;
         let p_pack_q3 = ctx.make_pipeline(&pack_lib, "pack_q4_to_q3_rows", false, None)?;
         let p_pack_gu = ctx.make_pipeline(&pack_lib, "pack_q4_gate_up_rows", false, None)?;
+        let p_pack_gu8 = ctx.make_pipeline(&pack_lib, "pack_q8_gate_up_rows", false, None)?;
         let p_pack_gu3 = ctx.make_pipeline(&pack_lib, "pack_q4_to_q3_gate_up_rows", false, None)?;
         let p_pack_q8 = ctx.make_pipeline(&pack_lib, "pack_q8_router_rows", false, None)?;
         let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
@@ -661,6 +727,23 @@ impl Qwen36Weights {
                                 mtl_size(256, 1, 1),
                             );
                         }
+                        PackJob::Q8 { w, s, b, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
+                                    PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_q8_rows);
+                            ctx.bind_addr(w, 0);
+                            ctx.bind_addr(s, 1);
+                            ctx.bind_addr(b, 2);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 3);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 4);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
                         PackJob::Q3 { w, s, b, dst_off, total_rows, k, .. } => {
                             unsafe {
                                 *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
@@ -684,6 +767,26 @@ impl Qwen36Weights {
                                     PackQ4Args { total_rows, k };
                             }
                             enc.setComputePipelineState(&p_pack_gu);
+                            ctx.bind_addr(gw, 0);
+                            ctx.bind_addr(gs, 1);
+                            ctx.bind_addr(gb, 2);
+                            ctx.bind_addr(uw, 3);
+                            ctx.bind_addr(us, 4);
+                            ctx.bind_addr(ub, 5);
+                            ctx.bind_addr(priv_addr + dst_off as u64, 6);
+                            ctx.bind_addr(args_buf.gpuAddress() + arg_off, 7);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((total_rows as usize + 7) / 8, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                        }
+                        PackJob::Q8GateUp { gw, gs, gb, uw, us, ub, dst_off, total_rows, k, .. } => {
+                            unsafe {
+                                *(args_ptr.add(arg_off as usize) as *mut PackQ4Args) =
+                                    PackQ4Args { total_rows, k };
+                            }
+                            enc.setComputePipelineState(&p_pack_gu8);
                             ctx.bind_addr(gw, 0);
                             ctx.bind_addr(gs, 1);
                             ctx.bind_addr(gb, 2);
@@ -777,6 +880,9 @@ impl Qwen36Weights {
         let mut private_buffers = Vec::with_capacity(1 + num_layer_arenas);
         let mut total_weight_bytes = 0u64;
 
+        let ne_bits = cfg.non_expert_bits;
+        let exp_bits = cfg.expert_bits;
+
         // Pass 0: embed_tokens, final_norm, lm_head
         let (embed_tokens, final_norm, lm_head) = {
             let top_names: Vec<String> = tensor_locs
@@ -786,7 +892,7 @@ impl Qwen36Weights {
                 .collect();
             let (stage_buf, tensor_map) = stage_batch(ctx, &top_names)?;
             let mut planner = ArenaPlanner::new(1);
-            let embed_ref = planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}model.embed_tokens"), vocab, h)?);
+            let embed_ref = planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}model.embed_tokens"), vocab, h, ne_bits)?, ne_bits);
             let final_norm_ref = planner.plan_raw(
                 0,
                 require_tensor(&tensor_map, &format!("{root_pfx}model.norm.weight"), "BF16", &[h])?,
@@ -794,7 +900,7 @@ impl Qwen36Weights {
             let lm_head_ref = if cfg.tie_word_embeddings && !tensor_map.contains_key(&format!("{root_pfx}lm_head.weight")) {
                 embed_ref
             } else {
-                planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}lm_head"), vocab, h)?)
+                planner.plan_q4(0, find_q4(&tensor_map, &format!("{root_pfx}lm_head"), vocab, h, ne_bits)?, ne_bits)
             };
             let (priv_buf, base_addr, sz) = execute_pack_arena(ctx, &planner, &[&stage_buf])?;
             total_weight_bytes += sz;
@@ -893,7 +999,7 @@ impl Qwen36Weights {
 
             let mut deint_buf_opt: Option<Retained<ProtocolObject<dyn MTLBuffer>>> = None;
             let mut deint_bump: Option<DeinterleaveBump> = if num_fused_qkvz_layers > 0 {
-                let w_row_bytes = (h / 8) * 4;
+                let w_row_bytes = (h * ne_bits) / 8;
                 let sb_row_bytes = (h / 64) * 2;
                 let per_layer_bytes = align64(8192 * w_row_bytes)
                     + 2 * align64(8192 * sb_row_bytes)
@@ -934,21 +1040,22 @@ impl Qwen36Weights {
                     let lp = format!("{p}.linear_attn");
                     let (raw_qkv, raw_z, raw_a, raw_b) = if tensor_map.contains_key(&format!("{lp}.in_proj_qkv.weight")) {
                         (
-                            find_q4(&tensor_map, &format!("{lp}.in_proj_qkv"), 8192, h)?,
-                            find_q4(&tensor_map, &format!("{lp}.in_proj_z"), 4096, h)?,
-                            find_q4(&tensor_map, &format!("{lp}.in_proj_a"), 32, h)?,
-                            find_q4(&tensor_map, &format!("{lp}.in_proj_b"), 32, h)?,
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_qkv"), 8192, h, ne_bits)?,
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_z"), 4096, h, ne_bits)?,
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_a"), 32, h, ne_bits)?,
+                            find_q4(&tensor_map, &format!("{lp}.in_proj_b"), 32, h, ne_bits)?,
                         )
                     } else {
-                        let qkvz_w = require_tensor(&tensor_map, &format!("{lp}.in_proj_qkvz.weight"), "U32", &[12288, h / 8])?;
+                        let w_cols = (h * ne_bits) / 32;
+                        let qkvz_w = require_tensor(&tensor_map, &format!("{lp}.in_proj_qkvz.weight"), "U32", &[12288, w_cols])?;
                         let qkvz_s = require_tensor(&tensor_map, &format!("{lp}.in_proj_qkvz.scales"), "BF16", &[12288, h / 64])?;
                         let qkvz_b = require_tensor(&tensor_map, &format!("{lp}.in_proj_qkvz.biases"), "BF16", &[12288, h / 64])?;
-                        let ba_w = require_tensor(&tensor_map, &format!("{lp}.in_proj_ba.weight"), "U32", &[64, h / 8])?;
+                        let ba_w = require_tensor(&tensor_map, &format!("{lp}.in_proj_ba.weight"), "U32", &[64, w_cols])?;
                         let ba_s = require_tensor(&tensor_map, &format!("{lp}.in_proj_ba.scales"), "BF16", &[64, h / 64])?;
                         let ba_b = require_tensor(&tensor_map, &format!("{lp}.in_proj_ba.biases"), "BF16", &[64, h / 64])?;
 
                         let bump = deint_bump.as_mut().ok_or("Missing deinterleave staging buffer")?;
-                        let w_row = (h / 8) * 4;
+                        let w_row = (h * ne_bits) / 8;
                         let sb_row = (h / 64) * 2;
 
                         let (qkv_w_ptr, qkv_w_gpu) = bump.alloc(8192 * w_row)?;
@@ -995,10 +1102,10 @@ impl Qwen36Weights {
                         )
                     };
                     PlannedAttn::Linear {
-                        qkv: planner.plan_q4(0, raw_qkv),
-                        z: planner.plan_q4(0, raw_z),
-                        a: planner.plan_q4(0, raw_a),
-                        b: planner.plan_q4(0, raw_b),
+                        qkv: planner.plan_q4(0, raw_qkv, ne_bits),
+                        z: planner.plan_q4(0, raw_z, ne_bits),
+                        a: planner.plan_q4(0, raw_a, ne_bits),
+                        b: planner.plan_q4(0, raw_b, ne_bits),
                         conv1d_w: planner.plan_raw(
                             0,
                             require_tensor(&tensor_map, &format!("{lp}.conv1d.weight"), "BF16", &[8192, 4, 1])?,
@@ -1015,14 +1122,14 @@ impl Qwen36Weights {
                             0,
                             require_tensor(&tensor_map, &format!("{lp}.norm.weight"), "BF16", &[128])?,
                         ),
-                        out_proj: planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.out_proj"), h, 4096)?),
+                        out_proj: planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.out_proj"), h, 4096, ne_bits)?, ne_bits),
                     }
                 } else {
                     let ap = format!("{p}.self_attn");
                     PlannedAttn::Full {
-                        q: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.q_proj"), 8192, h)?),
-                        k: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.k_proj"), 512, h)?),
-                        v: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.v_proj"), 512, h)?),
+                        q: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.q_proj"), 8192, h, ne_bits)?, ne_bits),
+                        k: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.k_proj"), 512, h, ne_bits)?, ne_bits),
+                        v: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.v_proj"), 512, h, ne_bits)?, ne_bits),
                         q_norm: planner.plan_raw(
                             0,
                             require_tensor(&tensor_map, &format!("{ap}.q_norm.weight"), "BF16", &[256])?,
@@ -1031,7 +1138,7 @@ impl Qwen36Weights {
                             0,
                             require_tensor(&tensor_map, &format!("{ap}.k_norm.weight"), "BF16", &[256])?,
                         ),
-                        o_proj: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.o_proj"), h, 4096)?),
+                        o_proj: planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.o_proj"), h, 4096, ne_bits)?, ne_bits),
                     }
                 };
 
@@ -1043,38 +1150,42 @@ impl Qwen36Weights {
                     num_exp,
                     h,
                 );
-                let sw_gu = if moe_3bit {
+                let sw_gu = if moe_3bit && exp_bits == 4 {
                     planner.plan_q3_gate_up(
                         0,
-                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h)?,
-                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h, 4)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h, 4)?,
                     )
                 } else {
                     planner.plan_q4_gate_up(
                         0,
-                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h)?,
-                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.gate_proj"), num_exp, inter, h, exp_bits)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.up_proj"), num_exp, inter, h, exp_bits)?,
+                        exp_bits,
                     )
                 };
-                let sw_dn = if moe_3bit {
+                let sw_dn = if moe_3bit && exp_bits == 4 {
                     planner.plan_q3(
                         0,
-                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter, 4)?,
                     )
                 } else {
                     planner.plan_q4(
                         0,
-                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter)?,
+                        find_q4_3d(&tensor_map, &format!("{mp}.switch_mlp.down_proj"), num_exp, h, inter, exp_bits)?,
+                        exp_bits,
                     )
                 };
                 let sh_gu = planner.plan_q4_gate_up(
                     0,
-                    find_q4(&tensor_map, &format!("{mp}.shared_expert.gate_proj"), inter, h)?,
-                    find_q4(&tensor_map, &format!("{mp}.shared_expert.up_proj"), inter, h)?,
+                    find_q4(&tensor_map, &format!("{mp}.shared_expert.gate_proj"), inter, h, ne_bits)?,
+                    find_q4(&tensor_map, &format!("{mp}.shared_expert.up_proj"), inter, h, ne_bits)?,
+                    ne_bits,
                 );
                 let sh_dn = planner.plan_q4(
                     0,
-                    find_q4(&tensor_map, &format!("{mp}.shared_expert.down_proj"), h, inter)?,
+                    find_q4(&tensor_map, &format!("{mp}.shared_expert.down_proj"), h, inter, ne_bits)?,
+                    ne_bits,
                 );
 
                 planned_chunk.push(PlannedLayer {
@@ -1280,7 +1391,10 @@ impl Qwen36Weights {
             Ok(())
         };
 
-        let write_rows_q4 = |dst_slice: &mut [u8], name: &str, total_rows: usize, k: usize| -> Result<(), String> {
+        let ne_bits = cfg.non_expert_bits;
+        let exp_bits = cfg.expert_bits;
+
+        let write_rows_quant = |dst_slice: &mut [u8], name: &str, total_rows: usize, k: usize, bits: usize| -> Result<(), String> {
             let (info, raw) = gf.read_tensor_bytes(&file, name)?;
             let n_elems: usize = info.dims.iter().copied().product();
             if n_elems != total_rows * k || info.dims.first().copied() != Some(k) {
@@ -1290,7 +1404,7 @@ impl Qwen36Weights {
                 ));
             }
             let raw_rb = ggml_row_bytes(info.ggml_type, k)?;
-            let dst_rb = (k / 64) * 36;
+            let dst_rb = packed_quant_bytes(1, k, bits);
             let ggml_type = info.ggml_type;
             let rows_per_t = total_rows.div_ceil(n_threads).max(1);
             std::thread::scope(|s| -> Result<(), String> {
@@ -1308,7 +1422,11 @@ impl Qwen36Weights {
                         for lr in 0..cnt {
                             let r = r0 + lr;
                             dequant_row_f32(ggml_type, &raw_ref[r * raw_rb..(r + 1) * raw_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut chunk[lr * dst_rb..(lr + 1) * dst_rb]);
+                            if bits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut chunk[lr * dst_rb..(lr + 1) * dst_rb]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut chunk[lr * dst_rb..(lr + 1) * dst_rb]);
+                            }
                         }
                         Ok(())
                     }));
@@ -1321,12 +1439,12 @@ impl Qwen36Weights {
             })
         };
 
-        let write_gate_up_rows_q4 = |dst_slice: &mut [u8], g_name: &str, u_name: &str, total_rows: usize, k: usize| -> Result<(), String> {
+        let write_gate_up_rows_quant = |dst_slice: &mut [u8], g_name: &str, u_name: &str, total_rows: usize, k: usize, bits: usize| -> Result<(), String> {
             let (g_info, g_raw) = gf.read_tensor_bytes(&file, g_name)?;
             let (u_info, u_raw) = gf.read_tensor_bytes(&file, u_name)?;
             let g_rb = ggml_row_bytes(g_info.ggml_type, k)?;
             let u_rb = ggml_row_bytes(u_info.ggml_type, k)?;
-            let half_rb = (k / 64) * 36;
+            let half_rb = packed_quant_bytes(1, k, bits);
             let full_rb = half_rb * 2;
             let g_ty = g_info.ggml_type;
             let u_ty = u_info.ggml_type;
@@ -1348,9 +1466,17 @@ impl Qwen36Weights {
                             let r = r0 + lr;
                             let out = &mut chunk[lr * full_rb..(lr + 1) * full_rb];
                             dequant_row_f32(g_ty, &g_ref[r * g_rb..(r + 1) * g_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut out[..half_rb]);
+                            if bits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut out[..half_rb]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut out[..half_rb]);
+                            }
                             dequant_row_f32(u_ty, &u_ref[r * u_rb..(r + 1) * u_rb], &mut f32_row)?;
-                            quantize_row_to_packed_q4_bf16(&f32_row, &mut out[half_rb..]);
+                            if bits == 8 {
+                                quantize_row_to_packed_q8_bf16(&f32_row, &mut out[half_rb..]);
+                            } else {
+                                quantize_row_to_packed_q4_bf16(&f32_row, &mut out[half_rb..]);
+                            }
                         }
                         Ok(())
                     }));
@@ -1375,7 +1501,7 @@ impl Qwen36Weights {
                 cur = off + bytes;
                 off
             };
-            let embed_bytes = packed_q4_bytes(vocab, h);
+            let embed_bytes = packed_quant_bytes(vocab, h, ne_bits);
             let embed_off = reserve(embed_bytes);
             let fn_bytes = h * 2;
             let fn_off = reserve(fn_bytes);
@@ -1385,10 +1511,10 @@ impl Qwen36Weights {
 
             let stage_buf = ctx.alloc_shared_untracked(total_sz)?;
             let sb = unsafe { std::slice::from_raw_parts_mut(stage_buf.contents().as_ptr() as *mut u8, total_sz) };
-            write_rows_q4(&mut sb[embed_off..embed_off + embed_bytes], "token_embd.weight", vocab, h)?;
+            write_rows_quant(&mut sb[embed_off..embed_off + embed_bytes], "token_embd.weight", vocab, h, ne_bits)?;
             write_1d_bf16(&mut sb[fn_off..fn_off + fn_bytes], "output_norm.weight", h)?;
             if has_out {
-                write_rows_q4(&mut sb[lm_off..lm_off + embed_bytes], "output.weight", vocab, h)?;
+                write_rows_quant(&mut sb[lm_off..lm_off + embed_bytes], "output.weight", vocab, h, ne_bits)?;
             }
             let (priv_buf, base_addr, sz) = copy_stage_to_private(ctx, &stage_buf, total_sz)?;
             total_weight_bytes += sz;
@@ -1434,16 +1560,16 @@ impl Qwen36Weights {
             sh_dn: usize,
         }
 
-        let qkv_bytes = packed_q4_bytes(8192, h);
-        let z_bytes = packed_q4_bytes(4096, h);
-        let ab_bytes = packed_q4_bytes(32, h);
-        let kv_bytes = packed_q4_bytes(512, h);
-        let out_bytes = packed_q4_bytes(h, 4096);
+        let qkv_bytes = packed_quant_bytes(8192, h, ne_bits);
+        let z_bytes = packed_quant_bytes(4096, h, ne_bits);
+        let ab_bytes = packed_quant_bytes(32, h, ne_bits);
+        let kv_bytes = packed_quant_bytes(512, h, ne_bits);
+        let out_bytes = packed_quant_bytes(h, 4096, ne_bits);
         let router_bytes = (num_exp + 1) * (h / 64) * 68;
-        let sw_gu_bytes = packed_q4_bytes(num_exp * inter, h) * 2;
-        let sw_dn_bytes = packed_q4_bytes(num_exp * h, inter);
-        let sh_gu_bytes = packed_q4_bytes(inter, h) * 2;
-        let sh_dn_bytes = packed_q4_bytes(h, inter);
+        let sw_gu_bytes = packed_quant_bytes(num_exp * inter, h, exp_bits) * 2;
+        let sw_dn_bytes = packed_quant_bytes(num_exp * h, inter, exp_bits);
+        let sh_gu_bytes = packed_quant_bytes(inter, h, ne_bits) * 2;
+        let sh_dn_bytes = packed_quant_bytes(h, inter, ne_bits);
         let h_bf16 = h * 2;
 
         let mut layers = Vec::with_capacity(num_layers);
@@ -1505,52 +1631,56 @@ impl Qwen36Weights {
 
                 match &o.attn {
                     GgufAttnOffs::Linear { qkv, z, a, b, conv1d, a_log, dt_bias, norm, out } => {
-                        write_rows_q4(&mut sb[*qkv..*qkv + qkv_bytes], &format!("blk.{l}.attn_qkv.weight"), 8192, h)?;
-                        write_rows_q4(&mut sb[*z..*z + z_bytes], &format!("blk.{l}.attn_gate.weight"), 4096, h)?;
-                        write_rows_q4(&mut sb[*a..*a + ab_bytes], &format!("blk.{l}.ssm_alpha.weight"), 32, h)?;
-                        write_rows_q4(&mut sb[*b..*b + ab_bytes], &format!("blk.{l}.ssm_beta.weight"), 32, h)?;
+                        write_rows_quant(&mut sb[*qkv..*qkv + qkv_bytes], &format!("blk.{l}.attn_qkv.weight"), 8192, h, ne_bits)?;
+                        write_rows_quant(&mut sb[*z..*z + z_bytes], &format!("blk.{l}.attn_gate.weight"), 4096, h, ne_bits)?;
+                        write_rows_quant(&mut sb[*a..*a + ab_bytes], &format!("blk.{l}.ssm_alpha.weight"), 32, h, ne_bits)?;
+                        write_rows_quant(&mut sb[*b..*b + ab_bytes], &format!("blk.{l}.ssm_beta.weight"), 32, h, ne_bits)?;
                         write_1d_bf16(&mut sb[*conv1d..*conv1d + 8192 * 4 * 2], &format!("blk.{l}.ssm_conv1d.weight"), 8192 * 4)?;
                         write_a_log_bf16(&mut sb[*a_log..*a_log + 32 * 2], &format!("blk.{l}.ssm_a"), 32)?;
                         write_1d_bf16(&mut sb[*dt_bias..*dt_bias + 32 * 2], &format!("blk.{l}.ssm_dt.bias"), 32)?;
                         write_1d_bf16(&mut sb[*norm..*norm + 128 * 2], &format!("blk.{l}.ssm_norm.weight"), 128)?;
-                        write_rows_q4(&mut sb[*out..*out + out_bytes], &format!("blk.{l}.ssm_out.weight"), h, 4096)?;
+                        write_rows_quant(&mut sb[*out..*out + out_bytes], &format!("blk.{l}.ssm_out.weight"), h, 4096, ne_bits)?;
                     }
                     GgufAttnOffs::Full { q, k, v, q_norm, k_norm, o: oo } => {
-                        write_rows_q4(&mut sb[*q..*q + qkv_bytes], &format!("blk.{l}.attn_q.weight"), 8192, h)?;
-                        write_rows_q4(&mut sb[*k..*k + kv_bytes], &format!("blk.{l}.attn_k.weight"), 512, h)?;
-                        write_rows_q4(&mut sb[*v..*v + kv_bytes], &format!("blk.{l}.attn_v.weight"), 512, h)?;
+                        write_rows_quant(&mut sb[*q..*q + qkv_bytes], &format!("blk.{l}.attn_q.weight"), 8192, h, ne_bits)?;
+                        write_rows_quant(&mut sb[*k..*k + kv_bytes], &format!("blk.{l}.attn_k.weight"), 512, h, ne_bits)?;
+                        write_rows_quant(&mut sb[*v..*v + kv_bytes], &format!("blk.{l}.attn_v.weight"), 512, h, ne_bits)?;
                         write_1d_bf16(&mut sb[*q_norm..*q_norm + 256 * 2], &format!("blk.{l}.attn_q_norm.weight"), 256)?;
                         write_1d_bf16(&mut sb[*k_norm..*k_norm + 256 * 2], &format!("blk.{l}.attn_k_norm.weight"), 256)?;
-                        write_rows_q4(&mut sb[*oo..*oo + out_bytes], &format!("blk.{l}.attn_output.weight"), h, 4096)?;
+                        write_rows_quant(&mut sb[*oo..*oo + out_bytes], &format!("blk.{l}.attn_output.weight"), h, 4096, ne_bits)?;
                     }
                 }
 
                 write_router_q8(&mut sb[o.router..o.router + router_bytes], l)?;
-                write_gate_up_rows_q4(
+                write_gate_up_rows_quant(
                     &mut sb[o.sw_gu..o.sw_gu + sw_gu_bytes],
                     &format!("blk.{l}.ffn_gate_exps.weight"),
                     &format!("blk.{l}.ffn_up_exps.weight"),
                     num_exp * inter,
                     h,
+                    exp_bits,
                 )?;
-                write_rows_q4(
+                write_rows_quant(
                     &mut sb[o.sw_dn..o.sw_dn + sw_dn_bytes],
                     &format!("blk.{l}.ffn_down_exps.weight"),
                     num_exp * h,
                     inter,
+                    exp_bits,
                 )?;
-                write_gate_up_rows_q4(
+                write_gate_up_rows_quant(
                     &mut sb[o.sh_gu..o.sh_gu + sh_gu_bytes],
                     &format!("blk.{l}.ffn_gate_shexp.weight"),
                     &format!("blk.{l}.ffn_up_shexp.weight"),
                     inter,
                     h,
+                    ne_bits,
                 )?;
-                write_rows_q4(
+                write_rows_quant(
                     &mut sb[o.sh_dn..o.sh_dn + sh_dn_bytes],
                     &format!("blk.{l}.ffn_down_shexp.weight"),
                     h,
                     inter,
+                    ne_bits,
                 )?;
             }
 

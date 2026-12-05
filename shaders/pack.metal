@@ -307,3 +307,157 @@ kernel void pack_q4_to_q3_gate_up_rows(
         du_sb[g] = usb; du_lo[g] = ulo; du_hi[g] = uhi;
     }
 }
+
+// ============================================================================
+// Native 8-Bit (Q8: 68 B/group) and 5-Bit (Q5: 44 B/group) GPU Weight Packers
+// ============================================================================
+kernel void pack_q8_rows(
+    device const uint*   w    [[buffer(0)]],
+    device const bfloat* s    [[buffer(1)]],
+    device const bfloat* b    [[buffer(2)]],
+    device uchar*        dst  [[buffer(3)]],
+    constant PackQ4Args& args [[buffer(4)]],
+    uint tgid                 [[threadgroup_position_in_grid]],
+    uint sg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid * 8u + sg;
+    if (row >= args.total_rows) return;
+
+    const uint num_groups = args.k >> 6;
+    const uint words_per_row = args.k >> 2;
+    const uint vec4_per_row = words_per_row >> 2;
+    const uint sb_bytes = num_groups * 4u;
+    const uint row_bytes = num_groups * 68u;
+
+    device uchar* dst_row = dst + (ulong)row * row_bytes;
+    device bfloat2* dst_sb = (device bfloat2*)dst_row;
+    const ulong sb_base = (ulong)row * num_groups;
+    for (uint g = lane; g < num_groups; g += 32u) {
+        dst_sb[g] = bfloat2(s[sb_base + g], b[sb_base + g]);
+    }
+
+    device const uint4* src_w = (device const uint4*)(w + (ulong)row * words_per_row);
+    device uint4* dst_w = (device uint4*)(dst_row + sb_bytes);
+    for (uint j = lane; j < vec4_per_row; j += 32u) {
+        dst_w[j] = src_w[j];
+    }
+}
+
+kernel void pack_q8_gate_up_rows(
+    device const uint*   gw   [[buffer(0)]],
+    device const bfloat* gs   [[buffer(1)]],
+    device const bfloat* gb   [[buffer(2)]],
+    device const uint*   uw   [[buffer(3)]],
+    device const bfloat* us   [[buffer(4)]],
+    device const bfloat* ub   [[buffer(5)]],
+    device uchar*        dst  [[buffer(6)]],
+    constant PackQ4Args& args [[buffer(7)]],
+    uint tgid                 [[threadgroup_position_in_grid]],
+    uint sg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid * 8u + sg;
+    if (row >= args.total_rows) return;
+
+    const uint num_groups = args.k >> 6;
+    const uint words_per_row = args.k >> 2;
+    const uint vec4_per_row = words_per_row >> 2;
+    const uint sb_bytes = num_groups * 4u;
+    const uint half_row_bytes = num_groups * 68u;
+
+    device uchar* dst_g = dst + (ulong)row * (half_row_bytes * 2u);
+    device uchar* dst_u = dst_g + half_row_bytes;
+
+    device bfloat2* dg_sb = (device bfloat2*)dst_g;
+    device bfloat2* du_sb = (device bfloat2*)dst_u;
+    const ulong sb_base = (ulong)row * num_groups;
+    for (uint g = lane; g < num_groups; g += 32u) {
+        dg_sb[g] = bfloat2(gs[sb_base + g], gb[sb_base + g]);
+        du_sb[g] = bfloat2(us[sb_base + g], ub[sb_base + g]);
+    }
+
+    device const uint4* src_gw = (device const uint4*)(gw + (ulong)row * words_per_row);
+    device const uint4* src_uw = (device const uint4*)(uw + (ulong)row * words_per_row);
+    device uint4* dg_w = (device uint4*)(dst_g + sb_bytes);
+    device uint4* du_w = (device uint4*)(dst_u + sb_bytes);
+    for (uint j = lane; j < vec4_per_row; j += 32u) {
+        dg_w[j] = src_gw[j];
+        du_w[j] = src_uw[j];
+    }
+}
+
+// Native 5-bit affine packer (MLX 5-bit group_size=64 -> 10 uint32s = 40 B + 4 B bfloat2 = 44 B/group!)
+kernel void pack_q5_rows(
+    device const uint*   w    [[buffer(0)]],
+    device const bfloat* s    [[buffer(1)]],
+    device const bfloat* b    [[buffer(2)]],
+    device uchar*        dst  [[buffer(3)]],
+    constant PackQ4Args& args [[buffer(4)]],
+    uint tgid                 [[threadgroup_position_in_grid]],
+    uint sg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid * 8u + sg;
+    if (row >= args.total_rows) return;
+
+    const uint num_groups = args.k >> 6;
+    const uint words_per_row = num_groups * 10u; // 64 * 5 / 32 = 10 uint32 per group
+    const uint sb_bytes = num_groups * 4u;
+    const uint row_bytes = num_groups * 44u;
+
+    device uchar* dst_row = dst + (ulong)row * row_bytes;
+    device bfloat2* dst_sb = (device bfloat2*)dst_row;
+    const ulong sb_base = (ulong)row * num_groups;
+    for (uint g = lane; g < num_groups; g += 32u) {
+        dst_sb[g] = bfloat2(s[sb_base + g], b[sb_base + g]);
+    }
+
+    device const uint* src_w = w + (ulong)row * words_per_row;
+    device uint* dst_w = (device uint*)(dst_row + sb_bytes);
+    for (uint j = lane; j < words_per_row; j += 32u) {
+        dst_w[j] = src_w[j];
+    }
+}
+
+// Lossless 6-bit MLX -> Q8 (68 B/group) repacker (stores exact 0..63 integers into uchar bytes!)
+kernel void pack_q6_to_q8_rows(
+    device const uint*   w    [[buffer(0)]],
+    device const bfloat* s    [[buffer(1)]],
+    device const bfloat* b    [[buffer(2)]],
+    device uchar*        dst  [[buffer(3)]],
+    constant PackQ4Args& args [[buffer(4)]],
+    uint tgid                 [[threadgroup_position_in_grid]],
+    uint sg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid * 8u + sg;
+    if (row >= args.total_rows) return;
+
+    const uint num_groups = args.k >> 6;
+    const uint words_per_row = num_groups * 12u; // 64 * 6 / 32 = 12 uint32 per group
+    const uint sb_bytes = num_groups * 4u;
+    const uint row_bytes = num_groups * 68u;
+
+    device uchar* dst_row = dst + (ulong)row * row_bytes;
+    device bfloat2* dst_sb = (device bfloat2*)dst_row;
+    const ulong sb_base = (ulong)row * num_groups;
+    for (uint g = lane; g < num_groups; g += 32u) {
+        dst_sb[g] = bfloat2(s[sb_base + g], b[sb_base + g]);
+    }
+
+    device const uint* src_w = w + (ulong)row * words_per_row;
+    device uchar* dst_w = dst_row + sb_bytes;
+    for (uint g = lane; g < num_groups; g += 32u) {
+        device const uint* gw = src_w + g * 12u;
+        device uchar* gd = dst_w + g * 64u;
+        for (uint i = 0u; i < 64u; ++i) {
+            uint bit = i * 6u;
+            uint wi = bit >> 5;
+            uint sh = bit & 31u;
+            uint v = gw[wi] >> sh;
+            if (sh > 26u) v |= gw[wi + 1u] << (32u - sh);
+            gd[i] = (uchar)(v & 0x3Fu);
+        }
+    }
+}

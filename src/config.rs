@@ -715,6 +715,8 @@ pub struct ModelConfig {
     pub eos_token_ids: Vec<u32>,
     pub quant_bits: usize,
     pub quant_group_size: usize,
+    pub non_expert_bits: usize,
+    pub expert_bits: usize,
 }
 
 fn read_usize(obj: &Value, key: &str, default: Option<usize>) -> Result<usize, String> {
@@ -841,6 +843,27 @@ impl ModelConfig {
         let quant_group_size = quant_obj
             .and_then(|q| q.get("group_size").and_then(|v| v.as_u64()))
             .unwrap_or(64) as usize;
+        let map_bits = |b: usize| if b == 4 { 4 } else { 8 };
+        let non_expert_bits = map_bits(
+            quant_obj
+                .and_then(|q| {
+                    q.get("model.layers.0.linear_attn.in_proj_qkv")
+                        .or_else(|| q.get("model.layers.0.self_attn.q_proj"))
+                        .or_else(|| q.get("model.embed_tokens"))
+                })
+                .and_then(|v| v.get("bits"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(quant_bits),
+        );
+        let expert_bits = map_bits(
+            quant_obj
+                .and_then(|q| q.get("model.layers.0.mlp.switch_mlp.gate_proj"))
+                .and_then(|v| v.get("bits"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(quant_bits),
+        );
 
         let cfg = Self {
             model_type,
@@ -870,15 +893,17 @@ impl ModelConfig {
             eos_token_ids,
             quant_bits,
             quant_group_size,
+            non_expert_bits,
+            expert_bits,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.quant_bits != 4 || self.quant_group_size != 64 {
+        if !matches!(self.quant_bits, 4 | 6 | 8) || self.quant_group_size != 64 {
             return Err(format!(
-                "Unsupported quantization: {}-bit group_size={} (sinter requires 4-bit MLX affine quantization with group_size=64)",
+                "Unsupported quantization: {}-bit group_size={} (sinter requires 4/6/8-bit MLX affine quantization with group_size=64)",
                 self.quant_bits, self.quant_group_size
             ));
         }
@@ -953,6 +978,8 @@ impl ModelConfig {
 
         format!(
             "#define USE_MOE_Q3 {}\n\
+             #define Q36_NE_BITS {}u\n\
+             #define Q36_EXP_BITS {}u\n\
              #define NUM_EXPERTS {}u\n\
              #define ROUTER_ROWS {}u\n\
              #define TOP_K {}u\n\
@@ -964,7 +991,9 @@ impl ModelConfig {
              #define B1_SBUF_FLOATS {}u\n\
              #define SINTER_CUSTOM_ROPE 1\n\
              constant float ROPE_INV_FREQ[{}] = {{{}\n}};\n",
-            if moe_3bit { 1 } else { 0 },
+            if moe_3bit && self.expert_bits == 4 { 1 } else { 0 },
+            self.non_expert_bits,
+            self.expert_bits,
             self.num_experts,
             self.num_experts + 1,
             self.top_k,
@@ -1045,6 +1074,9 @@ pub struct Qwen4Config {
     pub ple_seed: u64,
     pub quant_bits: usize,
     pub quant_group_size: usize,
+    pub non_expert_bits: usize,
+    pub expert_gu_bits: usize,
+    pub expert_down_bits: usize,
 }
 
 impl Qwen4Config {
@@ -1155,6 +1187,35 @@ impl Qwen4Config {
         let quant_group_size = quant_obj
             .and_then(|q| q.get("group_size").and_then(|v| v.as_u64()))
             .unwrap_or(64) as usize;
+        let q_key_bits = |keys: &[&str]| -> usize {
+            for &k in keys {
+                if let Some(b) = quant_obj
+                    .and_then(|q| q.get(k))
+                    .and_then(|v| v.get("bits"))
+                    .and_then(|v| v.as_u64())
+                {
+                    return b as usize;
+                }
+            }
+            quant_bits
+        };
+        let ne_raw = q_key_bits(&[
+            "model.layers.0.linear_attn.in_proj_qkv",
+            "model.layers.0.self_attn.q_proj",
+            "model.embed_tokens",
+        ]);
+        let egu_raw = q_key_bits(&[
+            "model.layers.0.mlp.switch_mlp.gate_proj",
+            "model.layers.0.mlp.switch_mlp.up_proj",
+        ]);
+        let edn_raw = q_key_bits(&["model.layers.0.mlp.switch_mlp.down_proj"]);
+        let non_expert_bits = if ne_raw == 4 { 4 } else { 8 };
+        let expert_gu_bits = if egu_raw == 4 { 4 } else { 8 };
+        let expert_down_bits = match edn_raw {
+            4 => 4,
+            5 => 5,
+            _ => 8,
+        };
 
         let cfg = Self {
             model_type,
@@ -1198,15 +1259,18 @@ impl Qwen4Config {
             ple_seed,
             quant_bits,
             quant_group_size,
+            non_expert_bits,
+            expert_gu_bits,
+            expert_down_bits,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.quant_bits != 4 || self.quant_group_size != 64 {
+        if !matches!(self.quant_bits, 4 | 5 | 6 | 8) || self.quant_group_size != 64 {
             return Err(format!(
-                "Unsupported Qwen4 quantization: {}-bit group_size={} (expected 4-bit group_size=64)",
+                "Unsupported Qwen4 quantization: {}-bit group_size={} (expected 4/5/6/8-bit group_size=64)",
                 self.quant_bits, self.quant_group_size
             ));
         }
@@ -1266,6 +1330,9 @@ impl Qwen4Config {
              #define Q4_IDX_BUDGET {}u\n\
              #define Q4_IDX_COMPRESS {}u\n\
              #define Q4_IDX_TOPK {}u\n\
+             #define Q4_NE_BITS {}u\n\
+             #define Q4_EGU_BITS {}u\n\
+             #define Q4_EDN_BITS {}u\n\
              constant float Q4_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
             if self.output_gate_sigmoid { 1 } else { 0 },
             rotary_dim,
@@ -1273,15 +1340,24 @@ impl Qwen4Config {
             self.indexer_budget,
             self.indexer_compress_ratio,
             self.indexer_budget / self.indexer_compress_ratio,
+            self.non_expert_bits,
+            self.expert_gu_bits,
+            self.expert_down_bits,
             rope_half,
             rope_vals,
         )
     }
 
     pub fn summary_line(&self) -> String {
+        let q_tag = if self.non_expert_bits == self.expert_gu_bits && self.expert_gu_bits == self.expert_down_bits {
+            format!("{}b", self.non_expert_bits)
+        } else {
+            format!("{}b/{}b/{}b mixed", self.non_expert_bits, self.expert_gu_bits, self.expert_down_bits)
+        };
         format!(
-            "{} (Qwen4 HC+PLE+QSA) | {}L ({} DN + {} FA) | H={} (HCx{}) | E={} (top-{}+1) | PLE={:?} | V={}",
+            "{} (Qwen4 HC+PLE+QSA, {}) | {}L ({} DN + {} FA) | H={} (HCx{}) | E={} (top-{}+1) | PLE={:?} | V={}",
             self.model_type,
+            q_tag,
             self.num_layers,
             self.num_linear_layers,
             self.num_full_layers,

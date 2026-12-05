@@ -4,6 +4,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use objc2::rc::Retained;
@@ -16,7 +17,7 @@ use serde_json::Value;
 
 use crate::config::Qwen4Config;
 use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
-use crate::model::StateSnapshot;
+use crate::model::{SharedKvPage, StateSnapshot};
 use crate::mtp::{choose_mtp_vocab_limit, MtpDraftCand};
 use crate::qwen4_mtp::{Q4MtpBatchArgs, Qwen4MtpState};
 use crate::weights::QWeight;
@@ -28,7 +29,7 @@ pub const QWEN4_MAX_SPEC_B: usize = 8;
 pub const QWEN4_MAX_BATCH_SLOTS: usize = 8;
 pub const QWEN4_KV_PAGE_TOKENS: usize = 256;
 
-pub const QWEN4_PREFILL_CHUNK: usize = 256;
+pub const QWEN4_PREFILL_CHUNK: usize = 512;
 const HIDDEN_SIZE: usize = 2048;
 const HC_DIM: usize = 8192;
 
@@ -3227,6 +3228,8 @@ struct PrefillBufs {
     exp_offsets: Retained<ProtocolObject<dyn MTLBuffer>>,
     bucket_tok: Retained<ProtocolObject<dyn MTLBuffer>>,
     bucket_slot: Retained<ProtocolObject<dyn MTLBuffer>>,
+    moe_tiles: Retained<ProtocolObject<dyn MTLBuffer>>,
+    moe_ind: Retained<ProtocolObject<dyn MTLBuffer>>,
     inter: Retained<ProtocolObject<dyn MTLBuffer>>,
     down_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
     df_taps: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -3364,8 +3367,8 @@ struct Qwen4ExtraSlot {
     dn_rec_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     kv_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>, // [max_pages] u64 GPU addresses
     kv_v_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>, // [max_pages] u64 GPU addresses
-    kv_k_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
-    kv_v_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+    kv_k_pages: Vec<Vec<SharedKvPage>>,
+    kv_v_pages: Vec<Vec<SharedKvPage>>,
     idx_raw_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     idx_blk_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     ple_conv_state: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -3511,9 +3514,9 @@ pub struct Qwen4Engine {
     dn_rec_states: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     kv_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     kv_v_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    kv_k_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
-    kv_v_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
-    kv_page_pool: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    kv_k_pages: Vec<Vec<SharedKvPage>>,
+    kv_v_pages: Vec<Vec<SharedKvPage>>,
+    kv_page_pool: Vec<SharedKvPage>,
     kv_page_bytes: usize,
     kv_max_pages: usize,
     idx_raw_k_caches: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -3713,19 +3716,20 @@ impl Qwen4Engine {
             dn_rec_states.push(ctx.alloc_shared(32 * 128 * 128 * 4)?);
         }
         let kv_page_bytes = if cfg.kv_int8 {
-            2 * QWEN4_KV_PAGE_TOKENS * 260
+            // 256 int8 values + 4 f32 scales (group_size=64) = 272 bytes/token/head (~46.9% smaller than FP16)
+            2 * QWEN4_KV_PAGE_TOKENS * 272
         } else {
             2 * QWEN4_KV_PAGE_TOKENS * 256 * 2
         };
         let kv_max_pages = ((max_seq + QWEN4_KV_PAGE_TOKENS - 1) / QWEN4_KV_PAGE_TOKENS).max(1);
         let tbl_bytes = (kv_max_pages * 8).max(64);
-        let mut kv_k_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>> = Vec::with_capacity(num_exec_full);
-        let mut kv_v_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>> = Vec::with_capacity(num_exec_full);
+        let mut kv_k_pages: Vec<Vec<SharedKvPage>> = Vec::with_capacity(num_exec_full);
+        let mut kv_v_pages: Vec<Vec<SharedKvPage>> = Vec::with_capacity(num_exec_full);
         for _ in 0..num_exec_full {
             let kt = ctx.alloc_shared(tbl_bytes)?;
             let vt = ctx.alloc_shared(tbl_bytes)?;
-            let kp0 = ctx.alloc_shared(kv_page_bytes)?;
-            let vp0 = ctx.alloc_shared(kv_page_bytes)?;
+            let kp0 = Arc::new(ctx.alloc_shared(kv_page_bytes)?);
+            let vp0 = Arc::new(ctx.alloc_shared(kv_page_bytes)?);
             buf_slice_mut::<u64>(&kt, kv_max_pages).fill(0);
             buf_slice_mut::<u64>(&vt, kv_max_pages).fill(0);
             buf_slice_mut::<u64>(&kt, kv_max_pages)[0] = kp0.gpuAddress();
@@ -3814,6 +3818,8 @@ impl Qwen4Engine {
             exp_offsets: ctx.alloc_shared(256 * 4)?,
             bucket_tok: ctx.alloc_shared(bmax * 8 * 4)?,
             bucket_slot: ctx.alloc_shared(bmax * 8 * 4)?,
+            moe_tiles: ctx.alloc_shared(((257 + bmax) * 8).max(4096))?,
+            moe_ind: ctx.alloc_shared(64)?,
             inter: ctx.alloc_shared(bmax * 9 * 512 * 4)?,
             down_tmp: ctx.alloc_shared(bmax * 9 * 2048 * 4)?,
             df_taps: ctx.alloc_shared(bmax * 5 * HIDDEN_SIZE * 4)?,
@@ -4357,33 +4363,73 @@ impl Qwen4Engine {
             .map(|m| m.prepare_dvocab(prompt_tokens, eos_ids, self.cfg.vocab_size, limit))
     }
 
+    fn alloc_or_pop_kv_page(
+        ctx: &mut Metal4Context,
+        pool: &mut Vec<SharedKvPage>,
+        page_bytes: usize,
+        allocated_new: &mut bool,
+    ) -> Result<SharedKvPage, String> {
+        while let Some(p) = pool.pop() {
+            if Arc::strong_count(&p) == 1 {
+                return Ok(p);
+            }
+        }
+        *allocated_new = true;
+        Ok(Arc::new(ctx.alloc_shared(page_bytes)?))
+    }
+
+    fn recycle_kv_page(pool: &mut Vec<SharedKvPage>, page: SharedKvPage) {
+        if Arc::strong_count(&page) == 1 {
+            pool.push(page);
+        }
+    }
+
     /// Ensure slot 0 has enough 256-token KV pages allocated across all Full Attention layers
-    /// to cover `up_to_len` tokens (reusing freed pages from `kv_page_pool` with zero OS alloc).
-    fn ensure_kv_pages_slot0(&mut self, up_to_len: usize) -> Result<(), String> {
-        let need_pages = ((up_to_len + QWEN4_KV_PAGE_TOKENS - 1) / QWEN4_KV_PAGE_TOKENS)
+    /// to cover `[write_start..write_end)`, performing Copy-on-Write if any target write page
+    /// is shared with a prefix snapshot or another active batch slot.
+    fn ensure_kv_pages_slot0(&mut self, write_start: usize, write_end: usize) -> Result<(), String> {
+        let need_pages = ((write_end + QWEN4_KV_PAGE_TOKENS - 1) / QWEN4_KV_PAGE_TOKENS)
             .max(1)
             .min(self.kv_max_pages);
+        let first_write_page = (write_start / QWEN4_KV_PAGE_TOKENS).min(need_pages - 1);
         let mut allocated_new = false;
         let max_p = self.kv_max_pages;
+        let page_bytes = self.kv_page_bytes;
         for fi in 0..self.kv_k_caches.len() {
             while self.kv_k_pages[fi].len() < need_pages {
                 let p_idx = self.kv_k_pages[fi].len();
-                let kp = if let Some(p) = self.kv_page_pool.pop() {
-                    p
-                } else {
-                    allocated_new = true;
-                    self.ctx.alloc_shared(self.kv_page_bytes)?
-                };
-                let vp = if let Some(p) = self.kv_page_pool.pop() {
-                    p
-                } else {
-                    allocated_new = true;
-                    self.ctx.alloc_shared(self.kv_page_bytes)?
-                };
+                let kp = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
+                let vp = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
                 buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[p_idx] = kp.gpuAddress();
                 buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[p_idx] = vp.gpuAddress();
                 self.kv_k_pages[fi].push(kp);
                 self.kv_v_pages[fi].push(vp);
+            }
+            for p_idx in first_write_page..need_pages {
+                if Arc::strong_count(&self.kv_k_pages[fi][p_idx]) > 1 {
+                    let nk = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.kv_k_pages[fi][p_idx].contents().as_ptr() as *const u8,
+                            nk.contents().as_ptr() as *mut u8,
+                            page_bytes,
+                        );
+                    }
+                    buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[p_idx] = nk.gpuAddress();
+                    self.kv_k_pages[fi][p_idx] = nk;
+                }
+                if Arc::strong_count(&self.kv_v_pages[fi][p_idx]) > 1 {
+                    let nv = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.kv_v_pages[fi][p_idx].contents().as_ptr() as *const u8,
+                            nv.contents().as_ptr() as *mut u8,
+                            page_bytes,
+                        );
+                    }
+                    buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[p_idx] = nv.gpuAddress();
+                    self.kv_v_pages[fi][p_idx] = nv;
+                }
             }
         }
         if allocated_new {
@@ -4392,14 +4438,15 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Ensure any slot `0..QWEN4_MAX_BATCH_SLOTS` has enough 256-token KV pages for `up_to_len` tokens.
-    fn ensure_kv_pages_slot(&mut self, slot: usize, up_to_len: usize) -> Result<(), String> {
+    /// Ensure any slot `0..QWEN4_MAX_BATCH_SLOTS` has enough private/CoW 256-token KV pages for `[write_start..write_end)`.
+    fn ensure_kv_pages_slot(&mut self, slot: usize, write_start: usize, write_end: usize) -> Result<(), String> {
         if slot == 0 {
-            return self.ensure_kv_pages_slot0(up_to_len);
+            return self.ensure_kv_pages_slot0(write_start, write_end);
         }
-        let need_pages = ((up_to_len + QWEN4_KV_PAGE_TOKENS - 1) / QWEN4_KV_PAGE_TOKENS)
+        let need_pages = ((write_end + QWEN4_KV_PAGE_TOKENS - 1) / QWEN4_KV_PAGE_TOKENS)
             .max(1)
             .min(self.kv_max_pages);
+        let first_write_page = (write_start / QWEN4_KV_PAGE_TOKENS).min(need_pages - 1);
         let mut allocated_new = false;
         let max_p = self.kv_max_pages;
         let page_bytes = self.kv_page_bytes;
@@ -4409,22 +4456,38 @@ impl Qwen4Engine {
         for fi in 0..extra.kv_k_caches.len() {
             while extra.kv_k_pages[fi].len() < need_pages {
                 let p_idx = extra.kv_k_pages[fi].len();
-                let kp = if let Some(p) = self.kv_page_pool.pop() {
-                    p
-                } else {
-                    allocated_new = true;
-                    self.ctx.alloc_shared(page_bytes)?
-                };
-                let vp = if let Some(p) = self.kv_page_pool.pop() {
-                    p
-                } else {
-                    allocated_new = true;
-                    self.ctx.alloc_shared(page_bytes)?
-                };
+                let kp = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
+                let vp = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
                 buf_slice_mut::<u64>(&extra.kv_k_caches[fi], max_p)[p_idx] = kp.gpuAddress();
                 buf_slice_mut::<u64>(&extra.kv_v_caches[fi], max_p)[p_idx] = vp.gpuAddress();
                 extra.kv_k_pages[fi].push(kp);
                 extra.kv_v_pages[fi].push(vp);
+            }
+            for p_idx in first_write_page..need_pages {
+                if Arc::strong_count(&extra.kv_k_pages[fi][p_idx]) > 1 {
+                    let nk = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            extra.kv_k_pages[fi][p_idx].contents().as_ptr() as *const u8,
+                            nk.contents().as_ptr() as *mut u8,
+                            page_bytes,
+                        );
+                    }
+                    buf_slice_mut::<u64>(&extra.kv_k_caches[fi], max_p)[p_idx] = nk.gpuAddress();
+                    extra.kv_k_pages[fi][p_idx] = nk;
+                }
+                if Arc::strong_count(&extra.kv_v_pages[fi][p_idx]) > 1 {
+                    let nv = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            extra.kv_v_pages[fi][p_idx].contents().as_ptr() as *const u8,
+                            nv.contents().as_ptr() as *mut u8,
+                            page_bytes,
+                        );
+                    }
+                    buf_slice_mut::<u64>(&extra.kv_v_caches[fi], max_p)[p_idx] = nv.gpuAddress();
+                    extra.kv_v_pages[fi][p_idx] = nv;
+                }
             }
         }
         if allocated_new {
@@ -4457,20 +4520,48 @@ impl Qwen4Engine {
         for b in &self.dn_conv_states { zero_buf(b); }
         for b in &self.dn_rec_states { zero_buf(b); }
         zero_buf(&self.ple_conv_state);
-        // Return extra KV pages (> page 0) to the shared free-list pool and zero page 0 prefix!
+        // Release extra KV pages (> page 0) back to the free-list pool (only if exclusively owned),
+        // and ensure page 0 is private before zeroing its used prefix!
         let max_p = self.kv_max_pages;
+        let page_bytes = self.kv_page_bytes;
+        let mut allocated_new = false;
         for fi in 0..self.kv_k_pages.len() {
             while self.kv_k_pages[fi].len() > 1 {
                 let p_idx = self.kv_k_pages[fi].len() - 1;
                 if let Some(kp) = self.kv_k_pages[fi].pop() {
-                    self.kv_page_pool.push(kp);
+                    Self::recycle_kv_page(&mut self.kv_page_pool, kp);
                 }
                 if let Some(vp) = self.kv_v_pages[fi].pop() {
-                    self.kv_page_pool.push(vp);
+                    Self::recycle_kv_page(&mut self.kv_page_pool, vp);
                 }
                 buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[p_idx] = 0;
                 buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[p_idx] = 0;
             }
+            let need_priv_k = self.kv_k_pages[fi].is_empty() || Arc::strong_count(&self.kv_k_pages[fi][0]) > 1;
+            if need_priv_k {
+                if let Ok(nk) = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new) {
+                    buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[0] = nk.gpuAddress();
+                    if self.kv_k_pages[fi].is_empty() {
+                        self.kv_k_pages[fi].push(nk);
+                    } else {
+                        self.kv_k_pages[fi][0] = nk;
+                    }
+                }
+            }
+            let need_priv_v = self.kv_v_pages[fi].is_empty() || Arc::strong_count(&self.kv_v_pages[fi][0]) > 1;
+            if need_priv_v {
+                if let Ok(nv) = Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new) {
+                    buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[0] = nv.gpuAddress();
+                    if self.kv_v_pages[fi].is_empty() {
+                        self.kv_v_pages[fi].push(nv);
+                    } else {
+                        self.kv_v_pages[fi][0] = nv;
+                    }
+                }
+            }
+        }
+        if allocated_new {
+            self.ctx.commit_residency();
         }
         if prev_pos > 0 {
             let p0_toks = prev_pos.min(QWEN4_KV_PAGE_TOKENS);
@@ -4478,8 +4569,8 @@ impl Qwen4Engine {
                 let head_stride = QWEN4_KV_PAGE_TOKENS * 256;
                 let head_zero = p0_toks * 256;
                 let sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 256;
-                let sc_stride = QWEN4_KV_PAGE_TOKENS * 4;
-                let sc_zero = p0_toks * 4;
+                let sc_stride = QWEN4_KV_PAGE_TOKENS * 16;
+                let sc_zero = p0_toks * 16;
                 for fi in 0..self.kv_k_pages.len() {
                     for b in [self.kv_k_pages[fi].first(), self.kv_v_pages[fi].first()]
                         .into_iter()
@@ -4556,84 +4647,82 @@ impl Qwen4Engine {
             dn_rec.push(buf_slice::<u8>(b, blks * 128 * 2).to_vec());
         }
 
+        // Zero-copy CoW snapshot: complete 256-token KV pages are shared via Arc clone (0 bytes copied!);
+        // only the partial tail (< 256 tokens) is copied into CPU `kv_k` / `kv_v`.
+        let full_pages = pos / QWEN4_KV_PAGE_TOKENS;
+        let tail_len = pos % QWEN4_KV_PAGE_TOKENS;
+        let mut cow_k: Vec<Vec<SharedKvPage>> = Vec::with_capacity(self.kv_k_pages.len());
+        let mut cow_v: Vec<Vec<SharedKvPage>> = Vec::with_capacity(self.kv_v_pages.len());
         let mut kv_k = Vec::with_capacity(self.kv_k_pages.len());
         let mut kv_v = Vec::with_capacity(self.kv_v_pages.len());
         if self.cfg.kv_int8 {
-            let head_data_copy = pos * 256;
-            let head_sc_copy = pos * 4;
+            let tail_data = tail_len * 256;
+            let tail_sc = tail_len * 16;
             let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256;
             let pg_sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 256;
-            let pg_sc_stride = QWEN4_KV_PAGE_TOKENS * 4;
+            let pg_sc_stride = QWEN4_KV_PAGE_TOKENS * 16;
             for (kps, vps) in self.kv_k_pages.iter().zip(self.kv_v_pages.iter()) {
-                let mut kc = vec![0u8; 2 * (head_data_copy + head_sc_copy)];
-                let mut vc = vec![0u8; 2 * (head_data_copy + head_sc_copy)];
-                if pos > 0 {
-                    let mut done = 0usize;
-                    let mut p_idx = 0usize;
-                    while done < pos && p_idx < kps.len() {
-                        let cnt = (pos - done).min(QWEN4_KV_PAGE_TOKENS);
-                        unsafe {
-                            let ks = kps[p_idx].contents().as_ptr() as *const u8;
-                            let vs = vps[p_idx].contents().as_ptr() as *const u8;
-                            for h in 0..2 {
-                                std::ptr::copy_nonoverlapping(
-                                    ks.add(h * pg_head_stride),
-                                    kc.as_mut_ptr().add(h * head_data_copy + done * 256),
-                                    cnt * 256,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    vs.add(h * pg_head_stride),
-                                    vc.as_mut_ptr().add(h * head_data_copy + done * 256),
-                                    cnt * 256,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    ks.add(pg_sc_base + h * pg_sc_stride),
-                                    kc.as_mut_ptr().add(2 * head_data_copy + h * head_sc_copy + done * 4),
-                                    cnt * 4,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    vs.add(pg_sc_base + h * pg_sc_stride),
-                                    vc.as_mut_ptr().add(2 * head_data_copy + h * head_sc_copy + done * 4),
-                                    cnt * 4,
-                                );
-                            }
+                let n_full = full_pages.min(kps.len()).min(vps.len());
+                cow_k.push(kps[..n_full].iter().map(Arc::clone).collect());
+                cow_v.push(vps[..n_full].iter().map(Arc::clone).collect());
+                let mut kc = vec![0u8; 2 * (tail_data + tail_sc)];
+                let mut vc = vec![0u8; 2 * (tail_data + tail_sc)];
+                if tail_len > 0 && full_pages < kps.len() && full_pages < vps.len() {
+                    unsafe {
+                        let ks = kps[full_pages].contents().as_ptr() as *const u8;
+                        let vs = vps[full_pages].contents().as_ptr() as *const u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(
+                                ks.add(h * pg_head_stride),
+                                kc.as_mut_ptr().add(h * tail_data),
+                                tail_data,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vs.add(h * pg_head_stride),
+                                vc.as_mut_ptr().add(h * tail_data),
+                                tail_data,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                ks.add(pg_sc_base + h * pg_sc_stride),
+                                kc.as_mut_ptr().add(2 * tail_data + h * tail_sc),
+                                tail_sc,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vs.add(pg_sc_base + h * pg_sc_stride),
+                                vc.as_mut_ptr().add(2 * tail_data + h * tail_sc),
+                                tail_sc,
+                            );
                         }
-                        done += cnt;
-                        p_idx += 1;
                     }
                 }
                 kv_k.push(kc);
                 kv_v.push(vc);
             }
         } else {
-            let head_copy = pos * 256 * 2;
+            let tail_copy = tail_len * 256 * 2;
             let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256 * 2;
             for (kps, vps) in self.kv_k_pages.iter().zip(self.kv_v_pages.iter()) {
-                let mut kc = vec![0u8; 2 * head_copy];
-                let mut vc = vec![0u8; 2 * head_copy];
-                if head_copy > 0 {
-                    let mut done = 0usize;
-                    let mut p_idx = 0usize;
-                    while done < pos && p_idx < kps.len() {
-                        let cnt = (pos - done).min(QWEN4_KV_PAGE_TOKENS);
-                        unsafe {
-                            let ks = kps[p_idx].contents().as_ptr() as *const u8;
-                            let vs = vps[p_idx].contents().as_ptr() as *const u8;
-                            for h in 0..2 {
-                                std::ptr::copy_nonoverlapping(
-                                    ks.add(h * pg_head_stride),
-                                    kc.as_mut_ptr().add(h * head_copy + done * 256 * 2),
-                                    cnt * 256 * 2,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    vs.add(h * pg_head_stride),
-                                    vc.as_mut_ptr().add(h * head_copy + done * 256 * 2),
-                                    cnt * 256 * 2,
-                                );
-                            }
+                let n_full = full_pages.min(kps.len()).min(vps.len());
+                cow_k.push(kps[..n_full].iter().map(Arc::clone).collect());
+                cow_v.push(vps[..n_full].iter().map(Arc::clone).collect());
+                let mut kc = vec![0u8; 2 * tail_copy];
+                let mut vc = vec![0u8; 2 * tail_copy];
+                if tail_copy > 0 && full_pages < kps.len() && full_pages < vps.len() {
+                    unsafe {
+                        let ks = kps[full_pages].contents().as_ptr() as *const u8;
+                        let vs = vps[full_pages].contents().as_ptr() as *const u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(
+                                ks.add(h * pg_head_stride),
+                                kc.as_mut_ptr().add(h * tail_copy),
+                                tail_copy,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vs.add(h * pg_head_stride),
+                                vc.as_mut_ptr().add(h * tail_copy),
+                                tail_copy,
+                            );
                         }
-                        done += cnt;
-                        p_idx += 1;
                     }
                 }
                 kv_k.push(kc);
@@ -4642,7 +4731,9 @@ impl Qwen4Engine {
         }
         let mtp_snap = self.mtp.as_ref().map(|m| m.snapshot());
         let df_snap = self.dflash2.as_ref().map(|d| d.snapshot());
-        StateSnapshot::new_qwen4(tokens, pos, dn_conv, dn_rec, kv_k, kv_v, mtp_snap).with_dflash2(df_snap)
+        StateSnapshot::new_qwen4(tokens, pos, dn_conv, dn_rec, kv_k, kv_v, mtp_snap)
+            .with_q4_cow_pages(cow_k, cow_v)
+            .with_dflash2(df_snap)
     }
 
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
@@ -4702,82 +4793,105 @@ impl Qwen4Engine {
                 }
             }
         }
-        if pos > 0 {
-            let _ = self.ensure_kv_pages_slot0(pos);
+        // Zero-copy CoW mount: attach shared GPU prefix pages directly into this slot's page table
+        // and copy only the partial tail (< 256 tokens) into a private tail page!
+        let (cow_k, cow_v) = snap.q4_cow_pages();
+        let tail_len = pos % QWEN4_KV_PAGE_TOKENS;
+        let max_p = self.kv_max_pages;
+        let page_bytes = self.kv_page_bytes;
+        let mut allocated_new = false;
+        let kv_slices: Vec<(&[u8], &[u8])> = snap.kv_slices().collect();
+        for fi in 0..self.kv_k_pages.len() {
+            while let Some(kp) = self.kv_k_pages[fi].pop() {
+                Self::recycle_kv_page(&mut self.kv_page_pool, kp);
+            }
+            while let Some(vp) = self.kv_v_pages[fi].pop() {
+                Self::recycle_kv_page(&mut self.kv_page_pool, vp);
+            }
+            buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p).fill(0);
+            buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p).fill(0);
+
+            let shared_n = cow_k.get(fi).map(|v| v.len()).unwrap_or(0)
+                .min(cow_v.get(fi).map(|v| v.len()).unwrap_or(0))
+                .min(max_p);
+            for p_idx in 0..shared_n {
+                let kp = Arc::clone(&cow_k[fi][p_idx]);
+                let vp = Arc::clone(&cow_v[fi][p_idx]);
+                buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[p_idx] = kp.gpuAddress();
+                buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[p_idx] = vp.gpuAddress();
+                self.kv_k_pages[fi].push(kp);
+                self.kv_v_pages[fi].push(vp);
+            }
+            if (tail_len > 0 || shared_n == 0) && shared_n < max_p {
+                if let (Ok(tk), Ok(tv)) = (
+                    Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new),
+                    Self::alloc_or_pop_kv_page(&mut self.ctx, &mut self.kv_page_pool, page_bytes, &mut allocated_new),
+                ) {
+                    if tail_len > 0 {
+                        if let Some(&(ks, vs)) = kv_slices.get(fi) {
+                            if self.cfg.kv_int8 {
+                                let tail_data = tail_len * 256;
+                                let tail_sc = tail_len * 16;
+                                let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256;
+                                let pg_sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 256;
+                                let pg_sc_stride = QWEN4_KV_PAGE_TOKENS * 16;
+                                unsafe {
+                                    let kd = tk.contents().as_ptr() as *mut u8;
+                                    let vd = tv.contents().as_ptr() as *mut u8;
+                                    for h in 0..2 {
+                                        std::ptr::copy_nonoverlapping(
+                                            ks.as_ptr().add(h * tail_data),
+                                            kd.add(h * pg_head_stride),
+                                            tail_data,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            vs.as_ptr().add(h * tail_data),
+                                            vd.add(h * pg_head_stride),
+                                            tail_data,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            ks.as_ptr().add(2 * tail_data + h * tail_sc),
+                                            kd.add(pg_sc_base + h * pg_sc_stride),
+                                            tail_sc,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            vs.as_ptr().add(2 * tail_data + h * tail_sc),
+                                            vd.add(pg_sc_base + h * pg_sc_stride),
+                                            tail_sc,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let tail_copy = tail_len * 256 * 2;
+                                let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256 * 2;
+                                unsafe {
+                                    let kd = tk.contents().as_ptr() as *mut u8;
+                                    let vd = tv.contents().as_ptr() as *mut u8;
+                                    for h in 0..2 {
+                                        std::ptr::copy_nonoverlapping(
+                                            ks.as_ptr().add(h * tail_copy),
+                                            kd.add(h * pg_head_stride),
+                                            tail_copy,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            vs.as_ptr().add(h * tail_copy),
+                                            vd.add(h * pg_head_stride),
+                                            tail_copy,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[shared_n] = tk.gpuAddress();
+                    buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[shared_n] = tv.gpuAddress();
+                    self.kv_k_pages[fi].push(tk);
+                    self.kv_v_pages[fi].push(tv);
+                }
+            }
         }
-        if self.cfg.kv_int8 {
-            let head_data_copy = pos * 256;
-            let head_sc_copy = pos * 4;
-            let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256;
-            let pg_sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 256;
-            let pg_sc_stride = QWEN4_KV_PAGE_TOKENS * 4;
-            for (i, (ks, vs)) in snap.kv_slices().enumerate() {
-                if pos > 0 && i < self.kv_k_pages.len() {
-                    let mut done = 0usize;
-                    let mut p_idx = 0usize;
-                    while done < pos && p_idx < self.kv_k_pages[i].len() {
-                        let cnt = (pos - done).min(QWEN4_KV_PAGE_TOKENS);
-                        unsafe {
-                            let kd = self.kv_k_pages[i][p_idx].contents().as_ptr() as *mut u8;
-                            let vd = self.kv_v_pages[i][p_idx].contents().as_ptr() as *mut u8;
-                            for h in 0..2 {
-                                std::ptr::copy_nonoverlapping(
-                                    ks.as_ptr().add(h * head_data_copy + done * 256),
-                                    kd.add(h * pg_head_stride),
-                                    cnt * 256,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    vs.as_ptr().add(h * head_data_copy + done * 256),
-                                    vd.add(h * pg_head_stride),
-                                    cnt * 256,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    ks.as_ptr().add(2 * head_data_copy + h * head_sc_copy + done * 4),
-                                    kd.add(pg_sc_base + h * pg_sc_stride),
-                                    cnt * 4,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    vs.as_ptr().add(2 * head_data_copy + h * head_sc_copy + done * 4),
-                                    vd.add(pg_sc_base + h * pg_sc_stride),
-                                    cnt * 4,
-                                );
-                            }
-                        }
-                        done += cnt;
-                        p_idx += 1;
-                    }
-                }
-            }
-        } else {
-            let head_copy = pos * 256 * 2;
-            let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256 * 2;
-            for (i, (ks, vs)) in snap.kv_slices().enumerate() {
-                if head_copy > 0 && i < self.kv_k_pages.len() {
-                    let mut done = 0usize;
-                    let mut p_idx = 0usize;
-                    while done < pos && p_idx < self.kv_k_pages[i].len() {
-                        let cnt = (pos - done).min(QWEN4_KV_PAGE_TOKENS);
-                        unsafe {
-                            let kd = self.kv_k_pages[i][p_idx].contents().as_ptr() as *mut u8;
-                            let vd = self.kv_v_pages[i][p_idx].contents().as_ptr() as *mut u8;
-                            for h in 0..2 {
-                                std::ptr::copy_nonoverlapping(
-                                    ks.as_ptr().add(h * head_copy + done * 256 * 2),
-                                    kd.add(h * pg_head_stride),
-                                    cnt * 256 * 2,
-                                );
-                                std::ptr::copy_nonoverlapping(
-                                    vs.as_ptr().add(h * head_copy + done * 256 * 2),
-                                    vd.add(h * pg_head_stride),
-                                    cnt * 256 * 2,
-                                );
-                            }
-                        }
-                        done += cnt;
-                        p_idx += 1;
-                    }
-                }
-            }
+        if allocated_new {
+            self.ctx.commit_residency();
         }
     }
 
@@ -4812,7 +4926,7 @@ impl Qwen4Engine {
         if self.pos as usize >= self.max_seq {
             return Err(format!("Qwen4 max_seq {} exceeded", self.max_seq));
         }
-        self.ensure_kv_pages_slot0(self.pos as usize + 1)?;
+        self.ensure_kv_pages_slot0(self.pos as usize, self.pos as usize + 1)?;
         // 1. Zero-copy mmap PLE n-gram lookup (~2 us hot, measures page faults when cold!)
         let t_ple = Instant::now();
         if let Some(ref mut pr) = self.ple_reader {
@@ -4916,7 +5030,7 @@ impl Qwen4Engine {
                 self.max_seq
             ));
         }
-        self.ensure_kv_pages_slot0(self.pos as usize + tokens.len())?;
+        self.ensure_kv_pages_slot0(self.pos as usize, self.pos as usize + tokens.len())?;
         if tokens.len() == 1 && compute_logits {
             return self.step_decode(tokens[0]);
         }
@@ -5272,7 +5386,7 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 256, 1, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // Race-free DeltaNet recurrence
+                    // Race-free DeltaNet recurrence (128 TGs = 32 heads x 4 chunks, minimal Q/K reload!)
                     let adn = push_args(4096, 2048, pos0);
                     enc.setComputePipelineState(&self.p_dn_batch);
                     ctx.bind_buf(&self.pf.qkv_conv, 0, 0);
@@ -5446,7 +5560,7 @@ impl Qwen4Engine {
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
                 ctx.barrier_dispatch(&enc);
 
-                // Expert-Bucketed Hardware-MMA MoE Gate+Up + Down + Reduce+Inject!
+                // Expert-Bucketed Hardware-MMA MoE Gate+Up + Down + Reduce+Inject (indirect compact tiles, 0 dead TGs!)
                 let abk = push_args(256, 8, pos0);
                 enc.setComputePipelineState(&self.p_moe_bucket_build);
                 ctx.bind_buf(&self.pf.top_ids, 0, 0);
@@ -5455,11 +5569,13 @@ impl Qwen4Engine {
                 ctx.bind_buf(&self.pf.bucket_tok, 0, 3);
                 ctx.bind_buf(&self.pf.bucket_slot, 0, 4);
                 ctx.bind_buf(&self.pf.args_ring, abk, 5);
+                ctx.bind_buf(&self.pf.moe_tiles, 0, 6);
+                ctx.bind_buf(&self.pf.moe_ind, 0, 7);
                 enc.setArgumentTable(Some(&ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
                 ctx.barrier_dispatch(&enc);
 
-                let z_tiles = (b + 31) / 32;
+                let ind_base = self.pf.moe_ind.gpuAddress();
                 let agu = push_args(512, 2048, pos0);
                 enc.setComputePipelineState(&self.p_moe_gu_mma);
                 ctx.bind_addr(lw.sw_gate_up.packed, 0);
@@ -5471,8 +5587,14 @@ impl Qwen4Engine {
                 ctx.bind_buf(&self.pf.bucket_slot, 0, 6);
                 ctx.bind_buf(&self.pf.inter, 0, 7);
                 ctx.bind_buf(&self.pf.args_ring, agu, 8);
+                ctx.bind_buf(&self.pf.moe_tiles, 0, 9);
                 enc.setArgumentTable(Some(&ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(512 / 32, 257, z_tiles), mtl_size(128, 1, 1));
+                unsafe {
+                    enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                        ind_base,
+                        mtl_size(128, 1, 1),
+                    );
+                }
                 ctx.barrier_dispatch(&enc);
 
                 let adn = push_args(2048, 512, pos0);
@@ -5486,8 +5608,14 @@ impl Qwen4Engine {
                 ctx.bind_buf(&self.pf.bucket_slot, 0, 6);
                 ctx.bind_buf(&self.pf.down_tmp, 0, 7);
                 ctx.bind_buf(&self.pf.args_ring, adn, 8);
+                ctx.bind_buf(&self.pf.moe_tiles, 0, 9);
                 enc.setArgumentTable(Some(&ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2048 / 32, 257, z_tiles), mtl_size(128, 1, 1));
+                unsafe {
+                    enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                        ind_base + 16,
+                        mtl_size(128, 1, 1),
+                    );
+                }
                 ctx.barrier_dispatch(&enc);
 
                 let ared = push_args(2048, 9, pos0);
@@ -6231,7 +6359,7 @@ impl Qwen4Engine {
         if self.pos as usize + b > self.max_seq {
             return Err(format!("Qwen4 max_seq {} exceeded", self.max_seq));
         }
-        self.ensure_kv_pages_slot0(self.pos as usize + b)?;
+        self.ensure_kv_pages_slot0(self.pos as usize, self.pos as usize + b)?;
 
         // 1. Non-mutating tree-aware PLE n-gram lookup for all B tokens!
         let t_ple = Instant::now();
@@ -6374,8 +6502,8 @@ impl Qwen4Engine {
             dn_rec_states.push(self.ctx.alloc_shared(32 * 128 * 128 * 4)?);
         }
         let tbl_bytes = (self.kv_max_pages * 8).max(64);
-        let mut kv_k_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>> = Vec::with_capacity(n_full);
-        let mut kv_v_pages: Vec<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>> = Vec::with_capacity(n_full);
+        let mut kv_k_pages: Vec<Vec<SharedKvPage>> = Vec::with_capacity(n_full);
+        let mut kv_v_pages: Vec<Vec<SharedKvPage>> = Vec::with_capacity(n_full);
         for _ in 0..n_full {
             let kt = self.ctx.alloc_shared(tbl_bytes)?;
             let vt = self.ctx.alloc_shared(tbl_bytes)?;
@@ -6544,7 +6672,7 @@ impl Qwen4Engine {
             if pos as usize >= self.max_seq {
                 return Err(format!("Qwen4 slot {slot} max_seq {} exceeded", self.max_seq));
             }
-            self.ensure_kv_pages_slot(slot, pos as usize + 1)?;
+            self.ensure_kv_pages_slot(slot, pos as usize, pos as usize + 1)?;
             if pos > max_slot_pos {
                 max_slot_pos = pos;
             }
@@ -7532,6 +7660,26 @@ impl Qwen4Engine {
             ple_sum / 128.0,
             gpu_sum / 128.0,
         );
+        if self.max_seq >= 1024 {
+            let prompt512: Vec<u32> = (0..512).map(|i| 100 + (i % 64) as u32).collect();
+            self.reset_state();
+            let t512 = Instant::now();
+            let _ = self.prefill_tokens(&prompt512, true)?;
+            let s512 = t512.elapsed().as_secs_f64();
+
+            let prompt1024: Vec<u32> = (0..1024).map(|i| 100 + (i % 64) as u32).collect();
+            self.reset_state();
+            let t1024 = Instant::now();
+            let _ = self.prefill_tokens(&prompt1024, true)?;
+            let s1024 = t1024.elapsed().as_secs_f64();
+            println!(
+                "  [PREFILL] pp512={:.1} tok/s ({:.1}ms) | pp1024={:.1} tok/s ({:.1}ms)",
+                512.0 / s512,
+                s512 * 1000.0,
+                1024.0 / s1024,
+                s1024 * 1000.0,
+            );
+        }
         let (el_h, el_t) = self.echolock_stats();
         if el_t > 0 {
             println!(

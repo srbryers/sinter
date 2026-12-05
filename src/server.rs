@@ -244,8 +244,8 @@ impl SinterEngine {
     }
 }
 
-const PREFIX_CACHE_SLOTS: usize = 4;
-const SYS_PREFIX_CACHE_SLOTS: usize = 4;
+const PREFIX_CACHE_SLOTS: usize = 8;
+const SYS_PREFIX_CACHE_SLOTS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -297,7 +297,7 @@ struct AppState {
 
 struct GenerateJob {
     prompt_tokens: Vec<u32>,
-    system_prefix_len: Option<usize>,
+    cache_breakpoints: Vec<usize>,
     max_tokens: usize,
     sampling: SamplingParams,
     stop_sequences: Vec<String>,
@@ -321,6 +321,7 @@ enum GenEvent {
         finish_reason: String,
         prompt_tokens: usize,
         cached_tokens: usize,
+        cache_creation_tokens: usize,
         completion_tokens: usize,
         ttft_ms: f64,
         decode_tok_s: f64,
@@ -511,6 +512,7 @@ struct ActiveSlot {
     job: GenerateJob,
     prompt_len: usize,
     cached_tokens: usize,
+    cache_creation_tokens: usize,
     max_gen: usize,
     apply_rep: bool,
     sampler: Sampler,
@@ -671,6 +673,7 @@ fn finalize_active_slot(
             finish_reason: slot.finish_reason,
             prompt_tokens: slot.prompt_len,
             cached_tokens: slot.cached_tokens,
+            cache_creation_tokens: slot.cache_creation_tokens,
             completion_tokens: slot.generated_ids.len(),
             ttft_ms: slot.ttft_ms,
             decode_tok_s,
@@ -743,20 +746,23 @@ fn admit_job_into_slot(
         0
     };
 
-    // 2. Prefill uncached suffix; checkpoint system-prompt prefix (if any) and final prompt-1
+    // 2. Prefill uncached suffix; checkpoint each explicit `cache_control` / system breakpoint and final prompt-1
     let mut cursor = cached_tokens;
+    let mut cache_creation_tokens = 0usize;
     let mut sys_err: Option<String> = None;
-    if let Some(sys_len) = job.system_prefix_len {
-        if sys_len > cursor && sys_len < prompt_len - 1 {
-            match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..sys_len], false) {
+    for &bp in &job.cache_breakpoints {
+        if bp > cursor && bp < prompt_len - 1 {
+            match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..bp], false) {
                 Ok(_) => {
-                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..sys_len].to_vec()) {
+                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..bp].to_vec()) {
                         push_prefix_snapshot(prefix_cache, snap, true, metrics);
                     }
-                    cursor = sys_len;
+                    cache_creation_tokens += bp - cursor;
+                    cursor = bp;
                 }
                 Err(e) => {
                     sys_err = Some(e);
+                    break;
                 }
             }
         }
@@ -823,6 +829,7 @@ fn admit_job_into_slot(
         job,
         prompt_len,
         cached_tokens,
+        cache_creation_tokens,
         max_gen,
         apply_rep,
         sampler,
@@ -1938,6 +1945,7 @@ async fn handle_chat_completions(
                     content: Some(Value::String(sys.clone())),
                     reasoning_content: None,
                     tool_calls: None,
+                    cache_control: None,
                 },
             );
         }
@@ -1977,34 +1985,19 @@ async fn handle_chat_completions(
         enable_thinking
     };
 
-    // Identify reusable system-prompt prefix boundary so independent requests sharing
-    // the same system prompt (schemas, tools, agent instructions) hit the prefix cache.
-    let system_prefix_len = if messages.first().is_some_and(|m| m.role == "system") && messages.len() >= 2 {
-        let sys_tpl_opts = ChatTemplateOptions {
-            enable_thinking,
-            preserve_thinking,
-            add_generation_prompt: false,
-            continue_final_message: false,
-        };
-        apply_chat_template(st.chat_format, &messages[..1], req.tools.as_deref(), &sys_tpl_opts)
-            .ok()
-            .and_then(|sys_fmt| {
-                let res = if st.chat_format == ChatFormat::Llama3 {
-                    st.tokenizer.encode_no_special(&sys_fmt)
-                } else {
-                    st.tokenizer.encode(&sys_fmt)
-                };
-                res.ok()
-            })
-            .filter(|sys_toks| {
-                sys_toks.len() >= 64
-                    && sys_toks.len() + 2 <= prompt_tokens.len()
-                    && prompt_tokens.starts_with(sys_toks)
-            })
-            .map(|sys_toks| sys_toks.len())
-    } else {
-        None
-    };
+    // Identify reusable prefix cache breakpoints:
+    //  1) Every explicit `cache_control` marker (message-level or intra-message content block,
+    //     e.g. Mahi's stable prefix ahead of per-turn ranked recall slices).
+    //  2) Automatic system-prompt boundary when message 0 is `system` (>= 64 tokens).
+    let cache_breakpoints = compute_cache_breakpoints(
+        st.chat_format,
+        &st.tokenizer,
+        &messages,
+        req.tools.as_deref(),
+        &prompt_tokens,
+        enable_thinking,
+        preserve_thinking,
+    );
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048);
@@ -2036,7 +2029,7 @@ async fn handle_chat_completions(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
-        system_prefix_len,
+        cache_breakpoints,
         max_tokens,
         sampling,
         stop_sequences,
@@ -2133,6 +2126,7 @@ async fn handle_chat_completions(
                         mut finish_reason,
                         prompt_tokens,
                         cached_tokens,
+                        cache_creation_tokens: _,
                         completion_tokens,
                         ttft_ms,
                         decode_tok_s,
@@ -2267,6 +2261,7 @@ async fn handle_chat_completions(
                 finish_reason: fr,
                 prompt_tokens,
                 cached_tokens,
+                cache_creation_tokens: _,
                 completion_tokens,
                 ttft_ms: t,
                 decode_tok_s: d,
@@ -2382,7 +2377,7 @@ async fn handle_completions(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
-        system_prefix_len: None,
+        cache_breakpoints: Vec::new(),
         max_tokens,
         sampling,
         stop_sequences,
@@ -3033,11 +3028,106 @@ mod tool_call_tests {
 //   text, and tool_use content blocks.
 // ============================================================================
 
+fn has_non_null_cache_control(v: &Value) -> bool {
+    v.get("cache_control").is_some_and(|cc| !cc.is_null())
+}
+
+fn encode_for_format(
+    chat_format: ChatFormat,
+    tokenizer: &QwenTokenizer,
+    text: &str,
+) -> Option<Vec<u32>> {
+    if chat_format == ChatFormat::Llama3 {
+        tokenizer.encode_no_special(text).ok()
+    } else {
+        tokenizer.encode(text).ok()
+    }
+}
+
+/// Resolve all prefix-cache token breakpoints from explicit `cache_control` markers
+/// (message-level or intra-message content parts) plus the default system-prompt prefix.
+fn compute_cache_breakpoints(
+    chat_format: ChatFormat,
+    tokenizer: &QwenTokenizer,
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    prompt_tokens: &[u32],
+    enable_thinking: bool,
+    preserve_thinking: bool,
+) -> Vec<usize> {
+    let mut breakpoints = Vec::new();
+    let prefix_opts = ChatTemplateOptions {
+        enable_thinking,
+        preserve_thinking,
+        add_generation_prompt: false,
+        continue_final_message: false,
+    };
+
+    let mut push_lcp_prefix = |slice: &[ChatMessage], min_toks: usize| {
+        if let Ok(fmt) = apply_chat_template(chat_format, slice, tools, &prefix_opts) {
+            if let Some(toks) = encode_for_format(chat_format, tokenizer, &fmt) {
+                let lcp = prompt_tokens
+                    .iter()
+                    .zip(toks.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if lcp >= min_toks && lcp + 2 <= prompt_tokens.len() {
+                    breakpoints.push(lcp);
+                }
+            }
+        }
+    };
+
+    // 1. Default reusable system-prompt breakpoint (>= 64 tokens)
+    if messages.first().is_some_and(|m| m.role == "system") && messages.len() >= 2 {
+        push_lcp_prefix(&messages[..1], 64);
+    }
+
+    // 2. Explicit `cache_control` breakpoints (both intra-message content parts & full messages, max 4)
+    let mut explicit_seen = 0usize;
+    for (idx, msg) in messages.iter().enumerate() {
+        if explicit_seen >= 4 {
+            break;
+        }
+        let mut msg_had_part_bp = false;
+        if let Some(Value::Array(parts)) = &msg.content {
+            for (p_idx, part) in parts.iter().enumerate() {
+                if explicit_seen >= 4 {
+                    break;
+                }
+                if has_non_null_cache_control(part) {
+                    explicit_seen += 1;
+                    msg_had_part_bp = true;
+                    if p_idx + 1 == parts.len() {
+                        push_lcp_prefix(&messages[..=idx], 16);
+                    } else {
+                        let mut sub: Vec<ChatMessage> = messages[..idx].to_vec();
+                        let mut partial = msg.clone();
+                        partial.content = Some(Value::Array(parts[..=p_idx].to_vec()));
+                        sub.push(partial);
+                        push_lcp_prefix(&sub, 16);
+                    }
+                }
+            }
+        }
+        if !msg_had_part_bp && msg.cache_control.as_ref().is_some_and(|cc| !cc.is_null()) {
+            explicit_seen += 1;
+            push_lcp_prefix(&messages[..=idx], 16);
+        }
+    }
+
+    breakpoints.sort_unstable();
+    breakpoints.dedup();
+    breakpoints
+}
+
 #[derive(Debug, Deserialize)]
 struct AnthropicMessage {
     role: String,
     #[serde(default)]
     content: Value,
+    #[serde(default)]
+    cache_control: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3106,27 +3196,81 @@ fn convert_anthropic_tools(tools: &[Value]) -> Vec<Value> {
 fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage]) -> Vec<ChatMessage> {
     let mut out = Vec::with_capacity(msgs.len() + 1);
     if let Some(sys) = system {
-        let sys_text = extract_anthropic_text_blocks(sys);
-        if !sys_text.is_empty() {
-            out.push(ChatMessage {
-                role: "system".to_string(),
-                content: Some(Value::String(sys_text)),
-                reasoning_content: None,
-                tool_calls: None,
-            });
+        if let Value::Array(arr) = sys {
+            let has_cc = arr.iter().any(has_non_null_cache_control);
+            if has_cc {
+                let mut parts: Vec<Value> = Vec::new();
+                for item in arr {
+                    let txt = if let Some(s) = item.as_str() {
+                        Some(s.to_string())
+                    } else if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        item.get("text").and_then(|t| t.as_str()).map(|s| s.to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(mut t) = txt {
+                        if !parts.is_empty() {
+                            t.insert(0, '\n');
+                        }
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_string(), json!("text"));
+                        obj.insert("text".to_string(), json!(t));
+                        if let Some(cc) = item.get("cache_control").filter(|v| !v.is_null()) {
+                            obj.insert("cache_control".to_string(), cc.clone());
+                        }
+                        parts.push(Value::Object(obj));
+                    }
+                }
+                if !parts.is_empty() {
+                    out.push(ChatMessage {
+                        role: "system".to_string(),
+                        content: Some(Value::Array(parts)),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        cache_control: None,
+                    });
+                }
+            } else {
+                let sys_text = extract_anthropic_text_blocks(sys);
+                if !sys_text.is_empty() {
+                    out.push(ChatMessage {
+                        role: "system".to_string(),
+                        content: Some(Value::String(sys_text)),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        cache_control: None,
+                    });
+                }
+            }
+        } else {
+            let sys_text = extract_anthropic_text_blocks(sys);
+            if !sys_text.is_empty() {
+                out.push(ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(Value::String(sys_text)),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    cache_control: sys.get("cache_control").filter(|v| !v.is_null()).cloned(),
+                });
+            }
         }
     }
 
     for m in msgs {
+        let msg_cc = m.cache_control.as_ref().filter(|v| !v.is_null()).cloned();
         match m.role.as_str() {
             "assistant" => {
                 let mut text_parts = Vec::new();
                 let mut thinking_parts = Vec::new();
                 let mut tool_calls = Vec::new();
+                let mut block_cc = msg_cc;
                 match &m.content {
                     Value::String(s) => text_parts.push(s.clone()),
                     Value::Array(blocks) => {
                         for b in blocks {
+                            if let Some(cc) = b.get("cache_control").filter(|v| !v.is_null()) {
+                                block_cc = Some(cc.clone());
+                            }
                             match b.get("type").and_then(|t| t.as_str()) {
                                 Some("text") => {
                                     if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
@@ -3177,6 +3321,7 @@ fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage])
                     } else {
                         Some(tool_calls)
                     },
+                    cache_control: block_cc,
                 });
             }
             "user" => match &m.content {
@@ -3185,21 +3330,63 @@ fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage])
                     content: Some(Value::String(s.clone())),
                     reasoning_content: None,
                     tool_calls: None,
+                    cache_control: msg_cc,
                 }),
                 Value::Array(blocks) => {
-                    let mut user_text = Vec::new();
+                    let mut user_parts: Vec<(String, Option<Value>)> = Vec::new();
+                    let flush_user_parts = |parts: &mut Vec<(String, Option<Value>)>,
+                                            out: &mut Vec<ChatMessage>,
+                                            fallback_cc: Option<Value>| {
+                        if parts.is_empty() {
+                            return;
+                        }
+                        let any_part_cc = parts.iter().any(|(_, cc)| cc.is_some());
+                        if any_part_cc && parts.len() > 1 {
+                            let arr: Vec<Value> = parts
+                                .drain(..)
+                                .enumerate()
+                                .map(|(i, (mut t, cc))| {
+                                    if i > 0 {
+                                        t.insert(0, '\n');
+                                    }
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert("type".to_string(), json!("text"));
+                                    obj.insert("text".to_string(), json!(t));
+                                    if let Some(c) = cc {
+                                        obj.insert("cache_control".to_string(), c);
+                                    }
+                                    Value::Object(obj)
+                                })
+                                .collect();
+                            out.push(ChatMessage {
+                                role: "user".to_string(),
+                                content: Some(Value::Array(arr)),
+                                reasoning_content: None,
+                                tool_calls: None,
+                                cache_control: fallback_cc,
+                            });
+                        } else {
+                            let last_cc = parts.iter().rev().find_map(|(_, cc)| cc.clone()).or(fallback_cc);
+                            let joined: String = parts
+                                .drain(..)
+                                .map(|(t, _)| t)
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            out.push(ChatMessage {
+                                role: "user".to_string(),
+                                content: Some(Value::String(joined)),
+                                reasoning_content: None,
+                                tool_calls: None,
+                                cache_control: last_cc,
+                            });
+                        }
+                    };
+
                     for b in blocks {
+                        let b_cc = b.get("cache_control").filter(|v| !v.is_null()).cloned();
                         match b.get("type").and_then(|t| t.as_str()) {
                             Some("tool_result") => {
-                                if !user_text.is_empty() {
-                                    out.push(ChatMessage {
-                                        role: "user".to_string(),
-                                        content: Some(Value::String(user_text.join("\n"))),
-                                        reasoning_content: None,
-                                        tool_calls: None,
-                                    });
-                                    user_text.clear();
-                                }
+                                flush_user_parts(&mut user_parts, &mut out, None);
                                 let res_text = b
                                     .get("content")
                                     .map(extract_anthropic_text_blocks)
@@ -3209,24 +3396,18 @@ fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage])
                                     content: Some(Value::String(res_text)),
                                     reasoning_content: None,
                                     tool_calls: None,
+                                    cache_control: b_cc,
                                 });
                             }
                             Some("text") => {
                                 if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                                    user_text.push(t.to_string());
+                                    user_parts.push((t.to_string(), b_cc));
                                 }
                             }
                             _ => {}
                         }
                     }
-                    if !user_text.is_empty() {
-                        out.push(ChatMessage {
-                            role: "user".to_string(),
-                            content: Some(Value::String(user_text.join("\n"))),
-                            reasoning_content: None,
-                            tool_calls: None,
-                        });
-                    }
+                    flush_user_parts(&mut user_parts, &mut out, msg_cc);
                 }
                 _ => {}
             },
@@ -3237,6 +3418,7 @@ fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage])
                     content: Some(Value::String(text)),
                     reasoning_content: None,
                     tool_calls: None,
+                    cache_control: msg_cc,
                 });
             }
         }
@@ -3277,6 +3459,7 @@ async fn handle_anthropic_count_tokens(
                     content: Some(Value::String(sys.clone())),
                     reasoning_content: None,
                     tool_calls: None,
+                    cache_control: None,
                 },
             );
         }
@@ -3331,6 +3514,7 @@ async fn handle_anthropic_messages(
                     content: Some(Value::String(sys.clone())),
                     reasoning_content: None,
                     tool_calls: None,
+                    cache_control: None,
                 },
             );
         }
@@ -3387,31 +3571,15 @@ async fn handle_anthropic_messages(
         enable_thinking
     };
 
-    let system_prefix_len = if chat_msgs.first().is_some_and(|m| m.role == "system") && chat_msgs.len() >= 2 {
-        let sys_tpl_opts = ChatTemplateOptions {
-            enable_thinking,
-            preserve_thinking: false,
-            add_generation_prompt: false,
-            continue_final_message: false,
-        };
-        apply_chat_template(st.chat_format, &chat_msgs[..1], openai_tools.as_deref(), &sys_tpl_opts)
-            .ok()
-            .and_then(|sys_fmt| {
-                if st.chat_format == ChatFormat::Llama3 {
-                    st.tokenizer.encode_no_special(&sys_fmt).ok()
-                } else {
-                    st.tokenizer.encode(&sys_fmt).ok()
-                }
-            })
-            .filter(|sys_toks| {
-                sys_toks.len() >= 64
-                    && sys_toks.len() + 2 <= prompt_tokens.len()
-                    && prompt_tokens.starts_with(sys_toks)
-            })
-            .map(|sys_toks| sys_toks.len())
-    } else {
-        None
-    };
+    let cache_breakpoints = compute_cache_breakpoints(
+        st.chat_format,
+        &st.tokenizer,
+        &chat_msgs,
+        openai_tools.as_deref(),
+        &prompt_tokens,
+        enable_thinking,
+        false,
+    );
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_tokens.unwrap_or(4096);
@@ -3428,7 +3596,7 @@ async fn handle_anthropic_messages(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
-        system_prefix_len,
+        cache_breakpoints,
         max_tokens,
         sampling,
         stop_sequences,
@@ -3617,6 +3785,7 @@ async fn handle_anthropic_messages(
                     GenEvent::Done {
                         finish_reason,
                         cached_tokens,
+                        cache_creation_tokens,
                         completion_tokens,
                         ..
                     } => {
@@ -3668,6 +3837,7 @@ async fn handle_anthropic_messages(
                                 },
                                 "usage": {
                                     "output_tokens": completion_tokens,
+                                    "cache_creation_input_tokens": cache_creation_tokens,
                                     "cache_read_input_tokens": cached_tokens
                                 }
                             }),
@@ -3698,6 +3868,7 @@ async fn handle_anthropic_messages(
     let mut finish_reason = "stop".to_string();
     let mut p_toks = input_tok_count;
     let mut c_cached = 0usize;
+    let mut c_created = 0usize;
     let mut c_toks = 0usize;
 
     while let Some(ev) = ev_rx.recv().await {
@@ -3710,12 +3881,14 @@ async fn handle_anthropic_messages(
                 finish_reason: fr,
                 prompt_tokens,
                 cached_tokens,
+                cache_creation_tokens,
                 completion_tokens,
                 ..
             } => {
                 finish_reason = fr;
                 p_toks = prompt_tokens;
                 c_cached = cached_tokens;
+                c_created = cache_creation_tokens;
                 c_toks = completion_tokens;
             }
             GenEvent::Error(msg) => {
@@ -3769,6 +3942,7 @@ async fn handle_anthropic_messages(
         "usage": {
             "input_tokens": p_toks,
             "output_tokens": c_toks,
+            "cache_creation_input_tokens": c_created,
             "cache_read_input_tokens": c_cached
         }
     }))
@@ -3786,6 +3960,7 @@ mod anthropic_api_tests {
             AnthropicMessage {
                 role: "user".to_string(),
                 content: json!("Check weather in Paris"),
+                cache_control: None,
             },
             AnthropicMessage {
                 role: "assistant".to_string(),
@@ -3793,6 +3968,7 @@ mod anthropic_api_tests {
                     {"type": "thinking", "thinking": "Need weather tool."},
                     {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
                 ]),
+                cache_control: None,
             },
             AnthropicMessage {
                 role: "user".to_string(),
@@ -3800,6 +3976,7 @@ mod anthropic_api_tests {
                     {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "21C sunny"}]},
                     {"type": "text", "text": "Summarize in 1 line."}
                 ]),
+                cache_control: None,
             },
         ];
         let conv = convert_anthropic_messages(Some(&sys), &msgs);
@@ -3819,5 +3996,33 @@ mod anthropic_api_tests {
         })]);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["function"]["name"], json!("get_weather"));
+    }
+
+    #[test]
+    fn preserves_ranked_recall_cache_control_breakpoints() {
+        let sys = json!([
+            {"type": "text", "text": "Static brief and rules.", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Dynamic date header."}
+        ]);
+        let msgs = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    {"type": "text", "text": "Compacted state and recent turns.", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "Per-turn recalled slices and current query."}
+                ]),
+                cache_control: None,
+            },
+        ];
+        let conv = convert_anthropic_messages(Some(&sys), &msgs);
+        assert_eq!(conv.len(), 2);
+        let sys_arr = conv[0].content.as_ref().unwrap().as_array().expect("system preserves array");
+        assert_eq!(sys_arr.len(), 2);
+        assert!(has_non_null_cache_control(&sys_arr[0]));
+        assert!(!has_non_null_cache_control(&sys_arr[1]));
+        let user_arr = conv[1].content.as_ref().unwrap().as_array().expect("user preserves array");
+        assert_eq!(user_arr.len(), 2);
+        assert!(has_non_null_cache_control(&user_arr[0]));
+        assert!(!has_non_null_cache_control(&user_arr[1]));
     }
 }

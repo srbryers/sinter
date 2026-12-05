@@ -17,7 +17,7 @@ use crate::config::Qwen4Config;
 use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
 
 const DFLASH2_SHADER: &str = include_str!("../shaders/dflash2.metal");
-const MAX_COMMIT_CHUNK: usize = 256;
+const MAX_COMMIT_CHUNK: usize = 512;
 
 #[derive(Clone, Debug)]
 pub struct Dflash2Config {

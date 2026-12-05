@@ -1446,19 +1446,15 @@ kernel void qwen4_persistent_verify_b5_tpl(
                         float v_am = simd_max(abs(kv_v));
                         if (lane == 0u) { s_aux[sg] = k_am; sf[sg] = v_am; }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (sg == 0u) {
-                            float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
-                            float vm = simd_max((lane < 8u) ? sf[lane] : 0.0f);
-                            if (lane == 0u) { s_aux[0] = km; sf[0] = vm; }
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        float k_max = s_aux[0], v_max = sf[0];
+                        const uint grp = tid >> 6;
+                        float k_max = max(s_aux[grp * 2u], s_aux[grp * 2u + 1u]);
+                        float v_max = max(sf[grp * 2u], sf[grp * 2u + 1u]);
                         float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
                         float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
                         ((device coherent(device) char*)kp_raw)[coff] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
                         ((device coherent(device) char*)vp_raw)[coff] = (char)rint(clamp(kv_v * v_inv, -127.0f, 127.0f));
-                        if (tid == 0u) {
-                            const ulong soff = (ulong)h * 256ul + (ulong)t_in;
+                        if ((tid & 63u) == 0u) {
+                            const ulong soff = ((ulong)h * 256ul + (ulong)t_in) * 4ul + (ulong)grp;
                             ((device coherent(device) float*)(kp_raw + 131072ul))[soff] = k_max * (1.0f / 127.0f);
                             ((device coherent(device) float*)(vp_raw + 131072ul))[soff] = v_max * (1.0f / 127.0f);
                         }
@@ -1649,10 +1645,10 @@ kernel void qwen4_persistent_verify_b5_tpl(
 #if Q4_KV_INT8
                             device const coherent(device) char4* kp = (device const coherent(device) char4*)((device const coherent(device) char*)kp_raw + toff);
                             device const coherent(device) char4* vp = (device const coherent(device) char4*)((device const coherent(device) char*)vp_raw + toff);
-                            const ulong soff = (ulong)hkv * 256ul + (ulong)t_in;
+                            const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
                             float k_sc = ((device const coherent(device) float*)(kp_raw + 131072ul))[soff];
                             float v_sc = ((device const coherent(device) float*)(vp_raw + 131072ul))[soff];
-                            float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_sc);
+                            float score = simd_sum((dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * k_sc) * scale;
                             float m_new = max(m_local, score);
                             float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
                             float p = exp(score - m_new);
@@ -1690,10 +1686,10 @@ kernel void qwen4_persistent_verify_b5_tpl(
 #if Q4_KV_INT8
                                 device const coherent(device) char4* kp = (device const coherent(device) char4*)((device const coherent(device) char*)kp_raw + toff);
                                 device const coherent(device) char4* vp = (device const coherent(device) char4*)((device const coherent(device) char*)vp_raw + toff);
-                                const ulong soff = (ulong)hkv * 256ul + (ulong)t_in;
+                                const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
                                 float k_sc = ((device const coherent(device) float*)(kp_raw + 131072ul))[soff];
                                 float v_sc = ((device const coherent(device) float*)(vp_raw + 131072ul))[soff];
-                                float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_sc);
+                                float score = simd_sum((dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * k_sc) * scale;
                                 float m_new = max(m_local, score);
                                 float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
                                 float p = exp(score - m_new);
@@ -2636,9 +2632,9 @@ kernel void q4_spec_commit_fa_tree(
 #if Q4_KV_INT8
                 ((device coherent(device) char*)kd_p)[d_off] = ((device const coherent(device) char*)ks_p)[s_off];
                 ((device coherent(device) char*)vd_p)[d_off] = ((device const coherent(device) char*)vs_p)[s_off];
-                if (tid == 0u) {
-                    const ulong ss = (ulong)h * 256ul + (ulong)s_in;
-                    const ulong ds = (ulong)h * 256ul + (ulong)d_in;
+                if (tid < 4u) {
+                    const ulong ss = ((ulong)h * 256ul + (ulong)s_in) * 4ul + (ulong)tid;
+                    const ulong ds = ((ulong)h * 256ul + (ulong)d_in) * 4ul + (ulong)tid;
                     ((device coherent(device) float*)(kd_p + 131072ul))[ds] = ((device const coherent(device) float*)(ks_p + 131072ul))[ss];
                     ((device coherent(device) float*)(vd_p + 131072ul))[ds] = ((device const coherent(device) float*)(vs_p + 131072ul))[ss];
                 }
@@ -3460,19 +3456,15 @@ kernel void q4s_stage_b_fa_prep(
             float v_am = simd_max(abs(kv_v));
             if (lane == 0u) { s_aux[sg] = k_am; sf[sg] = v_am; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
-                float vm = simd_max((lane < 8u) ? sf[lane] : 0.0f);
-                if (lane == 0u) { s_aux[0] = km; sf[0] = vm; }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float k_max = s_aux[0], v_max = sf[0];
+            const uint grp = tid >> 6;
+            float k_max = max(s_aux[grp * 2u], s_aux[grp * 2u + 1u]);
+            float v_max = max(sf[grp * 2u], sf[grp * 2u + 1u]);
             float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
             float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
             ((device char*)kp_raw)[coff] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
             ((device char*)vp_raw)[coff] = (char)rint(clamp(kv_v * v_inv, -127.0f, 127.0f));
-            if (tid == 0u) {
-                const ulong soff = (ulong)h * 256ul + (ulong)t_in;
+            if ((tid & 63u) == 0u) {
+                const ulong soff = ((ulong)h * 256ul + (ulong)t_in) * 4ul + (ulong)grp;
                 ((device float*)(kp_raw + 131072ul))[soff] = k_max * (1.0f / 127.0f);
                 ((device float*)(vp_raw + 131072ul))[soff] = v_max * (1.0f / 127.0f);
             }
@@ -3687,10 +3679,10 @@ kernel void q4s_stage_b_fa_attn(
 #if Q4_KV_INT8
             device const char4* kp = (device const char4*)((device const char*)kp_raw + toff);
             device const char4* vp = (device const char4*)((device const char*)vp_raw + toff);
-            const ulong soff = (ulong)hkv * 256ul + (ulong)t_in;
+            const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
             float k_sc = ((device const float*)(kp_raw + 131072ul))[soff];
             float v_sc = ((device const float*)(vp_raw + 131072ul))[soff];
-            float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_sc);
+            float score = simd_sum((dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * k_sc) * scale;
             float m_new = max(m_local, score);
             float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
             float p = exp(score - m_new);
@@ -3728,10 +3720,10 @@ kernel void q4s_stage_b_fa_attn(
 #if Q4_KV_INT8
                 device const char4* kp = (device const char4*)((device const char*)kp_raw + toff);
                 device const char4* vp = (device const char4*)((device const char*)vp_raw + toff);
-                const ulong soff = (ulong)hkv * 256ul + (ulong)t_in;
+                const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
                 float k_sc = ((device const float*)(kp_raw + 131072ul))[soff];
                 float v_sc = ((device const float*)(vp_raw + 131072ul))[soff];
-                float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_sc);
+                float score = simd_sum((dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * k_sc) * scale;
                 float m_new = max(m_local, score);
                 float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
                 float p = exp(score - m_new);
@@ -4616,19 +4608,15 @@ kernel void q4s_ms_stage_b_fa_prep(
             float v_am = simd_max(abs(kv_v));
             if (lane == 0u) { s_aux[sg] = k_am; sf[sg] = v_am; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                float km = simd_max((lane < 8u) ? s_aux[lane] : 0.0f);
-                float vm = simd_max((lane < 8u) ? sf[lane] : 0.0f);
-                if (lane == 0u) { s_aux[0] = km; sf[0] = vm; }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float k_max = s_aux[0], v_max = sf[0];
+            const uint grp = tid >> 6;
+            float k_max = max(s_aux[grp * 2u], s_aux[grp * 2u + 1u]);
+            float v_max = max(sf[grp * 2u], sf[grp * 2u + 1u]);
             float k_inv = (k_max > 1e-12f) ? (127.0f / k_max) : 0.0f;
             float v_inv = (v_max > 1e-12f) ? (127.0f / v_max) : 0.0f;
             ((device char*)kp_raw)[coff] = (char)rint(clamp(out_v * k_inv, -127.0f, 127.0f));
             ((device char*)vp_raw)[coff] = (char)rint(clamp(kv_v * v_inv, -127.0f, 127.0f));
-            if (tid == 0u) {
-                const ulong soff = (ulong)h * 256ul + (ulong)t_in;
+            if ((tid & 63u) == 0u) {
+                const ulong soff = ((ulong)h * 256ul + (ulong)t_in) * 4ul + (ulong)grp;
                 ((device float*)(kp_raw + 131072ul))[soff] = k_max * (1.0f / 127.0f);
                 ((device float*)(vp_raw + 131072ul))[soff] = v_max * (1.0f / 127.0f);
             }
@@ -4847,10 +4835,10 @@ kernel void q4s_ms_stage_b_fa_attn(
 #if Q4_KV_INT8
             device const char4* kp = (device const char4*)((device const char*)kp_raw + toff);
             device const char4* vp = (device const char4*)((device const char*)vp_raw + toff);
-            const ulong soff = (ulong)hkv * 256ul + (ulong)t_in;
+            const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
             float k_sc = ((device const float*)(kp_raw + 131072ul))[soff];
             float v_sc = ((device const float*)(vp_raw + 131072ul))[soff];
-            float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_sc);
+            float score = simd_sum((dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * k_sc) * scale;
             float m_new = max(m_local, score);
             float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
             float p = exp(score - m_new);
@@ -4887,10 +4875,10 @@ kernel void q4s_ms_stage_b_fa_attn(
 #if Q4_KV_INT8
                 device const char4* kp = (device const char4*)((device const char*)kp_raw + toff);
                 device const char4* vp = (device const char4*)((device const char*)vp_raw + toff);
-                const ulong soff = (ulong)hkv * 256ul + (ulong)t_in;
+                const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
                 float k_sc = ((device const float*)(kp_raw + 131072ul))[soff];
                 float v_sc = ((device const float*)(vp_raw + 131072ul))[soff];
-                float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * (scale * k_sc);
+                float score = simd_sum((dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * k_sc) * scale;
                 float m_new = max(m_local, score);
                 float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
                 float p = exp(score - m_new);

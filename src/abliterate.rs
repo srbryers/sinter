@@ -177,6 +177,7 @@ fn encode_calib_prompt(
         content: Some(Value::String(prompt.to_string())),
         reasoning_content: None,
         tool_calls: None,
+        cache_control: None,
     }];
     let opts = ChatTemplateOptions {
         enable_thinking: false,

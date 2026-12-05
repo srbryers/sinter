@@ -36,15 +36,21 @@ struct BatchArgs {
     eps: f32,
 }
 
+/// Shared ref-counted GPU KV page (256 tokens) enabling zero-copy CoW prefix sharing across slots.
+pub type SharedKvPage = std::sync::Arc<Retained<ProtocolObject<dyn MTLBuffer>>>;
+
 /// CPU-side snapshot of recurrent DeltaNet states and Full Attention KV cache for exact prefix caching.
+/// On Qwen4, complete 256-token KV pages are shared zero-copy via `q4_cow_k_pages` / `q4_cow_v_pages`.
 #[derive(Clone)]
 pub struct StateSnapshot {
     pub tokens: Vec<u32>,
     dn_conv: Vec<Vec<u8>>, // 30 x (8192 * 4 * 4)
     dn_rec: Vec<Vec<u8>>,  // 30 x (32 * 128 * 128 * 4)
     kv_len: usize,
-    kv_k: Vec<Vec<u8>>,    // 10 x (2 heads x kv_len x 256 x 4)
-    kv_v: Vec<Vec<u8>>,    // 10 x (2 heads x kv_len x 256 x 4)
+    kv_k: Vec<Vec<u8>>,    // 10 x (2 heads x tail_or_full_len)
+    kv_v: Vec<Vec<u8>>,    // 10 x (2 heads x tail_or_full_len)
+    q4_cow_k_pages: Vec<Vec<SharedKvPage>>,
+    q4_cow_v_pages: Vec<Vec<SharedKvPage>>,
     mtp: Option<MtpSnapshot>,
     dflash2: Option<crate::dflash2::Dflash2Snapshot>,
 }
@@ -58,6 +64,8 @@ impl StateSnapshot {
             kv_len,
             kv_k,
             kv_v,
+            q4_cow_k_pages: Vec::new(),
+            q4_cow_v_pages: Vec::new(),
             mtp: None,
             dflash2: None,
         }
@@ -79,9 +87,25 @@ impl StateSnapshot {
             kv_len,
             kv_k,
             kv_v,
+            q4_cow_k_pages: Vec::new(),
+            q4_cow_v_pages: Vec::new(),
             mtp,
             dflash2: None,
         }
+    }
+
+    pub fn with_q4_cow_pages(
+        mut self,
+        k_pages: Vec<Vec<SharedKvPage>>,
+        v_pages: Vec<Vec<SharedKvPage>>,
+    ) -> Self {
+        self.q4_cow_k_pages = k_pages;
+        self.q4_cow_v_pages = v_pages;
+        self
+    }
+
+    pub fn q4_cow_pages(&self) -> (&[Vec<SharedKvPage>], &[Vec<SharedKvPage>]) {
+        (&self.q4_cow_k_pages, &self.q4_cow_v_pages)
     }
 
     pub fn with_dflash2(mut self, df: Option<crate::dflash2::Dflash2Snapshot>) -> Self {
@@ -1125,7 +1149,18 @@ impl Qwen36Engine {
         }
 
         let mtp = self.mtp.as_ref().map(|m| m.snapshot());
-        StateSnapshot { tokens, dn_conv, dn_rec, kv_len, kv_k, kv_v, mtp, dflash2: None }
+        StateSnapshot {
+            tokens,
+            dn_conv,
+            dn_rec,
+            kv_len,
+            kv_k,
+            kv_v,
+            q4_cow_k_pages: Vec::new(),
+            q4_cow_v_pages: Vec::new(),
+            mtp,
+            dflash2: None,
+        }
     }
 
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
@@ -2919,6 +2954,7 @@ impl Qwen36Engine {
                 content: Some(serde_json::Value::String(text.into())),
                 tool_calls: None,
                 reasoning_content: None,
+                cache_control: None,
             }];
             let prompt_str = crate::tokenizer::apply_qwen36_chat_template(
                 &msgs,
@@ -3108,6 +3144,7 @@ impl Qwen36Engine {
                 content: Some(serde_json::Value::String(text.into())),
                 tool_calls: None,
                 reasoning_content: None,
+                cache_control: None,
             }];
             let prompt_str = crate::tokenizer::apply_qwen36_chat_template(
                 &msgs,

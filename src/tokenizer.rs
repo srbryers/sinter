@@ -23,6 +23,8 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    pub cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -594,12 +596,14 @@ mod tests {
                 content: Some(Value::String("Write a short story.".into())),
                 reasoning_content: None,
                 tool_calls: None,
+                cache_control: None,
             },
             ChatMessage {
                 role: "assistant".into(),
                 content: Some(Value::String("Sure, here is the opening: ".into())),
                 reasoning_content: None,
                 tool_calls: None,
+                cache_control: None,
             },
         ];
         let opts = ChatTemplateOptions {
@@ -637,6 +641,7 @@ mod tests {
                 content: Some(Value::String("<think>\nLet me plan".into())),
                 reasoning_content: None,
                 tool_calls: None,
+                cache_control: None,
             },
         ];
         let qwen_think =

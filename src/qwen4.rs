@@ -3240,6 +3240,9 @@ struct PrefillBufs {
     vis_embeds: Retained<ProtocolObject<dyn MTLBuffer>>,
     vis_pos: Retained<ProtocolObject<dyn MTLBuffer>>,
     vis_count: Retained<ProtocolObject<dyn MTLBuffer>>,
+    qsa_blocks: Retained<ProtocolObject<dyn MTLBuffer>>,
+    qsa_scores: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    qsa_scores_cap_elems: usize,
     args_ring: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
@@ -3577,7 +3580,9 @@ pub struct Qwen4Engine {
     p_dn_norm_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fa_qk_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fa_idx_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_fa_qsa_select_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fa_attn_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_fa_attn_batch_qsa: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_moe_route_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_moe_bucket_build: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_moe_gu_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -3711,7 +3716,9 @@ impl Qwen4Engine {
         let p_dn_norm_batch = ctx.make_pipeline(&lib, "q4_deltanet_norm_batch", false, None)?;
         let p_fa_qk_batch = ctx.make_pipeline(&lib, "q4_fa_qk_rope_batch", false, None)?;
         let p_fa_idx_batch = ctx.make_pipeline(&lib, "q4_fa_idx_cache_batch", false, None)?;
+        let p_fa_qsa_select_batch = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_select", false, None)?;
         let p_fa_attn_batch = ctx.make_pipeline(&lib, "q4_fa_attn_batch", false, None)?;
+        let p_fa_attn_batch_qsa = ctx.make_pipeline(&lib, "q4_fa_attn_batch_qsa", false, None)?;
         let p_moe_route_batch = ctx.make_pipeline(&lib, "q4_moe_route_batch", false, None)?;
         let p_moe_bucket_build = ctx.make_pipeline(&lib, "q4_moe_bucket_build", false, None)?;
         let p_moe_gu_mma = ctx.make_pipeline(&lib, "q4_moe_gate_up_bucket_mma", false, None)?;
@@ -3853,6 +3860,9 @@ impl Qwen4Engine {
             vis_embeds: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
             vis_pos: ctx.alloc_shared(bmax * 4)?,
             vis_count: ctx.alloc_shared(64)?,
+            qsa_blocks: ctx.alloc_shared(((bmax + 3) / 4) * 512 * 4)?,
+            qsa_scores: None,
+            qsa_scores_cap_elems: 0,
             args_ring: ctx.alloc_shared(4096 * 64)?,
         };
 
@@ -4245,7 +4255,9 @@ impl Qwen4Engine {
             p_dn_norm_batch,
             p_fa_qk_batch,
             p_fa_idx_batch,
+            p_fa_qsa_select_batch,
             p_fa_attn_batch,
+            p_fa_attn_batch_qsa,
             p_moe_route_batch,
             p_moe_bucket_build,
             p_moe_gu_mma,
@@ -5421,6 +5433,25 @@ impl Qwen4Engine {
             0
         };
 
+        // Lazily provision bounded QSA block-score buffer only for long-context chunks (pos0 >= 3072)
+        let use_qsa_prefill = pos0 >= 3072;
+        let qsa_num_groups = (b + 3) / 4;
+        let qsa_score_stride = ((((pos0 as usize) + b) / 4) + 63) & !63;
+        let qsa_sub_groups = if use_qsa_prefill {
+            (16_777_216 / qsa_score_stride.max(1)).clamp(1, qsa_num_groups)
+        } else {
+            0
+        };
+        if use_qsa_prefill {
+            let need_elems = qsa_sub_groups * qsa_score_stride;
+            if self.pf.qsa_scores_cap_elems < need_elems {
+                let alloc_elems = need_elems.next_power_of_two().min(16_777_216).max(need_elems);
+                self.pf.qsa_scores = Some(self.ctx.alloc_shared(alloc_elems * 4)?);
+                self.pf.qsa_scores_cap_elems = alloc_elems;
+                self.ctx.commit_residency();
+            }
+        }
+
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 prefill encoder failed")?;
         let ctx = &mut self.ctx;
@@ -5796,7 +5827,7 @@ impl Qwen4Engine {
                     idx_qk_proj,
                     q_norm,
                     k_norm,
-                    idx_q_norm: _,
+                    idx_q_norm,
                     idx_k_norm,
                     o_proj,
                 } => {
@@ -5868,18 +5899,56 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(128, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // Causal Zero-Spill Hardware-MMA GQA-8 FlashAttention-2 + sigmoid gate (32x KV reuse!)
-                    let aat = push_args(4096, 256, pos0);
-                    enc.setComputePipelineState(&self.p_fa_attn_batch);
-                    ctx.bind_buf(&self.pf.q_rope, 0, 0);
-                    ctx.bind_buf(&self.pf.qkv, 0, 1);
-                    ctx.bind_buf(&self.kv_k_caches[fi], 0, 2);
-                    ctx.bind_buf(&self.kv_v_caches[fi], 0, 3);
-                    ctx.bind_buf(&self.pf.attn_out, 0, 4);
-                    ctx.bind_buf(&self.pf.args_ring, aat, 5);
-                    enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (b + 3) / 4, 1), mtl_size(256, 1, 1));
-                    ctx.barrier_dispatch(&enc);
+                    if use_qsa_prefill {
+                        // Sparse QSA Prefill (O(1) KV visits per token = top-512 blocks + local tail!)
+                        let qsa_scores_buf = self
+                            .pf
+                            .qsa_scores
+                            .as_ref()
+                            .expect("qsa_scores allocated for pos0 >= 3072");
+                        let mut g0 = 0usize;
+                        while g0 < qsa_num_groups {
+                            let cnt = (qsa_num_groups - g0).min(qsa_sub_groups);
+                            let asel = push_args(qsa_score_stride as u32, g0 as u32, pos0);
+                            enc.setComputePipelineState(&self.p_fa_qsa_select_batch);
+                            ctx.bind_buf(&self.pf.idx_qk, 0, 0);
+                            ctx.bind_addr(idx_q_norm, 1);
+                            ctx.bind_buf(&self.idx_blk_k_caches[fi], 0, 2);
+                            ctx.bind_buf(qsa_scores_buf, 0, 3);
+                            ctx.bind_buf(&self.pf.qsa_blocks, 0, 4);
+                            ctx.bind_buf(&self.pf.args_ring, asel, 5);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(cnt, 1, 1), mtl_size(256, 1, 1));
+                            ctx.barrier_dispatch(&enc);
+                            g0 += cnt;
+                        }
+
+                        let aat = push_args(4096, 256, pos0);
+                        enc.setComputePipelineState(&self.p_fa_attn_batch_qsa);
+                        ctx.bind_buf(&self.pf.q_rope, 0, 0);
+                        ctx.bind_buf(&self.pf.qkv, 0, 1);
+                        ctx.bind_buf(&self.kv_k_caches[fi], 0, 2);
+                        ctx.bind_buf(&self.kv_v_caches[fi], 0, 3);
+                        ctx.bind_buf(&self.pf.attn_out, 0, 4);
+                        ctx.bind_buf(&self.pf.args_ring, aat, 5);
+                        ctx.bind_buf(&self.pf.qsa_blocks, 0, 6);
+                        enc.setArgumentTable(Some(&ctx.arg_table));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, qsa_num_groups, 1), mtl_size(256, 1, 1));
+                        ctx.barrier_dispatch(&enc);
+                    } else {
+                        // Causal Zero-Spill Hardware-MMA GQA-8 FlashAttention-2 + sigmoid gate (32x KV reuse!)
+                        let aat = push_args(4096, 256, pos0);
+                        enc.setComputePipelineState(&self.p_fa_attn_batch);
+                        ctx.bind_buf(&self.pf.q_rope, 0, 0);
+                        ctx.bind_buf(&self.pf.qkv, 0, 1);
+                        ctx.bind_buf(&self.kv_k_caches[fi], 0, 2);
+                        ctx.bind_buf(&self.kv_v_caches[fi], 0, 3);
+                        ctx.bind_buf(&self.pf.attn_out, 0, 4);
+                        ctx.bind_buf(&self.pf.args_ring, aat, 5);
+                        enc.setArgumentTable(Some(&ctx.arg_table));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (b + 3) / 4, 1), mtl_size(256, 1, 1));
+                        ctx.barrier_dispatch(&enc);
+                    }
 
                     // o_proj [2048, 4096]
                     let ao = push_args(2048, 4096, pos0);
@@ -9992,6 +10061,276 @@ mod tests {
         eprintln!(
             "q4_fa_attn_batch GPU bench (pos0=16384, B=1024, 1 layer): {:.2} ms",
             t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn qwen4_fa_qsa_batch_matches_cpu_exact() {
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let inv_freqs: Vec<f32> = (0..32)
+            .map(|i| 1.0f32 / 10_000_000.0f32.powf((2 * i) as f32 / 64.0))
+            .collect();
+        let freqs = inv_freqs.iter().map(|v| format!("{v:.9e}f")).collect::<Vec<_>>().join(", ");
+        let hdr = format!(
+            "#define Q4_NUM_LAYERS 40u\n\
+             #define Q4_HIDDEN_SIZE 2048u\n\
+             #define Q4_HC_DIM 8192u\n\
+             #define Q4_NUM_EXPERTS 256u\n\
+             #define Q4_EXPERT_INTER 512u\n\
+             #define Q4_VOCAB_SIZE 248320u\n\
+             #define Q4_KV_INT8 0\n\
+             #define Q4_ROPE_THETA 10000000.0f\n\
+             #define Q4_ROTARY_DIM 64u\n\
+             #define Q4_ROPE_HALF 32u\n\
+             #define Q4_IDX_BUDGET 2048u\n\
+             #define Q4_IDX_COMPRESS 4u\n\
+             #define Q4_IDX_TOPK 512u\n\
+             constant float Q4_ROPE_INV_FREQ[32] = {{ {freqs} }};\n"
+        );
+        let lib = ctx.compile_library(&format!("{hdr}{QWEN4_SHADER}")).expect("compile qwen4.metal");
+        let p_sel = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_select", false, None).expect("p_sel");
+        let p_qsa = ctx.make_pipeline(&lib, "q4_fa_attn_batch_qsa", false, None).expect("p_qsa");
+        assert_eq!(
+            p_qsa.maxTotalThreadsPerThreadgroup(),
+            1024,
+            "q4_fa_attn_batch_qsa spilled registers"
+        );
+
+        let pos0: usize = 3072; // 768 complete history blocks (> 512)
+        let b: usize = 13; // 4 groups (last group partial: 1 token!)
+        let tot_seq = pos0 + b;
+        let n_pages = (tot_seq + 255) / 256;
+        let num_groups = (b + 3) / 4;
+        let stride = (((pos0 + b) / 4) + 63) & !63;
+        let kv_page_bytes = 2 * 256 * 256 * 2;
+        let blk_page_bytes = 64 * 128 * 2;
+
+        let b_idx_qk = ctx.alloc_shared(b * 640 * 4).unwrap();
+        let b_idx_qnorm = ctx.alloc_shared(128 * 4).unwrap();
+        let b_q = ctx.alloc_shared(b * 4096 * 4).unwrap();
+        let b_qraw = ctx.alloc_shared(b * 8192 * 4).unwrap();
+        let b_out = ctx.alloc_shared(b * 4096 * 4).unwrap();
+        let b_scores = ctx.alloc_shared(num_groups * stride * 4).unwrap();
+        let b_blks = ctx.alloc_shared(num_groups * 512 * 4).unwrap();
+        let b_ktbl = ctx.alloc_shared(n_pages * 8).unwrap();
+        let b_vtbl = ctx.alloc_shared(n_pages * 8).unwrap();
+        let b_blktbl = ctx.alloc_shared(n_pages * 8).unwrap();
+        let mut k_pages = Vec::with_capacity(n_pages);
+        let mut v_pages = Vec::with_capacity(n_pages);
+        let mut blk_pages = Vec::with_capacity(n_pages);
+        for _ in 0..n_pages {
+            k_pages.push(ctx.alloc_shared(kv_page_bytes).unwrap());
+            v_pages.push(ctx.alloc_shared(kv_page_bytes).unwrap());
+            blk_pages.push(ctx.alloc_shared(blk_page_bytes).unwrap());
+        }
+        let b_args_sel = ctx.alloc_shared(64).unwrap();
+        let b_args_attn = ctx.alloc_shared(64).unwrap();
+        ctx.commit_residency();
+
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 1.2
+        };
+        let f32_to_f16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let frac = bits & 0x7F_FFFF;
+            if exp <= 0 { sign } else if exp >= 31 { sign | 0x7BFF }
+            else { sign | ((exp as u16) << 10) | ((frac >> 13) as u16) }
+        };
+
+        let idx_qk_cpu: Vec<f32> = (0..b * 640).map(|_| next_f()).collect();
+        let idx_qnorm_cpu: Vec<f32> = (0..128).map(|_| 0.8 + next_f() * 0.2).collect();
+        let q_cpu: Vec<f32> = (0..b * 4096).map(|_| next_f()).collect();
+        let qraw_cpu: Vec<f32> = (0..b * 8192).map(|_| next_f()).collect();
+        let n_all_blks = (tot_seq + 3) / 4;
+        let blk_k_cpu: Vec<f32> = (0..n_all_blks * 128).map(|_| next_f()).collect();
+        let k_cpu: Vec<f32> = (0..2 * tot_seq * 256).map(|_| next_f()).collect();
+        let v_cpu: Vec<f32> = (0..2 * tot_seq * 256).map(|_| next_f()).collect();
+
+        buf_slice_mut::<f32>(&b_idx_qk, idx_qk_cpu.len()).copy_from_slice(&idx_qk_cpu);
+        buf_slice_mut::<f32>(&b_idx_qnorm, 128).copy_from_slice(&idx_qnorm_cpu);
+        buf_slice_mut::<f32>(&b_q, q_cpu.len()).copy_from_slice(&q_cpu);
+        buf_slice_mut::<f32>(&b_qraw, qraw_cpu.len()).copy_from_slice(&qraw_cpu);
+        for p in 0..n_pages {
+            buf_slice_mut::<u64>(&b_ktbl, n_pages)[p] = k_pages[p].gpuAddress();
+            buf_slice_mut::<u64>(&b_vtbl, n_pages)[p] = v_pages[p].gpuAddress();
+            buf_slice_mut::<u64>(&b_blktbl, n_pages)[p] = blk_pages[p].gpuAddress();
+        }
+        for blk in 0..n_all_blks {
+            let dst = buf_slice_mut::<u16>(&blk_pages[blk >> 6], 64 * 128);
+            for d in 0..128 {
+                dst[(blk & 63) * 128 + d] = f32_to_f16(blk_k_cpu[blk * 128 + d]);
+            }
+        }
+        for h in 0..2 {
+            for t in 0..tot_seq {
+                let dst_k = buf_slice_mut::<u16>(&k_pages[t >> 8], 2 * 256 * 256);
+                let dst_v = buf_slice_mut::<u16>(&v_pages[t >> 8], 2 * 256 * 256);
+                let ti = t & 255;
+                for d in 0..256 {
+                    dst_k[(h * 256 + ti) * 256 + d] = f32_to_f16(k_cpu[(h * tot_seq + t) * 256 + d]);
+                    dst_v[(h * 256 + ti) * 256 + d] = f32_to_f16(v_cpu[(h * tot_seq + t) * 256 + d]);
+                }
+            }
+        }
+
+        buf_slice_mut::<BatchArgs>(&b_args_sel, 1)[0] = BatchArgs {
+            b: b as u32, m: stride as u32, k: 0, pos0: pos0 as u32, max_seq: 4096, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+        buf_slice_mut::<BatchArgs>(&b_args_attn, 1)[0] = BatchArgs {
+            b: b as u32, m: 4096, k: 256, pos0: pos0 as u32, max_seq: 4096, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&p_sel);
+        ctx.bind_buf(&b_idx_qk, 0, 0);
+        ctx.bind_buf(&b_idx_qnorm, 0, 1);
+        ctx.bind_buf(&b_blktbl, 0, 2);
+        ctx.bind_buf(&b_scores, 0, 3);
+        ctx.bind_buf(&b_blks, 0, 4);
+        ctx.bind_buf(&b_args_sel, 0, 5);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(num_groups, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_qsa);
+        ctx.bind_buf(&b_q, 0, 0);
+        ctx.bind_buf(&b_qraw, 0, 1);
+        ctx.bind_buf(&b_ktbl, 0, 2);
+        ctx.bind_buf(&b_vtbl, 0, 3);
+        ctx.bind_buf(&b_out, 0, 4);
+        ctx.bind_buf(&b_args_attn, 0, 5);
+        ctx.bind_buf(&b_blks, 0, 6);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, num_groups, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        // CPU reference: verify selected blocks + exact FlashAttention-2 output on those blocks + local tail!
+        let gpu_blks = buf_slice::<u32>(&b_blks, num_groups * 512);
+        let got = buf_slice::<f32>(&b_out, b * 4096);
+        let mut max_err = 0.0f32;
+        let inv_sq = 1.0f32 / 128.0f32.sqrt();
+        for g in 0..num_groups {
+            let b0 = g * 4;
+            let b_end = (b0 + 4).min(b);
+            let n_hist = (pos0 + b0) / 4;
+            // Verify every selected block is in bounds and distinct
+            let sel = &gpu_blks[g * 512..(g + 1) * 512];
+            let mut uniq = std::collections::BTreeSet::new();
+            for &blk in sel {
+                assert!((blk as usize) < n_hist, "selected block {blk} >= n_hist {n_hist}");
+                assert!(uniq.insert(blk), "duplicate block {blk} in group {g}");
+            }
+            // Spot-check top-1 block matches CPU score argmax!
+            let mut best_cpu_blk = 0usize;
+            let mut best_cpu_sc = -1.0f32;
+            let mut q_rot = vec![vec![0.0f32; 4 * 128]; b_end - b0];
+            for tok in 0..(b_end - b0) {
+                let pos_f = (pos0 + b0 + tok) as f32;
+                for h in 0..4 {
+                    let src = &idx_qk_cpu[(b0 + tok) * 640 + h * 128..(b0 + tok) * 640 + (h + 1) * 128];
+                    let sq: f32 = src.iter().map(|x| x * x).sum();
+                    let inv_rms = 1.0 / (sq / 128.0 + 1e-6).sqrt();
+                    let mut tmp = [0.0f32; 128];
+                    for d in 0..128 {
+                        tmp[d] = src[d] * inv_rms * idx_qnorm_cpu[d];
+                    }
+                    for d in 0..128 {
+                        let v = if d < 32 {
+                            let a = pos_f * inv_freqs[d];
+                            tmp[d] * a.cos() - tmp[d + 32] * a.sin()
+                        } else if d < 64 {
+                            let a = pos_f * inv_freqs[d - 32];
+                            tmp[d] * a.cos() + tmp[d - 32] * a.sin()
+                        } else {
+                            tmp[d]
+                        };
+                        q_rot[tok][h * 128 + d] = v * inv_sq;
+                    }
+                }
+            }
+            for blk in 0..n_hist {
+                let kb = &blk_k_cpu[blk * 128..(blk + 1) * 128];
+                let mut best_t = 0.0f32;
+                for tok in 0..(b_end - b0) {
+                    let mut s_tok = 0.0f32;
+                    for h in 0..4 {
+                        let mut dp = 0.0f32;
+                        for d in 0..128 {
+                            dp += q_rot[tok][h * 128 + d] * kb[d];
+                        }
+                        s_tok += dp.max(0.0);
+                    }
+                    best_t = best_t.max(s_tok);
+                }
+                if best_t > best_cpu_sc {
+                    best_cpu_sc = best_t;
+                    best_cpu_blk = blk;
+                }
+            }
+            assert!(
+                uniq.contains(&(best_cpu_blk as u32)),
+                "top CPU block {best_cpu_blk} missing from GPU top-512 in group {g}"
+            );
+
+            // Compute exact sparse attention on GPU's selected 512 blocks + local blocks for each token in group
+            let first_local = (pos0 + b0) / 4;
+            let last_local = (pos0 + b_end - 1) / 4;
+            let mut visit_t = Vec::with_capacity((512 + 2) * 4);
+            for &blk in sel {
+                for off in 0..4 {
+                    visit_t.push(blk as usize * 4 + off);
+                }
+            }
+            for lb in first_local..=last_local {
+                for off in 0..4 {
+                    visit_t.push(lb * 4 + off);
+                }
+            }
+            for bi in b0..b_end {
+                let sl = pos0 + bi + 1;
+                for hq in 0..16 {
+                    let hkv = hq >> 3;
+                    let mut scores = Vec::with_capacity(visit_t.len());
+                    let mut mx = f32::NEG_INFINITY;
+                    for &t in &visit_t {
+                        if t < sl {
+                            let mut dot = 0.0f32;
+                            for d in 0..256 {
+                                dot += q_cpu[bi * 4096 + hq * 256 + d] * k_cpu[(hkv * tot_seq + t) * 256 + d];
+                            }
+                            let sc = dot * 0.0625;
+                            mx = mx.max(sc);
+                            scores.push((t, sc));
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    let mut acc = [0.0f32; 256];
+                    for (t, sc) in scores {
+                        let p = (sc - mx).exp();
+                        sum += p;
+                        for d in 0..256 {
+                            acc[d] += p * v_cpu[(hkv * tot_seq + t) * 256 + d];
+                        }
+                    }
+                    for d in 0..256 {
+                        let g_sig = 1.0 / (1.0 + (-qraw_cpu[bi * 8192 + hq * 512 + 256 + d]).exp());
+                        let ref_v = (acc[d] / sum) * g_sig;
+                        max_err = max_err.max((got[bi * 4096 + hq * 256 + d] - ref_v).abs());
+                    }
+                }
+            }
+        }
+        assert!(max_err < 3e-3, "q4_fa_attn_batch_qsa max_err={max_err}");
+        eprintln!(
+            "q4_fa_attn_batch_qsa Sparse QSA Prefill: max_err={max_err:.6}, max_threads_per_tg={}, tg_mem={}",
+            p_qsa.maxTotalThreadsPerThreadgroup(),
+            p_qsa.staticThreadgroupMemoryLength()
         );
     }
 }

@@ -582,6 +582,51 @@ struct ActiveSlot {
     done: bool,
 }
 
+fn should_require_post_think_content(
+    in_thinking: bool,
+    has_non_empty_content: bool,
+    started_in_thinking: bool,
+    think_tokens_used: usize,
+) -> bool {
+    !in_thinking && !has_non_empty_content && (started_in_thinking || think_tokens_used > 0)
+}
+
+fn draft_seq_allowed_while_thinking<F>(
+    drafts: &[u32],
+    think_end_id: Option<u32>,
+    eos_ids: &[u32],
+    think_tokens_used: usize,
+    budget: Option<usize>,
+    mut is_non_whitespace: F,
+) -> bool
+where
+    F: FnMut(u32) -> bool,
+{
+    let mut used = think_tokens_used;
+    let mut saw_end = false;
+    let mut saw_post_think_content = false;
+    for &dt in drafts {
+        if !saw_end {
+            if think_end_id == Some(dt) {
+                saw_end = true;
+                continue;
+            }
+            if budget.is_some_and(|b| used >= b) {
+                return false;
+            }
+            used += 1;
+        } else {
+            if eos_ids.contains(&dt) && !saw_post_think_content {
+                return false;
+            }
+            if !saw_post_think_content && is_non_whitespace(dt) {
+                saw_post_think_content = true;
+            }
+        }
+    }
+    true
+}
+
 impl ActiveSlot {
     fn thinking_budget_exhausted(&self) -> bool {
         self.splitter.in_thinking()
@@ -591,16 +636,16 @@ impl ActiveSlot {
                 .is_some_and(|budget| self.think_tokens_used >= budget)
     }
 
-    /// True right after a `thinking_budget` cap closes `</think>` until the model
-    /// emits at least one non-whitespace visible content token (preventing reflexive
-    /// empty EOS completions immediately after an interrupted thought).
+    /// True right after `</think>` closes (whether naturally or via `thinking_budget`)
+    /// until the model emits at least one non-whitespace visible content token
+    /// (preventing reflexive empty EOS completions immediately after thinking).
     fn needs_post_think_content(&self) -> bool {
-        !self.splitter.in_thinking()
-            && !self.has_non_empty_content
-            && self
-                .job
-                .thinking_budget
-                .is_some_and(|budget| self.think_tokens_used >= budget)
+        should_require_post_think_content(
+            self.splitter.in_thinking(),
+            self.has_non_empty_content,
+            self.job.started_in_thinking,
+            self.think_tokens_used,
+        )
     }
 
     fn has_active_guard(&self) -> bool {
@@ -656,22 +701,20 @@ impl ActiveSlot {
         tok
     }
 
-    fn can_accept_draft_seq(&self, drafts: &[u32], tokenizer: &QwenTokenizer) -> bool {
+    fn can_accept_draft_seq(&self, drafts: &[u32], tokenizer: &QwenTokenizer, eos_ids: &[u32]) -> bool {
         if self.splitter.in_thinking() {
-            if let Some(budget) = self.job.thinking_budget {
-                let end_id = tokenizer.think_end_id();
-                let mut used = self.think_tokens_used;
-                for &dt in drafts {
-                    if end_id == Some(dt) {
-                        return true;
-                    }
-                    if used >= budget {
-                        return false;
-                    }
-                    used += 1;
-                }
-            }
-            return true;
+            return draft_seq_allowed_while_thinking(
+                drafts,
+                tokenizer.think_end_id(),
+                eos_ids,
+                self.think_tokens_used,
+                self.job.thinking_budget,
+                |dt| {
+                    tokenizer
+                        .decode(&[dt], true)
+                        .is_ok_and(|p| p.chars().any(|c| !c.is_whitespace()))
+                },
+            );
         }
         if self.needs_post_think_content() {
             return false;
@@ -1657,8 +1700,10 @@ fn step_single_slot_quantum(
             crate::mtp::SpecPlan::Abort
         };
 
-        if slot.has_active_guard() && plan != crate::mtp::SpecPlan::Abort {
-            if !slot.can_accept_draft_seq(&draft_buf, tokenizer) {
+        if (slot.has_active_guard() || slot.splitter.in_thinking())
+            && plan != crate::mtp::SpecPlan::Abort
+        {
+            if !slot.can_accept_draft_seq(&draft_buf, tokenizer, &eos_ids) {
                 if used_mtp {
                     mtp_aborted = true;
                     used_mtp = false;
@@ -5001,5 +5046,49 @@ mod models_api_tests {
         assert_eq!(sinter["loaded"], json!(true));
         assert_eq!(sinter["supports_vision"], json!(false));
         assert_eq!(sinter["supports_thinking_budget"], json!(true));
+    }
+
+    #[test]
+    fn post_think_guard_blocks_eos_after_natural_and_budget_think_close() {
+        // Still inside <think> -> post-think guard inactive
+        assert!(!should_require_post_think_content(true, false, true, 12));
+        // Natural </think> close well below budget -> post-think guard MUST activate
+        assert!(should_require_post_think_content(false, false, true, 12));
+        // Non-thinking prompt -> post-think guard stays inactive
+        assert!(!should_require_post_think_content(false, false, false, 0));
+        // Once non-whitespace visible content arrives -> post-think guard deactivates
+        assert!(!should_require_post_think_content(false, true, true, 12));
+
+        // Speculative draft batches crossing </think> into EOS with only whitespace must be rejected
+        const THINK_END: u32 = 151668;
+        const EOS: u32 = 151645;
+        const NL: u32 = 198;
+        const TEXT: u32 = 42;
+        assert!(!draft_seq_allowed_while_thinking(
+            &[10, THINK_END, NL, EOS],
+            Some(THINK_END),
+            &[EOS],
+            12,
+            Some(1024),
+            |dt| dt == TEXT,
+        ));
+        // Speculative draft crossing </think> into real non-whitespace content then EOS is allowed
+        assert!(draft_seq_allowed_while_thinking(
+            &[10, THINK_END, NL, TEXT, EOS],
+            Some(THINK_END),
+            &[EOS],
+            12,
+            Some(1024),
+            |dt| dt == TEXT,
+        ));
+        // Speculative draft exceeding thinking_budget without closing </think> is rejected
+        assert!(!draft_seq_allowed_while_thinking(
+            &[10, 11, 12],
+            Some(THINK_END),
+            &[EOS],
+            1022,
+            Some(1024),
+            |dt| dt == TEXT,
+        ));
     }
 }

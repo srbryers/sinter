@@ -3840,7 +3840,7 @@ impl Qwen4Engine {
             hc_normed: ctx.alloc_shared(bmax * HC_DIM * 4)?,
             hc_normed_f16: ctx.alloc_shared(bmax * HC_DIM * 2)?,
             hc_down: ctx.alloc_shared(bmax * 260 * 4)?,
-            hc_w_low: ctx.alloc_shared(bmax * 256 * 4)?,
+            hc_w_low: ctx.alloc_shared(bmax * 256 * 2)?,
             hc_w_up: ctx.alloc_shared(bmax * HC_DIM * 4)?,
             hc_inject: ctx.alloc_shared(bmax * 4 * 4)?,
             x_in: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
@@ -5702,7 +5702,7 @@ impl Qwen4Engine {
                     ctx.barrier_dispatch(&enc);
 
                     let a4 = push_args(8192, 256, pos0);
-                    enc.setComputePipelineState(&self.p_gemm_mma_64x128);
+                    enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     ctx.bind_addr($hc.up.packed, 0);
                     ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
                     ctx.bind_buf(&self.pf.hc_w_up, 0, 2);
@@ -5976,6 +5976,7 @@ impl Qwen4Engine {
                         ctx.bind_buf(&self.pf.attn_out, 0, 4);
                         ctx.bind_buf(&self.pf.args_ring, aat, 5);
                         ctx.bind_buf(&self.pf.qsa_blocks, 0, 6);
+                        ctx.bind_buf(&self.pf.attn_out_f16, 0, 7);
                         enc.setArgumentTable(Some(&ctx.arg_table));
                         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, qsa_num_groups, 1), mtl_size(256, 1, 1));
                         ctx.barrier_dispatch(&enc);
@@ -5989,16 +5990,17 @@ impl Qwen4Engine {
                         ctx.bind_buf(&self.kv_v_caches[fi], 0, 3);
                         ctx.bind_buf(&self.pf.attn_out, 0, 4);
                         ctx.bind_buf(&self.pf.args_ring, aat, 5);
+                        ctx.bind_buf(&self.pf.attn_out_f16, 0, 6);
                         enc.setArgumentTable(Some(&ctx.arg_table));
                         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (b + 3) / 4, 1), mtl_size(256, 1, 1));
                         ctx.barrier_dispatch(&enc);
                     }
 
-                    // o_proj [2048, 4096]
+                    // o_proj [2048, 4096] reading FP16 attn_out shadow
                     let ao = push_args(2048, 4096, pos0);
-                    enc.setComputePipelineState(&self.p_gemm_mma_64x128);
+                    enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     ctx.bind_addr(o_proj.packed, 0);
-                    ctx.bind_buf(&self.pf.attn_out, 0, 1);
+                    ctx.bind_buf(&self.pf.attn_out_f16, 0, 1);
                     ctx.bind_buf(&self.pf.block_out, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, ao, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
@@ -6200,7 +6202,7 @@ impl Qwen4Engine {
             ctx.barrier_dispatch(&enc);
 
             let a4 = push_args(8192, 256, pos0);
-            enc.setComputePipelineState(&self.p_gemm_mma_64x128);
+            enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
             ctx.bind_addr(fhc.up.packed, 0);
             ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
             ctx.bind_buf(&self.pf.hc_w_up, 0, 2);
@@ -6423,7 +6425,7 @@ impl Qwen4Engine {
             ctx.barrier_dispatch(&enc);
 
             let a4 = push_args(b as u32, 8192, 256, pos0);
-            enc.setComputePipelineState(&self.p_gemm_mma_64x128_q4);
+            enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x_q4);
             ctx.bind_addr(mtp.weights.attn_hc_up.packed, 0);
             ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
             ctx.bind_buf(&self.pf.hc_w_up, 0, 2);
@@ -10037,6 +10039,8 @@ mod tests {
         buf_slice_mut::<BatchArgs>(&b_args, 1)[0] = BatchArgs {
             b: b as u32, m: 4096, k: 256, pos0: pos0 as u32, max_seq: 512, eps: 1e-6, add_residual: 0, _pad: 0,
         };
+        let b_out_f16 = ctx.alloc_shared(b * 4096 * 2).unwrap();
+        ctx.commit_residency();
         let cb = ctx.new_command_buffer4().unwrap();
         let enc = cb.computeCommandEncoder().unwrap();
         enc.setComputePipelineState(&p_attn);
@@ -10046,6 +10050,7 @@ mod tests {
         ctx.bind_buf(&b_vtbl, 0, 3);
         ctx.bind_buf(&b_out, 0, 4);
         ctx.bind_buf(&b_args, 0, 5);
+        ctx.bind_buf(&b_out_f16, 0, 6);
         enc.setArgumentTable(Some(&ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (b + 3) / 4, 1), mtl_size(256, 1, 1));
         enc.endEncoding();
@@ -10098,6 +10103,7 @@ mod tests {
         let b_qb = ctx.alloc_shared(bench_b * 4096 * 4).unwrap();
         let b_qrb = ctx.alloc_shared(bench_b * 8192 * 4).unwrap();
         let b_ob = ctx.alloc_shared(bench_b * 4096 * 4).unwrap();
+        let b_ob_f16 = ctx.alloc_shared(bench_b * 4096 * 2).unwrap();
         let b_ktb = ctx.alloc_shared(72 * 8).unwrap();
         let b_vtb = ctx.alloc_shared(72 * 8).unwrap();
         ctx.commit_residency();
@@ -10118,6 +10124,7 @@ mod tests {
         ctx.bind_buf(&b_vtb, 0, 3);
         ctx.bind_buf(&b_ob, 0, 4);
         ctx.bind_buf(&b_args, 0, 5);
+        ctx.bind_buf(&b_ob_f16, 0, 6);
         enc2.setArgumentTable(Some(&ctx.arg_table));
         enc2.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (bench_b + 3) / 4, 1), mtl_size(256, 1, 1));
         enc2.endEncoding();
@@ -10248,6 +10255,8 @@ mod tests {
             b: b as u32, m: 4096, k: 256, pos0: pos0 as u32, max_seq: 4096, eps: 1e-6, add_residual: 0, _pad: 0,
         };
 
+        let b_out_f16 = ctx.alloc_shared(b * 4096 * 2).unwrap();
+        ctx.commit_residency();
         let cb = ctx.new_command_buffer4().unwrap();
         let enc = cb.computeCommandEncoder().unwrap();
         enc.setComputePipelineState(&p_sel);
@@ -10269,6 +10278,7 @@ mod tests {
         ctx.bind_buf(&b_out, 0, 4);
         ctx.bind_buf(&b_args_attn, 0, 5);
         ctx.bind_buf(&b_blks, 0, 6);
+        ctx.bind_buf(&b_out_f16, 0, 7);
         enc.setArgumentTable(Some(&ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, num_groups, 1), mtl_size(256, 1, 1));
         enc.endEncoding();
@@ -11014,7 +11024,7 @@ mod tests {
                 enc.setComputePipelineState(&p_qsa_attn);
                 ctx.bind_buf(&z_big, 0, 0); ctx.bind_buf(&x_big, 0, 1); ctx.bind_buf(&kv_tbl, 0, 2);
                 ctx.bind_buf(&kv_tbl, 0, 3); ctx.bind_buf(&y_big, 0, 4); ctx.bind_buf(&args, 0, 5);
-                ctx.bind_buf(&qsa_blocks, 0, 6);
+                ctx.bind_buf(&qsa_blocks, 0, 6); ctx.bind_buf(&x_big, 0, 7);
                 enc.setArgumentTable(Some(&ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, 256, 1), mtl_size(256, 1, 1));
             });

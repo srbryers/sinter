@@ -2466,56 +2466,109 @@ kernel void q4_gemm_mma_tpl(
         for (uint j = 0u; j < 2u; ++j)
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    for (uint k0 = 0u; k0 < K; k0 += 32u) {
-        // Load As[64, 32] from X[m_base..+64, k0..+32]: 256 threads x 8 elems (2x half4 TG stores!)
-        {
-            const uint r = tid >> 2;          // 0..63
-            const uint c = (tid & 3u) * 8u;   // 0, 8, 16, 24
-            const uint gm = m_base + r;
-            threadgroup half4* dst4 = (threadgroup half4*)(As + r * 40u + c);
-            if (gm < args.B) {
-                if constexpr (HALF_X) {
-                    device const half4* src = (device const half4*)(((device const half*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + c));
-                    dst4[0] = src[0];
-                    dst4[1] = src[1];
-                } else {
-                    device const float4* src = (device const float4*)(((device const float*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + c));
-                    dst4[0] = half4(src[0]);
-                    dst4[1] = half4(src[1]);
-                }
+    const uint a_r = tid >> 2;          // 0..63
+    const uint a_c = (tid & 3u) * 8u;   // 0, 8, 16, 24
+    const uint gm = m_base + a_r;
+    const uint b_r = tid >> 2;          // 0..63
+    const uint c_word = tid & 3u;       // 0..3
+    const uint gn = n_base + b_r;
+    const bool a_valid = (gm < args.B);
+    const bool b_valid = (gn < args.M);
+    device const uchar* bp = b_valid ? (packed + (ulong)gn * row_bytes) : packed;
+    threadgroup half4* a_dst4 = (threadgroup half4*)(As + a_r * 40u + a_c);
+    threadgroup half4* b_dst4 = (threadgroup half4*)(Bs + b_r * 40u + c_word * 8u);
+
+    // Group-level K=64 software-pipelined loop: 1 sb load per 64 weights (50% fewer sb loads!)
+    // + register-prefetched sub-tile 1 loads overlapped with sub-tile 0 MMA!
+    for (uint g = 0u; g < num_groups; ++g) {
+        const uint k0 = g << 6;
+        // Load sub-tile 0 (k0..k0+32) + prefetch sub-tile 1 (k0+32..k0+64) weights & sb!
+        half hsc = half(0.0h), hbi = half(0.0h);
+        uint w1_q4 = 0u;
+        if (b_valid) {
+            const bfloat2 sb = ((device const bfloat2*)bp)[g];
+            hsc = half(float(sb.x));
+            hbi = half(float(sb.y));
+            if constexpr (BITS == 8u) {
+                device const uchar* qp = bp + sb_bytes + k0 + c_word * 8u;
+                b_dst4[0] = fma(half4(half(qp[0]), half(qp[1]), half(qp[2]), half(qp[3])), hsc, hbi);
+                b_dst4[1] = fma(half4(half(qp[4]), half(qp[5]), half(qp[6]), half(qp[7])), hsc, hbi);
             } else {
-                dst4[0] = half4(0.0h);
-                dst4[1] = half4(0.0h);
+                device const uint* wp = (device const uint*)(bp + sb_bytes);
+                const uint w0_q4 = wp[(k0 >> 3) + c_word];
+                w1_q4 = wp[((k0 + 32u) >> 3) + c_word];
+                b_dst4[0] = fma(half4(half(w0_q4 & 0xFu), half((w0_q4 >> 4u) & 0xFu), half((w0_q4 >> 8u) & 0xFu), half((w0_q4 >> 12u) & 0xFu)), hsc, hbi);
+                b_dst4[1] = fma(half4(half((w0_q4 >> 16u) & 0xFu), half((w0_q4 >> 20u) & 0xFu), half((w0_q4 >> 24u) & 0xFu), half((w0_q4 >> 28u) & 0xFu)), hsc, hbi);
             }
+        } else {
+            b_dst4[0] = half4(0.0h);
+            b_dst4[1] = half4(0.0h);
         }
-        // Dequantize Bs[64, 32] (stored row-major as [n, k] -> we load transposed into MMA!)
-        {
-            const uint r = tid >> 2;          // 0..63 (row of W = output feature)
-            const uint c_word = tid & 3u;     // 0..3 (4 words = 32 nibbles)
-            const uint gn = n_base + r;
-            threadgroup half4* dst4 = (threadgroup half4*)(Bs + r * 40u + c_word * 8u);
-            if (gn < args.M) {
-                device const uchar* p = packed + (ulong)gn * row_bytes;
-                const uint g = k0 >> 6;
-                const bfloat2 sb = ((device const bfloat2*)p)[g];
-                const half hsc = half(float(sb.x)), hbi = half(float(sb.y));
-                if constexpr (BITS == 8u) {
-                    device const uchar* qp = p + sb_bytes + k0 + c_word * 8u;
-                    dst4[0] = fma(half4(half(qp[0]), half(qp[1]), half(qp[2]), half(qp[3])), hsc, hbi);
-                    dst4[1] = fma(half4(half(qp[4]), half(qp[5]), half(qp[6]), half(qp[7])), hsc, hbi);
-                } else {
-                    const uint word_idx = (k0 >> 3) + c_word;
-                    const uint word = ((device const uint*)(p + sb_bytes))[word_idx];
-                    dst4[0] = fma(half4(half(word & 0xFu), half((word >> 4u) & 0xFu), half((word >> 8u) & 0xFu), half((word >> 12u) & 0xFu)), hsc, hbi);
-                    dst4[1] = fma(half4(half((word >> 16u) & 0xFu), half((word >> 20u) & 0xFu), half((word >> 24u) & 0xFu), half((word >> 28u) & 0xFu)), hsc, hbi);
-                }
+        half4 a1_0 = half4(0.0h), a1_1 = half4(0.0h);
+        if (a_valid) {
+            if constexpr (HALF_X) {
+                device const half4* src0 = (device const half4*)(((device const half*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
+                a_dst4[0] = src0[0];
+                a_dst4[1] = src0[1];
+                device const half4* src1 = src0 + 8;
+                a1_0 = src1[0];
+                a1_1 = src1[1];
             } else {
-                dst4[0] = half4(0.0h);
-                dst4[1] = half4(0.0h);
+                device const float4* src0 = (device const float4*)(((device const float*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
+                a_dst4[0] = half4(src0[0]);
+                a_dst4[1] = half4(src0[1]);
+                device const float4* src1 = src0 + 8;
+                a1_0 = half4(src1[0]);
+                a1_1 = half4(src1[1]);
+            }
+        } else {
+            a_dst4[0] = half4(0.0h);
+            a_dst4[1] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Sub-tile 0 MMA (overlaps DRAM latency of prefetched a1_0/a1_1/w1_q4!)
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> ma[4];
+            simdgroup_matrix<half, 8, 8> mb[2];
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                simdgroup_load(ma[i], As + (sg_row + i * 8u) * 40u + kk, 40u);
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j) {
+                simdgroup_load(mb[j], Bs + (sg_col + j * 8u) * 40u + kk, 40u, 0, true);
+            }
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                #pragma unroll
+                for (uint j = 0u; j < 2u; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // Sub-tile 1 store from registers (0 sb loads, 0 Q4/X DRAM loads!)
+        a_dst4[0] = a1_0;
+        a_dst4[1] = a1_1;
+        if (b_valid) {
+            if constexpr (BITS == 8u) {
+                device const uchar* qp = bp + sb_bytes + (k0 + 32u) + c_word * 8u;
+                b_dst4[0] = fma(half4(half(qp[0]), half(qp[1]), half(qp[2]), half(qp[3])), hsc, hbi);
+                b_dst4[1] = fma(half4(half(qp[4]), half(qp[5]), half(qp[6]), half(qp[7])), hsc, hbi);
+            } else {
+                b_dst4[0] = fma(half4(half(w1_q4 & 0xFu), half((w1_q4 >> 4u) & 0xFu), half((w1_q4 >> 8u) & 0xFu), half((w1_q4 >> 12u) & 0xFu)), hsc, hbi);
+                b_dst4[1] = fma(half4(half((w1_q4 >> 16u) & 0xFu), half((w1_q4 >> 20u) & 0xFu), half((w1_q4 >> 24u) & 0xFu), half((w1_q4 >> 28u) & 0xFu)), hsc, hbi);
+            }
+        } else {
+            b_dst4[0] = half4(0.0h);
+            b_dst4[1] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Sub-tile 1 MMA
         #pragma unroll
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_matrix<half, 8, 8> ma[4];
@@ -2660,57 +2713,116 @@ kernel void q4_gemm_mma_64x128_tpl(
 
     const uint a_r = tid >> 2;
     const uint a_c = (tid & 3u) * 8u;
+    const uint gm = m_base + a_r;
     const uint b_r = tid >> 1;
     const uint b_half = tid & 1u;
+    const uint gn = n_base + b_r;
+    const bool a_valid = (gm < args.B);
+    const bool b_valid = (gn < args.M);
+    device const uchar* bp = b_valid ? (packed + (ulong)gn * row_bytes) : packed;
+    threadgroup half4* a_dst4 = (threadgroup half4*)(As + a_r * 40u + a_c);
+    threadgroup half4* b_dst4 = (threadgroup half4*)(Bs + b_r * 40u + b_half * 16u);
 
-    for (uint k0 = 0u; k0 < K; k0 += 32u) {
-        {
-            const uint gm = m_base + a_r;
-            threadgroup half4* dst4 = (threadgroup half4*)(As + a_r * 40u + a_c);
-            if (gm < args.B) {
-                if constexpr (HALF_X) {
-                    device const half4* src = (device const half4*)(((device const half*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
-                    dst4[0] = src[0];
-                    dst4[1] = src[1];
-                } else {
-                    device const float4* src = (device const float4*)(((device const float*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
-                    dst4[0] = half4(src[0]);
-                    dst4[1] = half4(src[1]);
+    // Group-level K=64 software-pipelined loop: 1 sb load per 64 weights (50% fewer sb loads!)
+    // + register-prefetched sub-tile 1 loads overlapped with sub-tile 0's 64 MMA ops!
+    for (uint g = 0u; g < num_groups; ++g) {
+        const uint k0 = g << 6;
+        half hsc = half(0.0h), hbi = half(0.0h);
+        uint2 w2_next = uint2(0u);
+        if (b_valid) {
+            const bfloat2 sb = ((device const bfloat2*)bp)[g];
+            hsc = half(float(sb.x));
+            hbi = half(float(sb.y));
+            if constexpr (BITS == 8u) {
+                device const uchar* qp = bp + sb_bytes + k0 + b_half * 16u;
+                #pragma unroll
+                for (uint q = 0u; q < 4u; ++q) {
+                    b_dst4[q] = fma(half4(half(qp[q*4u]), half(qp[q*4u+1u]), half(qp[q*4u+2u]), half(qp[q*4u+3u])), hsc, hbi);
                 }
             } else {
-                dst4[0] = half4(0.0h);
-                dst4[1] = half4(0.0h);
+                device const uchar* wp = bp + sb_bytes + (k0 >> 1) + b_half * 8u;
+                const uint2 w2 = *(device const uint2*)wp;
+                w2_next = *(device const uint2*)(wp + 16u);
+                const uint w0 = w2.x;
+                b_dst4[0] = fma(half4(half(w0 & 0xFu), half((w0 >> 4u) & 0xFu), half((w0 >> 8u) & 0xFu), half((w0 >> 12u) & 0xFu)), hsc, hbi);
+                b_dst4[1] = fma(half4(half((w0 >> 16u) & 0xFu), half((w0 >> 20u) & 0xFu), half((w0 >> 24u) & 0xFu), half((w0 >> 28u) & 0xFu)), hsc, hbi);
+                const uint w1 = w2.y;
+                b_dst4[2] = fma(half4(half(w1 & 0xFu), half((w1 >> 4u) & 0xFu), half((w1 >> 8u) & 0xFu), half((w1 >> 12u) & 0xFu)), hsc, hbi);
+                b_dst4[3] = fma(half4(half((w1 >> 16u) & 0xFu), half((w1 >> 20u) & 0xFu), half((w1 >> 24u) & 0xFu), half((w1 >> 28u) & 0xFu)), hsc, hbi);
             }
+        } else {
+            b_dst4[0] = half4(0.0h); b_dst4[1] = half4(0.0h); b_dst4[2] = half4(0.0h); b_dst4[3] = half4(0.0h);
         }
-        {
-            const uint gn = n_base + b_r;
-            threadgroup half4* dst4 = (threadgroup half4*)(Bs + b_r * 40u + b_half * 16u);
-            if (gn < args.M) {
-                device const uchar* p = packed + (ulong)gn * row_bytes;
-                const uint g = k0 >> 6;
-                const bfloat2 sb = ((device const bfloat2*)p)[g];
-                const half hsc = half(float(sb.x)), hbi = half(float(sb.y));
-                if constexpr (BITS == 8u) {
-                    device const uchar* qp = p + sb_bytes + k0 + b_half * 16u;
-                    #pragma unroll
-                    for (uint q = 0u; q < 4u; ++q) {
-                        dst4[q] = fma(half4(half(qp[q*4u]), half(qp[q*4u+1u]), half(qp[q*4u+2u]), half(qp[q*4u+3u])), hsc, hbi);
-                    }
-                } else {
-                    const uint2 w2 = *(device const uint2*)(p + sb_bytes + (k0 >> 1) + b_half * 8u);
-                    const uint w0 = w2.x;
-                    dst4[0] = fma(half4(half(w0 & 0xFu), half((w0 >> 4u) & 0xFu), half((w0 >> 8u) & 0xFu), half((w0 >> 12u) & 0xFu)), hsc, hbi);
-                    dst4[1] = fma(half4(half((w0 >> 16u) & 0xFu), half((w0 >> 20u) & 0xFu), half((w0 >> 24u) & 0xFu), half((w0 >> 28u) & 0xFu)), hsc, hbi);
-                    const uint w1 = w2.y;
-                    dst4[2] = fma(half4(half(w1 & 0xFu), half((w1 >> 4u) & 0xFu), half((w1 >> 8u) & 0xFu), half((w1 >> 12u) & 0xFu)), hsc, hbi);
-                    dst4[3] = fma(half4(half((w1 >> 16u) & 0xFu), half((w1 >> 20u) & 0xFu), half((w1 >> 24u) & 0xFu), half((w1 >> 28u) & 0xFu)), hsc, hbi);
-                }
+        half4 a1_0 = half4(0.0h), a1_1 = half4(0.0h);
+        if (a_valid) {
+            if constexpr (HALF_X) {
+                device const half4* src0 = (device const half4*)(((device const half*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
+                a_dst4[0] = src0[0];
+                a_dst4[1] = src0[1];
+                device const half4* src1 = src0 + 8;
+                a1_0 = src1[0];
+                a1_1 = src1[1];
             } else {
-                dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
+                device const float4* src0 = (device const float4*)(((device const float*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
+                a_dst4[0] = half4(src0[0]);
+                a_dst4[1] = half4(src0[1]);
+                device const float4* src1 = src0 + 8;
+                a1_0 = half4(src1[0]);
+                a1_1 = half4(src1[1]);
+            }
+        } else {
+            a_dst4[0] = half4(0.0h);
+            a_dst4[1] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Sub-tile 0 MMA (overlaps DRAM latency of prefetched a1_0/a1_1/w2_next!)
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> ma[4];
+            simdgroup_matrix<half, 8, 8> mb[4];
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                simdgroup_load(ma[i], As + (sg_row + i * 8u) * 40u + kk, 40u);
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_load(mb[j], Bs + (sg_col + j * 8u) * 40u + kk, 40u, 0, true);
+            }
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // Sub-tile 1 store from registers (0 sb loads, 0 Q4/X DRAM loads!)
+        a_dst4[0] = a1_0;
+        a_dst4[1] = a1_1;
+        if (b_valid) {
+            if constexpr (BITS == 8u) {
+                device const uchar* qp = bp + sb_bytes + (k0 + 32u) + b_half * 16u;
+                #pragma unroll
+                for (uint q = 0u; q < 4u; ++q) {
+                    b_dst4[q] = fma(half4(half(qp[q*4u]), half(qp[q*4u+1u]), half(qp[q*4u+2u]), half(qp[q*4u+3u])), hsc, hbi);
+                }
+            } else {
+                const uint w0 = w2_next.x;
+                b_dst4[0] = fma(half4(half(w0 & 0xFu), half((w0 >> 4u) & 0xFu), half((w0 >> 8u) & 0xFu), half((w0 >> 12u) & 0xFu)), hsc, hbi);
+                b_dst4[1] = fma(half4(half((w0 >> 16u) & 0xFu), half((w0 >> 20u) & 0xFu), half((w0 >> 24u) & 0xFu), half((w0 >> 28u) & 0xFu)), hsc, hbi);
+                const uint w1 = w2_next.y;
+                b_dst4[2] = fma(half4(half(w1 & 0xFu), half((w1 >> 4u) & 0xFu), half((w1 >> 8u) & 0xFu), half((w1 >> 12u) & 0xFu)), hsc, hbi);
+                b_dst4[3] = fma(half4(half((w1 >> 16u) & 0xFu), half((w1 >> 20u) & 0xFu), half((w1 >> 24u) & 0xFu), half((w1 >> 28u) & 0xFu)), hsc, hbi);
+            }
+        } else {
+            b_dst4[0] = half4(0.0h); b_dst4[1] = half4(0.0h); b_dst4[2] = half4(0.0h); b_dst4[3] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Sub-tile 1 MMA
         #pragma unroll
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_matrix<half, 8, 8> ma[4];
@@ -2963,7 +3075,7 @@ kernel void q4_hc_norm_batch(
 // Grid (B, 1, 1), TG (256, 1, 1)
 kernel void q4_hc_silu_inject_batch(
     device const float* down   [[buffer(0)]],
-    device float*       w_low  [[buffer(1)]],
+    device half*        w_low  [[buffer(1)]],
     device float*       inject [[buffer(2)]],
     constant BatchArgs& args   [[buffer(3)]],
     uint tgid                  [[threadgroup_position_in_grid]],
@@ -2972,7 +3084,7 @@ kernel void q4_hc_silu_inject_batch(
     if (tgid >= args.B) return;
     const uint out_rows = args.M; // 260 or 256
     const ulong base = (ulong)tgid * (ulong)out_rows;
-    w_low[(ulong)tgid * 256ul + (ulong)tid] = silu_f(down[base + (ulong)tid] * 0.25f);
+    w_low[(ulong)tgid * 256ul + (ulong)tid] = half(silu_f(down[base + (ulong)tid] * 0.25f));
     if (out_rows == 260u && tid < 4u) {
         inject[(ulong)tgid * 4ul + (ulong)tid] = 2.0f * sigmoid_f(down[base + 256ul + (ulong)tid] * 0.25f);
     }
@@ -3491,16 +3603,17 @@ kernel void q4_fa_idx_blk_batch(
 // 2 SGs cooperate per token (d_half = sg & 1 splits D=256 into 128+128 -> only 16 q_mat + 16 o_mat tiles/SG -> ZERO register spill!)
 // TG-SRAM: 8,448 B (s_kv) + 4,096 B (s_S) + 1,024 B (s_P) + 272 B (m/l/flag) = 13,840 B (< 16 KB -> 2 TGs/core!).
 kernel void q4_fa_attn_batch(
-    device const float* q_rope   [[buffer(0)]], // [B, 4096]
-    device const float* q_raw    [[buffer(1)]], // [B, 8192] (for sigmoid gate)
-    device const half*  k_cache  [[buffer(2)]], // [max_pages] u64 GPU addresses
-    device const half*  v_cache  [[buffer(3)]], // [max_pages] u64 GPU addresses
-    device float*       attn_out [[buffer(4)]], // [B, 4096]
-    constant BatchArgs& args     [[buffer(5)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint sg                      [[simdgroup_index_in_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]]
+    device const float* q_rope       [[buffer(0)]], // [B, 4096]
+    device const float* q_raw        [[buffer(1)]], // [B, 8192] (for sigmoid gate)
+    device const half*  k_cache      [[buffer(2)]], // [max_pages] u64 GPU addresses
+    device const half*  v_cache      [[buffer(3)]], // [max_pages] u64 GPU addresses
+    device float*       attn_out     [[buffer(4)]], // [B, 4096]
+    constant BatchArgs& args         [[buffer(5)]],
+    device half*        attn_out_f16 [[buffer(6)]], // [B, 4096] FP16 shadow for o_proj
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
 ) {
     const uint hkv = tgid.x;
     const uint b0  = tgid.y * 4u;
@@ -3735,7 +3848,10 @@ kernel void q4_fa_attn_batch(
                 const uint dim = d_off + k * 8u + c;
                 const float inv_l = (tok_l[r] > 0.0f) ? (1.0f / tok_l[r]) : 0.0f;
                 const float gate = sigmoid_f(q_raw[qraw_base + (ulong)(hq * 512u + 256u + dim)]);
-                attn_out[out_base + (ulong)(hq * 256u + dim)] = (my_S[e] * inv_l) * gate;
+                const float out_v = (my_S[e] * inv_l) * gate;
+                const ulong oidx = out_base + (ulong)(hq * 256u + dim);
+                attn_out[oidx] = out_v;
+                attn_out_f16[oidx] = half(out_v);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -3845,17 +3961,18 @@ kernel void q4_fa_qsa_batch_select(
 // Visits ONLY top-512 selected history blocks + 1..2 local blocks (~2,056 KV tokens = O(1) cost up to 1M context!)
 // Grid: (2, ceil(B / 4), 1), TG: (256, 1, 1), TG-SRAM: 13,904 B (< 16 KB -> 2 TGs/core, max_threads_per_tg = 1024!).
 kernel void q4_fa_attn_batch_qsa(
-    device const float* q_rope     [[buffer(0)]], // [B, 4096]
-    device const float* q_raw      [[buffer(1)]], // [B, 8192] (for sigmoid gate)
-    device const half*  k_cache    [[buffer(2)]], // [max_pages] u64 GPU addresses
-    device const half*  v_cache    [[buffer(3)]], // [max_pages] u64 GPU addresses
-    device float*       attn_out   [[buffer(4)]], // [B, 4096]
-    constant BatchArgs& args       [[buffer(5)]],
-    device const uint*  qsa_blocks [[buffer(6)]], // [ceil(B/4), 512]
-    uint2               tgid       [[threadgroup_position_in_grid]],
-    uint                tid        [[thread_index_in_threadgroup]],
-    uint                sg         [[simdgroup_index_in_threadgroup]],
-    uint                lane       [[thread_index_in_simdgroup]]
+    device const float* q_rope       [[buffer(0)]], // [B, 4096]
+    device const float* q_raw        [[buffer(1)]], // [B, 8192] (for sigmoid gate)
+    device const half*  k_cache      [[buffer(2)]], // [max_pages] u64 GPU addresses
+    device const half*  v_cache      [[buffer(3)]], // [max_pages] u64 GPU addresses
+    device float*       attn_out     [[buffer(4)]], // [B, 4096]
+    constant BatchArgs& args         [[buffer(5)]],
+    device const uint*  qsa_blocks   [[buffer(6)]], // [ceil(B/4), 512]
+    device half*        attn_out_f16 [[buffer(7)]], // [B, 4096] FP16 shadow for o_proj
+    uint2               tgid         [[threadgroup_position_in_grid]],
+    uint                tid          [[thread_index_in_threadgroup]],
+    uint                sg           [[simdgroup_index_in_threadgroup]],
+    uint                lane         [[thread_index_in_simdgroup]]
 ) {
     const uint hkv = tgid.x;
     const uint g   = tgid.y;
@@ -4112,7 +4229,10 @@ kernel void q4_fa_attn_batch_qsa(
                 const uint dim = d_off + k * 8u + c;
                 const float inv_l = (tok_l[r] > 0.0f) ? (1.0f / tok_l[r]) : 0.0f;
                 const float gate = sigmoid_f(q_raw[qraw_base + (ulong)(hq * 512u + 256u + dim)]);
-                attn_out[out_base + (ulong)(hq * 256u + dim)] = (my_S[e] * inv_l) * gate;
+                const float out_v = (my_S[e] * inv_l) * gate;
+                const ulong oidx = out_base + (ulong)(hq * 256u + dim);
+                attn_out[oidx] = out_v;
+                attn_out_f16[oidx] = half(out_v);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -4302,9 +4422,27 @@ kernel void q4_moe_gate_up_bucket_mma(
 
     const bool t_valid = (r_loc < tile_n);
     const uint my_tok = t_valid ? s_tok[r_loc] : 0u;
+    threadgroup half4* xd = (threadgroup half4*)(s_x + r_loc * 64u + k_qtr * 16u);
+    threadgroup half* wdg = s_wg + r_loc * 64u + k_qtr * 16u;
+    threadgroup half* wdu = s_wu + r_loc * 64u + k_qtr * 16u;
+
+    // Software-pipelined MoE Gate+Up K-loop: overlap DRAM loads for group (g+1) with MMA on group g!
+    bfloat2 sbg_cur = ((device const bfloat2*)pg)[0];
+    bfloat2 sbu_cur = ((device const bfloat2*)pu)[0];
+    uint2 w2g_cur = uint2(0u), w2u_cur = uint2(0u);
+    if (is_shared) {
+#if Q4_NE_BITS != 8u
+        w2g_cur = *(device const uint2*)(pg + 128u + k_qtr * 8u);
+        w2u_cur = *(device const uint2*)(pu + 128u + k_qtr * 8u);
+#endif
+    } else {
+#if Q4_EGU_BITS != 8u
+        w2g_cur = *(device const uint2*)(pg + 128u + k_qtr * 8u);
+        w2u_cur = *(device const uint2*)(pu + 128u + k_qtr * 8u);
+#endif
+    }
 
     for (uint g = 0u; g < 32u; ++g) {
-        threadgroup half4* xd = (threadgroup half4*)(s_x + r_loc * 64u + k_qtr * 16u);
         if (t_valid) {
             device const half4* xs = (device const half4*)(X + (ulong)my_tok * 2048ul + (ulong)(g * 64u + k_qtr * 16u));
             xd[0] = xs[0]; xd[1] = xs[1]; xd[2] = xs[2]; xd[3] = xs[3];
@@ -4312,13 +4450,9 @@ kernel void q4_moe_gate_up_bucket_mma(
             xd[0] = half4(0); xd[1] = half4(0); xd[2] = half4(0); xd[3] = half4(0);
         }
 
-        threadgroup half* wdg = s_wg + r_loc * 64u + k_qtr * 16u;
-        threadgroup half* wdu = s_wu + r_loc * 64u + k_qtr * 16u;
         {
-            const bfloat2 sbg = ((device const bfloat2*)pg)[g];
-            const float scg = float(sbg.x), big = float(sbg.y);
-            const bfloat2 sbu = ((device const bfloat2*)pu)[g];
-            const float scu = float(sbu.x), biu = float(sbu.y);
+            const float scg = float(sbg_cur.x), big = float(sbg_cur.y);
+            const float scu = float(sbu_cur.x), biu = float(sbu_cur.y);
             if (is_shared) {
 #if Q4_NE_BITS == 8u
                 device const uchar* qpg = pg + 128u + g * 64u + k_qtr * 16u;
@@ -4329,12 +4463,10 @@ kernel void q4_moe_gate_up_bucket_mma(
                     wdu[i] = half(fma(float(qpu[i]), scu, biu));
                 }
 #else
-                const uint2 w2g = *(device const uint2*)(pg + 128u + g * 32u + k_qtr * 8u);
-                const uint2 w2u = *(device const uint2*)(pu + 128u + g * 32u + k_qtr * 8u);
-                unpack_q4_u32_to_half(w2g.x, scg, big, wdg);
-                unpack_q4_u32_to_half(w2g.y, scg, big, wdg + 8u);
-                unpack_q4_u32_to_half(w2u.x, scu, biu, wdu);
-                unpack_q4_u32_to_half(w2u.y, scu, biu, wdu + 8u);
+                unpack_q4_u32_to_half(w2g_cur.x, scg, big, wdg);
+                unpack_q4_u32_to_half(w2g_cur.y, scg, big, wdg + 8u);
+                unpack_q4_u32_to_half(w2u_cur.x, scu, biu, wdu);
+                unpack_q4_u32_to_half(w2u_cur.y, scu, biu, wdu + 8u);
 #endif
             } else {
 #if Q4_EGU_BITS == 8u
@@ -4346,16 +4478,32 @@ kernel void q4_moe_gate_up_bucket_mma(
                     wdu[i] = half(fma(float(qpu[i]), scu, biu));
                 }
 #else
-                const uint2 w2g = *(device const uint2*)(pg + 128u + g * 32u + k_qtr * 8u);
-                const uint2 w2u = *(device const uint2*)(pu + 128u + g * 32u + k_qtr * 8u);
-                unpack_q4_u32_to_half(w2g.x, scg, big, wdg);
-                unpack_q4_u32_to_half(w2g.y, scg, big, wdg + 8u);
-                unpack_q4_u32_to_half(w2u.x, scu, biu, wdu);
-                unpack_q4_u32_to_half(w2u.y, scu, biu, wdu + 8u);
+                unpack_q4_u32_to_half(w2g_cur.x, scg, big, wdg);
+                unpack_q4_u32_to_half(w2g_cur.y, scg, big, wdg + 8u);
+                unpack_q4_u32_to_half(w2u_cur.x, scu, biu, wdu);
+                unpack_q4_u32_to_half(w2u_cur.y, scu, biu, wdu + 8u);
 #endif
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Issue next-group weight loads into registers BEFORE running MMA on current group!
+        if (g + 1u < 32u) {
+            const uint gn = g + 1u;
+            sbg_cur = ((device const bfloat2*)pg)[gn];
+            sbu_cur = ((device const bfloat2*)pu)[gn];
+            if (is_shared) {
+#if Q4_NE_BITS != 8u
+                w2g_cur = *(device const uint2*)(pg + 128u + gn * 32u + k_qtr * 8u);
+                w2u_cur = *(device const uint2*)(pu + 128u + gn * 32u + k_qtr * 8u);
+#endif
+            } else {
+#if Q4_EGU_BITS != 8u
+                w2g_cur = *(device const uint2*)(pg + 128u + gn * 32u + k_qtr * 8u);
+                w2u_cur = *(device const uint2*)(pu + 128u + gn * 32u + k_qtr * 8u);
+#endif
+            }
+        }
 
         if (tile_n <= 8u) {
             #pragma unroll

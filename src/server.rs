@@ -970,6 +970,34 @@ fn expand_prompt_with_cached_image_runs(
     Some(expanded)
 }
 
+/// Maximum token slice fed per GPU prefill call when checking for client disconnect.
+/// Matches Qwen4's native `B=1024` prefill tile size so uncancelled throughput is unchanged,
+/// while allowing mid-prefill Stop/Steer interrupts to abort cleanly between ~0.55s chunks
+/// and checkpoint already-prefilled KV pages into the prefix cache.
+const INTERRUPTIBLE_PREFILL_CHUNK: usize = 1024;
+
+fn prefill_range_interruptible<F>(
+    tokens: &[u32],
+    start: usize,
+    end: usize,
+    is_cancelled: &dyn Fn() -> bool,
+    mut run_chunk: F,
+) -> Result<Option<usize>, String>
+where
+    F: FnMut(&[u32]) -> Result<(), String>,
+{
+    let mut cur = start;
+    while cur < end {
+        if is_cancelled() {
+            return Ok(Some(cur));
+        }
+        let next = (cur + INTERRUPTIBLE_PREFILL_CHUNK).min(end);
+        run_chunk(&tokens[cur..next])?;
+        cur = next;
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admit_job_into_slot(
     slot_id: usize,
@@ -982,6 +1010,9 @@ fn admit_job_into_slot(
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
 ) -> Option<ActiveSlot> {
+    if job.event_tx.is_closed() {
+        return None;
+    }
     let req_t0 = Instant::now();
     let mut prompt_len = job.prompt_tokens.len();
     let vision_hash = compute_vision_hash(&job.images);
@@ -1254,14 +1285,27 @@ fn admit_job_into_slot(
             0
         };
 
-        // 2. Prefill uncached suffix; checkpoint each explicit `cache_control` / system breakpoint and final prompt-1
+        // 2. Prefill uncached suffix in interruptible 1024-token chunks; checkpoint each
+        // explicit `cache_control` / system breakpoint, preserve partial prefill on cancel,
+        // and checkpoint final prompt-1.
         let mut cursor = cached_tokens;
         let mut cache_creation_tokens = 0usize;
         let mut sys_err: Option<String> = None;
+        let mut cancelled_at: Option<usize> = None;
         for &bp in &job.cache_breakpoints {
             if bp > cursor && bp < prompt_len - 1 {
-                match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..bp], false) {
-                    Ok(_) => {
+                match prefill_range_interruptible(
+                    &job.prompt_tokens,
+                    cursor,
+                    bp,
+                    &|| job.event_tx.is_closed(),
+                    |chunk| eng.prefill_tokens_slot(slot_id, chunk, false).map(|_| ()),
+                ) {
+                    Ok(Some(aborted_pos)) => {
+                        cancelled_at = Some(aborted_pos);
+                        break;
+                    }
+                    Ok(None) => {
                         if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..bp].to_vec()) {
                             if let Some(dc) = disk_cache {
                                 dc.save(&snap, &disk_sig, kv_page_bytes);
@@ -1279,24 +1323,60 @@ fn admit_job_into_slot(
             }
         }
 
+        if let Some(aborted_pos) = cancelled_at {
+            if aborted_pos > cached_tokens && aborted_pos >= 8 {
+                if let Ok(snap) =
+                    eng.snapshot_slot(slot_id, job.prompt_tokens[..aborted_pos].to_vec())
+                {
+                    push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                }
+            }
+            return None;
+        }
+
         let suffix = &job.prompt_tokens[cursor..];
         let prefill_res = if let Some(e) = sys_err {
             Err(e)
         } else if suffix.len() >= 2 && prompt_len >= 8 {
-            let body = &suffix[..suffix.len() - 1];
+            let body_end = prompt_len - 1;
             let last_tok = *suffix.last().unwrap();
-            match eng.prefill_tokens_slot(slot_id, body, false) {
-                Ok(_) => {
-                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..prompt_len - 1].to_vec()) {
+            match prefill_range_interruptible(
+                &job.prompt_tokens,
+                cursor,
+                body_end,
+                &|| job.event_tx.is_closed(),
+                |chunk| eng.prefill_tokens_slot(slot_id, chunk, false).map(|_| ()),
+            ) {
+                Ok(Some(aborted_pos)) => {
+                    if aborted_pos > cached_tokens && aborted_pos >= 8 {
+                        if let Ok(snap) =
+                            eng.snapshot_slot(slot_id, job.prompt_tokens[..aborted_pos].to_vec())
+                        {
+                            push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                        }
+                    }
+                    return None;
+                }
+                Ok(None) => {
+                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..body_end].to_vec()) {
                         push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                    }
+                    if job.event_tx.is_closed() {
+                        return None;
                     }
                     eng.prefill_tokens_slot(slot_id, &[last_tok], true)
                 }
                 Err(e) => Err(e),
             }
         } else if suffix.len() == 1 {
+            if job.event_tx.is_closed() {
+                return None;
+            }
             eng.prefill_tokens_slot(slot_id, &[suffix[0]], true)
         } else {
+            if job.event_tx.is_closed() {
+                return None;
+            }
             eng.prefill_tokens_slot(slot_id, suffix, true)
         };
         (cached_tokens, cache_creation_tokens, prefill_res)
@@ -1500,6 +1580,11 @@ fn step_single_slot_quantum(
     let target_len = (slot.generated_ids.len() + budget).min(slot.max_gen);
 
     while !slot.done && slot.generated_ids.len() < target_len {
+        if slot.job.event_tx.is_closed() {
+            slot.client_disconnected = true;
+            slot.done = true;
+            break;
+        }
         let remaining = target_len.saturating_sub(slot.generated_ids.len());
         let seq_room = eng.max_seq().saturating_sub(eng.pos() as usize + 1);
         let max_k = if slot.job.speculative {
@@ -2297,6 +2382,9 @@ fn spawn_gpu_worker(
                         let Some(job) = pending_jobs.pop_front() else {
                             break;
                         };
+                        if job.event_tx.is_closed() {
+                            continue;
+                        }
                         if let Err(e) = load_model(&mut engine, &metrics) {
                             let _ = job.event_tx.send(GenEvent::Error(e));
                             continue;
@@ -2322,6 +2410,27 @@ fn spawn_gpu_worker(
                             if is_mm {
                                 break;
                             }
+                        }
+                    }
+
+                    // Drop any active slot whose client already disconnected before scheduling GPU work.
+                    let mut di = 0usize;
+                    while di < active.len() {
+                        if active[di].job.event_tx.is_closed() {
+                            let mut finished = active.remove(di);
+                            finished.client_disconnected = true;
+                            finished.done = true;
+                            if let Some(eng) = engine.as_mut() {
+                                finalize_active_slot(
+                                    finished,
+                                    eng,
+                                    &mut prefix_cache,
+                                    &mut session_bank,
+                                    &metrics,
+                                );
+                            }
+                        } else {
+                            di += 1;
                         }
                     }
 
@@ -2910,7 +3019,15 @@ async fn handle_chat_completions(
             } else {
                 None
             };
-            while let Some(ev) = ev_rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = ev_rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     GenEvent::Delta { reasoning, content } => {
                         let (emit_content, emit_calls) = if let Some(parser) = tc_parser.as_mut() {
@@ -3257,7 +3374,15 @@ async fn handle_completions(
     if req.stream {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = ev_rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     GenEvent::Delta { content, .. } => {
                         let chunk = json!({
@@ -4663,7 +4788,15 @@ async fn handle_anthropic_messages(
                 send_ev(tx, "content_block_stop", json!({"type": "content_block_stop", "index": idx}))
             };
 
-            while let Some(ev) = ev_rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = ev_rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     GenEvent::Delta { reasoning, content } => {
                         if !reasoning.is_empty() {
@@ -5090,5 +5223,59 @@ mod models_api_tests {
             Some(1024),
             |dt| dt == TEXT,
         ));
+    }
+
+    #[test]
+    fn chunked_prefill_stops_on_disconnect_and_preserves_progress() {
+        let tokens: Vec<u32> = (0..3500).collect();
+        let chunks_run = AtomicUsize::new(0);
+        let cancelled = prefill_range_interruptible(
+            &tokens,
+            0,
+            tokens.len(),
+            &|| chunks_run.load(Ordering::Relaxed) >= 2,
+            |chunk| {
+                assert!(chunk.len() <= INTERRUPTIBLE_PREFILL_CHUNK);
+                chunks_run.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect("interruptible prefill ok");
+        assert_eq!(chunks_run.load(Ordering::Relaxed), 2);
+        assert_eq!(cancelled, Some(2048));
+    }
+
+    #[test]
+    fn sse_select_exits_immediately_when_client_drops() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<u32>();
+            let (sse_tx, sse_rx) = mpsc::unbounded_channel::<u32>();
+            let task = tokio::spawn(async move {
+                loop {
+                    let _ev = tokio::select! {
+                        biased;
+                        _ = sse_tx.closed() => break,
+                        maybe_ev = ev_rx.recv() => match maybe_ev {
+                            Some(ev) => ev,
+                            None => break,
+                        }
+                    };
+                }
+            });
+            // Simulate client dropping the HTTP connection before any token arrives
+            let t0 = Instant::now();
+            drop(sse_rx);
+            task.await.unwrap();
+            assert!(ev_tx.is_closed(), "ev_rx must be dropped immediately on client disconnect");
+            assert!(
+                t0.elapsed() < Duration::from_millis(100),
+                "disconnect propagation took {:?}",
+                t0.elapsed()
+            );
+        });
     }
 }

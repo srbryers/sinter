@@ -3153,64 +3153,90 @@ kernel void q4_fa_qk_rope_batch(
     }
 }
 
-// QSA Indexer raw_k store + pooled block_k update for batch B (Grid: (1, 1, 1), TG: (128, 1, 1))
-kernel void q4_fa_idx_cache_batch(
+// Pass 1: QSA Indexer raw_k store for batch B (Grid: (B, 1, 1), TG: (128, 1, 1))
+// Each TG b = tgid writes idx_raw_k for pos = args.pos0 + b
+kernel void q4_fa_idx_raw_batch(
     device const float* idx_qk    [[buffer(0)]], // [B, 640]
+    device const float* idx_knorm [[buffer(1)]], // [128] (unused in pass 1, kept for ABI compat)
+    device half*        idx_raw_k [[buffer(2)]], // [max_seq, 128]
+    device half*        idx_blk_k [[buffer(3)]], // [max_seq/4, 128] (unused in pass 1, kept for ABI compat)
+    constant BatchArgs& args      [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]]
+) {
+    const uint b = tgid;
+    if (b >= args.B) return;
+    const uint pos = args.pos0 + b;
+    float rk = idx_qk[(ulong)b * 640ul + 512ul + (ulong)tid];
+    const bool is_flat_mtp = (args.add_residual != 0u);
+    device const ulong* raw_pages = (device const ulong*)idx_raw_k;
+    device half* raw_p = is_flat_mtp ? idx_raw_k : (device half*)raw_pages[pos >> 8];
+    const uint r_pos = is_flat_mtp ? pos : (pos & 255u);
+    raw_p[(ulong)r_pos * 128ul + (ulong)tid] = half(rk);
+}
+
+// Pass 2: QSA Indexer pooled block_k update (Grid: (num_blks, 1, 1), TG: (128, 1, 1))
+// TG bi = tgid handles completed block blk = (args.pos0 / 4) + bi
+kernel void q4_fa_idx_blk_batch(
+    device const float* idx_qk    [[buffer(0)]], // [B, 640] (unused, kept for ABI compat)
     device const float* idx_knorm [[buffer(1)]], // [128]
     device half*        idx_raw_k [[buffer(2)]], // [max_seq, 128]
     device half*        idx_blk_k [[buffer(3)]], // [max_seq/4, 128]
     constant BatchArgs& args      [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
     uint tid                      [[thread_index_in_threadgroup]],
     uint sg                       [[simdgroup_index_in_threadgroup]],
     uint lane                     [[thread_index_in_simdgroup]]
 ) {
     threadgroup float s_buf[128];
     threadgroup float s_aux[4];
+    const uint bi = tgid;
+    const uint first_blk = args.pos0 / Q4_IDX_COMPRESS;
+    const uint end_blk = (args.pos0 + args.B) / Q4_IDX_COMPRESS;
+    const uint num_blks = end_blk - first_blk;
+    if (bi >= num_blks) return;
+    const uint blk = first_blk + bi;
     const bool is_flat_mtp = (args.add_residual != 0u);
     device const ulong* raw_pages = (device const ulong*)idx_raw_k;
     device const ulong* blk_pages = (device const ulong*)idx_blk_k;
-    for (uint b = 0u; b < args.B; ++b) {
-        const uint pos = args.pos0 + b;
-        float rk = idx_qk[(ulong)b * 640ul + 512ul + (ulong)tid];
+
+    // Read 4 raw_k rows for this block and pool
+    // Each row corresponds to a token position within the block
+    float pooled[4];
+    for (uint r = 0; r < 4; ++r) {
+        uint pos = blk * Q4_IDX_COMPRESS + r;
         device half* raw_p = is_flat_mtp ? idx_raw_k : (device half*)raw_pages[pos >> 8];
         const uint r_pos = is_flat_mtp ? pos : (pos & 255u);
-        raw_p[(ulong)r_pos * 128ul + (ulong)tid] = half(rk);
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        if (((pos + 1u) % Q4_IDX_COMPRESS) == 0u) {
-            uint blk = pos / Q4_IDX_COMPRESS;
-            ulong b0 = (ulong)(r_pos & ~3u) * 128ul + (ulong)tid;
-            float pooled = 0.25f * (float(raw_p[b0])
-                                  + float(raw_p[b0 + 128ul])
-                                  + float(raw_p[b0 + 256ul])
-                                  + rk);
-            float psq = simd_sum(pooled * pooled);
-            if (lane == 0u) s_aux[sg] = psq;
-            s_buf[tid] = pooled;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float tot = (s_aux[0] + s_aux[1]) + (s_aux[2] + s_aux[3]);
-                s_aux[0] = rsqrt(tot / 128.0f + args.eps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            s_buf[tid] = s_buf[tid] * s_aux[0] * idx_knorm[tid];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float blk_pos = float(blk * Q4_IDX_COMPRESS);
-            float ov = s_buf[tid];
-            if (tid < Q4_ROPE_HALF) {
-                float ang = blk_pos * Q4_ROPE_INV_FREQ[tid];
-                ov = s_buf[tid] * cos(ang) - s_buf[tid + Q4_ROPE_HALF] * sin(ang);
-            } else if (tid < Q4_ROTARY_DIM) {
-                uint idx = tid - Q4_ROPE_HALF;
-                float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
-                ov = s_buf[tid] * cos(ang) + s_buf[idx] * sin(ang);
-            }
-            if (is_flat_mtp) {
-                idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
-            } else {
-                device half* blk_p = (device half*)blk_pages[blk >> 6];
-                blk_p[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
-            }
-        }
+        pooled[r] = float(raw_p[(ulong)r_pos * 128ul + (ulong)tid]);
+    }
+    // Average the 4 rows
+    float avg = 0.25f * (pooled[0] + pooled[1] + pooled[2] + pooled[3]);
+    float psq = simd_sum(avg * avg);
+    if (lane == 0u) s_aux[sg] = psq;
+    s_buf[tid] = avg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = (s_aux[0] + s_aux[1]) + (s_aux[2] + s_aux[3]);
+        s_aux[0] = rsqrt(tot / 128.0f + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_buf[tid] = s_buf[tid] * s_aux[0] * idx_knorm[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float blk_pos = float(blk * Q4_IDX_COMPRESS);
+    float ov = s_buf[tid];
+    if (tid < Q4_ROPE_HALF) {
+        float ang = blk_pos * Q4_ROPE_INV_FREQ[tid];
+        ov = s_buf[tid] * cos(ang) - s_buf[tid + Q4_ROPE_HALF] * sin(ang);
+    } else if (tid < Q4_ROTARY_DIM) {
+        uint idx = tid - Q4_ROPE_HALF;
+        float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
+        ov = s_buf[tid] * cos(ang) + s_buf[idx] * sin(ang);
+    }
+    if (is_flat_mtp) {
+        idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+    } else {
+        device half* blk_p = (device half*)blk_pages[blk >> 6];
+        blk_p[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
     }
 }
 

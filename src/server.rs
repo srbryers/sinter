@@ -560,6 +560,7 @@ struct ActiveSlot {
     sampler: Sampler,
     generated_ids: Vec<u32>,
     think_tokens_used: usize,
+    has_non_empty_content: bool,
     splitter: StreamTextSplitter,
     full_content_so_far: String,
     schema_guard: Option<JsonSchemaGuard>,
@@ -590,6 +591,18 @@ impl ActiveSlot {
                 .is_some_and(|budget| self.think_tokens_used >= budget)
     }
 
+    /// True right after a `thinking_budget` cap closes `</think>` until the model
+    /// emits at least one non-whitespace visible content token (preventing reflexive
+    /// empty EOS completions immediately after an interrupted thought).
+    fn needs_post_think_content(&self) -> bool {
+        !self.splitter.in_thinking()
+            && !self.has_non_empty_content
+            && self
+                .job
+                .thinking_budget
+                .is_some_and(|budget| self.think_tokens_used >= budget)
+    }
+
     fn has_active_guard(&self) -> bool {
         if self.splitter.in_thinking() {
             return self
@@ -597,7 +610,8 @@ impl ActiveSlot {
                 .thinking_budget
                 .is_some_and(|budget| self.think_tokens_used + 8 >= budget);
         }
-        self.schema_guard.as_ref().is_some_and(|g| !g.is_done())
+        self.needs_post_think_content()
+            || self.schema_guard.as_ref().is_some_and(|g| !g.is_done())
             || self.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call())
     }
 
@@ -615,6 +629,19 @@ impl ActiveSlot {
                 }
             }
             return tok;
+        }
+        if self.needs_post_think_content() && eos_ids.contains(&tok) {
+            let end_id = tokenizer.think_end_id();
+            let mut best_id = tok;
+            let mut best_val = f32::NEG_INFINITY;
+            for (idx, &v) in logits.iter().enumerate() {
+                let id = idx as u32;
+                if v > best_val && !eos_ids.contains(&id) && end_id != Some(id) {
+                    best_val = v;
+                    best_id = id;
+                }
+            }
+            return best_id;
         }
         if let Some(ref g) = self.schema_guard {
             if !g.is_done() {
@@ -645,6 +672,9 @@ impl ActiveSlot {
                 }
             }
             return true;
+        }
+        if self.needs_post_think_content() {
+            return false;
         }
         if let Some(ref g) = self.schema_guard {
             if !g.is_done() {
@@ -692,6 +722,9 @@ impl ActiveSlot {
 
         let mut hit_stop = false;
         if !c_delta.is_empty() {
+            if !c_delta.trim().is_empty() {
+                self.has_non_empty_content = true;
+            }
             if let Some(ref mut g) = self.schema_guard {
                 g.feed(&c_delta);
                 if g.is_done() {
@@ -1283,6 +1316,7 @@ fn admit_job_into_slot(
         sampler,
         generated_ids: Vec::with_capacity(max_gen.min(4096)),
         think_tokens_used: 0,
+        has_non_empty_content: false,
         splitter: StreamTextSplitter::new(started_in_thinking),
         full_content_so_far: String::new(),
         schema_guard,

@@ -462,6 +462,7 @@ struct GenerateJob {
     sampling: SamplingParams,
     stop_sequences: Vec<String>,
     started_in_thinking: bool,
+    thinking_budget: Option<usize>,
     speculative: bool,
     schema_guard: Option<JsonSchemaGuard>,
     tool_guard: Option<ToolCallGuard>,
@@ -558,6 +559,7 @@ struct ActiveSlot {
     apply_rep: bool,
     sampler: Sampler,
     generated_ids: Vec<u32>,
+    think_tokens_used: usize,
     splitter: StreamTextSplitter,
     full_content_so_far: String,
     schema_guard: Option<JsonSchemaGuard>,
@@ -580,9 +582,20 @@ struct ActiveSlot {
 }
 
 impl ActiveSlot {
+    fn thinking_budget_exhausted(&self) -> bool {
+        self.splitter.in_thinking()
+            && self
+                .job
+                .thinking_budget
+                .is_some_and(|budget| self.think_tokens_used >= budget)
+    }
+
     fn has_active_guard(&self) -> bool {
         if self.splitter.in_thinking() {
-            return false;
+            return self
+                .job
+                .thinking_budget
+                .is_some_and(|budget| self.think_tokens_used + 8 >= budget);
         }
         self.schema_guard.as_ref().is_some_and(|g| !g.is_done())
             || self.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call())
@@ -596,6 +609,11 @@ impl ActiveSlot {
         eos_ids: &[u32],
     ) -> u32 {
         if self.splitter.in_thinking() {
+            if self.thinking_budget_exhausted() {
+                if let Some(end_id) = tokenizer.think_end_id() {
+                    return end_id;
+                }
+            }
             return tok;
         }
         if let Some(ref g) = self.schema_guard {
@@ -613,6 +631,19 @@ impl ActiveSlot {
 
     fn can_accept_draft_seq(&self, drafts: &[u32], tokenizer: &QwenTokenizer) -> bool {
         if self.splitter.in_thinking() {
+            if let Some(budget) = self.job.thinking_budget {
+                let end_id = tokenizer.think_end_id();
+                let mut used = self.think_tokens_used;
+                for &dt in drafts {
+                    if end_id == Some(dt) {
+                        return true;
+                    }
+                    if used >= budget {
+                        return false;
+                    }
+                    used += 1;
+                }
+            }
             return true;
         }
         if let Some(ref g) = self.schema_guard {
@@ -654,6 +685,9 @@ impl ActiveSlot {
         self.generated_ids.push(tok);
         self.drafter.push_token(tok);
         self.prompt_lookup.push_token(tok);
+        if self.splitter.in_thinking() {
+            self.think_tokens_used += 1;
+        }
         let (r_delta, mut c_delta) = self.splitter.push(tokenizer, tok);
 
         let mut hit_stop = false;
@@ -1219,7 +1253,11 @@ fn admit_job_into_slot(
     let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &[]);
     let schema_guard = job.schema_guard.take();
     let tool_guard = job.tool_guard.take();
-    if !job.started_in_thinking {
+    if job.started_in_thinking && job.thinking_budget == Some(0) {
+        if let Some(tid) = tokenizer.think_end_id() {
+            next_tok = tid;
+        }
+    } else if !job.started_in_thinking {
         if let Some(ref g) = schema_guard {
             next_tok = g.constrain_token(next_tok, eng.logits_slice(), tokenizer, &eos_ids);
         }
@@ -1227,7 +1265,8 @@ fn admit_job_into_slot(
     let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
     let decode_t0 = Instant::now();
     let max_gen = job.max_tokens.min(eng.max_seq().saturating_sub(prompt_len));
-    let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5;
+    let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5
+        || job.sampling.presence_penalty.abs() >= 1e-5;
     let started_in_thinking = job.started_in_thinking;
     let drafter = RequestDrafter::new(&job.prompt_tokens);
     let prompt_lookup = PromptLookup::new(&job.prompt_tokens);
@@ -1243,6 +1282,7 @@ fn admit_job_into_slot(
         apply_rep,
         sampler,
         generated_ids: Vec::with_capacity(max_gen.min(4096)),
+        think_tokens_used: 0,
         splitter: StreamTextSplitter::new(started_in_thinking),
         full_content_so_far: String::new(),
         schema_guard,
@@ -1306,6 +1346,7 @@ fn step_single_slot_quantum(
         _ => false,
     } && slot.job.sampling.temperature <= 0.0
         && !slot.apply_rep
+        && slot.job.thinking_budget.is_none()
         && slot.schema_guard.is_none()
         && slot.tool_guard.is_none();
 
@@ -2461,6 +2502,8 @@ struct ChatTemplateKwargs {
     enable_thinking: Option<bool>,
     #[serde(default)]
     preserve_thinking: Option<bool>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2494,6 +2537,10 @@ struct ChatCompletionRequest {
     min_p: Option<f32>,
     #[serde(default)]
     repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
     #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
@@ -2529,6 +2576,8 @@ struct CompletionRequest {
     min_p: Option<f32>,
     #[serde(default)]
     repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
     #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
@@ -2709,12 +2758,16 @@ async fn handle_chat_completions(
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048);
+    let thinking_budget = req
+        .thinking_budget
+        .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget));
     let sampling = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7),
         top_p: req.top_p.unwrap_or(0.95),
         top_k: req.top_k.unwrap_or(20),
         min_p: req.min_p.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        presence_penalty: req.presence_penalty.unwrap_or(0.0),
         seed: req.seed,
     };
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -2742,6 +2795,7 @@ async fn handle_chat_completions(
         sampling,
         stop_sequences,
         started_in_thinking,
+        thinking_budget,
         speculative: req.speculative.unwrap_or(st.default_speculative),
         schema_guard,
         tool_guard,
@@ -3079,6 +3133,7 @@ async fn handle_completions(
         top_k: req.top_k.unwrap_or(20),
         min_p: req.min_p.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        presence_penalty: req.presence_penalty.unwrap_or(0.0),
         seed: req.seed,
     };
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -3092,6 +3147,7 @@ async fn handle_completions(
         sampling,
         stop_sequences,
         started_in_thinking: false,
+        thinking_budget: None,
         speculative: req.speculative.unwrap_or(st.default_speculative),
         schema_guard: None,
         tool_guard: None,
@@ -4316,12 +4372,19 @@ async fn handle_anthropic_messages(
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_tokens.unwrap_or(4096);
+    let thinking_budget = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(|b| b.as_u64())
+        .map(|b| b as usize);
     let sampling = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7),
         top_p: req.top_p.unwrap_or(0.95),
         top_k: req.top_k.unwrap_or(20),
         min_p: 0.0,
         repetition_penalty: 1.0,
+        presence_penalty: 0.0,
         seed: None,
     };
     let stop_sequences = req.stop_sequences.unwrap_or_default();
@@ -4335,6 +4398,7 @@ async fn handle_anthropic_messages(
         sampling,
         stop_sequences,
         started_in_thinking,
+        thinking_budget,
         speculative: req.speculative.unwrap_or(st.default_speculative),
         schema_guard: None,
         tool_guard: openai_tools.as_deref().and_then(ToolCallGuard::from_tools),
@@ -4759,5 +4823,36 @@ mod anthropic_api_tests {
         assert_eq!(user_arr.len(), 2);
         assert!(has_non_null_cache_control(&user_arr[0]));
         assert!(!has_non_null_cache_control(&user_arr[1]));
+    }
+
+    #[test]
+    fn parses_thinking_budget_and_presence_penalty_fields() {
+        let req_top: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "presence_penalty": 0.5,
+            "thinking_budget": 1024
+        }))
+        .expect("top-level chat request");
+        assert_eq!(req_top.presence_penalty, Some(0.5));
+        assert_eq!(req_top.thinking_budget, Some(1024));
+
+        let req_kwargs: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {
+                "enable_thinking": true,
+                "thinking_budget": 256
+            }
+        }))
+        .expect("chat_template_kwargs request");
+        assert_eq!(req_kwargs.thinking_budget, None);
+        assert_eq!(
+            req_kwargs
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.thinking_budget),
+            Some(256)
+        );
     }
 }

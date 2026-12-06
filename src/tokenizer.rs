@@ -491,6 +491,10 @@ impl QwenTokenizer {
         Ok(Self::from_inner(inner))
     }
 
+    pub fn think_end_id(&self) -> Option<u32> {
+        self.think_end_id
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         let enc = self
             .inner

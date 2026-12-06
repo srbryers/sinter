@@ -936,11 +936,42 @@ impl ToolCallGuard {
                 seen_params.insert(pname.to_string());
                 cursor = &val_rest[pend + "</parameter>".len()..];
             } else {
-                // Inside parameter value: reject premature `</function>` before `</parameter>`
-                if val_rest.contains("</function>") {
+                // Inside parameter value: reject premature closing tags and garbled `</parameter...`
+                if val_rest.contains("</function>") || val_rest.contains("</tool_call>") {
                     return false;
                 }
+                if let Some(pidx) = val_rest.rfind("</parameter") {
+                    let tail = &val_rest[pidx..];
+                    if !"</parameter>".starts_with(tail) {
+                        return false;
+                    }
+                }
+                if let Some(p_schema) = spec.params.get(pname) {
+                    if !is_valid_typed_param_prefix(p_schema, val_rest) {
+                        return false;
+                    }
+                }
                 return true;
+            }
+        }
+        // Check trailing text after the last </parameter> (before/after </function>)
+        let tail = cursor.trim_start();
+        if !tail.is_empty() {
+            if let Some(after_end) = tail.strip_prefix("</function>") {
+                if !spec.required.is_subset(&seen_params) {
+                    return false;
+                }
+                let end_tail = after_end.trim_start();
+                if !end_tail.is_empty() && !"</tool_call>".starts_with(end_tail) {
+                    return false;
+                }
+            } else {
+                let ok_param_prefix = "<parameter=".starts_with(tail);
+                let ok_fn_close_prefix =
+                    "</function>".starts_with(tail) && spec.required.is_subset(&seen_params);
+                if !ok_param_prefix && !ok_fn_close_prefix {
+                    return false;
+                }
             }
         }
         // If closing `</function>` appeared, all required parameters must have been emitted!
@@ -996,6 +1027,69 @@ impl ToolCallGuard {
             }
         }
         tok
+    }
+}
+
+/// Streaming prefix check for typed XML tool-call parameter values (`boolean`, `integer`, `number`)
+/// before `</parameter>` arrives, rejecting malformed tokens (e.g. `False`, `</parameter<arg_name>`) immediately.
+fn is_valid_typed_param_prefix(schema: &SchemaNode, val_rest: &str) -> bool {
+    let trimmed = val_rest.trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let (val_part, tag_part) = match trimmed.find('<') {
+        Some(lt) => (&trimmed[..lt], Some(&trimmed[lt..])),
+        None => (trimmed, None),
+    };
+    if let Some(tag) = tag_part {
+        if !"</parameter>".starts_with(tag) {
+            return false;
+        }
+    }
+    let has_trailing_ws = val_part.len() != val_part.trim_end().len();
+    let v = val_part.trim_end();
+    let must_be_complete = tag_part.is_some() || has_trailing_ws;
+
+    match schema {
+        SchemaNode::Boolean => {
+            if must_be_complete {
+                v == "true" || v == "false"
+            } else {
+                "true".starts_with(v) || "false".starts_with(v)
+            }
+        }
+        SchemaNode::Integer => {
+            if must_be_complete {
+                v.parse::<i64>().is_ok()
+            } else if v.is_empty() || v == "-" {
+                true
+            } else {
+                let digits = v.strip_prefix('-').unwrap_or(v);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }
+        }
+        SchemaNode::Number => {
+            if must_be_complete {
+                v.parse::<f64>().is_ok()
+            } else if v.is_empty() || v == "-" {
+                true
+            } else {
+                let mut seen_dot = false;
+                let mut seen_exp = false;
+                for (idx, b) in v.bytes().enumerate() {
+                    match b {
+                        b'0'..=b'9' => {}
+                        b'-' if idx == 0 => {}
+                        b'+' | b'-' if idx > 0 && matches!(v.as_bytes()[idx - 1], b'e' | b'E') => {}
+                        b'.' if !seen_dot && !seen_exp => seen_dot = true,
+                        b'e' | b'E' if !seen_exp && idx > 0 => seen_exp = true,
+                        _ => return false,
+                    }
+                }
+                true
+            }
+        }
+        _ => true,
     }
 }
 
@@ -1081,5 +1175,51 @@ mod tests {
         assert!(tg.can_accept_inside("<parameter=start_line>\n42\n</parameter>\n</function>"));
         tg.feed("<parameter=start_line>\n42\n</parameter>\n</function>\n</tool_call>");
         assert!(!tg.is_inside_tool_call());
+    }
+
+    #[test]
+    fn tool_call_guard_blocks_streaming_bad_booleans_integers_and_garbled_tags() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "target": {"type": "string"},
+                        "replacement": {"type": "string"},
+                        "replace_all": {"type": "boolean"},
+                        "max_count": {"type": "integer"}
+                    },
+                    "required": ["path", "target", "replacement"]
+                }
+            }
+        })];
+        let mut tg = ToolCallGuard::from_tools(&tools).unwrap();
+        tg.feed("<tool_call>\n<function=edit_file>\n<parameter=path>\ncalc.py\n</parameter>\n");
+        // Streaming boolean check: reject capitalized "False" immediately on first token!
+        tg.feed("<parameter=replace_all>\n");
+        assert!(!tg.can_accept_inside("False"));
+        assert!(!tg.can_accept_inside("F"));
+        assert!(tg.can_accept_inside("fa"));
+        tg.feed("false\n");
+        // Reject garbled closing tag `</parameter<arg_name>` immediately!
+        assert!(!tg.can_accept_inside("</parameter<arg_name>"));
+        assert!(tg.can_accept_inside("</parameter>\n"));
+        tg.feed("</parameter>\n");
+        // Reject stray non-parameter tag between parameters!
+        assert!(!tg.can_accept_inside("<arg_name>"));
+        assert!(!tg.can_accept_inside("</invoke>"));
+        // Streaming integer check
+        tg.feed("<parameter=max_count>\n");
+        assert!(!tg.can_accept_inside("abc"));
+        assert!(tg.can_accept_inside("12"));
+        assert!(!tg.can_accept_inside("12.5"));
+        tg.feed("12\n</parameter>\n");
+        // String values can still contain normal code with `<` and `>` while blocking garbled `</parameter<`
+        tg.feed("<parameter=target>\nVec<u32>\n");
+        assert!(!tg.can_accept_inside("</parameter<"));
+        assert!(tg.can_accept_inside("</parameter>\n"));
     }
 }

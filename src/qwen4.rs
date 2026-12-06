@@ -3205,11 +3205,13 @@ struct PrefillBufs {
     tokens: Retained<ProtocolObject<dyn MTLBuffer>>,
     hidden_hc: Retained<ProtocolObject<dyn MTLBuffer>>,
     hc_normed: Retained<ProtocolObject<dyn MTLBuffer>>,
+    hc_normed_f16: Retained<ProtocolObject<dyn MTLBuffer>>,
     hc_down: Retained<ProtocolObject<dyn MTLBuffer>>,
     hc_w_low: Retained<ProtocolObject<dyn MTLBuffer>>,
     hc_w_up: Retained<ProtocolObject<dyn MTLBuffer>>,
     hc_inject: Retained<ProtocolObject<dyn MTLBuffer>>,
     x_in: Retained<ProtocolObject<dyn MTLBuffer>>,
+    x_in_f16: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_emb: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_key_raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_val: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -3223,6 +3225,7 @@ struct PrefillBufs {
     idx_qk: Retained<ProtocolObject<dyn MTLBuffer>>,
     q_rope: Retained<ProtocolObject<dyn MTLBuffer>>,
     attn_out: Retained<ProtocolObject<dyn MTLBuffer>>,
+    attn_out_f16: Retained<ProtocolObject<dyn MTLBuffer>>,
     block_out: Retained<ProtocolObject<dyn MTLBuffer>>,
     router_out: Retained<ProtocolObject<dyn MTLBuffer>>,
     top_ids: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -3567,10 +3570,12 @@ pub struct Qwen4Engine {
     spec_fast: SpecFastPipelines,
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_inject_vision_embeds: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    p_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    p_gemm_mma_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gemm_mma_f16x: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gemm_mma_f16x_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma_64x128: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma_64x128_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gemm_mma_64x128_f16x: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gemm_mma_64x128_f16x_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fp16_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_hc_norm_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_hc_silu_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -3706,10 +3711,12 @@ impl Qwen4Engine {
         };
         let p_embed_batch = ctx.make_pipeline(&lib, "q4_embed_batch", false, None)?;
         let p_inject_vision_embeds = ctx.make_pipeline(&lib, "q4_inject_vision_embeds", false, None)?;
-        let p_gemm_mma = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None)?;
-        let p_gemm_mma_q4 = ctx.make_pipeline(&lib, "q4_gemm_mma_q4", false, None)?;
+        let p_gemm_mma_f16x = ctx.make_pipeline(&lib, "q4_gemm_mma_f16x", false, None)?;
+        let p_gemm_mma_f16x_q4 = ctx.make_pipeline(&lib, "q4_gemm_mma_f16x_q4", false, None)?;
         let p_gemm_mma_64x128 = ctx.make_pipeline(&lib, "q4_gemm_mma_64x128", false, None)?;
         let p_gemm_mma_64x128_q4 = ctx.make_pipeline(&lib, "q4_gemm_mma_64x128_q4", false, None)?;
+        let p_gemm_mma_64x128_f16x = ctx.make_pipeline(&lib, "q4_gemm_mma_64x128_f16x", false, None)?;
+        let p_gemm_mma_64x128_f16x_q4 = ctx.make_pipeline(&lib, "q4_gemm_mma_64x128_f16x_q4", false, None)?;
         let p_fp16_gemm = ctx.make_pipeline(&lib, "q4_fp16_gemm_batch", false, None)?;
         let p_hc_norm_batch = ctx.make_pipeline(&lib, "q4_hc_norm_batch", false, None)?;
         let p_hc_silu_batch = ctx.make_pipeline(&lib, "q4_hc_silu_inject_batch", false, None)?;
@@ -3831,11 +3838,13 @@ impl Qwen4Engine {
             tokens: ctx.alloc_shared(bmax * 4)?,
             hidden_hc: ctx.alloc_shared(bmax * HC_DIM * 4)?,
             hc_normed: ctx.alloc_shared(bmax * HC_DIM * 4)?,
+            hc_normed_f16: ctx.alloc_shared(bmax * HC_DIM * 2)?,
             hc_down: ctx.alloc_shared(bmax * 260 * 4)?,
             hc_w_low: ctx.alloc_shared(bmax * 256 * 4)?,
             hc_w_up: ctx.alloc_shared(bmax * HC_DIM * 4)?,
             hc_inject: ctx.alloc_shared(bmax * 4 * 4)?,
             x_in: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
+            x_in_f16: ctx.alloc_shared(bmax * HIDDEN_SIZE * 2)?,
             ple_emb: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
             ple_key_raw: ctx.alloc_shared(bmax * HC_DIM * 4)?,
             ple_val: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
@@ -3849,6 +3858,7 @@ impl Qwen4Engine {
             idx_qk: ctx.alloc_shared(bmax * 640 * 4)?,
             q_rope: ctx.alloc_shared(bmax * 4096 * 4)?,
             attn_out: ctx.alloc_shared(bmax * 4096 * 4)?,
+            attn_out_f16: ctx.alloc_shared(bmax * 4096 * 2)?,
             block_out: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
             router_out: ctx.alloc_shared(bmax * 257 * 4)?,
             top_ids: ctx.alloc_shared(bmax * 8 * 4)?,
@@ -3859,8 +3869,8 @@ impl Qwen4Engine {
             bucket_slot: ctx.alloc_shared(bmax * 8 * 4)?,
             moe_tiles: ctx.alloc_shared(((257 + bmax) * 8).max(4096))?,
             moe_ind: ctx.alloc_shared(64)?,
-            inter: ctx.alloc_shared(bmax * 9 * 512 * 4)?,
-            down_tmp: ctx.alloc_shared(bmax * 9 * 2048 * 4)?,
+            inter: ctx.alloc_shared(bmax * 9 * 512 * 2)?,
+            down_tmp: ctx.alloc_shared(bmax * 9 * 2048 * 2)?,
             df_taps: ctx.alloc_shared(bmax * 5 * HIDDEN_SIZE * 4)?,
             mrope_pos: ctx.alloc_shared_zeroed(bmax * 3 * 4)?,
             vis_embeds: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
@@ -4248,10 +4258,12 @@ impl Qwen4Engine {
             spec_fast,
             p_embed_batch,
             p_inject_vision_embeds,
-            p_gemm_mma,
-            p_gemm_mma_q4,
+            p_gemm_mma_f16x,
+            p_gemm_mma_f16x_q4,
             p_gemm_mma_64x128,
             p_gemm_mma_64x128_q4,
+            p_gemm_mma_64x128_f16x,
+            p_gemm_mma_64x128_f16x_q4,
             p_fp16_gemm,
             p_hc_norm_batch,
             p_hc_silu_batch,
@@ -5661,14 +5673,15 @@ impl Qwen4Engine {
                     ctx.bind_addr($hc.hc_norm, 1);
                     ctx.bind_buf(&self.pf.hc_normed, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, a1, 3);
+                    ctx.bind_buf(&self.pf.hc_normed_f16, 0, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
                     let a2 = push_args($out_rows, 8192, pos0);
-                    enc.setComputePipelineState(&self.p_gemm_mma);
+                    enc.setComputePipelineState(&self.p_gemm_mma_f16x);
                     ctx.bind_addr($hc.down.packed, 0);
-                    ctx.bind_buf(&self.pf.hc_normed, 0, 1);
+                    ctx.bind_buf(&self.pf.hc_normed_f16, 0, 1);
                     ctx.bind_buf(&self.pf.hc_down, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, a2, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
@@ -5704,6 +5717,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.hc_normed, 0, 1);
                     ctx.bind_buf(&self.pf.x_in, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, a5, 3);
+                    ctx.bind_buf(&self.pf.x_in_f16, 0, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
@@ -5743,20 +5757,20 @@ impl Qwen4Engine {
                 } => {
                     let li = lin_i;
                     lin_i += 1;
-                    // MMA 64x128 QKV + MMA 64x64 Z
-                    enc.setComputePipelineState(&self.p_gemm_mma_64x128);
+                    // MMA 64x128 FP16-X QKV + MMA 64x64 FP16-X Z
+                    enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     let aq = push_args(8192, 2048, pos0);
                     ctx.bind_addr(in_proj_qkv.packed, 0);
-                    ctx.bind_buf(&self.pf.x_in, 0, 1);
+                    ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.qkv, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, aq, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
-                    enc.setComputePipelineState(&self.p_gemm_mma);
+                    enc.setComputePipelineState(&self.p_gemm_mma_f16x);
                     let az = push_args(4096, 2048, pos0);
                     ctx.bind_addr(in_proj_z.packed, 0);
-                    ctx.bind_buf(&self.pf.x_in, 0, 1);
+                    ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.z, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, az, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
@@ -5808,22 +5822,23 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(128, 1, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // Zero-barrier SIMD float4 Gated RMSNorm (8 heads/TG -> 4 TGs/token!)
+                    // Zero-barrier SIMD float4 Gated RMSNorm (8 heads/TG -> 4 TGs/token, writes FP16 shadow!)
                     let anorm = push_args(4096, 128, pos0);
                     enc.setComputePipelineState(&self.p_dn_norm_batch);
                     ctx.bind_buf(&self.pf.attn_out, 0, 0);
                     ctx.bind_buf(&self.pf.z, 0, 1);
                     ctx.bind_addr(norm_w, 2);
                     ctx.bind_buf(&self.pf.args_ring, anorm, 3);
+                    ctx.bind_buf(&self.pf.attn_out_f16, 0, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // out_proj [2048, 4096]
+                    // out_proj [2048, 4096] reading FP16 attn_out shadow
                     let ao = push_args(2048, 4096, pos0);
-                    enc.setComputePipelineState(&self.p_gemm_mma_64x128);
+                    enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     ctx.bind_addr(out_proj.packed, 0);
-                    ctx.bind_buf(&self.pf.attn_out, 0, 1);
+                    ctx.bind_buf(&self.pf.attn_out_f16, 0, 1);
                     ctx.bind_buf(&self.pf.block_out, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, ao, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
@@ -5843,19 +5858,19 @@ impl Qwen4Engine {
                 } => {
                     let fi = full_i;
                     full_i += 1;
-                    enc.setComputePipelineState(&self.p_gemm_mma_64x128);
+                    enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     let aq = push_args(8192, 2048, pos0);
                     ctx.bind_addr(q_proj.packed, 0);
-                    ctx.bind_buf(&self.pf.x_in, 0, 1);
+                    ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.qkv, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, aq, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
-                    enc.setComputePipelineState(&self.p_gemm_mma);
+                    enc.setComputePipelineState(&self.p_gemm_mma_f16x);
                     let ak = push_args(512, 2048, pos0);
                     ctx.bind_addr(k_proj.packed, 0);
-                    ctx.bind_buf(&self.pf.x_in, 0, 1);
+                    ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.k_tmp, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, ak, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
@@ -5863,7 +5878,7 @@ impl Qwen4Engine {
 
                     let av = push_args(512, 2048, pos0);
                     ctx.bind_addr(v_proj.packed, 0);
-                    ctx.bind_buf(&self.pf.x_in, 0, 1);
+                    ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.v_tmp, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, av, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
@@ -5871,7 +5886,7 @@ impl Qwen4Engine {
 
                     let ai = push_args(640, 2048, pos0);
                     ctx.bind_addr(idx_qk_proj.packed, 0);
-                    ctx.bind_buf(&self.pf.x_in, 0, 1);
+                    ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.idx_qk, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, ai, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
@@ -6050,7 +6065,7 @@ impl Qwen4Engine {
                 enc.setComputePipelineState(&self.p_moe_gu_mma);
                 ctx.bind_addr(lw.sw_gate_up.packed, 0);
                 ctx.bind_addr(lw.sh_gate_up.packed, 1);
-                ctx.bind_buf(&self.pf.x_in, 0, 2);
+                ctx.bind_buf(&self.pf.x_in_f16, 0, 2);
                 ctx.bind_buf(&self.pf.exp_counts, 0, 3);
                 ctx.bind_buf(&self.pf.exp_offsets, 0, 4);
                 ctx.bind_buf(&self.pf.bucket_tok, 0, 5);
@@ -6096,7 +6111,7 @@ impl Qwen4Engine {
                 ctx.bind_buf(&self.pf.hidden_hc, 0, 3);
                 ctx.bind_buf(&self.pf.args_ring, ared, 4);
                 enc.setArgumentTable(Some(&ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, b, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
                 ctx.barrier_dispatch(&enc);
             }
 
@@ -6159,14 +6174,15 @@ impl Qwen4Engine {
             ctx.bind_addr(fhc.hc_norm, 1);
             ctx.bind_buf(&self.pf.hc_normed, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a1, 3);
+            ctx.bind_buf(&self.pf.hc_normed_f16, 0, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
 
             let a2 = push_args(256, 8192, pos0);
-            enc.setComputePipelineState(&self.p_gemm_mma);
+            enc.setComputePipelineState(&self.p_gemm_mma_f16x);
             ctx.bind_addr(fhc.down.packed, 0);
-            ctx.bind_buf(&self.pf.hc_normed, 0, 1);
+            ctx.bind_buf(&self.pf.hc_normed_f16, 0, 1);
             ctx.bind_buf(&self.pf.hc_down, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a2, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
@@ -6199,6 +6215,7 @@ impl Qwen4Engine {
             ctx.bind_buf(&self.pf.hc_normed, 0, 1);
             ctx.bind_buf(&self.pf.x_in, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a5, 3);
+            ctx.bind_buf(&self.pf.x_in_f16, 0, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
@@ -6380,14 +6397,15 @@ impl Qwen4Engine {
             ctx.bind_addr(mtp.weights.attn_hc_norm, 1);
             ctx.bind_buf(&self.pf.hc_normed, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a1, 3);
+            ctx.bind_buf(&self.pf.hc_normed_f16, 0, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
 
             let a2 = push_args(b as u32, 260, 8192, pos0);
-            enc.setComputePipelineState(&self.p_gemm_mma_q4);
+            enc.setComputePipelineState(&self.p_gemm_mma_f16x_q4);
             ctx.bind_addr(mtp.weights.attn_hc_down.packed, 0);
-            ctx.bind_buf(&self.pf.hc_normed, 0, 1);
+            ctx.bind_buf(&self.pf.hc_normed_f16, 0, 1);
             ctx.bind_buf(&self.pf.hc_down, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a2, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
@@ -6420,6 +6438,7 @@ impl Qwen4Engine {
             ctx.bind_buf(&self.pf.hc_normed, 0, 1);
             ctx.bind_buf(&self.pf.x_in, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a5, 3);
+            ctx.bind_buf(&self.pf.x_in_f16, 0, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
@@ -6427,19 +6446,19 @@ impl Qwen4Engine {
 
         // 5. K, V, idx_qk projections -> MTP KV & QSA cache write!
         {
-            enc.setComputePipelineState(&self.p_gemm_mma_64x128_q4);
+            enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x_q4);
             let aq = push_args(b as u32, 8192, 2048, pos0);
             ctx.bind_addr(mtp.weights.q_proj.packed, 0);
-            ctx.bind_buf(&self.pf.x_in, 0, 1);
+            ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
             ctx.bind_buf(&self.pf.qkv, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, aq, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
-            enc.setComputePipelineState(&self.p_gemm_mma_q4);
+            enc.setComputePipelineState(&self.p_gemm_mma_f16x_q4);
 
             let ak = push_args(b as u32, 512, 2048, pos0);
             ctx.bind_addr(mtp.weights.k_proj.packed, 0);
-            ctx.bind_buf(&self.pf.x_in, 0, 1);
+            ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
             ctx.bind_buf(&self.pf.k_tmp, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, ak, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
@@ -6447,7 +6466,7 @@ impl Qwen4Engine {
 
             let av = push_args(b as u32, 512, 2048, pos0);
             ctx.bind_addr(mtp.weights.v_proj.packed, 0);
-            ctx.bind_buf(&self.pf.x_in, 0, 1);
+            ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
             ctx.bind_buf(&self.pf.v_tmp, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, av, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
@@ -6455,7 +6474,7 @@ impl Qwen4Engine {
 
             let ai = push_args(b as u32, 640, 2048, pos0);
             ctx.bind_addr(mtp.weights.idx_qk_proj.packed, 0);
-            ctx.bind_buf(&self.pf.x_in, 0, 1);
+            ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
             ctx.bind_buf(&self.pf.idx_qk, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, ai, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
@@ -10599,6 +10618,7 @@ mod tests {
         // 2. Test q4_deltanet_norm_batch: B=5, 32 heads x 128
         let b_n = 5usize;
         let b_ao = ctx.alloc_shared(b_n * 4096 * 4).unwrap();
+        let b_ao_f16 = ctx.alloc_shared(b_n * 4096 * 2).unwrap();
         let b_z = ctx.alloc_shared(b_n * 4096 * 4).unwrap();
         let b_nw = ctx.alloc_shared(128 * 4).unwrap();
 
@@ -10607,6 +10627,7 @@ mod tests {
         let b_wup = ctx.alloc_shared(b_hc * 8192 * 4).unwrap();
         let b_norm = ctx.alloc_shared(b_hc * 8192 * 4).unwrap();
         let b_xout = ctx.alloc_shared(b_hc * 2048 * 4).unwrap();
+        let b_xout_f16 = ctx.alloc_shared(b_hc * 2048 * 2).unwrap();
         let b_hhc = ctx.alloc_shared(b_hc * 8192 * 4).unwrap();
         let b_bout = ctx.alloc_shared(b_hc * 2048 * 4).unwrap();
         let b_inj = ctx.alloc_shared(b_hc * 4 * 4).unwrap();
@@ -10684,6 +10705,7 @@ mod tests {
         let enc2 = cb2.computeCommandEncoder().unwrap();
         enc2.setComputePipelineState(&p_dn_norm);
         ctx.bind_buf(&b_ao, 0, 0); ctx.bind_buf(&b_z, 0, 1); ctx.bind_buf(&b_nw, 0, 2); ctx.bind_buf(&b_args, 0, 3);
+        ctx.bind_buf(&b_ao_f16, 0, 4);
         enc2.setArgumentTable(Some(&ctx.arg_table));
         enc2.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b_n, 1), mtl_size(256, 1, 1));
         enc2.endEncoding();
@@ -10722,6 +10744,7 @@ mod tests {
         let enc3 = cb3.computeCommandEncoder().unwrap();
         enc3.setComputePipelineState(&p_hc_comb);
         ctx.bind_buf(&b_wup, 0, 0); ctx.bind_buf(&b_norm, 0, 1); ctx.bind_buf(&b_xout, 0, 2); ctx.bind_buf(&b_args, 0, 3);
+        ctx.bind_buf(&b_xout_f16, 0, 4);
         enc3.setArgumentTable(Some(&ctx.arg_table));
         enc3.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b_hc, 1), mtl_size(256, 1, 1));
         ctx.barrier_dispatch(&enc3);
@@ -10786,8 +10809,8 @@ mod tests {
              constant float Q4_ROPE_INV_FREQ[32] = {{ {freqs} }};\n"
         );
         let lib = ctx.compile_library(&format!("{hdr}{QWEN4_SHADER}")).expect("compile");
-        let p_gemm = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None).unwrap();
-        let p_gemm128 = ctx.make_pipeline(&lib, "q4_gemm_mma_64x128", false, None).unwrap();
+        let p_gemm = ctx.make_pipeline(&lib, "q4_gemm_mma_f16x", false, None).unwrap();
+        let p_gemm128 = ctx.make_pipeline(&lib, "q4_gemm_mma_64x128_f16x", false, None).unwrap();
         eprintln!(
             "q4_gemm_mma: max_tg={} tg_mem={} | q4_gemm_mma_64x128: max_tg={} tg_mem={}",
             p_gemm.maxTotalThreadsPerThreadgroup(),
@@ -10917,7 +10940,7 @@ mod tests {
         total += time_op("q4_deltanet_norm_batch", 30, &mut |ctx, enc| {
             enc.setComputePipelineState(&p_dn_norm);
             ctx.bind_buf(&y_big, 0, 0); ctx.bind_buf(&z_big, 0, 1); ctx.bind_buf(&norm_w, 0, 2);
-            ctx.bind_buf(&args, 0, 3);
+            ctx.bind_buf(&args, 0, 3); ctx.bind_buf(&x_big, 0, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
         });
@@ -10973,7 +10996,7 @@ mod tests {
             ctx.bind_buf(&down_tmp, 0, 0); ctx.bind_buf(&top_w, 0, 1); ctx.bind_buf(&hc_inj, 0, 2);
             ctx.bind_buf(&x_big, 0, 3); ctx.bind_buf(&args, 0, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, b, 1), mtl_size(256, 1, 1));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
         });
         // 6. QSA select + QSA attn at pos0=16384 (10x) and pos0=65536 (10x)
         for pos0 in [16384u32, 65536u32] {

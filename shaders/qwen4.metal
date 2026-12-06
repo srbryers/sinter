@@ -2432,10 +2432,10 @@ kernel void q4_inject_vision_embeds(
 }
 // Tile: BM=64 x BN=64 x BK=32 (stride=40 half -> bank-free, 12 KB TG SRAM!).
 // Grid: (ceil(M/64), ceil(B/64), 1), TG: (256, 1, 1) -> 8 SGs (2x4 tile of 32x16 -> 4x2 of 8x8 MMA!).
-template<uint BITS, bool ALIAS = false>
+template<uint BITS, bool ALIAS = false, bool HALF_X = false>
 kernel void q4_gemm_mma_tpl(
     device const uchar* packed [[buffer(0)]],
-    device const float* X      [[buffer(1)]],
+    device const void*  X      [[buffer(1)]],
     device float*       Y      [[buffer(2)]],
     constant BatchArgs& args   [[buffer(3)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
@@ -2474,9 +2474,15 @@ kernel void q4_gemm_mma_tpl(
             const uint gm = m_base + r;
             threadgroup half4* dst4 = (threadgroup half4*)(As + r * 40u + c);
             if (gm < args.B) {
-                device const float4* src = (device const float4*)(X + (ulong)gm * (ulong)K + (ulong)(k0 + c));
-                dst4[0] = half4(src[0]);
-                dst4[1] = half4(src[1]);
+                if constexpr (HALF_X) {
+                    device const half4* src = (device const half4*)(((device const half*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + c));
+                    dst4[0] = src[0];
+                    dst4[1] = src[1];
+                } else {
+                    device const float4* src = (device const float4*)(((device const float*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + c));
+                    dst4[0] = half4(src[0]);
+                    dst4[1] = half4(src[1]);
+                }
             } else {
                 dst4[0] = half4(0.0h);
                 dst4[1] = half4(0.0h);
@@ -2574,9 +2580,9 @@ kernel void q4_gemm_mma_tpl(
 }
 
 template [[host_name("q4_gemm_mma")]]
-kernel void q4_gemm_mma_tpl<Q4_NE_BITS, false>(
+kernel void q4_gemm_mma_tpl<Q4_NE_BITS, false, false>(
     device const uchar* packed [[buffer(0)]],
-    device const float* X      [[buffer(1)]],
+    device const void*  X      [[buffer(1)]],
     device float*       Y      [[buffer(2)]],
     constant BatchArgs& args   [[buffer(3)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
@@ -2585,9 +2591,31 @@ kernel void q4_gemm_mma_tpl<Q4_NE_BITS, false>(
 );
 
 template [[host_name("q4_gemm_mma_q4")]]
-kernel void q4_gemm_mma_tpl<4u, true>(
+kernel void q4_gemm_mma_tpl<4u, true, false>(
     device const uchar* packed [[buffer(0)]],
-    device const float* X      [[buffer(1)]],
+    device const void*  X      [[buffer(1)]],
+    device float*       Y      [[buffer(2)]],
+    constant BatchArgs& args   [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint sg                    [[simdgroup_index_in_threadgroup]]
+);
+
+template [[host_name("q4_gemm_mma_f16x")]]
+kernel void q4_gemm_mma_tpl<Q4_NE_BITS, false, true>(
+    device const uchar* packed [[buffer(0)]],
+    device const void*  X      [[buffer(1)]],
+    device float*       Y      [[buffer(2)]],
+    constant BatchArgs& args   [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint sg                    [[simdgroup_index_in_threadgroup]]
+);
+
+template [[host_name("q4_gemm_mma_f16x_q4")]]
+kernel void q4_gemm_mma_tpl<4u, true, true>(
+    device const uchar* packed [[buffer(0)]],
+    device const void*  X      [[buffer(1)]],
     device float*       Y      [[buffer(2)]],
     constant BatchArgs& args   [[buffer(3)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
@@ -2597,10 +2625,10 @@ kernel void q4_gemm_mma_tpl<4u, true>(
 
 // High-intensity 64x128 Hardware-MMA GEMM (Grid: ((M+127)/128, (B+63)/64, 1), TG: (256, 1, 1))
 // 15.0 KB TG-SRAM (2 TGs/core), 2x fewer X reads, 2x fewer sb loads, 64-bit coalesced uint2 weight loads!
-template <uint BITS, bool TAG>
+template <uint BITS, bool TAG, bool HALF_X = false>
 kernel void q4_gemm_mma_64x128_tpl(
     device const uchar* packed [[buffer(0)]],
-    device const float* X      [[buffer(1)]],
+    device const void*  X      [[buffer(1)]],
     device float*       Y      [[buffer(2)]],
     constant BatchArgs& args   [[buffer(3)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
@@ -2640,9 +2668,15 @@ kernel void q4_gemm_mma_64x128_tpl(
             const uint gm = m_base + a_r;
             threadgroup half4* dst4 = (threadgroup half4*)(As + a_r * 40u + a_c);
             if (gm < args.B) {
-                device const float4* src = (device const float4*)(X + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
-                dst4[0] = half4(src[0]);
-                dst4[1] = half4(src[1]);
+                if constexpr (HALF_X) {
+                    device const half4* src = (device const half4*)(((device const half*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
+                    dst4[0] = src[0];
+                    dst4[1] = src[1];
+                } else {
+                    device const float4* src = (device const float4*)(((device const float*)X) + (ulong)gm * (ulong)K + (ulong)(k0 + a_c));
+                    dst4[0] = half4(src[0]);
+                    dst4[1] = half4(src[1]);
+                }
             } else {
                 dst4[0] = half4(0.0h);
                 dst4[1] = half4(0.0h);
@@ -2739,9 +2773,9 @@ kernel void q4_gemm_mma_64x128_tpl(
 }
 
 template [[host_name("q4_gemm_mma_64x128")]]
-kernel void q4_gemm_mma_64x128_tpl<Q4_NE_BITS, false>(
+kernel void q4_gemm_mma_64x128_tpl<Q4_NE_BITS, false, false>(
     device const uchar* packed [[buffer(0)]],
-    device const float* X      [[buffer(1)]],
+    device const void*  X      [[buffer(1)]],
     device float*       Y      [[buffer(2)]],
     constant BatchArgs& args   [[buffer(3)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
@@ -2750,9 +2784,31 @@ kernel void q4_gemm_mma_64x128_tpl<Q4_NE_BITS, false>(
 );
 
 template [[host_name("q4_gemm_mma_64x128_q4")]]
-kernel void q4_gemm_mma_64x128_tpl<4u, true>(
+kernel void q4_gemm_mma_64x128_tpl<4u, true, false>(
     device const uchar* packed [[buffer(0)]],
-    device const float* X      [[buffer(1)]],
+    device const void*  X      [[buffer(1)]],
+    device float*       Y      [[buffer(2)]],
+    constant BatchArgs& args   [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint sg                    [[simdgroup_index_in_threadgroup]]
+);
+
+template [[host_name("q4_gemm_mma_64x128_f16x")]]
+kernel void q4_gemm_mma_64x128_tpl<Q4_NE_BITS, false, true>(
+    device const uchar* packed [[buffer(0)]],
+    device const void*  X      [[buffer(1)]],
+    device float*       Y      [[buffer(2)]],
+    constant BatchArgs& args   [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint sg                    [[simdgroup_index_in_threadgroup]]
+);
+
+template [[host_name("q4_gemm_mma_64x128_f16x_q4")]]
+kernel void q4_gemm_mma_64x128_tpl<4u, true, true>(
+    device const uchar* packed [[buffer(0)]],
+    device const void*  X      [[buffer(1)]],
     device float*       Y      [[buffer(2)]],
     constant BatchArgs& args   [[buffer(3)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
@@ -2863,16 +2919,17 @@ kernel void q4_fp16_gemm_batch(
     }
 }
 
-// Group RMSNorm on [B, 4, 2048]: Grid (4, B, 1), TG (256, 1, 1)
+// Group RMSNorm on [B, 4, 2048]: Grid (4, B, 1), TG (256, 1, 1) — writes both FP32 + FP16 shadow!
 kernel void q4_hc_norm_batch(
-    device const float* hidden_hc [[buffer(0)]],
-    device const float* hc_norm   [[buffer(1)]],
-    device float*       out_norm  [[buffer(2)]],
-    constant BatchArgs& args      [[buffer(3)]],
-    uint2 tgid                    [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_index_in_threadgroup]],
-    uint sg                       [[simdgroup_index_in_threadgroup]],
-    uint lane                     [[thread_index_in_simdgroup]]
+    device const float* hidden_hc    [[buffer(0)]],
+    device const float* hc_norm      [[buffer(1)]],
+    device float*       out_norm     [[buffer(2)]],
+    constant BatchArgs& args         [[buffer(3)]],
+    device half*        out_norm_f16 [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
 ) {
     const uint s = tgid.x;
     const uint b = tgid.y;
@@ -2894,8 +2951,12 @@ kernel void q4_hc_norm_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_rms = s_aux[0];
     device const float4* wp = (device const float4*)(hc_norm + wbase);
-    ((device float4*)(out_norm + xbase))[0] = v0 * inv_rms * wp[0];
-    ((device float4*)(out_norm + xbase))[1] = v1 * inv_rms * wp[1];
+    float4 o0 = v0 * inv_rms * wp[0];
+    float4 o1 = v1 * inv_rms * wp[1];
+    ((device float4*)(out_norm + xbase))[0] = o0;
+    ((device float4*)(out_norm + xbase))[1] = o1;
+    ((device half4*)(out_norm_f16 + xbase))[0] = half4(o0);
+    ((device half4*)(out_norm_f16 + xbase))[1] = half4(o1);
 }
 
 // Split hc_down[B, out_rows] -> w_low[B, 256] = silu(down/4), inject[B, 4] = 2*sigmoid(down[256..260]/4)
@@ -2917,14 +2978,15 @@ kernel void q4_hc_silu_inject_batch(
     }
 }
 
-// Combine w_up[B, 8192] + normed[B, 8192] -> x_out[B, 2048]: Grid (2, B, 1), TG (256, 1, 1) (float4 vectorized)
+// Combine w_up[B, 8192] + normed[B, 8192] -> x_out[B, 2048] + x_out_f16[B, 2048]: Grid (2, B, 1), TG (256, 1, 1)
 kernel void q4_hc_combine_batch(
-    device const float* w_up   [[buffer(0)]],
-    device const float* normed [[buffer(1)]],
-    device float*       x_out  [[buffer(2)]],
-    constant BatchArgs& args   [[buffer(3)]],
-    uint2 tgid                 [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]]
+    device const float* w_up      [[buffer(0)]],
+    device const float* normed    [[buffer(1)]],
+    device float*       x_out     [[buffer(2)]],
+    constant BatchArgs& args      [[buffer(3)]],
+    device half*        x_out_f16 [[buffer(4)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]]
 ) {
     const uint j4 = tgid.x * 256u + tid;
     const uint b = tgid.y;
@@ -2940,7 +3002,10 @@ kernel void q4_hc_combine_batch(
                + (1.0f / (1.0f + exp(-s1))) * n1
                + (1.0f / (1.0f + exp(-s2))) * n2
                + (1.0f / (1.0f + exp(-s3))) * n3;
-    ((device float4*)x_out)[(ulong)b * 512ul + (ulong)j4] = sum * 0.25f;
+    float4 res = sum * 0.25f;
+    const ulong out4 = (ulong)b * 512ul + (ulong)j4;
+    ((device float4*)x_out)[out4] = res;
+    ((device half4*)x_out_f16)[out4] = half4(res);
 }
 
 // Inject-add: hidden_hc[b, s, j] += block_out[b, j] * inject[b, s]: Grid (2, B, 1), TG (256, 1, 1) (float4 vectorized)
@@ -3203,15 +3268,16 @@ kernel void q4_deltanet_batch(
 }
 
 // Zero-barrier SIMD-only float4 Gated RMSNorm on DeltaNet output: Grid (4, B, 1), TG (256, 1, 1)
-// 8 SGs/TG = 8 heads/TG, 1 SG (32 lanes x float4 = 128 dims) per head, 0 TG-SRAM, 0 barriers!
+// Writes FP16 shadow alongside FP32 for 2x less out_proj activation traffic!
 kernel void q4_deltanet_norm_batch(
-    device float*       attn_out [[buffer(0)]], // in-place [B, 4096]
-    device const float* z        [[buffer(1)]],
-    device const float* norm_w   [[buffer(2)]],
-    constant BatchArgs& args     [[buffer(3)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint sg                      [[simdgroup_index_in_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]]
+    device float*       attn_out     [[buffer(0)]], // in-place [B, 4096]
+    device const float* z            [[buffer(1)]],
+    device const float* norm_w       [[buffer(2)]],
+    constant BatchArgs& args         [[buffer(3)]],
+    device half*        attn_out_f16 [[buffer(4)]], // [B, 4096] FP16 shadow
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
 ) {
     const uint hv = tgid.x * 8u + sg;
     const uint b = tgid.y;
@@ -3227,7 +3293,9 @@ kernel void q4_deltanet_norm_batch(
 #else
     float4 gate_act = z4 / (1.0f + exp(-z4));
 #endif
-    ((device float4*)attn_out)[base4] = v * inv_rms * w4 * gate_act;
+    float4 out4 = v * inv_rms * w4 * gate_act;
+    ((device float4*)attn_out)[base4] = out4;
+    ((device half4*)attn_out_f16)[base4] = half4(out4);
 }
 
 // Full-Attn Q/K norm + RoPE(64) + KV cache write (Grid: (18, B, 1), TG: (256, 1, 1))
@@ -4172,16 +4240,16 @@ kernel void q4_moe_bucket_build(
     }
 }
 
-// Hardware-MMA Expert-Bucketed MoE Gate+Up+SwiGLU (indirect compact tiles, 0 dead TGs): Grid (16, nt, 1), TG (128,1,1)
+// Hardware-MMA Expert-Bucketed MoE Gate+Up+SwiGLU (FP16 X + FP16 inter, indirect compact tiles): Grid (16, nt, 1), TG (128,1,1)
 kernel void q4_moe_gate_up_bucket_mma(
     device const uchar*  sw_gate_up  [[buffer(0)]],
     device const uchar*  sh_gate_up  [[buffer(1)]],
-    device const float*  X           [[buffer(2)]], // [B, 2048]
+    device const half*   X           [[buffer(2)]], // [B, 2048] FP16
     device const uint*   exp_counts  [[buffer(3)]], // [256]
     device const uint*   exp_offsets [[buffer(4)]], // [256]
     device const uint*   bucket_tok  [[buffer(5)]], // [B * 8]
     device const uint*   bucket_slot [[buffer(6)]], // [B * 8]
-    device float*        inter       [[buffer(7)]], // [B, 9, 512]
+    device half*         inter       [[buffer(7)]], // [B, 9, 512] FP16
     constant BatchArgs&  args        [[buffer(8)]],
     device const uint2*  moe_tiles   [[buffer(9)]],
     uint3 tgid                       [[threadgroup_position_in_grid]],
@@ -4238,8 +4306,8 @@ kernel void q4_moe_gate_up_bucket_mma(
     for (uint g = 0u; g < 32u; ++g) {
         threadgroup half4* xd = (threadgroup half4*)(s_x + r_loc * 64u + k_qtr * 16u);
         if (t_valid) {
-            device const float4* xs = (device const float4*)(X + (ulong)my_tok * 2048ul + (ulong)(g * 64u + k_qtr * 16u));
-            xd[0] = half4(xs[0]); xd[1] = half4(xs[1]); xd[2] = half4(xs[2]); xd[3] = half4(xs[3]);
+            device const half4* xs = (device const half4*)(X + (ulong)my_tok * 2048ul + (ulong)(g * 64u + k_qtr * 16u));
+            xd[0] = xs[0]; xd[1] = xs[1]; xd[2] = xs[2]; xd[3] = xs[3];
         } else {
             xd[0] = half4(0); xd[1] = half4(0); xd[2] = half4(0); xd[3] = half4(0);
         }
@@ -4355,23 +4423,23 @@ kernel void q4_moe_gate_up_bucket_mma(
             if (loc_n < tile_n) {
                 const uint b = s_tok[loc_n];
                 const uint ks = s_slot[loc_n];
-                inter[((ulong)b * 9ul + (ulong)ks) * 512ul + (ulong)(row_base + m_off + i)] = silu_f(sog[idx]) * sou[idx];
+                inter[((ulong)b * 9ul + (ulong)ks) * 512ul + (ulong)(row_base + m_off + i)] = half(silu_f(sog[idx]) * sou[idx]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// Hardware-MMA Expert-Bucketed MoE Down (indirect compact tiles, 0 dead TGs): Grid (64, nt, 1), TG (128,1,1)
+// Hardware-MMA Expert-Bucketed MoE Down (FP16 inter + FP16 down_tmp, indirect compact tiles): Grid (64, nt, 1), TG (128,1,1)
 kernel void q4_moe_down_bucket_mma(
     device const uchar*  sw_down     [[buffer(0)]],
     device const uchar*  sh_down     [[buffer(1)]],
-    device const float*  inter       [[buffer(2)]], // [B, 9, 512]
+    device const half*   inter       [[buffer(2)]], // [B, 9, 512] FP16
     device const uint*   exp_counts  [[buffer(3)]], // [256]
     device const uint*   exp_offsets [[buffer(4)]], // [256]
     device const uint*   bucket_tok  [[buffer(5)]], // [B * 8]
     device const uint*   bucket_slot [[buffer(6)]], // [B * 8]
-    device float*        down_tmp    [[buffer(7)]], // [B, 9, 2048]
+    device half*         down_tmp    [[buffer(7)]], // [B, 9, 2048] FP16
     constant BatchArgs&  args        [[buffer(8)]],
     device const uint2*  moe_tiles   [[buffer(9)]],
     uint3 tgid                       [[threadgroup_position_in_grid]],
@@ -4458,8 +4526,8 @@ kernel void q4_moe_down_bucket_mma(
 
         threadgroup half4* xd = (threadgroup half4*)(s_x + r_loc * 64u + k_qtr * 16u);
         if (t_valid) {
-            device const float4* xs = (device const float4*)(inter + my_inter_base + (ulong)(g * 64u + k_qtr * 16u));
-            xd[0] = half4(xs[0]); xd[1] = half4(xs[1]); xd[2] = half4(xs[2]); xd[3] = half4(xs[3]);
+            device const half4* xs = (device const half4*)(inter + my_inter_base + (ulong)(g * 64u + k_qtr * 16u));
+            xd[0] = xs[0]; xd[1] = xs[1]; xd[2] = xs[2]; xd[3] = xs[3];
         } else {
             xd[0] = half4(0); xd[1] = half4(0); xd[2] = half4(0); xd[3] = half4(0);
         }
@@ -4520,16 +4588,16 @@ kernel void q4_moe_down_bucket_mma(
             if (loc_n < tile_n) {
                 const uint b = s_tok[loc_n];
                 const uint ks = s_slot[loc_n];
-                down_tmp[((ulong)b * 9ul + (ulong)ks) * 2048ul + (ulong)(row_base + m_off + i)] = so[idx];
+                down_tmp[((ulong)b * 9ul + (ulong)ks) * 2048ul + (ulong)(row_base + m_off + i)] = half(so[idx]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// Weighted MoE reduction + 4-stream hc_inject add into hidden_hc[B, 8192]: Grid (8, B, 1), TG (256,1,1)
+// Vectorized float4 weighted MoE reduction (FP16 down_tmp -> FP32 hidden_hc[B, 8192]): Grid (2, B, 1), TG (256,1,1)
 kernel void q4_moe_reduce_inject_batch(
-    device const float* down_tmp  [[buffer(0)]], // [B, 9, 2048]
+    device const half*  down_tmp  [[buffer(0)]], // [B, 9, 2048] FP16
     device const float* top_w     [[buffer(1)]], // [B, 9]
     device const float* inject    [[buffer(2)]], // [B, 4]
     device float*       hidden_hc [[buffer(3)]], // [B, 8192]
@@ -4537,22 +4605,25 @@ kernel void q4_moe_reduce_inject_batch(
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint tid                      [[thread_index_in_threadgroup]]
 ) {
-    const uint row = tgid.x * 256u + tid;
+    const uint j4 = tgid.x * 256u + tid;
     const uint b = tgid.y;
-    if (row >= 2048u || b >= args.B) return;
+    if (j4 >= 512u || b >= args.B) return;
 
-    float acc = 0.0f;
-    const ulong base = (ulong)b * 9ul * 2048ul + (ulong)row;
+    float4 acc = float4(0.0f);
+    device const half4* d4 = (device const half4*)down_tmp;
+    const ulong base4 = (ulong)b * 9ul * 512ul + (ulong)j4;
+    const ulong wb = (ulong)b * 9ul;
     #pragma unroll
     for (uint k = 0u; k < 9u; ++k) {
-        acc += top_w[(ulong)b * 9ul + (ulong)k] * down_tmp[base + (ulong)k * 2048ul];
+        acc = fma(float4(d4[base4 + (ulong)k * 512ul]), float4(top_w[wb + (ulong)k]), acc);
     }
-    const ulong ib = (ulong)b * 4ul;
-    const ulong hb = (ulong)b * 8192ul + (ulong)row;
-    hidden_hc[hb]          += acc * inject[ib];
-    hidden_hc[hb + 2048ul] += acc * inject[ib + 1ul];
-    hidden_hc[hb + 4096ul] += acc * inject[ib + 2ul];
-    hidden_hc[hb + 6144ul] += acc * inject[ib + 3ul];
+    const float4 inj = ((device const float4*)inject)[b];
+    const ulong hb4 = (ulong)b * 2048ul + (ulong)j4;
+    device float4* h4 = (device float4*)hidden_hc;
+    h4[hb4]          += acc * inj.x;
+    h4[hb4 + 512ul]  += acc * inj.y;
+    h4[hb4 + 1024ul] += acc * inj.z;
+    h4[hb4 + 1536ul] += acc * inj.w;
 }
 
 // Convert a single [2048] row (e.g. token `pos0` of X[B, 2048]) to half[2048] + gsum[32] for half4 q4_lm_head_argmax

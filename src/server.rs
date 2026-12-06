@@ -2678,16 +2678,30 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
     )
 }
 
-async fn handle_models(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({
+fn build_models_response(model_id: &str, max_batch: usize, loaded: bool, vision: bool) -> Value {
+    json!({
         "object": "list",
         "data": [{
-            "id": st.model_id,
+            "id": model_id,
             "object": "model",
             "created": now_unix_secs(),
-            "owned_by": "sinter"
+            "owned_by": "sinter",
+            "sinter": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "max_batch": max_batch,
+                "loaded": loaded,
+                "supports_vision": vision,
+                "supports_thinking_budget": true
+            }
         }]
-    }))
+    })
+}
+
+async fn handle_models(State(st): State<AppState>) -> Json<Value> {
+    let max_batch = st.metrics.max_batch;
+    let loaded = st.metrics.loaded.load(Ordering::Relaxed);
+    let vision = st.metrics.vision_loaded.load(Ordering::Relaxed);
+    Json(build_models_response(&st.model_id, max_batch, loaded, vision))
 }
 
 async fn handle_unload(State(st): State<AppState>) -> Response {
@@ -4960,5 +4974,32 @@ mod anthropic_api_tests {
                 .and_then(|v| v.thinking_budget),
             Some(256)
         );
+    }
+}
+
+#[cfg(test)]
+mod models_api_tests {
+    use super::*;
+
+    #[test]
+    fn build_models_response_includes_openai_and_sinter_fields() {
+        let resp = build_models_response("test-model", 8, true, false);
+
+        assert_eq!(resp["object"], json!("list"));
+        let data = resp["data"].as_array().expect("data array");
+        assert_eq!(data.len(), 1);
+
+        let model = &data[0];
+        assert_eq!(model["id"], json!("test-model"));
+        assert_eq!(model["object"], json!("model"));
+        assert_eq!(model["owned_by"], json!("sinter"));
+        assert!(model["created"].as_u64().is_some());
+
+        let sinter = &model["sinter"];
+        assert_eq!(sinter["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(sinter["max_batch"], json!(8));
+        assert_eq!(sinter["loaded"], json!(true));
+        assert_eq!(sinter["supports_vision"], json!(false));
+        assert_eq!(sinter["supports_thinking_budget"], json!(true));
     }
 }

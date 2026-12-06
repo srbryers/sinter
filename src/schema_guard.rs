@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -775,9 +776,12 @@ pub struct ToolSpec {
 /// to enforce declared tool names, declared parameter names, and required parameters before `</function>`.
 #[derive(Debug, Clone)]
 pub struct ToolCallGuard {
-    tools: BTreeMap<String, ToolSpec>,
+    tools: Arc<BTreeMap<String, ToolSpec>>,
     active_buf: String,
     inside_call: bool,
+    /// True when `active_buf` is currently inside an unclosed free-form string/any
+    /// `<parameter=...>` value (enables O(1) zero-allocation fast-path validation).
+    in_free_string_param: bool,
 }
 
 impl ToolCallGuard {
@@ -816,15 +820,79 @@ impl ToolCallGuard {
             None
         } else {
             Some(Self {
-                tools,
+                tools: Arc::new(tools),
                 active_buf: String::new(),
                 inside_call: false,
+                in_free_string_param: false,
             })
         }
     }
 
     pub fn is_inside_tool_call(&self) -> bool {
         self.inside_call
+    }
+
+    fn refresh_free_string_state(&mut self) {
+        if !self.inside_call {
+            self.in_free_string_param = false;
+            return;
+        }
+        let body = self.active_buf.trim_start();
+        let Some(after_fn) = body.strip_prefix("<function=") else {
+            self.in_free_string_param = false;
+            return;
+        };
+        let Some(gt) = after_fn.find('>') else {
+            self.in_free_string_param = false;
+            return;
+        };
+        let fn_name = after_fn[..gt].trim();
+        let Some(spec) = self.tools.get(fn_name) else {
+            self.in_free_string_param = false;
+            return;
+        };
+        let rest = &after_fn[gt + 1..];
+        let Some(last_ps) = rest.rfind("<parameter=") else {
+            self.in_free_string_param = false;
+            return;
+        };
+        let after_p = &rest[last_ps + "<parameter=".len()..];
+        let Some(pgt) = after_p.find('>') else {
+            self.in_free_string_param = false;
+            return;
+        };
+        let pname = after_p[..pgt].trim();
+        let val_rest = &after_p[pgt + 1..];
+        if val_rest.contains("</parameter>") {
+            self.in_free_string_param = false;
+            return;
+        }
+        let is_free = match spec.params.get(pname) {
+            None | Some(SchemaNode::Any) => true,
+            Some(SchemaNode::String { enum_vals }) => enum_vals.is_none(),
+            _ => false,
+        };
+        self.in_free_string_param = is_free;
+    }
+
+    /// True if the last <= 12 bytes of `active_buf` contain an unclosed `<` that could
+    /// form a closing tag (`</parameter>`, `</function>`, `</tool_call>`) with the next token.
+    fn tail_has_partial_close_tag(&self) -> bool {
+        let len = self.active_buf.len();
+        let start = len.saturating_sub(12);
+        let mut s = start;
+        while s < len && !self.active_buf.is_char_boundary(s) {
+            s += 1;
+        }
+        let tail = &self.active_buf[s..];
+        if let Some(lt) = tail.rfind('<') {
+            let frag = &tail[lt..];
+            return "</parameter>".starts_with(frag)
+                || "</function>".starts_with(frag)
+                || "</tool_call>".starts_with(frag)
+                || frag.starts_with("</parameter");
+        }
+        false
     }
 
     pub fn feed(&mut self, piece: &str) {
@@ -842,6 +910,7 @@ impl ToolCallGuard {
                     self.active_buf = rem;
                     self.inside_call = false;
                 }
+                self.refresh_free_string_state();
             } else if self.active_buf.len() > 16 {
                 let keep = self.active_buf.len() - 16;
                 let mut start = keep;
@@ -853,10 +922,15 @@ impl ToolCallGuard {
             return;
         }
         self.active_buf.push_str(piece);
-        if let Some(end_idx) = self.active_buf.find("</tool_call>") {
-            let rem = self.active_buf[end_idx + "</tool_call>".len()..].to_string();
-            self.active_buf = rem;
-            self.inside_call = false;
+        if piece.contains('<') || piece.contains('>') {
+            if let Some(end_idx) = self.active_buf.find("</tool_call>") {
+                let rem = self.active_buf[end_idx + "</tool_call>".len()..].to_string();
+                self.active_buf = rem;
+                self.inside_call = false;
+                self.in_free_string_param = false;
+            } else {
+                self.refresh_free_string_state();
+            }
         }
     }
 
@@ -864,6 +938,14 @@ impl ToolCallGuard {
     /// parameter names, and required parameter completeness valid.
     pub fn can_accept_inside(&self, piece: &str) -> bool {
         if !self.inside_call {
+            return true;
+        }
+        // O(1) zero-allocation fast path: inside a free-form string parameter value with
+        // no `<` in `piece` and no partial closing tag at the tail of `active_buf`.
+        if self.in_free_string_param
+            && !piece.contains('<')
+            && !self.tail_has_partial_close_tag()
+        {
             return true;
         }
         let combined = format!("{}{}", self.active_buf, piece);
@@ -1219,7 +1301,15 @@ mod tests {
         tg.feed("12\n</parameter>\n");
         // String values can still contain normal code with `<` and `>` while blocking garbled `</parameter<`
         tg.feed("<parameter=target>\nVec<u32>\n");
+        assert!(tg.in_free_string_param);
+        assert!(tg.can_accept_inside("fn helper() -> usize { 42 }\n"));
         assert!(!tg.can_accept_inside("</parameter<"));
         assert!(tg.can_accept_inside("</parameter>\n"));
+        // Even when `</parameter` is split across two tokens, fast path defers to full check
+        tg.feed("</parameter");
+        assert!(!tg.can_accept_inside("X>"));
+        assert!(tg.can_accept_inside(">\n"));
+        tg.feed(">\n");
+        assert!(!tg.in_free_string_param);
     }
 }

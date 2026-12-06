@@ -3438,12 +3438,50 @@ fn strip_single_outer_newlines(s: &str) -> &str {
     s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
 }
 
+/// Single-pass XML entity decoder for Qwen XML `<parameter=...>` payloads.
+/// Qwen4 frequently encodes `<` / `>` / `&` as `&lt;` / `&gt;` / `&amp;` inside
+/// XML parameter bodies (e.g. Rust generics `State<AppState>` or shell `<<'EOF'`).
+/// Leaves raw `&` (such as `a && b`) untouched and avoids double-unescaping `&amp;lt;`.
+fn unescape_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(rem) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = rem;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn coerce_param_value(raw: &str, schema_type: Option<&str>) -> Value {
-    let val = strip_single_outer_newlines(raw);
+    let stripped = strip_single_outer_newlines(raw);
+    let val = unescape_xml_entities(stripped);
     match schema_type {
-        Some("string") => Value::String(val.to_string()),
+        Some("string") => Value::String(val),
         Some("integer") | Some("number") | Some("boolean") | Some("array") | Some("object") | Some("null") => {
-            serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| Value::String(val.to_string()))
+            serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| Value::String(val))
         }
         _ => {
             let trimmed = val.trim();
@@ -3455,9 +3493,9 @@ fn coerce_param_value(raw: &str, schema_type: Option<&str>) -> Value {
                 || trimmed.parse::<i64>().is_ok()
                 || trimmed.parse::<f64>().is_ok()
             {
-                serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(val.to_string()))
+                serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(val))
             } else {
-                Value::String(val.to_string())
+                Value::String(val)
             }
         }
     }
@@ -3803,6 +3841,40 @@ mod tool_call_tests {
         let a: Value = serde_json::from_str(&calls[0].arguments).unwrap();
         assert_eq!(a["city"], json!("Tokyo"));
         assert_eq!(a["unit"], json!("celsius"));
+    }
+
+    #[test]
+    fn unescapes_xml_entities_in_qwen_tool_call_params() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string"},
+                        "replacement": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        let ptypes = extract_tool_param_types(&tools);
+        let input = "<tool_call>\n<function=edit_file>\n<parameter=target>\nasync fn handle_models(State(st): State&lt;AppState&gt;) -&gt; Json&lt;Value&gt; {\n</parameter>\n<parameter=replacement>\nif a && b &amp;&amp; c { let raw = \"&amp;lt;\"; }\n</parameter>\n</function>\n</tool_call>";
+        let mut parser = ToolCallStreamParser::new("chatcmpl-xml-ent", ptypes);
+        let (_, mut calls) = parser.push(input);
+        let (_, more) = parser.finish();
+        calls.extend(more);
+
+        assert_eq!(calls.len(), 1);
+        let a: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(
+            a["target"],
+            json!("async fn handle_models(State(st): State<AppState>) -> Json<Value> {")
+        );
+        assert_eq!(
+            a["replacement"],
+            json!("if a && b && c { let raw = \"&lt;\"; }")
+        );
     }
 
     #[test]

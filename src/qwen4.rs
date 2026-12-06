@@ -3233,6 +3233,10 @@ struct PrefillBufs {
     inter: Retained<ProtocolObject<dyn MTLBuffer>>,
     down_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
     df_taps: Retained<ProtocolObject<dyn MTLBuffer>>,
+    mrope_pos: Retained<ProtocolObject<dyn MTLBuffer>>,
+    vis_embeds: Retained<ProtocolObject<dyn MTLBuffer>>,
+    vis_pos: Retained<ProtocolObject<dyn MTLBuffer>>,
+    vis_count: Retained<ProtocolObject<dyn MTLBuffer>>,
     args_ring: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
@@ -3311,6 +3315,7 @@ struct Qwen4SpecRunArgs {
     df_tap_layers: [u32; 5],
     multi_groups_packed: u32,
     num_multi_groups: u32,
+    rope_delta: i32,
 }
 
 #[repr(C)]
@@ -3552,6 +3557,7 @@ pub struct Qwen4Engine {
     p_spec_commit_fa_tree: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     spec_fast: SpecFastPipelines,
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_inject_vision_embeds: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gemm_mma_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fp16_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -3575,6 +3581,8 @@ pub struct Qwen4Engine {
     p_copy_tap_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub mtp: Option<Qwen4MtpState>,
     pub dflash2: Option<crate::dflash2::Dflash2State>,
+    pub vision: Option<crate::vision::Qwen4VisionEncoder>,
+    rope_pos_delta: i32,
     layer_limit_override: Option<u32>,
 }
 
@@ -3683,6 +3691,7 @@ impl Qwen4Engine {
             ms_stage_b_fa_attn: ctx.make_pipeline(&spec_lib, "q4s_ms_stage_b_fa_attn", false, None)?,
         };
         let p_embed_batch = ctx.make_pipeline(&lib, "q4_embed_batch", false, None)?;
+        let p_inject_vision_embeds = ctx.make_pipeline(&lib, "q4_inject_vision_embeds", false, None)?;
         let p_gemm_mma = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None)?;
         let p_gemm_mma_q4 = ctx.make_pipeline(&lib, "q4_gemm_mma_q4", false, None)?;
         let p_fp16_gemm = ctx.make_pipeline(&lib, "q4_fp16_gemm_batch", false, None)?;
@@ -3824,6 +3833,10 @@ impl Qwen4Engine {
             inter: ctx.alloc_shared(bmax * 9 * 512 * 4)?,
             down_tmp: ctx.alloc_shared(bmax * 9 * 2048 * 4)?,
             df_taps: ctx.alloc_shared(bmax * 5 * HIDDEN_SIZE * 4)?,
+            mrope_pos: ctx.alloc_shared_zeroed(bmax * 3 * 4)?,
+            vis_embeds: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
+            vis_pos: ctx.alloc_shared(bmax * 4)?,
+            vis_count: ctx.alloc_shared(64)?,
             args_ring: ctx.alloc_shared(4096 * 64)?,
         };
 
@@ -4200,6 +4213,7 @@ impl Qwen4Engine {
             p_spec_commit_fa_tree,
             spec_fast,
             p_embed_batch,
+            p_inject_vision_embeds,
             p_gemm_mma,
             p_gemm_mma_q4,
             p_fp16_gemm,
@@ -4223,6 +4237,8 @@ impl Qwen4Engine {
             p_copy_tap_batch,
             mtp: None,
             dflash2: None,
+            vision: None,
+            rope_pos_delta: 0,
             layer_limit_override: None,
         };
         eng.reset_state();
@@ -4237,6 +4253,7 @@ impl Qwen4Engine {
         self.weights.total_weight_bytes
             + self.mtp.as_ref().map_or(0, |m| m.weights.total_weight_bytes)
             + self.dflash2.as_ref().map_or(0, |d| d.total_weight_bytes as u64)
+            + self.vision.as_ref().map_or(0, |v| v.total_weight_bytes as u64)
             + self.loop_rt.as_ref().map_or(0, |l| l.adapter_bytes)
     }
 
@@ -4345,6 +4362,41 @@ impl Qwen4Engine {
         );
         self.dflash2 = Some(df);
         Ok(())
+    }
+
+    pub fn attach_vision(&mut self, vision_path: &Path) -> Result<(), String> {
+        let vis = crate::vision::Qwen4VisionEncoder::load(&mut self.ctx, vision_path)?;
+        eprintln!(
+            "[sinter] Loaded Qwen4 Vision tower: {:.1} MB in {:.2}s ({}L ViT H={}, {} heads, patch={}, merge={} -> {})",
+            vis.total_weight_bytes as f64 / 1e6,
+            vis.load_seconds,
+            vis.cfg.depth,
+            vis.cfg.hidden_size,
+            vis.cfg.num_heads,
+            vis.cfg.patch_size,
+            vis.cfg.spatial_merge_size,
+            vis.cfg.out_hidden_size,
+        );
+        self.vision = Some(vis);
+        Ok(())
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// Preprocess and encode raw image bytes on Metal 4, returning `(merged_h, merged_w, embeds_f32)`.
+    pub fn encode_image_bytes(
+        &mut self,
+        bytes: &[u8],
+        max_pixels: usize,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
+        let Some(ref mut vis) = self.vision else {
+            return Err("Vision tower is not loaded on this model (pass --vision <path-or-repo>)".into());
+        };
+        let img = vis.preprocess_image_bytes(bytes, max_pixels)?;
+        let embeds = vis.encode_image(&mut self.ctx, &img)?;
+        Ok((img.merged_h, img.merged_w, embeds))
     }
 
     pub fn set_dflash2_full_head(&mut self, full_head: bool) {
@@ -4527,6 +4579,7 @@ impl Qwen4Engine {
     pub fn reset_state(&mut self) {
         let prev_pos = (self.pos as usize + 8).min(self.max_seq);
         self.pos = 0;
+        self.rope_pos_delta = 0;
         self.in_thinking = false;
         if let Some(ref lrt) = self.loop_rt {
             unsafe {
@@ -4767,6 +4820,7 @@ impl Qwen4Engine {
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
         let pos = snap.kv_len();
         self.pos = pos as u32;
+        self.rope_pos_delta = 0;
         let mut th = false;
         for &t in &snap.tokens {
             th = self.next_thinking_state(th, t);
@@ -5044,7 +5098,7 @@ impl Qwen4Engine {
             echolock_coda_start: el_coda,
             echolock_core_len: el_core,
             df_tap_layers: self.df_tap_layers(),
-            _pad4: 0,
+            _pad4: self.rope_pos_delta as u32,
             _pad5: 0,
         };
 
@@ -5114,12 +5168,74 @@ impl Qwen4Engine {
         let total_chunks = (tokens.len() + QWEN4_PREFILL_CHUNK - 1) / QWEN4_PREFILL_CHUNK;
         for (ci, chunk) in tokens.chunks(QWEN4_PREFILL_CHUNK).enumerate() {
             let is_last = ci + 1 == total_chunks;
-            last_res = self.prefill_chunk(chunk, compute_logits && is_last)?;
+            last_res = self.prefill_chunk_with_vision(chunk, None, None, compute_logits && is_last)?;
         }
         Ok(last_res)
     }
 
-    fn prefill_chunk(&mut self, chunk: &[u32], compute_logits: bool) -> Result<(u32, f32), String> {
+    /// Multimodal batched prefill with visual embeddings (for `<|image_pad|>` token positions)
+    /// and 3D interleaved M-RoPE coordinates `mrope_pos[seq_len][3]` (`[t, h, w]`) + `rope_delta`.
+    pub fn prefill_tokens_multimodal(
+        &mut self,
+        tokens: &[u32],
+        vis_embeds_by_pos: &[(usize, &[f32])],
+        mrope_pos: &[[u32; 3]],
+        rope_delta: i32,
+        compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_multimodal called with empty slice".to_string());
+        }
+        if mrope_pos.len() != tokens.len() {
+            return Err(format!(
+                "mrope_pos len {} != tokens len {}",
+                mrope_pos.len(),
+                tokens.len()
+            ));
+        }
+        if self.pos as usize + tokens.len() > self.max_seq {
+            return Err(format!(
+                "Qwen4 multimodal prefill {} + {} exceeds max_seq {}",
+                self.pos,
+                tokens.len(),
+                self.max_seq
+            ));
+        }
+        self.ensure_kv_pages_slot0(self.pos as usize, self.pos as usize + tokens.len())?;
+        self.rope_pos_delta = rope_delta;
+
+        let mut last_res = (0u32, 0.0f32);
+        let total_chunks = (tokens.len() + QWEN4_PREFILL_CHUNK - 1) / QWEN4_PREFILL_CHUNK;
+        let mut vis_cursor = 0usize;
+        for (ci, chunk) in tokens.chunks(QWEN4_PREFILL_CHUNK).enumerate() {
+            let c_start = ci * QWEN4_PREFILL_CHUNK;
+            let c_end = c_start + chunk.len();
+            let mut chunk_vis: Vec<(u32, &[f32])> = Vec::new();
+            while vis_cursor < vis_embeds_by_pos.len() && vis_embeds_by_pos[vis_cursor].0 < c_end {
+                let (gpos, emb) = vis_embeds_by_pos[vis_cursor];
+                if gpos >= c_start {
+                    chunk_vis.push(((gpos - c_start) as u32, emb));
+                }
+                vis_cursor += 1;
+            }
+            let is_last = ci + 1 == total_chunks;
+            last_res = self.prefill_chunk_with_vision(
+                chunk,
+                if chunk_vis.is_empty() { None } else { Some(&chunk_vis) },
+                Some(&mrope_pos[c_start..c_end]),
+                compute_logits && is_last,
+            )?;
+        }
+        Ok(last_res)
+    }
+
+    fn prefill_chunk_with_vision(
+        &mut self,
+        chunk: &[u32],
+        chunk_vis: Option<&[(u32, &[f32])]>,
+        chunk_mrope: Option<&[[u32; 3]]>,
+        compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
         let b = chunk.len();
         let pos0 = self.pos;
         buf_slice_mut::<u32>(&self.pf.tokens, b).copy_from_slice(chunk);
@@ -5143,6 +5259,31 @@ impl Qwen4Engine {
             let dst = buf_slice_mut::<f32>(&self.pf.ple_emb, b * HIDDEN_SIZE);
             pr.lookup_and_advance(chunk, dst);
         }
+
+        let has_mrope = if let Some(mp) = chunk_mrope {
+            let dst = buf_slice_mut::<u32>(&self.pf.mrope_pos, b * 3);
+            for (i, &[pt, ph, pw]) in mp.iter().enumerate() {
+                dst[i * 3] = pt;
+                dst[i * 3 + 1] = ph;
+                dst[i * 3 + 2] = pw;
+            }
+            true
+        } else {
+            false
+        };
+        let n_vis_chunk = if let Some(vis_list) = chunk_vis {
+            let nv = vis_list.len().min(QWEN4_PREFILL_CHUNK);
+            let dst_e = buf_slice_mut::<f32>(&self.pf.vis_embeds, nv * HIDDEN_SIZE);
+            let dst_p = buf_slice_mut::<u32>(&self.pf.vis_pos, nv);
+            for (i, &(local_b, emb)) in vis_list.iter().take(nv).enumerate() {
+                dst_p[i] = local_b;
+                dst_e[i * HIDDEN_SIZE..(i + 1) * HIDDEN_SIZE].copy_from_slice(&emb[..HIDDEN_SIZE]);
+            }
+            buf_slice_mut::<u32>(&self.pf.vis_count, 1)[0] = nv as u32;
+            nv
+        } else {
+            0
+        };
 
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 prefill encoder failed")?;
@@ -5180,7 +5321,7 @@ impl Qwen4Engine {
 
         let mma_tgs_y = (b + 63) / 64;
 
-        // 0. Embed B tokens -> pf.hidden_hc[B, 8192]
+        // 0. Embed B tokens -> pf.hidden_hc[B, 8192] (+ optional Qwen4 Vision embedding injection!)
         {
             let a_off = push_args(HIDDEN_SIZE as u32, 0, pos0);
             enc.setComputePipelineState(&self.p_embed_batch);
@@ -5191,6 +5332,20 @@ impl Qwen4Engine {
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
+
+            if n_vis_chunk > 0 {
+                enc.setComputePipelineState(&self.p_inject_vision_embeds);
+                ctx.bind_buf(&self.pf.vis_embeds, 0, 0);
+                ctx.bind_buf(&self.pf.vis_pos, 0, 1);
+                ctx.bind_buf(&self.pf.hidden_hc, 0, 2);
+                ctx.bind_buf(&self.pf.vis_count, 0, 3);
+                enc.setArgumentTable(Some(&ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(n_vis_chunk, 1, 1),
+                    mtl_size(256, 1, 1),
+                );
+                ctx.barrier_dispatch(&enc);
+            }
         }
 
         let mut lin_i = 0usize;
@@ -5545,8 +5700,13 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(640 / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // QK norm + RoPE + KV write AND QSA indexer cache update in parallel
+                    // QK norm + RoPE (or 3D interleaved M-RoPE) + KV write AND QSA indexer cache update in parallel
                     let aqk = push_args(4096, 256, pos0);
+                    if has_mrope {
+                        unsafe {
+                            (*(args_ptr.add(aqk as usize) as *mut BatchArgs))._pad = 1;
+                        }
+                    }
                     enc.setComputePipelineState(&self.p_fa_qk_batch);
                     ctx.bind_buf(&self.pf.qkv, 0, 0);
                     ctx.bind_buf(&self.pf.k_tmp, 0, 1);
@@ -5557,6 +5717,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.kv_k_caches[fi], 0, 6);
                     ctx.bind_buf(&self.kv_v_caches[fi], 0, 7);
                     ctx.bind_buf(&self.pf.args_ring, aqk, 8);
+                    ctx.bind_buf(&self.pf.mrope_pos, 0, 9);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(18, b, 1), mtl_size(256, 1, 1));
 
@@ -6077,6 +6238,7 @@ impl Qwen4Engine {
             ctx.bind_buf(&mtp.k_cache, 0, 6);
             ctx.bind_buf(&mtp.v_cache, 0, 7);
             ctx.bind_buf(&self.pf.args_ring, aqk, 8);
+            ctx.bind_buf(&self.pf.mrope_pos, 0, 9);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(18, b, 1), mtl_size(256, 1, 1));
 
@@ -6487,6 +6649,7 @@ impl Qwen4Engine {
             df_tap_layers: self.df_tap_layers(),
             multi_groups_packed: 0,
             num_multi_groups: 0,
+            rope_delta: self.rope_pos_delta,
         };
         buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
             vocab_size: self.cfg.vocab_size as u32,
@@ -6889,6 +7052,7 @@ impl Qwen4Engine {
             df_tap_layers: self.df_tap_layers(),
             multi_groups_packed: 0,
             num_multi_groups: 0,
+            rope_delta: self.rope_pos_delta,
         };
         buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
             vocab_size: self.cfg.vocab_size as u32,
@@ -6959,8 +7123,10 @@ impl Qwen4Engine {
                 ex.pos += 1;
                 p
             };
-            if let Some(ref mut df) = self.dflash2 {
-                df.commit_slot(&mut self.ctx, slot, &self.spec.df_taps, bi, 1, pos_before)?;
+            if b < 4 {
+                if let Some(ref mut df) = self.dflash2 {
+                    df.commit_slot(&mut self.ctx, slot, &self.spec.df_taps, bi, 1, pos_before)?;
+                }
             }
         }
 
@@ -7000,6 +7166,24 @@ impl Qwen4Engine {
     /// True when Multi-Slot Batched DFlash2 (`1..=4` concurrent speculative streams) is ready.
     pub fn supports_multi_slot_dflash2(&self) -> bool {
         self.dflash2.is_some() && self.loop_rt.is_none()
+    }
+
+    /// True when `slot`'s DFlash2 sliding-window KV ring is in exact position sync with Qwen4.
+    /// Slots that ran plain `S >= 4` batched decode skip DFlash2 ring sync for full plain-batch
+    /// throughput and cleanly stay on plain batching until reset.
+    pub fn dflash2_slot_synced(&self, slot: usize) -> bool {
+        let Some(ref df) = self.dflash2 else {
+            return false;
+        };
+        let slot_pos = if slot == 0 {
+            self.pos
+        } else {
+            self.extra_slots
+                .get(slot - 1)
+                .and_then(|o| o.as_ref())
+                .map_or(u32::MAX, |ex| ex.pos)
+        };
+        df.slot_pos(slot) == slot_pos
     }
 
     /// Draft candidate tokens + confidence for any active batch slot `0..QWEN4_MAX_BATCH_SLOTS`.
@@ -7186,6 +7370,7 @@ impl Qwen4Engine {
             df_tap_layers: self.df_tap_layers(),
             multi_groups_packed: packed_groups,
             num_multi_groups: ng as u32,
+            rope_delta: 0,
         };
         buf_slice_mut::<Q4SpecLmArgs>(&self.spec.lm_args, 1)[0] = Q4SpecLmArgs {
             vocab_size: self.cfg.vocab_size as u32,
@@ -7406,11 +7591,38 @@ impl Qwen4Engine {
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, n_full, 1), mtl_size(256, 1, 1));
             }
         }
+
+        // Fuse ALL slots' DFlash2 KV ring commits into this SAME Metal 4 command buffer!
+        if self.dflash2.is_some() {
+            let mut df_arg_slot = 0usize;
+            for (ci, &(slot, g_start, accepted)) in commits.iter().enumerate() {
+                let n_acc = accepted.len().min(4);
+                if n_acc == 0 {
+                    continue;
+                }
+                if let Some(ref mut df) = self.dflash2 {
+                    df.ensure_slot(&mut self.ctx, slot)?;
+                    df.swap_slot(slot);
+                    self.ctx.barrier_dispatch(&enc);
+                    let enc_res = df.encode_commit_offset(
+                        &mut self.ctx,
+                        &enc,
+                        &mut df_arg_slot,
+                        &self.spec.df_taps,
+                        g_start,
+                        n_acc,
+                        start_positions[ci],
+                    );
+                    df.swap_slot(slot);
+                    enc_res?;
+                }
+            }
+        }
         enc.endEncoding();
         self.ctx.submit_and_wait4(&cb)?;
 
-        // Phase 3: Advance per-slot CPU histories, thinking states, positions, and DFlash2 KV rings!
-        for (ci, &(slot, g_start, accepted)) in commits.iter().enumerate() {
+        // Phase 3: Advance per-slot CPU histories, thinking states, and positions!
+        for &(slot, _g_start, accepted) in commits {
             let n_acc = accepted.len().min(4);
             if let Some(ref mut pr) = self.ple_reader {
                 if slot == 0 {
@@ -7437,16 +7649,6 @@ impl Qwen4Engine {
                 ex.in_thinking = th;
                 ex.pos += n_acc as u32;
             }
-            if let Some(ref mut df) = self.dflash2 {
-                df.commit_slot(
-                    &mut self.ctx,
-                    slot,
-                    &self.spec.df_taps,
-                    g_start,
-                    n_acc,
-                    start_positions[ci],
-                )?;
-            }
         }
         Ok(())
     }
@@ -7470,7 +7672,8 @@ impl Qwen4Engine {
     }
 
     /// Commit an arbitrary accepted tree path `path_slots` (e.g. `[0, 3]` on RootSplit alt hit)
-    /// into DeltaNet, PLE, FullAttn KV/QSA, thinking state, and MTP sync state!
+    /// into DeltaNet, PLE, FullAttn KV/QSA, DFlash2 KV rings (fused into the SAME Metal 4 CB!),
+    /// thinking state, and MTP sync state!
     pub fn commit_spec_path(
         &mut self,
         batch_tokens: &[u32],
@@ -7478,21 +7681,71 @@ impl Qwen4Engine {
         path_slots: &[usize],
         used_mtp: bool,
     ) -> Result<(), String> {
+        let _ = self.commit_spec_path_inner(batch_tokens, tree_mode, path_slots, used_mtp, None)?;
+        Ok(())
+    }
+
+    /// Zero-bubble single-CB fused commit + next DFlash2 block draft!
+    /// Runs DeltaNet commit + PLE commit + DFlash2 KV ring commit + next 5-layer DFlash2 draft
+    /// inside ONE Metal 4 command buffer (cutting 3 GPU waits down to 1 per speculative round).
+    pub fn commit_spec_path_and_draft_dflash2(
+        &mut self,
+        batch_tokens: &[u32],
+        tree_mode: u32,
+        path_slots: &[usize],
+        next_anchor_tok: u32,
+        vocab_limit: Option<u32>,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let drafted = self.commit_spec_path_inner(
+            batch_tokens,
+            tree_mode,
+            path_slots,
+            false,
+            Some((next_anchor_tok, vocab_limit)),
+        )?;
+        Ok(drafted.unwrap_or_default())
+    }
+
+    fn commit_spec_path_inner(
+        &mut self,
+        batch_tokens: &[u32],
+        tree_mode: u32,
+        path_slots: &[usize],
+        used_mtp: bool,
+        next_dflash_draft: Option<(u32, Option<u32>)>,
+    ) -> Result<Option<(Vec<u32>, Vec<f32>)>, String> {
         let n = path_slots.len().min(QWEN4_MAX_SPEC_B);
         if n == 0 {
-            return Ok(());
+            return Ok(None);
         }
+        let start_pos = self.pos;
         let mut slots_u32 = [0u32; QWEN4_MAX_SPEC_B];
         for (i, &s) in path_slots.iter().take(n).enumerate() {
             slots_u32[i] = s as u32;
         }
         buf_slice_mut::<Q4CommitArgs>(&self.spec.commit_args, 1)[0] = Q4CommitArgs {
             num_accept: n as u32,
-            start_pos: self.pos,
+            start_pos,
             max_seq: self.max_seq as u32,
             eps: self.cfg.rms_norm_eps,
             path_slots: slots_u32,
         };
+
+        // Compact non-contiguous tree taps on CPU before opening the fused Metal 4 CB
+        if self.dflash2.is_some() {
+            let need_compact = path_slots.iter().take(n).enumerate().any(|(i, &s)| s != i);
+            if need_compact {
+                let row_elems = 5 * HIDDEN_SIZE;
+                let max_slot = path_slots.iter().take(n).copied().max().unwrap_or(0);
+                let src_copy =
+                    buf_slice::<f32>(&self.spec.df_taps, (max_slot + 1) * row_elems).to_vec();
+                let dst = buf_slice_mut::<f32>(&self.spec.df_taps, n * row_elems);
+                for (i, &s) in path_slots.iter().take(n).enumerate() {
+                    dst[i * row_elems..(i + 1) * row_elems]
+                        .copy_from_slice(&src_copy[s * row_elems..(s + 1) * row_elems]);
+                }
+            }
+        }
 
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("qwen4 commit encoder failed")?;
@@ -7540,6 +7793,34 @@ impl Qwen4Engine {
             );
         }
 
+        // 3b. Fused DFlash2 KV ring commit (+ optional next DFlash2 draft!) in the SAME command buffer!
+        let mut did_draft = false;
+        if let Some(ref mut df) = self.dflash2 {
+            let mut df_arg_slot = 0usize;
+            self.ctx.barrier_dispatch(&enc);
+            df.encode_commit_offset(
+                &mut self.ctx,
+                &enc,
+                &mut df_arg_slot,
+                &self.spec.df_taps,
+                0,
+                n,
+                start_pos,
+            )?;
+            if let Some((anchor_tok, vocab_limit)) = next_dflash_draft {
+                self.ctx.barrier_dispatch(&enc);
+                df.encode_draft_with_conf(
+                    &mut self.ctx,
+                    &enc,
+                    &mut df_arg_slot,
+                    anchor_tok,
+                    start_pos + n as u32,
+                    vocab_limit,
+                )?;
+                did_draft = true;
+            }
+        }
+
         enc.endEncoding();
         self.ctx.submit_and_wait4(&cb)?;
 
@@ -7551,24 +7832,7 @@ impl Qwen4Engine {
         for &tok in &accepted_toks {
             self.in_thinking = self.next_thinking_state(self.in_thinking, tok);
         }
-        let start_pos = self.pos;
         self.pos += n as u32;
-
-        // 4b. Sync accepted target hidden taps into DFlash2 sliding-window KV rings!
-        if let Some(ref mut df) = self.dflash2 {
-            let need_compact = path_slots.iter().take(n).enumerate().any(|(i, &s)| s != i);
-            if need_compact {
-                let row_elems = 5 * HIDDEN_SIZE;
-                let max_slot = path_slots.iter().take(n).copied().max().unwrap_or(0);
-                let src_copy = buf_slice::<f32>(&self.spec.df_taps, (max_slot + 1) * row_elems).to_vec();
-                let dst = buf_slice_mut::<f32>(&self.spec.df_taps, n * row_elems);
-                for (i, &s) in path_slots.iter().take(n).enumerate() {
-                    dst[i * row_elems..(i + 1) * row_elems]
-                        .copy_from_slice(&src_copy[s * row_elems..(s + 1) * row_elems]);
-                }
-            }
-            df.commit(&mut self.ctx, &self.spec.df_taps, n, start_pos)?;
-        }
 
         // 5. Sync accepted path into MTP (if used_mtp, slot 0 was already synced at d=0 of mtp_draft_chain!)
         if let Some(ref mut m) = self.mtp {
@@ -7587,7 +7851,11 @@ impl Qwen4Engine {
             let last_slot = path_slots[n - 1];
             m.set_last_h_from_buf(&self.spec.hidden_hc, last_slot * HC_DIM);
         }
-        Ok(())
+        if did_draft {
+            Ok(self.dflash2.as_ref().map(|df| df.read_draft_output()))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Optimal expected-throughput speculative plan selector across linear chains (`k=0..4`)
@@ -7958,6 +8226,7 @@ impl Qwen4Engine {
                     df_tap_layers: [u32::MAX; 5],
                     multi_groups_packed: 0,
                     num_multi_groups: 0,
+                    rope_delta: 0,
                 };
                 buf_slice_mut::<Q4SpecLmArgs>(&eng.spec.lm_args, 1)[0] = Q4SpecLmArgs {
                     vocab_size: eng.cfg.vocab_size as u32,
@@ -8488,12 +8757,16 @@ impl Qwen4Engine {
         lkp.push_token(first_tok);
         let mut lkp_buf: Vec<u32> = Vec::with_capacity(7);
         let disable_lookup = std::env::var("SINTER_NO_PROMPT_LOOKUP").ok().as_deref() == Some("1");
+        let mut prefetched_df: Option<(Vec<u32>, Vec<f32>, f64)> = None;
+        let mut prefetched_lkp: Option<Vec<u32>> = None;
 
         while out.len() < max_new {
             let rem = max_new - out.len();
             let room = self.max_seq.saturating_sub(self.pos as usize + 1);
             let k = rem.saturating_sub(1).min(room).min(max_d);
             if k == 0 {
+                prefetched_df = None;
+                prefetched_lkp = None;
                 let tv = Instant::now();
                 let (nt, _) = self.step_decode(cur)?;
                 verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
@@ -8508,25 +8781,33 @@ impl Qwen4Engine {
                 continue;
             }
 
-            // Cost-model arbitration: try zero-GPU-draft Prompt Lookup before running DFlash2!
-            let (lkp_k, lkp_prob, lkp_conf) = if disable_lookup {
-                (0, 0.0, false)
-            } else {
-                lkp.propose(k, eos_ids, &mut lkp_buf)
-            };
-            let use_lookup = ctrl.choose_lookup_k(lkp_prob, lkp_k, lkp_conf);
-
-            let (drafts, confs_opt, step_d_ms, k_use) = if let Some(ku) = use_lookup {
+            let (drafts, confs_opt, step_d_ms, k_use) = if let Some(lkp_toks) = prefetched_lkp.take() {
                 lookup_steps += 1;
-                (lkp_buf[..ku].to_vec(), None, 0.0f64, ku)
-            } else {
-                let td = Instant::now();
-                let (df_drafts, confs) = self.dflash2_draft_with_conf(cur, vocab_limit)?;
-                let sd_ms = td.elapsed().as_secs_f64() * 1000.0;
-                draft_ms += sd_ms;
+                let ku = k.min(lkp_toks.len());
+                (lkp_toks, None, 0.0f64, ku)
+            } else if let Some((df_drafts, confs, sd_ms)) = prefetched_df.take() {
                 let k_lim = k.min(df_drafts.len());
                 let ku = ctrl.choose_k(&confs[..k_lim], k_lim);
                 (df_drafts, Some(confs), sd_ms, ku)
+            } else {
+                // Step 0 (or non-prefetched): arbitrate Prompt Lookup vs DFlash2
+                let (lkp_k, lkp_prob, lkp_conf) = if disable_lookup {
+                    (0, 0.0, false)
+                } else {
+                    lkp.propose(k, eos_ids, &mut lkp_buf)
+                };
+                if let Some(ku) = ctrl.choose_lookup_k(lkp_prob, lkp_k, lkp_conf) {
+                    lookup_steps += 1;
+                    (lkp_buf[..ku].to_vec(), None, 0.0f64, ku)
+                } else {
+                    let td = Instant::now();
+                    let (df_drafts, confs) = self.dflash2_draft_with_conf(cur, vocab_limit)?;
+                    let sd_ms = td.elapsed().as_secs_f64() * 1000.0;
+                    draft_ms += sd_ms;
+                    let k_lim = k.min(df_drafts.len());
+                    let ku = ctrl.choose_k(&confs[..k_lim], k_lim);
+                    (df_drafts, Some(confs), sd_ms, ku)
+                }
             };
 
             let mut batch = Vec::with_capacity(1 + k_use);
@@ -8545,18 +8826,9 @@ impl Qwen4Engine {
             }
             let bonus = argmax_ids[n_acc];
             let path: Vec<usize> = (0..=n_acc).collect();
-
-            let tc = Instant::now();
-            self.commit_spec_path(&batch, 0, &path, false)?;
-            let step_c_ms = tc.elapsed().as_secs_f64() * 1000.0;
-            commit_ms += step_c_ms;
             total_accepted += n_acc;
-            if let Some(ref confs) = confs_opt {
-                ctrl.observe(k_use, n_acc, &confs[..k_use], step_d_ms, step_v_ms, step_c_ms);
-            } else {
-                ctrl.observe_lookup(k_use, step_v_ms, step_c_ms);
-            }
 
+            // Update output + lookup + vocab supplement BEFORE commit so we can fuse commit + next draft into 1 CB!
             let mut step_emitted: Vec<u32> = Vec::with_capacity(n_acc + 1);
             let mut hit_eos = false;
             for i in 0..n_acc {
@@ -8578,6 +8850,57 @@ impl Qwen4Engine {
             lkp.observe(&step_emitted);
             lkp.push_slice(&step_emitted);
             self.observe_dflash2_tokens_slot(0, &step_emitted);
+
+            let next_pos = self.pos as usize + path.len();
+            let next_k = if hit_eos || out.len() >= max_new {
+                0
+            } else {
+                (max_new - out.len())
+                    .saturating_sub(1)
+                    .min(self.max_seq.saturating_sub(next_pos + 1))
+                    .min(max_d)
+            };
+            let mut fuse_next_dflash = false;
+            if next_k > 0 {
+                let (lkp_k, lkp_prob, lkp_conf) = if disable_lookup {
+                    (0, 0.0, false)
+                } else {
+                    lkp.propose(next_k, eos_ids, &mut lkp_buf)
+                };
+                if let Some(ku) = ctrl.choose_lookup_k(lkp_prob, lkp_k, lkp_conf) {
+                    prefetched_lkp = Some(lkp_buf[..ku].to_vec());
+                } else {
+                    fuse_next_dflash = true;
+                }
+            }
+
+            let tc = Instant::now();
+            if fuse_next_dflash {
+                let (next_df, next_confs) =
+                    self.commit_spec_path_and_draft_dflash2(&batch, 0, &path, bonus, vocab_limit)?;
+                let fused_ms = tc.elapsed().as_secs_f64() * 1000.0;
+                // Attribute fused commit+draft time cleanly between commit (~0.5ms) and next draft
+                let est_c = fused_ms.min(0.55);
+                let est_d = (fused_ms - est_c).max(0.1);
+                commit_ms += est_c;
+                draft_ms += est_d;
+                if let Some(ref confs) = confs_opt {
+                    ctrl.observe(k_use, n_acc, &confs[..k_use], step_d_ms, step_v_ms, est_c);
+                } else {
+                    ctrl.observe_lookup(k_use, step_v_ms, est_c);
+                }
+                prefetched_df = Some((next_df, next_confs, est_d));
+            } else {
+                self.commit_spec_path(&batch, 0, &path, false)?;
+                let step_c_ms = tc.elapsed().as_secs_f64() * 1000.0;
+                commit_ms += step_c_ms;
+                if let Some(ref confs) = confs_opt {
+                    ctrl.observe(k_use, n_acc, &confs[..k_use], step_d_ms, step_v_ms, step_c_ms);
+                } else {
+                    ctrl.observe_lookup(k_use, step_v_ms, step_c_ms);
+                }
+            }
+
             if hit_eos {
                 break;
             }

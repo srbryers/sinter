@@ -1117,12 +1117,13 @@ kernel void qwen4_persistent_step_tpl(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 float out_v = s_buf[tid];
+                const float rope_pos = float(int(args.pos) + int(args._pad4));
                 if (tid < Q4_ROPE_HALF) {
-                    float ang = float(args.pos) * Q4_ROPE_INV_FREQ[tid];
+                    float ang = rope_pos * Q4_ROPE_INV_FREQ[tid];
                     out_v = s_buf[tid] * cos(ang) - s_buf[tid + Q4_ROPE_HALF] * sin(ang);
                 } else if (tid < Q4_ROTARY_DIM) {
                     uint idx = tid - Q4_ROPE_HALF;
-                    float ang = float(args.pos) * Q4_ROPE_INV_FREQ[idx];
+                    float ang = rope_pos * Q4_ROPE_INV_FREQ[idx];
                     out_v = s_buf[tid] * cos(ang) + s_buf[idx] * sin(ang);
                 }
                 if (is_q) {
@@ -2342,7 +2343,27 @@ kernel void q4_embed_batch(
 #endif
 }
 
-// Bank-free Hardware MMA Q4 GEMM: Y[B, M] = X[B, K] @ W^T[M, K] (W packed Q4 group_size=64)
+// Overwrite visual token rows in hidden_hc[B, 8192] with Qwen4 Vision embeddings [N_vis, 2048]
+kernel void q4_inject_vision_embeds(
+    device const float* vis_embeds [[buffer(0)]], // [N_vis, 2048]
+    device const uint*  vis_pos    [[buffer(1)]], // [N_vis] chunk-local indices in 0..B
+    device float*       hidden_hc  [[buffer(2)]], // [B, 8192]
+    constant uint&      n_vis      [[buffer(3)]],
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= n_vis) return;
+    const uint b = vis_pos[tgid];
+    device const float* src = vis_embeds + (ulong)tgid * 2048ul;
+    device float* dst = hidden_hc + (ulong)b * 8192ul;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float val = src[i];
+        dst[i]         = val;
+        dst[2048u + i] = val;
+        dst[4096u + i] = val;
+        dst[6144u + i] = val;
+    }
+}
 // Tile: BM=64 x BN=64 x BK=32 (stride=40 half -> bank-free, 12 KB TG SRAM!).
 // Grid: (ceil(M/64), ceil(B/64), 1), TG: (256, 1, 1) -> 8 SGs (2x4 tile of 32x16 -> 4x2 of 8x8 MMA!).
 template<uint BITS, bool ALIAS = false>
@@ -2967,19 +2988,20 @@ kernel void q4_deltanet_norm_batch(
 
 // Full-Attn Q/K norm + RoPE(64) + KV cache write (Grid: (18, B, 1), TG: (256, 1, 1))
 kernel void q4_fa_qk_rope_batch(
-    device const float* q_raw   [[buffer(0)]], // [B, 8192]
-    device const float* k_raw   [[buffer(1)]], // [B, 512]
-    device const float* v_raw   [[buffer(2)]], // [B, 512]
-    device const float* q_norm  [[buffer(3)]], // [256]
-    device const float* k_norm  [[buffer(4)]], // [256]
-    device float*       q_rope  [[buffer(5)]], // [B, 4096]
-    device half*        k_cache [[buffer(6)]], // [2, max_seq, 256]
-    device half*        v_cache [[buffer(7)]], // [2, max_seq, 256]
-    constant BatchArgs& args    [[buffer(8)]],
-    uint2 tgid                  [[threadgroup_position_in_grid]],
-    uint tid                    [[thread_index_in_threadgroup]],
-    uint sg                     [[simdgroup_index_in_threadgroup]],
-    uint lane                   [[thread_index_in_simdgroup]]
+    device const float* q_raw     [[buffer(0)]], // [B, 8192]
+    device const float* k_raw     [[buffer(1)]], // [B, 512]
+    device const float* v_raw     [[buffer(2)]], // [B, 512]
+    device const float* q_norm    [[buffer(3)]], // [256]
+    device const float* k_norm    [[buffer(4)]], // [256]
+    device float*       q_rope    [[buffer(5)]], // [B, 4096]
+    device half*        k_cache   [[buffer(6)]], // [2, max_seq, 256]
+    device half*        v_cache   [[buffer(7)]], // [2, max_seq, 256]
+    constant BatchArgs& args      [[buffer(8)]],
+    device const uint*  mrope_pos [[buffer(9)]], // optional [B, 3] (t, h, w) when args._pad != 0
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
 ) {
     const uint b = tgid.y;
     if (tgid.x >= 18u || b >= args.B) return;
@@ -3004,13 +3026,25 @@ kernel void q4_fa_qk_rope_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float out_v = s_buf[tid];
-    if (tid < Q4_ROPE_HALF) {
-        float ang = float(pos) * Q4_ROPE_INV_FREQ[tid];
-        out_v = s_buf[tid] * cos(ang) - s_buf[tid + Q4_ROPE_HALF] * sin(ang);
-    } else if (tid < Q4_ROTARY_DIM) {
-        uint idx = tid - Q4_ROPE_HALF;
-        float ang = float(pos) * Q4_ROPE_INV_FREQ[idx];
-        out_v = s_buf[tid] * cos(ang) + s_buf[idx] * sin(ang);
+    if (tid < Q4_ROTARY_DIM) {
+        uint idx = (tid < Q4_ROPE_HALF) ? tid : (tid - Q4_ROPE_HALF);
+        float rp = float(pos);
+        if (args._pad != 0u) {
+            const ulong mb = (ulong)b * 3ul;
+            if ((idx % 3u) == 1u && idx < 33u) {
+                rp = float(mrope_pos[mb + 1ul]);
+            } else if ((idx % 3u) == 2u && idx < 30u) {
+                rp = float(mrope_pos[mb + 2ul]);
+            } else {
+                rp = float(mrope_pos[mb]);
+            }
+        }
+        float ang = rp * Q4_ROPE_INV_FREQ[idx];
+        if (tid < Q4_ROPE_HALF) {
+            out_v = s_buf[tid] * cos(ang) - s_buf[tid + Q4_ROPE_HALF] * sin(ang);
+        } else {
+            out_v = s_buf[tid] * cos(ang) + s_buf[idx] * sin(ang);
+        }
     }
     if (is_q) {
         q_rope[(ulong)b * 4096ul + (ulong)(h * 256u + tid)] = out_v;

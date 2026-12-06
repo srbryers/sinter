@@ -407,6 +407,8 @@ pub struct ServerConfig {
     pub mtp_explicit: bool,
     pub dflash_dir: Option<PathBuf>,
     pub dflash_full_head: bool,
+    pub vision_dir: Option<PathBuf>,
+    pub no_vision: bool,
     pub model_id: String,
     pub max_seq: usize,
     pub max_batch: usize,
@@ -427,6 +429,7 @@ struct StatusMetrics {
     initializing: AtomicBool,
     load_failed: AtomicBool,
     loaded: AtomicBool,
+    vision_loaded: AtomicBool,
     weight_bytes: AtomicU64,
     prefix_cache_entries: AtomicUsize,
     prefix_cache_bytes: AtomicU64,
@@ -452,6 +455,7 @@ struct AppState {
 
 struct GenerateJob {
     prompt_tokens: Vec<u32>,
+    images: Vec<Vec<u8>>,
     cache_breakpoints: Vec<usize>,
     max_tokens: usize,
     sampling: SamplingParams,
@@ -679,6 +683,7 @@ struct ActiveSlot {
     prompt_lookup: PromptLookup,
     eco: crate::mtp::EcoSpecEstimator,
     df_ctrl: crate::qwen4::Dflash2AdaptiveController,
+    prefetched_df: Option<(u32, Vec<u32>, Vec<f32>, f64)>,
     mtp_vocab_limit: u32,
     /// Last emitted token (already sent to client, waiting to be fed into the next decode step).
     next_tok: u32,
@@ -807,7 +812,7 @@ fn finalize_active_slot(
         }
 
         // Cache post-turn state from this request's GPU slot for fast multi-turn conversations
-        if !slot.generated_ids.is_empty() {
+        if !slot.generated_ids.is_empty() && slot.job.images.is_empty() {
             let cur_pos = eng.slot_pos(slot.slot_id) as usize;
             if cur_pos < eng.max_seq().saturating_sub(16) {
                 let all_toks = slot.processed_tokens(cur_pos);
@@ -845,7 +850,7 @@ fn finalize_active_slot(
 #[allow(clippy::too_many_arguments)]
 fn admit_job_into_slot(
     slot_id: usize,
-    job: GenerateJob,
+    mut job: GenerateJob,
     eng: &mut SinterEngine,
     prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
     disk_cache: Option<&DiskPrefixCache>,
@@ -855,7 +860,7 @@ fn admit_job_into_slot(
     metrics: &StatusMetrics,
 ) -> Option<ActiveSlot> {
     let req_t0 = Instant::now();
-    let prompt_len = job.prompt_tokens.len();
+    let mut prompt_len = job.prompt_tokens.len();
 
     if prompt_len == 0 {
         let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
@@ -874,109 +879,201 @@ fn admit_job_into_slot(
         return None;
     }
 
-    // 1. Find longest strict prefix match in RAM LRU cache (strict so final token runs fresh -> logits!)
-    let mut best_idx: Option<usize> = None;
-    let mut best_len = 0usize;
-    for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
-        if snap.tokens.len() < prompt_len
-            && snap.tokens.len() > best_len
-            && job.prompt_tokens.starts_with(&snap.tokens)
-        {
-            best_len = snap.tokens.len();
-            best_idx = Some(idx);
-        }
-    }
-
-    // 1b. Check persistent disk prefix cache for any explicit/system breakpoint longer than RAM hit!
-    let (disk_sig, kv_page_bytes) = if disk_cache.is_some() {
-        eng.disk_cache_sig(model_id)
-    } else {
-        (String::new(), 0)
-    };
-    let mut disk_hit: Option<StateSnapshot> = None;
-    if let Some(dc) = disk_cache {
-        for &bp in job.cache_breakpoints.iter().rev() {
-            if bp > best_len && bp < prompt_len {
-                if let Some(snap) = dc.load(eng, &disk_sig, &job.prompt_tokens[..bp]) {
-                    disk_hit = Some(snap);
-                    break;
-                }
-            }
-        }
-    }
-
-    let cached_tokens = if let Some(snap) = disk_hit {
-        let n = snap.tokens.len();
-        let restore_res = eng.restore_slot(slot_id, &snap);
-        push_prefix_snapshot(prefix_cache, snap, true, metrics);
-        metrics.disk_prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = restore_res {
-            let _ = job.event_tx.send(GenEvent::Error(e));
+    let (cached_tokens, cache_creation_tokens, prefill_res) = if !job.images.is_empty() {
+        let SinterEngine::Qwen4(q4) = eng else {
+            let _ = job.event_tx.send(GenEvent::Error(
+                "Vision image inputs are currently supported on Qwen4 models only.".into(),
+            ));
+            return None;
+        };
+        if !q4.has_vision() {
+            let _ = job.event_tx.send(GenEvent::Error(
+                "Vision tower is not loaded (pass --vision <path-or-repo> or cache unsloth/Qwen4-35B-A3B-MLX-4bit).".into(),
+            ));
             return None;
         }
-        n
-    } else if let Some(idx) = best_idx {
-        let (snap, pinned) = prefix_cache.remove(idx).unwrap();
-        let n = snap.tokens.len();
-        let restore_res = eng.restore_slot(slot_id, &snap);
-        prefix_cache.push_back((snap, pinned));
-        if let Err(e) = restore_res {
-            let _ = job.event_tx.send(GenEvent::Error(e));
+        if slot_id != 0 {
+            let _ = job.event_tx.send(GenEvent::Error(
+                "Internal error: multimodal request must run on slot 0".into(),
+            ));
             return None;
         }
-        n
-    } else {
-        if let Err(e) = eng.reset_slot(slot_id) {
-            let _ = job.event_tx.send(GenEvent::Error(e));
-            return None;
-        }
-        0
-    };
-
-    // 2. Prefill uncached suffix; checkpoint each explicit `cache_control` / system breakpoint and final prompt-1
-    let mut cursor = cached_tokens;
-    let mut cache_creation_tokens = 0usize;
-    let mut sys_err: Option<String> = None;
-    for &bp in &job.cache_breakpoints {
-        if bp > cursor && bp < prompt_len - 1 {
-            match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..bp], false) {
-                Ok(_) => {
-                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..bp].to_vec()) {
-                        if let Some(dc) = disk_cache {
-                            dc.save(&snap, &disk_sig, kv_page_bytes);
-                        }
-                        push_prefix_snapshot(prefix_cache, snap, true, metrics);
-                    }
-                    cache_creation_tokens += bp - cursor;
-                    cursor = bp;
-                }
+        let image_token_id = q4.vision.as_ref().unwrap().cfg.image_token_id;
+        let vis_out_dim = q4.vision.as_ref().unwrap().cfg.out_hidden_size;
+        let mut encoded_imgs: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(job.images.len());
+        for (idx, img_bytes) in job.images.iter().enumerate() {
+            match q4.encode_image_bytes(img_bytes, crate::vision::DEFAULT_VISION_MAX_PIXELS) {
+                Ok(enc) => encoded_imgs.push(enc),
                 Err(e) => {
-                    sys_err = Some(e);
-                    break;
+                    let _ = job
+                        .event_tx
+                        .send(GenEvent::Error(format!("Failed encoding image #{}: {e}", idx + 1)));
+                    return None;
                 }
             }
         }
-    }
 
-    let suffix = &job.prompt_tokens[cursor..];
-    let prefill_res = if let Some(e) = sys_err {
-        Err(e)
-    } else if suffix.len() >= 2 && prompt_len >= 8 {
-        let body = &suffix[..suffix.len() - 1];
-        let last_tok = *suffix.last().unwrap();
-        match eng.prefill_tokens_slot(slot_id, body, false) {
-            Ok(_) => {
-                if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..prompt_len - 1].to_vec()) {
-                    push_prefix_snapshot(prefix_cache, snap, false, metrics);
+        let mut expanded_tokens: Vec<u32> = Vec::with_capacity(job.prompt_tokens.len() + 512 * encoded_imgs.len());
+        let mut mrope_pos: Vec<[u32; 3]> = Vec::with_capacity(job.prompt_tokens.len() + 512 * encoded_imgs.len());
+        let mut vis_spans: Vec<(usize, usize, usize)> = Vec::new(); // (expanded_pos, img_idx, patch_idx)
+        let mut mrope_cursor = 0u32;
+        let mut img_cursor = 0usize;
+
+        for &tok in &job.prompt_tokens {
+            if tok == image_token_id && img_cursor < encoded_imgs.len() {
+                let (mh, mw, _) = &encoded_imgs[img_cursor];
+                let mh = *mh;
+                let mw = *mw;
+                let mut patch_i = 0usize;
+                for r in 0..mh {
+                    for c in 0..mw {
+                        vis_spans.push((expanded_tokens.len(), img_cursor, patch_i));
+                        expanded_tokens.push(image_token_id);
+                        mrope_pos.push([mrope_cursor, mrope_cursor + r as u32, mrope_cursor + c as u32]);
+                        patch_i += 1;
+                    }
                 }
-                eng.prefill_tokens_slot(slot_id, &[last_tok], true)
+                mrope_cursor += mh.max(mw).max(1) as u32;
+                img_cursor += 1;
+            } else {
+                expanded_tokens.push(tok);
+                mrope_pos.push([mrope_cursor, mrope_cursor, mrope_cursor]);
+                mrope_cursor += 1;
             }
-            Err(e) => Err(e),
         }
-    } else if suffix.len() == 1 {
-        eng.prefill_tokens_slot(slot_id, &[suffix[0]], true)
+
+        if expanded_tokens.len() >= q4.max_seq {
+            let _ = job.event_tx.send(GenEvent::Error(format!(
+                "Multimodal prompt length {} (with {} vision tokens) exceeds max_seq {}",
+                expanded_tokens.len(),
+                vis_spans.len(),
+                q4.max_seq
+            )));
+            return None;
+        }
+        let rope_delta = (mrope_cursor as i32) - (expanded_tokens.len() as i32);
+        let vis_refs: Vec<(usize, &[f32])> = vis_spans
+            .iter()
+            .map(|&(pos, img_i, patch_i)| {
+                let off = patch_i * vis_out_dim;
+                (pos, &encoded_imgs[img_i].2[off..off + vis_out_dim])
+            })
+            .collect();
+
+        job.prompt_tokens = expanded_tokens;
+        prompt_len = job.prompt_tokens.len();
+        if let Err(e) = q4.reset_slot(0) {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return None;
+        }
+        let res = q4.prefill_tokens_multimodal(&job.prompt_tokens, &vis_refs, &mrope_pos, rope_delta, true);
+        (0usize, 0usize, res)
     } else {
-        eng.prefill_tokens_slot(slot_id, suffix, true)
+        // 1. Find longest strict prefix match in RAM LRU cache (strict so final token runs fresh -> logits!)
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+            if snap.tokens.len() < prompt_len
+                && snap.tokens.len() > best_len
+                && job.prompt_tokens.starts_with(&snap.tokens)
+            {
+                best_len = snap.tokens.len();
+                best_idx = Some(idx);
+            }
+        }
+
+        // 1b. Check persistent disk prefix cache for any explicit/system breakpoint longer than RAM hit!
+        let (disk_sig, kv_page_bytes) = if disk_cache.is_some() {
+            eng.disk_cache_sig(model_id)
+        } else {
+            (String::new(), 0)
+        };
+        let mut disk_hit: Option<StateSnapshot> = None;
+        if let Some(dc) = disk_cache {
+            for &bp in job.cache_breakpoints.iter().rev() {
+                if bp > best_len && bp < prompt_len {
+                    if let Some(snap) = dc.load(eng, &disk_sig, &job.prompt_tokens[..bp]) {
+                        disk_hit = Some(snap);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let cached_tokens = if let Some(snap) = disk_hit {
+            let n = snap.tokens.len();
+            let restore_res = eng.restore_slot(slot_id, &snap);
+            push_prefix_snapshot(prefix_cache, snap, true, metrics);
+            metrics.disk_prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = restore_res {
+                let _ = job.event_tx.send(GenEvent::Error(e));
+                return None;
+            }
+            n
+        } else if let Some(idx) = best_idx {
+            let (snap, pinned) = prefix_cache.remove(idx).unwrap();
+            let n = snap.tokens.len();
+            let restore_res = eng.restore_slot(slot_id, &snap);
+            prefix_cache.push_back((snap, pinned));
+            if let Err(e) = restore_res {
+                let _ = job.event_tx.send(GenEvent::Error(e));
+                return None;
+            }
+            n
+        } else {
+            if let Err(e) = eng.reset_slot(slot_id) {
+                let _ = job.event_tx.send(GenEvent::Error(e));
+                return None;
+            }
+            0
+        };
+
+        // 2. Prefill uncached suffix; checkpoint each explicit `cache_control` / system breakpoint and final prompt-1
+        let mut cursor = cached_tokens;
+        let mut cache_creation_tokens = 0usize;
+        let mut sys_err: Option<String> = None;
+        for &bp in &job.cache_breakpoints {
+            if bp > cursor && bp < prompt_len - 1 {
+                match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cursor..bp], false) {
+                    Ok(_) => {
+                        if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..bp].to_vec()) {
+                            if let Some(dc) = disk_cache {
+                                dc.save(&snap, &disk_sig, kv_page_bytes);
+                            }
+                            push_prefix_snapshot(prefix_cache, snap, true, metrics);
+                        }
+                        cache_creation_tokens += bp - cursor;
+                        cursor = bp;
+                    }
+                    Err(e) => {
+                        sys_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let suffix = &job.prompt_tokens[cursor..];
+        let prefill_res = if let Some(e) = sys_err {
+            Err(e)
+        } else if suffix.len() >= 2 && prompt_len >= 8 {
+            let body = &suffix[..suffix.len() - 1];
+            let last_tok = *suffix.last().unwrap();
+            match eng.prefill_tokens_slot(slot_id, body, false) {
+                Ok(_) => {
+                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..prompt_len - 1].to_vec()) {
+                        push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                    }
+                    eng.prefill_tokens_slot(slot_id, &[last_tok], true)
+                }
+                Err(e) => Err(e),
+            }
+        } else if suffix.len() == 1 {
+            eng.prefill_tokens_slot(slot_id, &[suffix[0]], true)
+        } else {
+            eng.prefill_tokens_slot(slot_id, suffix, true)
+        };
+        (cached_tokens, cache_creation_tokens, prefill_res)
     };
 
     let (first_argmax, _) = match prefill_res {
@@ -1033,6 +1130,7 @@ fn admit_job_into_slot(
         prompt_lookup,
         eco: crate::mtp::EcoSpecEstimator::new(eng.top_k()),
         df_ctrl: crate::qwen4::Dflash2AdaptiveController::new(),
+        prefetched_df: None,
         mtp_vocab_limit,
         next_tok,
         ttft_ms,
@@ -1177,19 +1275,26 @@ fn step_single_slot_quantum(
         let mut df_step_meta: Option<(f64, Vec<f32>)> = None;
         draft_buf.clear();
 
-        let q4_has_dflash2 = matches!(eng, SinterEngine::Qwen4(q4) if q4.dflash2.is_some());
+        let q4_has_dflash2 =
+            matches!(eng, SinterEngine::Qwen4(q4) if q4.dflash2_slot_synced(slot.slot_id));
+        let disable_lookup = std::env::var("SINTER_NO_PROMPT_LOOKUP").ok().as_deref() == Some("1");
         let plan = if max_k > 0 {
             let k_ng = if allow_mtp && q4_has_dflash2 {
-                // Cost-model Prompt Lookup vs DFlash2 arbitration (0 ms draft cost on high-confidence matches!)
-                let (lkp_k, lkp_prob, lkp_conf) =
-                    slot.prompt_lookup.propose(max_k, &eos_ids, &mut draft_buf);
-                if let Some(ku) = slot.df_ctrl.choose_lookup_k(lkp_prob, lkp_k, lkp_conf) {
-                    draft_buf.truncate(ku);
-                    used_dflash_lookup = true;
-                    ku
-                } else {
-                    draft_buf.clear();
+                if disable_lookup {
                     0
+                } else {
+                    // Cost-model Prompt Lookup vs DFlash2 arbitration (0 ms draft cost on high-confidence matches!)
+                    let (lkp_k, lkp_prob, lkp_conf) =
+                        slot.prompt_lookup.propose(max_k, &eos_ids, &mut draft_buf);
+                    if let Some(ku) = slot.df_ctrl.choose_lookup_k(lkp_prob, lkp_k, lkp_conf) {
+                        draft_buf.truncate(ku);
+                        used_dflash_lookup = true;
+                        slot.prefetched_df = None;
+                        ku
+                    } else {
+                        draft_buf.clear();
+                        0
+                    }
                 }
             } else {
                 slot.drafter.propose(
@@ -1260,24 +1365,41 @@ fn step_single_slot_quantum(
                         crate::mtp::SpecPlan::Abort
                     }
                 } else if let SinterEngine::Qwen4(q4) = eng {
-                    if q4.dflash2.is_some() {
-                        let td_df = Instant::now();
-                        match q4.dflash2_draft_with_conf(slot.next_tok, Some(slot.mtp_vocab_limit)) {
-                            Ok((drafts, confs)) if !drafts.is_empty() => {
-                                let d_ms = td_df.elapsed().as_secs_f64() * 1000.0;
+                    if q4.dflash2_slot_synced(slot.slot_id) {
+                        let prefetched = slot
+                            .prefetched_df
+                            .take()
+                            .filter(|(anch, _, _, _)| *anch == slot.next_tok);
+                        if let Some((_, drafts, confs, d_ms)) = prefetched {
+                            if !drafts.is_empty() {
                                 let k_lim = max_k.min(drafts.len());
                                 let k_use = slot.df_ctrl.choose_k(&confs[..k_lim], k_lim);
                                 draft_buf.clear();
                                 draft_buf.extend_from_slice(&drafts[..k_use]);
                                 df_step_meta = Some((d_ms, confs[..k_use].to_vec()));
                                 crate::mtp::SpecPlan::Linear(k_use)
+                            } else {
+                                crate::mtp::SpecPlan::Abort
                             }
-                            Ok(_) => crate::mtp::SpecPlan::Abort,
-                            Err(e) => {
-                                let _ = slot.job.event_tx.send(GenEvent::Error(e));
-                                slot.client_disconnected = true;
-                                slot.done = true;
-                                break;
+                        } else {
+                            let td_df = Instant::now();
+                            match q4.dflash2_draft_with_conf(slot.next_tok, Some(slot.mtp_vocab_limit)) {
+                                Ok((drafts, confs)) if !drafts.is_empty() => {
+                                    let d_ms = td_df.elapsed().as_secs_f64() * 1000.0;
+                                    let k_lim = max_k.min(drafts.len());
+                                    let k_use = slot.df_ctrl.choose_k(&confs[..k_lim], k_lim);
+                                    draft_buf.clear();
+                                    draft_buf.extend_from_slice(&drafts[..k_use]);
+                                    df_step_meta = Some((d_ms, confs[..k_use].to_vec()));
+                                    crate::mtp::SpecPlan::Linear(k_use)
+                                }
+                                Ok(_) => crate::mtp::SpecPlan::Abort,
+                                Err(e) => {
+                                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                    slot.client_disconnected = true;
+                                    slot.done = true;
+                                    break;
+                                }
                             }
                         }
                     } else if q4.mtp.is_some() {
@@ -1541,29 +1663,9 @@ fn step_single_slot_quantum(
         }
 
         let accepted_drafts = accepted_toks.len();
-        let tc_spec = Instant::now();
-        if let Err(e) = eng.commit_spec_path(&batch_buf, tree_mode, &path_slots, used_mtp) {
-            let _ = slot.job.event_tx.send(GenEvent::Error(e));
-            slot.client_disconnected = true;
-            slot.done = true;
-            break;
-        }
-        let commit_ms_step = tc_spec.elapsed().as_secs_f64() * 1000.0;
-        if let Some((d_ms, confs)) = df_step_meta {
-            slot.df_ctrl.observe(k, accepted_drafts, &confs, d_ms, verify_ms_step, commit_ms_step);
-        } else if used_dflash_lookup {
-            slot.df_ctrl.observe_lookup(k, verify_ms_step, commit_ms_step);
-        }
         let mut step_emitted = Vec::with_capacity(accepted_toks.len() + 1);
         step_emitted.extend_from_slice(&accepted_toks);
         step_emitted.push(next_after_batch);
-        slot.prompt_lookup.observe(&step_emitted);
-        if let SinterEngine::Qwen4(q4) = eng {
-            q4.observe_dflash2_tokens_slot(0, &step_emitted);
-        }
-        if let SinterEngine::Hybrid(hyb) = eng {
-            hyb.mtp_record_spec_path(&batch_buf, &path_slots, used_mtp);
-        }
 
         let eff_k = if tree_mode == 0 { k } else { 2 };
         slot.spec_drafted += eff_k;
@@ -1572,6 +1674,7 @@ fn step_single_slot_quantum(
             slot.drafter.record_outcome(k, accepted_drafts);
         }
 
+        // Stream verified tokens to client immediately before GPU commit!
         let mut stopped_mid_batch = false;
         for &t in &accepted_toks {
             if slot.emit_verified(t, &eos_ids, tokenizer) {
@@ -1579,13 +1682,77 @@ fn step_single_slot_quantum(
                 break;
             }
         }
-        if stopped_mid_batch {
+        let stopped_on_bonus = if !stopped_mid_batch {
+            slot.emit_verified(next_after_batch, &eos_ids, tokenizer)
+        } else {
+            true
+        };
+        slot.prompt_lookup.observe(&step_emitted);
+        if let SinterEngine::Qwen4(q4) = eng {
+            q4.observe_dflash2_tokens_slot(0, &step_emitted);
+        }
+        if !stopped_mid_batch && !stopped_on_bonus {
+            slot.next_tok = next_after_batch;
+        }
+
+        let can_fuse_next_df = !stopped_mid_batch
+            && !stopped_on_bonus
+            && !used_dflash_lookup
+            && allow_mtp
+            && !slot.done
+            && slot.generated_ids.len() + 1 < slot.max_gen
+            && matches!(eng, SinterEngine::Qwen4(q4) if q4.dflash2_slot_synced(0));
+
+        let tc_spec = Instant::now();
+        if can_fuse_next_df {
+            if let SinterEngine::Qwen4(q4) = eng {
+                match q4.commit_spec_path_and_draft_dflash2(
+                    &batch_buf,
+                    tree_mode,
+                    &path_slots,
+                    next_after_batch,
+                    Some(slot.mtp_vocab_limit),
+                ) {
+                    Ok((next_drafts, next_confs)) => {
+                        let fused_ms = tc_spec.elapsed().as_secs_f64() * 1000.0;
+                        let est_c = fused_ms.min(0.55);
+                        let est_d = (fused_ms - est_c).max(0.1);
+                        if let Some((d_ms, confs)) = df_step_meta {
+                            slot.df_ctrl.observe(k, accepted_drafts, &confs, d_ms, verify_ms_step, est_c);
+                        } else if used_dflash_lookup {
+                            slot.df_ctrl.observe_lookup(k, verify_ms_step, est_c);
+                        }
+                        slot.prefetched_df =
+                            Some((next_after_batch, next_drafts, next_confs, est_d));
+                    }
+                    Err(e) => {
+                        let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                        slot.client_disconnected = true;
+                        slot.done = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            if let Err(e) = eng.commit_spec_path(&batch_buf, tree_mode, &path_slots, used_mtp) {
+                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                slot.client_disconnected = true;
+                slot.done = true;
+                break;
+            }
+            let commit_ms_step = tc_spec.elapsed().as_secs_f64() * 1000.0;
+            if let Some((d_ms, confs)) = df_step_meta {
+                slot.df_ctrl.observe(k, accepted_drafts, &confs, d_ms, verify_ms_step, commit_ms_step);
+            } else if used_dflash_lookup {
+                slot.df_ctrl.observe_lookup(k, verify_ms_step, commit_ms_step);
+            }
+            if let SinterEngine::Hybrid(hyb) = eng {
+                hyb.mtp_record_spec_path(&batch_buf, &path_slots, used_mtp);
+            }
+        }
+        if stopped_mid_batch || stopped_on_bonus {
             break;
         }
-        if slot.emit_verified(next_after_batch, &eos_ids, tokenizer) {
-            break;
-        }
-        slot.next_tok = next_after_batch;
     }
 }
 
@@ -1698,11 +1865,26 @@ fn spawn_gpu_worker(
                                     Err(e) => return Err(e),
                                 }
                             }
-                            let wb = eng.total_weight_bytes();
+                            if !cfg.no_vision {
+                                if let Some(ref vpath) = cfg.vision_dir {
+                                    eng.attach_vision(vpath)?;
+                                } else if let Some(vpath) = crate::vision::discover_qwen4_vision_path(&cfg.model_dir) {
+                                    if let Err(e) = eng.attach_vision(&vpath) {
+                                        eprintln!(
+                                            "[sinter] Skipping auto-discovered Qwen4 Vision tower {}: {e}",
+                                            vpath.display()
+                                        );
+                                    }
+                                }
+                            }
+                            let vis_ok = eng.has_vision();
+                            let wb = eng.total_weight_bytes()
+                                + eng.vision.as_ref().map(|v| v.total_weight_bytes as u64).unwrap_or(0);
                             let dev = eng.ctx.summary().name;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
                             let mt = if eng.mtp.is_some() { eng.ctx.mtp_persistent_tgs } else { 0 };
+                            metrics.vision_loaded.store(vis_ok, Ordering::Relaxed);
                             (SinterEngine::Qwen4(eng), wb, dev, gc, pt, mt)
                         }
                         ModelFamily::StandardMoe(_) => {
@@ -1767,6 +1949,7 @@ fn spawn_gpu_worker(
                         let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
                     }
                     metrics.loaded.store(false, Ordering::Relaxed);
+                    metrics.vision_loaded.store(false, Ordering::Relaxed);
                     metrics.weight_bytes.store(0, Ordering::Relaxed);
                     metrics.prefix_cache_entries.store(0, Ordering::Relaxed);
                     metrics.prefix_cache_bytes.store(0, Ordering::Relaxed);
@@ -1863,8 +2046,14 @@ fn spawn_gpu_worker(
                     last_active = Instant::now();
                     metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
 
-                    // Admit waiting requests up to `max_batch`
+                    // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0)
                     while active.len() < max_batch {
+                        if active.iter().any(|s| !s.job.images.is_empty()) {
+                            break;
+                        }
+                        if !active.is_empty() && pending_jobs.front().is_some_and(|j| !j.images.is_empty()) {
+                            break;
+                        }
                         let Some(job) = pending_jobs.pop_front() else {
                             break;
                         };
@@ -1888,7 +2077,11 @@ fn spawn_gpu_worker(
                             &tokenizer,
                             &metrics,
                         ) {
+                            let is_mm = !slot.job.images.is_empty();
                             active.push(slot);
+                            if is_mm {
+                                break;
+                            }
                         }
                     }
 
@@ -1909,6 +2102,7 @@ fn spawn_gpu_worker(
                             q4.supports_multi_slot_dflash2()
                                 && ((active.len() >= 2 && active.len() <= 3)
                                     || (active.len() == 1 && active[0].slot_id != 0))
+                                && active.iter().all(|s| q4.dflash2_slot_synced(s.slot_id))
                                 && !active.iter().any(|s| s.job.json_object)
                         }
                         _ => false,
@@ -2231,6 +2425,7 @@ struct HealthResponse {
     engine: &'static str,
     model: String,
     loaded: bool,
+    vision: bool,
     weight_bytes: u64,
     phys_footprint_bytes: u64,
     prefix_cache_entries: usize,
@@ -2267,6 +2462,7 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
             engine: "sinter-metal4",
             model: st.model_id.clone(),
             loaded: st.metrics.loaded.load(Ordering::Relaxed),
+            vision: st.metrics.vision_loaded.load(Ordering::Relaxed),
             weight_bytes: st.metrics.weight_bytes.load(Ordering::Relaxed),
             phys_footprint_bytes: current_phys_footprint_bytes(),
             prefix_cache_entries: st.metrics.prefix_cache_entries.load(Ordering::Relaxed),
@@ -2350,6 +2546,10 @@ async fn handle_chat_completions(
         continue_final_message,
     };
 
+    let images = match crate::tokenizer::extract_message_images(&messages) {
+        Ok(imgs) => imgs,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+    };
     let formatted = match apply_chat_template(st.chat_format, &messages, req.tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
@@ -2419,6 +2619,7 @@ async fn handle_chat_completions(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
+        images,
         cache_breakpoints,
         max_tokens,
         sampling,
@@ -2767,6 +2968,7 @@ async fn handle_completions(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
+        images: Vec::new(),
         cache_breakpoints: Vec::new(),
         max_tokens,
         sampling,
@@ -2911,6 +3113,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         initializing: AtomicBool::new(!lazy_load),
         load_failed: AtomicBool::new(false),
         loaded: AtomicBool::new(false),
+        vision_loaded: AtomicBool::new(false),
         weight_bytes: AtomicU64::new(0),
         prefix_cache_entries: AtomicUsize::new(0),
         prefix_cache_bytes: AtomicU64::new(0),
@@ -3724,29 +3927,36 @@ fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage])
                     cache_control: msg_cc,
                 }),
                 Value::Array(blocks) => {
-                    let mut user_parts: Vec<(String, Option<Value>)> = Vec::new();
-                    let flush_user_parts = |parts: &mut Vec<(String, Option<Value>)>,
+                    let mut user_parts: Vec<(Value, Option<Value>)> = Vec::new();
+                    let flush_user_parts = |parts: &mut Vec<(Value, Option<Value>)>,
                                             out: &mut Vec<ChatMessage>,
                                             fallback_cc: Option<Value>| {
                         if parts.is_empty() {
                             return;
                         }
+                        let any_image = parts.iter().any(|(v, _)| {
+                            v.get("type").and_then(|t| t.as_str()) == Some("image")
+                        });
                         let any_part_cc = parts.iter().any(|(_, cc)| cc.is_some());
-                        if any_part_cc && parts.len() > 1 {
+                        if any_image || (any_part_cc && parts.len() > 1) {
+                            let mut seen_text = false;
                             let arr: Vec<Value> = parts
                                 .drain(..)
-                                .enumerate()
-                                .map(|(i, (mut t, cc))| {
-                                    if i > 0 {
-                                        t.insert(0, '\n');
+                                .map(|(mut v, cc)| {
+                                    if v.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                        if seen_text {
+                                            if let Some(s) = v.get("text").and_then(|t| t.as_str()) {
+                                                v["text"] = json!(format!("\n{s}"));
+                                            }
+                                        }
+                                        seen_text = true;
                                     }
-                                    let mut obj = serde_json::Map::new();
-                                    obj.insert("type".to_string(), json!("text"));
-                                    obj.insert("text".to_string(), json!(t));
                                     if let Some(c) = cc {
-                                        obj.insert("cache_control".to_string(), c);
+                                        if let Some(obj) = v.as_object_mut() {
+                                            obj.insert("cache_control".to_string(), c);
+                                        }
                                     }
-                                    Value::Object(obj)
+                                    v
                                 })
                                 .collect();
                             out.push(ChatMessage {
@@ -3760,7 +3970,7 @@ fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage])
                             let last_cc = parts.iter().rev().find_map(|(_, cc)| cc.clone()).or(fallback_cc);
                             let joined: String = parts
                                 .drain(..)
-                                .map(|(t, _)| t)
+                                .filter_map(|(v, _)| v.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             out.push(ChatMessage {
@@ -3792,8 +4002,11 @@ fn convert_anthropic_messages(system: Option<&Value>, msgs: &[AnthropicMessage])
                             }
                             Some("text") => {
                                 if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                                    user_parts.push((t.to_string(), b_cc));
+                                    user_parts.push((json!({"type": "text", "text": t}), b_cc));
                                 }
+                            }
+                            Some("image") => {
+                                user_parts.push((b.clone(), b_cc));
                             }
                             _ => {}
                         }
@@ -3924,6 +4137,16 @@ async fn handle_anthropic_messages(
         add_generation_prompt: !last_is_assistant,
         continue_final_message: last_is_assistant,
     };
+    let images = match crate::tokenizer::extract_message_images(&chat_msgs) {
+        Ok(imgs) => imgs,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": e}})),
+            )
+                .into_response();
+        }
+    };
     let formatted = match apply_chat_template(st.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
         Err(e) => {
@@ -3987,6 +4210,7 @@ async fn handle_anthropic_messages(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
         prompt_tokens,
+        images,
         cache_breakpoints,
         max_tokens,
         sampling,

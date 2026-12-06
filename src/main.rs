@@ -16,6 +16,7 @@ mod sampler;
 mod server;
 mod speculate;
 mod tokenizer;
+mod vision;
 mod weights;
 
 use std::path::PathBuf;
@@ -171,6 +172,8 @@ fn print_usage() {
          \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
          \t--dflash <path-or-repo>  DFlash2 block-diffusion drafter dir or HF repo (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)\n\
          \t--dflash-full-head       Use full 248K DFlash2 draft head instead of compact 65K + 512-tok supplement\n\
+         \t--vision <path-or-repo>  Qwen4 Vision encoder file/dir or HF repo (auto-discovered if cached)\n\
+         \t--no-vision              Disable Qwen4 Vision encoder auto-discovery\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
          \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=8 (default: 4; 1..=4 on Qwen3.6)\n\
@@ -435,6 +438,22 @@ fn main() {
             .unwrap_or(8);
 
         let dflash_full_head = args.iter().any(|a| a == "--dflash-full-head");
+        let no_vision = args.iter().any(|a| a == "--no-vision");
+        let vision_dir = if no_vision {
+            None
+        } else {
+            flag_val(&args, "--vision").map(|spec| {
+                let p = PathBuf::from(&spec);
+                if p.exists() {
+                    p
+                } else {
+                    download::resolve_or_download_model(&spec).unwrap_or_else(|e| {
+                        eprintln!("Error resolving --vision `{spec}`: {e}");
+                        std::process::exit(1);
+                    })
+                }
+            })
+        };
         let cfg = server::ServerConfig {
             host,
             port,
@@ -443,6 +462,8 @@ fn main() {
             mtp_explicit,
             dflash_dir,
             dflash_full_head,
+            vision_dir,
+            no_vision,
             model_id,
             max_seq,
             max_batch,

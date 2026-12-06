@@ -1,6 +1,6 @@
 [package]
 name = "sinter"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
@@ -11,6 +11,8 @@ categories = ["science", "command-line-utilities"]
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = [
     "NSArray",

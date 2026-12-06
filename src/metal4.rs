@@ -296,6 +296,11 @@ impl Metal4Context {
         self.residency_set.requestResidency();
     }
 
+    pub fn remove_from_residency(&self, buf: &ProtocolObject<dyn MTLBuffer>) {
+        let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buf);
+        self.residency_set.removeAllocation(alloc);
+    }
+
     pub fn reset_residency(&self) {
         self.residency_set.removeAllAllocations();
         self.residency_set.commit();

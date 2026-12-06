@@ -53,7 +53,10 @@ fn render_content(content: &Option<Value>) -> String {
         Some(Value::Array(items)) => {
             let mut out = String::new();
             for item in items {
-                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                let item_type = item.get("type").and_then(|v| v.as_str());
+                if matches!(item_type, Some("image_url") | Some("image") | Some("input_image")) {
+                    out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                     out.push_str(t);
                 } else if let Some(s) = item.as_str() {
                     out.push_str(s);
@@ -63,6 +66,55 @@ fn render_content(content: &Option<Value>) -> String {
         }
         Some(other) => other.to_string(),
     }
+}
+
+/// Extract and decode all images referenced in OpenAI (`image_url` / `input_image`) or
+/// Anthropic (`image` with `source.data` or `source.url`) content blocks, in exact
+/// left-to-right appearance order matching `<|image_pad|>` placeholders emitted by `render_content`.
+pub fn extract_message_images(messages: &[ChatMessage]) -> Result<Vec<Vec<u8>>, String> {
+    let mut images = Vec::new();
+    for msg in messages {
+        let Some(Value::Array(items)) = &msg.content else {
+            continue;
+        };
+        for item in items {
+            let item_type = item.get("type").and_then(|v| v.as_str());
+            match item_type {
+                Some("image_url") | Some("input_image") => {
+                    let src = item
+                        .get("image_url")
+                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str())))
+                        .or_else(|| item.get("url").and_then(|u| u.as_str()))
+                        .ok_or_else(|| "image_url content block missing `image_url.url`".to_string())?;
+                    images.push(crate::vision::decode_image_source(src)?);
+                }
+                Some("image") => {
+                    if let Some(source) = item.get("source") {
+                        let stype = source.get("type").and_then(|v| v.as_str()).unwrap_or("base64");
+                        if stype == "url" {
+                            let url = source
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "Anthropic image block missing `source.url`".to_string())?;
+                            images.push(crate::vision::decode_image_source(url)?);
+                        } else {
+                            let data = source
+                                .get("data")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "Anthropic image block missing `source.data`".to_string())?;
+                            images.push(crate::vision::decode_image_source(data)?);
+                        }
+                    } else if let Some(src) = item.get("url").and_then(|v| v.as_str()) {
+                        images.push(crate::vision::decode_image_source(src)?);
+                    } else {
+                        return Err("image content block missing `source` or `url`".to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(images)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,5 +702,42 @@ mod tests {
             qwen_think.ends_with("<|im_start|>assistant\n<think>\nLet me plan"),
             "unexpected Qwen <think> prefill: {qwen_think:?}"
         );
+    }
+
+    #[test]
+    fn vision_blocks_render_qwen4_placeholders_and_extract_images() {
+        let b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(serde_json::json!([
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_png}")}},
+                    {"type": "text", "text": "What color is this?"}
+                ])),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(serde_json::json!([
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_png}},
+                    {"type": "text", "text": "And this one?"}
+                ])),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            },
+        ];
+        let opts = ChatTemplateOptions::default();
+        let rendered = apply_chat_template(ChatFormat::QwenChatMl, &msgs, None, &opts).unwrap();
+        assert_eq!(
+            rendered.matches("<|vision_start|><|image_pad|><|vision_end|>").count(),
+            2
+        );
+        let imgs = extract_message_images(&msgs).unwrap();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(&imgs[0][..4], b"\x89PNG");
+        assert_eq!(imgs[0], imgs[1]);
     }
 }

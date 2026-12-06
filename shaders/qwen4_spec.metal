@@ -324,6 +324,7 @@ struct Qwen4SpecRunArgs {
     uint  df_tap_layers[5]; // [20,24,28,32,36] when DFlash2 attached, 0xFFFFFFFF otherwise
     uint  multi_groups_packed; // tree_mode==3: 4 packed bytes, each = (g_start << 4) | g_len (1..4)
     uint  num_multi_groups;    // tree_mode==3: number of concurrent streams (1..4)
+    int   rope_delta;          // M-RoPE offset after multimodal prefill (0 for text-only)
 };
 
 inline uint q4_tree_pos_off(uint tree_mode, uint b) {
@@ -1620,7 +1621,9 @@ kernel void qwen4_persistent_verify_b5_tpl(
                     const uint b = work / 18u;
                     const uint local_id = work % 18u;
                     const uint cache_pos = MULTI_SLOT ? slot_metas[layer].slot_pos[b] : (args.pos0 + b);
-                    const uint rope_pos  = MULTI_SLOT ? cache_pos : (args.pos0 + q4_tree_pos_off(args.tree_mode, b));
+                    const uint rope_pos  = MULTI_SLOT
+                        ? cache_pos
+                        : uint(int(args.pos0 + q4_tree_pos_off(args.tree_mode, b)) + args.rope_delta);
                     device coherent(device) half* k_cache = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state0[b] : k_cache_0;
                     device coherent(device) half* v_cache = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state1[b] : v_cache_0;
                     const bool is_q = (local_id < 16u);
@@ -3633,7 +3636,7 @@ kernel void q4s_stage_b_fa_prep(
         const uint b = tgid / 18u;
         const uint local_id = tgid % 18u;
         const uint cache_pos = args.pos0 + b;
-        const uint rope_pos  = args.pos0 + q4_tree_pos_off(args.tree_mode, b);
+        const uint rope_pos  = uint(int(args.pos0 + q4_tree_pos_off(args.tree_mode, b)) + args.rope_delta);
         const bool is_q = (local_id < 16u);
         const uint h = is_q ? local_id : (local_id - 16u);
         float v = is_q ? ((device const float*)sc.qkv)[(ulong)b * 8192ul + h * 512u + tid]

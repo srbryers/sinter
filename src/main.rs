@@ -13,6 +13,7 @@ mod mtp;
 mod qwen4;
 mod qwen4_mtp;
 mod sampler;
+mod schema_guard;
 mod server;
 mod speculate;
 mod tokenizer;

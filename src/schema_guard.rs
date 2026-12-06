@@ -1,0 +1,1085 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::tokenizer::QwenTokenizer;
+
+/// Lightweight, deterministic JSON Schema representation compiled once per request.
+#[derive(Debug, Clone)]
+pub enum SchemaNode {
+    Any,
+    Null,
+    Boolean,
+    Integer,
+    Number,
+    String {
+        enum_vals: Option<Vec<String>>,
+    },
+    Array {
+        items: Box<SchemaNode>,
+    },
+    Object {
+        properties: BTreeMap<String, SchemaNode>,
+        required: BTreeSet<String>,
+        additional_properties: bool,
+    },
+    AnyOf(Vec<SchemaNode>),
+}
+
+impl SchemaNode {
+    pub fn from_json(val: &Value, strict_default: bool) -> Self {
+        Self::from_json_with_defs(val, val, strict_default, 0)
+    }
+
+    fn from_json_with_defs(val: &Value, root: &Value, strict_default: bool, depth: usize) -> Self {
+        if depth > 24 {
+            return SchemaNode::Any;
+        }
+        if let Some(ref_path) = val.get("$ref").and_then(Value::as_str) {
+            if let Some(resolved) = resolve_json_pointer(root, ref_path) {
+                return Self::from_json_with_defs(resolved, root, strict_default, depth + 1);
+            }
+        }
+        if let Some(alts) = val
+            .get("anyOf")
+            .or_else(|| val.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            let nodes: Vec<SchemaNode> = alts
+                .iter()
+                .map(|a| Self::from_json_with_defs(a, root, strict_default, depth + 1))
+                .collect();
+            if !nodes.is_empty() {
+                return SchemaNode::AnyOf(nodes);
+            }
+        }
+        if let Some(enum_arr) = val.get("enum").and_then(Value::as_array) {
+            let strs: Vec<String> = enum_arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if strs.len() == enum_arr.len() && !strs.is_empty() {
+                return SchemaNode::String {
+                    enum_vals: Some(strs),
+                };
+            }
+        }
+        if let Some(types) = val.get("type").and_then(Value::as_array) {
+            let nodes: Vec<SchemaNode> = types
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|t| {
+                    let mut single = val.clone();
+                    if let Some(obj) = single.as_object_mut() {
+                        obj.insert("type".into(), Value::String(t.to_string()));
+                    }
+                    Self::from_json_with_defs(&single, root, strict_default, depth + 1)
+                })
+                .collect();
+            if nodes.len() == 1 {
+                return nodes.into_iter().next().unwrap();
+            } else if !nodes.is_empty() {
+                return SchemaNode::AnyOf(nodes);
+            }
+        }
+
+        let ty = val.get("type").and_then(Value::as_str).or_else(|| {
+            if val.get("properties").is_some() {
+                Some("object")
+            } else if val.get("items").is_some() {
+                Some("array")
+            } else {
+                None
+            }
+        });
+
+        match ty {
+            Some("null") => SchemaNode::Null,
+            Some("boolean") => SchemaNode::Boolean,
+            Some("integer") => SchemaNode::Integer,
+            Some("number") => SchemaNode::Number,
+            Some("string") => SchemaNode::String { enum_vals: None },
+            Some("array") => {
+                let items = val
+                    .get("items")
+                    .map(|i| Self::from_json_with_defs(i, root, strict_default, depth + 1))
+                    .unwrap_or(SchemaNode::Any);
+                SchemaNode::Array {
+                    items: Box::new(items),
+                }
+            }
+            Some("object") => {
+                let mut properties = BTreeMap::new();
+                if let Some(props) = val.get("properties").and_then(Value::as_object) {
+                    for (k, v) in props {
+                        properties.insert(
+                            k.clone(),
+                            Self::from_json_with_defs(v, root, strict_default, depth + 1),
+                        );
+                    }
+                }
+                let mut required = BTreeSet::new();
+                if let Some(req) = val.get("required").and_then(Value::as_array) {
+                    for item in req {
+                        if let Some(k) = item.as_str() {
+                            required.insert(k.to_string());
+                        }
+                    }
+                }
+                let additional_properties = match val.get("additionalProperties") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Object(_)) => true,
+                    _ => !(strict_default && !properties.is_empty()),
+                };
+                SchemaNode::Object {
+                    properties,
+                    required,
+                    additional_properties,
+                }
+            }
+            _ => SchemaNode::Any,
+        }
+    }
+
+    pub fn open_object() -> Self {
+        SchemaNode::Object {
+            properties: BTreeMap::new(),
+            required: BTreeSet::new(),
+            additional_properties: true,
+        }
+    }
+}
+
+fn resolve_json_pointer<'a>(root: &'a Value, ptr: &str) -> Option<&'a Value> {
+    let rest = ptr.strip_prefix("#/")?;
+    let mut cur = root;
+    for seg in rest.split('/') {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjStage {
+    ExpectKeyOrClose,
+    ExpectColon,
+    ExpectValue,
+    ExpectCommaOrClose,
+    ExpectKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrStage {
+    ExpectItemOrClose,
+    ExpectCommaOrClose,
+    ExpectItem,
+}
+
+#[derive(Debug, Clone)]
+enum Frame {
+    ExpectValue(SchemaNode),
+    Object {
+        properties: BTreeMap<String, SchemaNode>,
+        required: BTreeSet<String>,
+        additional_properties: bool,
+        seen: BTreeSet<String>,
+        stage: ObjStage,
+        pending_key: Option<String>,
+    },
+    Array {
+        item: SchemaNode,
+        stage: ArrStage,
+    },
+    String {
+        escape: bool,
+        hex_rem: u8,
+        buf: String,
+        allowed: Option<Vec<String>>,
+        is_object_key: bool,
+    },
+    Number {
+        integer_only: bool,
+        buf: String,
+    },
+    Literal {
+        target: &'static [u8],
+        pos: usize,
+    },
+}
+
+/// Exact incremental JSON Schema validator & token-level logit masker.
+/// Supports `response_format: { "type": "json_object" }` and
+/// `response_format: { "type": "json_schema", "json_schema": { "schema": ... } }`.
+#[derive(Debug, Clone)]
+pub struct JsonSchemaGuard {
+    stack: Vec<Frame>,
+    done: bool,
+}
+
+impl JsonSchemaGuard {
+    pub fn from_response_format(rf: &Value) -> Option<Self> {
+        let kind = rf.get("type").and_then(Value::as_str)?;
+        match kind {
+            "json_object" => Some(Self::new(SchemaNode::open_object())),
+            "json_schema" => {
+                let js = rf.get("json_schema").unwrap_or(rf);
+                let strict = js.get("strict").and_then(Value::as_bool).unwrap_or(true);
+                let schema = js
+                    .get("schema")
+                    .map(|s| SchemaNode::from_json(s, strict))
+                    .unwrap_or_else(SchemaNode::open_object);
+                Some(Self::new(schema))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn new(root: SchemaNode) -> Self {
+        Self {
+            stack: vec![Frame::ExpectValue(root)],
+            done: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn can_accept(&self, piece: &str) -> bool {
+        let mut trial = self.clone();
+        trial.try_feed(piece)
+    }
+
+    pub fn feed(&mut self, piece: &str) {
+        let _ = self.try_feed(piece);
+    }
+
+    pub fn try_feed(&mut self, piece: &str) -> bool {
+        for b in piece.bytes() {
+            if !self.step_byte(b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn finish_value(&mut self) {
+        if self.stack.is_empty() {
+            self.done = true;
+            return;
+        }
+        match self.stack.last_mut() {
+            Some(Frame::Object { stage, .. }) => {
+                *stage = ObjStage::ExpectCommaOrClose;
+            }
+            Some(Frame::Array { stage, .. }) => {
+                *stage = ArrStage::ExpectCommaOrClose;
+            }
+            _ => {}
+        }
+    }
+
+    fn allowed_start_byte(node: &SchemaNode, b: u8) -> bool {
+        match node {
+            SchemaNode::Any => matches!(b, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'),
+            SchemaNode::Null => b == b'n',
+            SchemaNode::Boolean => b == b't' || b == b'f',
+            SchemaNode::Integer | SchemaNode::Number => b == b'-' || b.is_ascii_digit(),
+            SchemaNode::String { .. } => b == b'"',
+            SchemaNode::Array { .. } => b == b'[',
+            SchemaNode::Object { .. } => b == b'{',
+            SchemaNode::AnyOf(alts) => alts.iter().any(|a| Self::allowed_start_byte(a, b)),
+        }
+    }
+
+    fn pick_branch(node: SchemaNode, b: u8) -> Option<SchemaNode> {
+        match node {
+            SchemaNode::AnyOf(alts) => alts
+                .into_iter()
+                .find(|a| Self::allowed_start_byte(a, b)),
+            other => {
+                if Self::allowed_start_byte(&other, b) {
+                    Some(other)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn start_value(&mut self, node: SchemaNode, b: u8) -> bool {
+        let Some(chosen) = Self::pick_branch(node, b) else {
+            return false;
+        };
+        match chosen {
+            SchemaNode::Any => match b {
+                b'{' => self.stack.push(Frame::Object {
+                    properties: BTreeMap::new(),
+                    required: BTreeSet::new(),
+                    additional_properties: true,
+                    seen: BTreeSet::new(),
+                    stage: ObjStage::ExpectKeyOrClose,
+                    pending_key: None,
+                }),
+                b'[' => self.stack.push(Frame::Array {
+                    item: SchemaNode::Any,
+                    stage: ArrStage::ExpectItemOrClose,
+                }),
+                b'"' => self.stack.push(Frame::String {
+                    escape: false,
+                    hex_rem: 0,
+                    buf: String::new(),
+                    allowed: None,
+                    is_object_key: false,
+                }),
+                b'-' | b'0'..=b'9' => {
+                    let mut buf = String::new();
+                    buf.push(b as char);
+                    self.stack.push(Frame::Number {
+                        integer_only: false,
+                        buf,
+                    });
+                }
+                b't' => self.stack.push(Frame::Literal {
+                    target: b"true",
+                    pos: 1,
+                }),
+                b'f' => self.stack.push(Frame::Literal {
+                    target: b"false",
+                    pos: 1,
+                }),
+                b'n' => self.stack.push(Frame::Literal {
+                    target: b"null",
+                    pos: 1,
+                }),
+                _ => return false,
+            },
+            SchemaNode::Null => {
+                if b != b'n' {
+                    return false;
+                }
+                self.stack.push(Frame::Literal {
+                    target: b"null",
+                    pos: 1,
+                });
+            }
+            SchemaNode::Boolean => match b {
+                b't' => self.stack.push(Frame::Literal {
+                    target: b"true",
+                    pos: 1,
+                }),
+                b'f' => self.stack.push(Frame::Literal {
+                    target: b"false",
+                    pos: 1,
+                }),
+                _ => return false,
+            },
+            SchemaNode::Integer => {
+                let mut buf = String::new();
+                buf.push(b as char);
+                self.stack.push(Frame::Number {
+                    integer_only: true,
+                    buf,
+                });
+            }
+            SchemaNode::Number => {
+                let mut buf = String::new();
+                buf.push(b as char);
+                self.stack.push(Frame::Number {
+                    integer_only: false,
+                    buf,
+                });
+            }
+            SchemaNode::String { enum_vals } => {
+                self.stack.push(Frame::String {
+                    escape: false,
+                    hex_rem: 0,
+                    buf: String::new(),
+                    allowed: enum_vals,
+                    is_object_key: false,
+                });
+            }
+            SchemaNode::Array { items } => {
+                self.stack.push(Frame::Array {
+                    item: *items,
+                    stage: ArrStage::ExpectItemOrClose,
+                });
+            }
+            SchemaNode::Object {
+                properties,
+                required,
+                additional_properties,
+            } => {
+                self.stack.push(Frame::Object {
+                    properties,
+                    required,
+                    additional_properties,
+                    seen: BTreeSet::new(),
+                    stage: ObjStage::ExpectKeyOrClose,
+                    pending_key: None,
+                });
+            }
+            SchemaNode::AnyOf(_) => unreachable!(),
+        }
+        true
+    }
+
+    fn number_complete(buf: &str) -> bool {
+        if buf.is_empty() || buf == "-" {
+            return false;
+        }
+        let last = *buf.as_bytes().last().unwrap();
+        last.is_ascii_digit()
+    }
+
+    fn step_byte(&mut self, b: u8) -> bool {
+        if self.done {
+            return b.is_ascii_whitespace();
+        }
+        loop {
+            let Some(top) = self.stack.last_mut() else {
+                self.done = true;
+                return b.is_ascii_whitespace();
+            };
+            match top {
+                Frame::ExpectValue(_) => {
+                    if b.is_ascii_whitespace() {
+                        return true;
+                    }
+                    let Frame::ExpectValue(node) = self.stack.pop().unwrap() else {
+                        unreachable!();
+                    };
+                    return self.start_value(node, b);
+                }
+                Frame::Literal { target, pos } => {
+                    if b == target[*pos] {
+                        *pos += 1;
+                        if *pos == target.len() {
+                            self.stack.pop();
+                            self.finish_value();
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                Frame::Number { integer_only, buf } => {
+                    let valid_cont = if b.is_ascii_digit() {
+                        // Reject leading zero like `01` or `-01`
+                        !(buf == "0" || buf == "-0")
+                    } else if !*integer_only && b == b'.' {
+                        !buf.contains('.')
+                            && !buf.contains('e')
+                            && !buf.contains('E')
+                            && Self::number_complete(buf)
+                    } else if !*integer_only && (b == b'e' || b == b'E') {
+                        !buf.contains('e')
+                            && !buf.contains('E')
+                            && Self::number_complete(buf)
+                    } else if !*integer_only && (b == b'+' || b == b'-') {
+                        matches!(buf.as_bytes().last(), Some(b'e' | b'E'))
+                    } else {
+                        false
+                    };
+                    if valid_cont {
+                        buf.push(b as char);
+                        return true;
+                    }
+                    // Delimiter ends the number if it is complete; re-process `b` in parent frame!
+                    if !Self::number_complete(buf) {
+                        return false;
+                    }
+                    self.stack.pop();
+                    self.finish_value();
+                    continue;
+                }
+                Frame::String {
+                    escape,
+                    hex_rem,
+                    buf,
+                    allowed,
+                    is_object_key,
+                } => {
+                    if *hex_rem > 0 {
+                        if !b.is_ascii_hexdigit() {
+                            return false;
+                        }
+                        *hex_rem -= 1;
+                        return true;
+                    }
+                    if *escape {
+                        *escape = false;
+                        match b {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                                if allowed.is_none() {
+                                    return true;
+                                }
+                                let ch = match b {
+                                    b'"' => '"',
+                                    b'\\' => '\\',
+                                    b'/' => '/',
+                                    b'n' => '\n',
+                                    b'r' => '\r',
+                                    b't' => '\t',
+                                    _ => return false,
+                                };
+                                buf.push(ch);
+                                if let Some(list) = allowed {
+                                    return list.iter().any(|cand| cand.starts_with(buf.as_str()));
+                                }
+                                return true;
+                            }
+                            b'u' => {
+                                *hex_rem = 4;
+                                return allowed.is_none();
+                            }
+                            _ => return false,
+                        }
+                    }
+                    if b == b'\\' {
+                        *escape = true;
+                        return true;
+                    }
+                    if b == b'"' {
+                        if let Some(list) = allowed {
+                            if !list.iter().any(|cand| cand == buf.as_str()) {
+                                return false;
+                            }
+                        }
+                        let key_str = buf.clone();
+                        let was_key = *is_object_key;
+                        self.stack.pop();
+                        if was_key {
+                            if let Some(Frame::Object {
+                                stage,
+                                pending_key,
+                                seen,
+                                ..
+                            }) = self.stack.last_mut()
+                            {
+                                seen.insert(key_str.clone());
+                                *pending_key = Some(key_str);
+                                *stage = ObjStage::ExpectColon;
+                            }
+                        } else {
+                            self.finish_value();
+                        }
+                        return true;
+                    }
+                    if b < 0x20 {
+                        return false;
+                    }
+                    if allowed.is_some() || *is_object_key {
+                        buf.push(b as char);
+                        if let Some(list) = allowed {
+                            if !list.iter().any(|cand| cand.starts_with(buf.as_str())) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                Frame::Object {
+                    properties,
+                    required,
+                    additional_properties,
+                    seen,
+                    stage,
+                    pending_key,
+                } => {
+                    if b.is_ascii_whitespace() {
+                        return true;
+                    }
+                    match *stage {
+                        ObjStage::ExpectKeyOrClose | ObjStage::ExpectKey => {
+                            if b == b'}' && *stage == ObjStage::ExpectKeyOrClose {
+                                if !required.is_subset(seen) {
+                                    return false;
+                                }
+                                self.stack.pop();
+                                self.finish_value();
+                                return true;
+                            }
+                            if b != b'"' {
+                                return false;
+                            }
+                            let allowed_keys = if !*additional_properties {
+                                let rem: Vec<String> = properties
+                                    .keys()
+                                    .filter(|k| !seen.contains(*k))
+                                    .cloned()
+                                    .collect();
+                                if rem.is_empty() {
+                                    return false;
+                                }
+                                Some(rem)
+                            } else {
+                                None
+                            };
+                            self.stack.push(Frame::String {
+                                escape: false,
+                                hex_rem: 0,
+                                buf: String::new(),
+                                allowed: allowed_keys,
+                                is_object_key: true,
+                            });
+                            return true;
+                        }
+                        ObjStage::ExpectColon => {
+                            if b != b':' {
+                                return false;
+                            }
+                            *stage = ObjStage::ExpectValue;
+                            let key = pending_key.take().unwrap_or_default();
+                            let val_schema = properties
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or(SchemaNode::Any);
+                            self.stack.push(Frame::ExpectValue(val_schema));
+                            return true;
+                        }
+                        ObjStage::ExpectValue => {
+                            // Handled by pushed ExpectValue frame
+                            return false;
+                        }
+                        ObjStage::ExpectCommaOrClose => match b {
+                            b',' => {
+                                if !*additional_properties
+                                    && properties.keys().all(|k| seen.contains(k))
+                                {
+                                    return false;
+                                }
+                                *stage = ObjStage::ExpectKey;
+                                return true;
+                            }
+                            b'}' => {
+                                if !required.is_subset(seen) {
+                                    return false;
+                                }
+                                self.stack.pop();
+                                self.finish_value();
+                                return true;
+                            }
+                            _ => return false,
+                        },
+                    }
+                }
+                Frame::Array { item, stage } => {
+                    if b.is_ascii_whitespace() {
+                        return true;
+                    }
+                    match *stage {
+                        ArrStage::ExpectItemOrClose => {
+                            if b == b']' {
+                                self.stack.pop();
+                                self.finish_value();
+                                return true;
+                            }
+                            let item_schema = item.clone();
+                            self.stack.push(Frame::ExpectValue(item_schema));
+                            continue;
+                        }
+                        ArrStage::ExpectItem => {
+                            let item_schema = item.clone();
+                            self.stack.push(Frame::ExpectValue(item_schema));
+                            continue;
+                        }
+                        ArrStage::ExpectCommaOrClose => match b {
+                            b',' => {
+                                *stage = ArrStage::ExpectItem;
+                                return true;
+                            }
+                            b']' => {
+                                self.stack.pop();
+                                self.finish_value();
+                                return true;
+                            }
+                            _ => return false,
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    /// Constrain a sampled token against the active JSON Schema.
+    /// Fast path (~1 us): returns `tok` untouched when already valid.
+    pub fn constrain_token(
+        &self,
+        tok: u32,
+        logits: &[f32],
+        tokenizer: &QwenTokenizer,
+        eos_ids: &[u32],
+    ) -> u32 {
+        if self.done || logits.is_empty() {
+            return tok;
+        }
+        if !eos_ids.contains(&tok) {
+            if let Ok(piece) = tokenizer.decode(&[tok], true) {
+                if !piece.is_empty() && self.can_accept(&piece) {
+                    return tok;
+                }
+            }
+        }
+        // Scan top-128 logits in descending order for the highest-scoring schema-valid token.
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(129);
+        let mut min_val = f32::NEG_INFINITY;
+        for (i, &val) in logits.iter().enumerate() {
+            if top.len() < 128 || val > min_val {
+                top.push((i as u32, val));
+                if top.len() > 128 {
+                    if let Some((mi, _)) = top.iter().enumerate().min_by(|a, b| {
+                        a.1 .1
+                            .partial_cmp(&b.1 .1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    }) {
+                        top.swap_remove(mi);
+                    }
+                    min_val = top.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+                }
+            }
+        }
+        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (cand_id, _) in top {
+            if eos_ids.contains(&cand_id) {
+                continue;
+            }
+            if let Ok(piece) = tokenizer.decode(&[cand_id], true) {
+                if !piece.is_empty() && self.can_accept(&piece) {
+                    return cand_id;
+                }
+            }
+        }
+        // Deterministic structural fallback for exact syntax tokens (`"`, `:`, `,`, `}`, `]`, `{`, `[`).
+        for lit in ["\"", ":", ",", "}", "]", "{", "[", "true", "false", "null", "0"] {
+            if self.can_accept(lit) {
+                if let Ok(ids) = tokenizer.encode_no_special(lit) {
+                    if ids.len() == 1 {
+                        return ids[0];
+                    }
+                }
+            }
+        }
+        tok
+    }
+}
+
+/// Declared schema for one OpenAI/Anthropic tool passed to `sinter`.
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub params: BTreeMap<String, SchemaNode>,
+    pub required: BTreeSet<String>,
+}
+
+/// Incremental Qwen XML `<tool_call>` guard.
+/// Stays completely passive during prose and `<think>`, activating only once `<tool_call>` opens
+/// to enforce declared tool names, declared parameter names, and required parameters before `</function>`.
+#[derive(Debug, Clone)]
+pub struct ToolCallGuard {
+    tools: BTreeMap<String, ToolSpec>,
+    active_buf: String,
+    inside_call: bool,
+}
+
+impl ToolCallGuard {
+    pub fn from_tools(tools_json: &[Value]) -> Option<Self> {
+        let mut tools = BTreeMap::new();
+        for tool in tools_json {
+            let func = tool.get("function").unwrap_or(tool);
+            let Some(name) = func.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut params = BTreeMap::new();
+            let mut required = BTreeSet::new();
+            if let Some(p_obj) = func.get("parameters") {
+                if let Some(props) = p_obj.get("properties").and_then(Value::as_object) {
+                    for (k, v) in props {
+                        params.insert(k.clone(), SchemaNode::from_json(v, false));
+                    }
+                }
+                if let Some(req) = p_obj.get("required").and_then(Value::as_array) {
+                    for r in req {
+                        if let Some(k) = r.as_str() {
+                            required.insert(k.to_string());
+                        }
+                    }
+                }
+            }
+            tools.insert(
+                name.to_string(),
+                ToolSpec {
+                    params,
+                    required,
+                },
+            );
+        }
+        if tools.is_empty() {
+            None
+        } else {
+            Some(Self {
+                tools,
+                active_buf: String::new(),
+                inside_call: false,
+            })
+        }
+    }
+
+    pub fn is_inside_tool_call(&self) -> bool {
+        self.inside_call
+    }
+
+    pub fn feed(&mut self, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        if !self.inside_call {
+            self.active_buf.push_str(piece);
+            if let Some(idx) = self.active_buf.find("<tool_call>") {
+                let tail = self.active_buf[idx + "<tool_call>".len()..].to_string();
+                self.active_buf = tail;
+                self.inside_call = true;
+                if let Some(end_idx) = self.active_buf.find("</tool_call>") {
+                    let rem = self.active_buf[end_idx + "</tool_call>".len()..].to_string();
+                    self.active_buf = rem;
+                    self.inside_call = false;
+                }
+            } else if self.active_buf.len() > 16 {
+                let keep = self.active_buf.len() - 16;
+                let mut start = keep;
+                while start < self.active_buf.len() && !self.active_buf.is_char_boundary(start) {
+                    start += 1;
+                }
+                self.active_buf = self.active_buf[start..].to_string();
+            }
+            return;
+        }
+        self.active_buf.push_str(piece);
+        if let Some(end_idx) = self.active_buf.find("</tool_call>") {
+            let rem = self.active_buf[end_idx + "</tool_call>".len()..].to_string();
+            self.active_buf = rem;
+            self.inside_call = false;
+        }
+    }
+
+    /// Validate that appending `piece` inside an open `<tool_call>` keeps tool name,
+    /// parameter names, and required parameter completeness valid.
+    pub fn can_accept_inside(&self, piece: &str) -> bool {
+        if !self.inside_call {
+            return true;
+        }
+        let combined = format!("{}{}", self.active_buf, piece);
+        let body = combined.trim_start();
+        if body.is_empty() {
+            return true;
+        }
+        // Allow JSON-format tool calls (`{"name": ...}`) to pass cleanly as well as Qwen XML `<function=...>`.
+        if body.starts_with('{') {
+            return true;
+        }
+        const FN_PREFIX: &str = "<function=";
+        if body.len() < FN_PREFIX.len() {
+            return FN_PREFIX.starts_with(body);
+        }
+        let Some(after_fn) = body.strip_prefix(FN_PREFIX) else {
+            return false;
+        };
+        let Some(gt) = after_fn.find('>') else {
+            // Still typing tool name: must be a prefix of at least one declared tool name!
+            return self.tools.keys().any(|k| k.starts_with(after_fn));
+        };
+        let fn_name = after_fn[..gt].trim();
+        let Some(spec) = self.tools.get(fn_name) else {
+            return false;
+        };
+        let rest = &after_fn[gt + 1..];
+        let mut seen_params: BTreeSet<String> = BTreeSet::new();
+        let mut cursor = rest;
+        while let Some(ps) = cursor.find("<parameter=") {
+            let before = &cursor[..ps];
+            if before.contains("</function>") {
+                break;
+            }
+            let after_p = &cursor[ps + "<parameter=".len()..];
+            let Some(pgt) = after_p.find('>') else {
+                // Still typing parameter name: must be a prefix of a declared param (when params declared)
+                if !spec.params.is_empty() {
+                    return spec.params.keys().any(|k| k.starts_with(after_p));
+                }
+                return true;
+            };
+            let pname = after_p[..pgt].trim();
+            if !spec.params.is_empty() && !spec.params.contains_key(pname) {
+                return false;
+            }
+            let val_rest = &after_p[pgt + 1..];
+            if let Some(pend) = val_rest.find("</parameter>") {
+                let raw_val = val_rest[..pend].trim();
+                if let Some(p_schema) = spec.params.get(pname) {
+                    match p_schema {
+                        SchemaNode::Integer => {
+                            if raw_val.parse::<i64>().is_err() {
+                                return false;
+                            }
+                        }
+                        SchemaNode::Number => {
+                            if raw_val.parse::<f64>().is_err() {
+                                return false;
+                            }
+                        }
+                        SchemaNode::Boolean => {
+                            if raw_val != "true" && raw_val != "false" {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                seen_params.insert(pname.to_string());
+                cursor = &val_rest[pend + "</parameter>".len()..];
+            } else {
+                // Inside parameter value: reject premature `</function>` before `</parameter>`
+                if val_rest.contains("</function>") {
+                    return false;
+                }
+                return true;
+            }
+        }
+        // If closing `</function>` appeared, all required parameters must have been emitted!
+        if rest.contains("</function>") && !spec.required.is_subset(&seen_params) {
+            return false;
+        }
+        true
+    }
+
+    pub fn constrain_token(
+        &self,
+        tok: u32,
+        logits: &[f32],
+        tokenizer: &QwenTokenizer,
+        eos_ids: &[u32],
+    ) -> u32 {
+        if !self.inside_call || logits.is_empty() {
+            return tok;
+        }
+        if !eos_ids.contains(&tok) {
+            if let Ok(piece) = tokenizer.decode(&[tok], true) {
+                if self.can_accept_inside(&piece) {
+                    return tok;
+                }
+            }
+        }
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(129);
+        let mut min_val = f32::NEG_INFINITY;
+        for (i, &val) in logits.iter().enumerate() {
+            if top.len() < 128 || val > min_val {
+                top.push((i as u32, val));
+                if top.len() > 128 {
+                    if let Some((mi, _)) = top.iter().enumerate().min_by(|a, b| {
+                        a.1 .1
+                            .partial_cmp(&b.1 .1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    }) {
+                        top.swap_remove(mi);
+                    }
+                    min_val = top.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+                }
+            }
+        }
+        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (cand_id, _) in top {
+            if eos_ids.contains(&cand_id) {
+                continue;
+            }
+            if let Ok(piece) = tokenizer.decode(&[cand_id], true) {
+                if !piece.is_empty() && self.can_accept_inside(&piece) {
+                    return cand_id;
+                }
+            }
+        }
+        tok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_schema_guard_enforces_required_types_enums_and_additional_properties() {
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "patch_plan",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string"},
+                        "line": {"type": "integer"},
+                        "status": {"type": "string", "enum": ["ok", "retry"]}
+                    },
+                    "required": ["file", "line", "status"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let mut g = JsonSchemaGuard::from_response_format(&rf).unwrap();
+        assert!(!g.can_accept("hello"));
+        assert!(!g.can_accept("[1,2]"));
+        assert!(g.try_feed("{"));
+        // Cannot close early before required fields are present!
+        assert!(!g.can_accept("}"));
+        // Reject unknown property name!
+        assert!(!g.can_accept("\"unknown\""));
+        assert!(g.try_feed("\"file\":\"src/main.rs\","));
+        // Reject float/string for integer field!
+        assert!(g.try_feed("\"line\":"));
+        assert!(!g.can_accept("\"42\""));
+        assert!(g.try_feed("42"));
+        assert!(!g.can_accept(".5"));
+        assert!(g.try_feed(",\"status\":\""));
+        // Reject invalid enum value!
+        assert!(!g.can_accept("fail\""));
+        assert!(g.can_accept("retry\""));
+        assert!(g.try_feed("ok\""));
+        // All properties emitted -> reject trailing comma, accept closing brace!
+        assert!(!g.can_accept(","));
+        assert!(g.try_feed("}"));
+        assert!(g.is_done());
+    }
+
+    #[test]
+    fn tool_call_guard_enforces_declared_names_params_and_required_fields() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        })];
+        let mut tg = ToolCallGuard::from_tools(&tools).unwrap();
+        assert!(!tg.is_inside_tool_call());
+        tg.feed("Let me inspect the file.\n<tool_call>\n");
+        assert!(tg.is_inside_tool_call());
+        assert!(!tg.can_accept_inside("<function=delete_everything>"));
+        assert!(tg.can_accept_inside("<function=read_file>\n"));
+        tg.feed("<function=read_file>\n");
+        // Reject closing </function> before required `path` param!
+        assert!(!tg.can_accept_inside("</function>"));
+        // Reject undeclared parameter name!
+        assert!(!tg.can_accept_inside("<parameter=bogus>"));
+        // Accept valid required parameter and integer parameter!
+        tg.feed("<parameter=path>\nsrc/qwen4.rs\n</parameter>\n");
+        assert!(!tg.can_accept_inside("<parameter=start_line>\nnot_a_num\n</parameter>"));
+        assert!(tg.can_accept_inside("<parameter=start_line>\n42\n</parameter>\n</function>"));
+        tg.feed("<parameter=start_line>\n42\n</parameter>\n</function>\n</tool_call>");
+        assert!(!tg.is_inside_tool_call());
+    }
+}

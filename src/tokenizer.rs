@@ -539,6 +539,10 @@ impl StreamTextSplitter {
         }
     }
 
+    pub fn in_thinking(&self) -> bool {
+        self.in_thinking
+    }
+
     /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
         if self.in_thinking && tok.think_end_id == Some(id) {

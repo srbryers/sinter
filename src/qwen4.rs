@@ -5868,7 +5868,7 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(128, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // Causal GQA-8-Head Cooperative KV Streaming + sigmoid gate
+                    // Causal Zero-Spill Hardware-MMA GQA-8 FlashAttention-2 + sigmoid gate (32x KV reuse!)
                     let aat = push_args(4096, 256, pos0);
                     enc.setComputePipelineState(&self.p_fa_attn_batch);
                     ctx.bind_buf(&self.pf.q_rope, 0, 0);
@@ -5878,7 +5878,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.attn_out, 0, 4);
                     ctx.bind_buf(&self.pf.args_ring, aat, 5);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(16, b, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (b + 3) / 4, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
                     // o_proj [2048, 4096]
@@ -9824,5 +9824,174 @@ mod tests {
 
         assert_eq!(got, exp_idx, "radix topk512 set mismatch vs exact CPU top-512 at 256K context");
         eprintln!("QSA radix top-512 @ 256K ctx (65,536 blocks): 100% EXACT match in {gpu_us:.1} us");
+    }
+
+    #[test]
+    fn qwen4_fa_attn_batch_mma_matches_cpu_exact() {
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let mut freqs = String::new();
+        for i in 0..32usize {
+            let inv = 1.0f64 / 10_000_000.0f64.powf((2 * i) as f64 / 64.0);
+            freqs.push_str(&format!("{:.10e}f, ", inv));
+        }
+        let hdr = format!(
+            "#define Q4_OUTPUT_GATE_SIGMOID 1\n\
+             #define Q4_ROTARY_DIM 64u\n\
+             #define Q4_ROPE_HALF 32u\n\
+             #define Q4_IDX_BUDGET 2048u\n\
+             #define Q4_IDX_COMPRESS 4u\n\
+             #define Q4_IDX_TOPK 512u\n\
+             constant float Q4_ROPE_INV_FREQ[32] = {{ {freqs} }};\n"
+        );
+        let lib = ctx.compile_library(&format!("{hdr}{QWEN4_SHADER}")).expect("compile qwen4.metal");
+        let p_attn = ctx.make_pipeline(&lib, "q4_fa_attn_batch", false, None).expect("p_attn");
+
+        // Cross a 256-token page boundary with non-multiple-of-8/16 counts!
+        let pos0: usize = 247;
+        let b: usize = 21; // seq_len goes 248..268 (spans page 0 and page 1!)
+        let tot_seq = pos0 + b;
+        let kv_page_bytes = 2 * 256 * 256 * 2;
+        let b_q = ctx.alloc_shared(b * 4096 * 4).unwrap();
+        let b_qraw = ctx.alloc_shared(b * 8192 * 4).unwrap();
+        let b_out = ctx.alloc_shared(b * 4096 * 4).unwrap();
+        let b_ktbl = ctx.alloc_shared(64).unwrap();
+        let b_vtbl = ctx.alloc_shared(64).unwrap();
+        let kp0 = ctx.alloc_shared(kv_page_bytes).unwrap();
+        let kp1 = ctx.alloc_shared(kv_page_bytes).unwrap();
+        let vp0 = ctx.alloc_shared(kv_page_bytes).unwrap();
+        let vp1 = ctx.alloc_shared(kv_page_bytes).unwrap();
+        let b_args = ctx.alloc_shared(64).unwrap();
+        ctx.commit_residency();
+
+        let mut rng: u64 = 0xfeed_face_cafe_babe;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 1.4
+        };
+        let q_cpu: Vec<f32> = (0..b * 4096).map(|_| next_f()).collect();
+        let qraw_cpu: Vec<f32> = (0..b * 8192).map(|_| next_f()).collect();
+        let k_cpu: Vec<f32> = (0..2 * tot_seq * 256).map(|_| next_f()).collect();
+        let v_cpu: Vec<f32> = (0..2 * tot_seq * 256).map(|_| next_f()).collect();
+
+        buf_slice_mut::<f32>(&b_q, q_cpu.len()).copy_from_slice(&q_cpu);
+        buf_slice_mut::<f32>(&b_qraw, qraw_cpu.len()).copy_from_slice(&qraw_cpu);
+        buf_slice_mut::<u64>(&b_ktbl, 2).copy_from_slice(&[kp0.gpuAddress(), kp1.gpuAddress()]);
+        buf_slice_mut::<u64>(&b_vtbl, 2).copy_from_slice(&[vp0.gpuAddress(), vp1.gpuAddress()]);
+
+        let f32_to_f16_u16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let frac = bits & 0x7F_FFFF;
+            if exp <= 0 { sign } else if exp >= 31 { sign | 0x7BFF }
+            else { sign | ((exp as u16) << 10) | ((frac >> 13) as u16) }
+        };
+        for h in 0..2 {
+            for t in 0..tot_seq {
+                let p_idx = t >> 8;
+                let t_in = t & 255;
+                let dst_k = if p_idx == 0 { buf_slice_mut::<u16>(&kp0, 2 * 256 * 256) } else { buf_slice_mut::<u16>(&kp1, 2 * 256 * 256) };
+                let dst_v = if p_idx == 0 { buf_slice_mut::<u16>(&vp0, 2 * 256 * 256) } else { buf_slice_mut::<u16>(&vp1, 2 * 256 * 256) };
+                for d in 0..256 {
+                    let s_i = (h * tot_seq + t) * 256 + d;
+                    let d_i = (h * 256 + t_in) * 256 + d;
+                    dst_k[d_i] = f32_to_f16_u16(k_cpu[s_i]);
+                    dst_v[d_i] = f32_to_f16_u16(v_cpu[s_i]);
+                }
+            }
+        }
+
+        buf_slice_mut::<BatchArgs>(&b_args, 1)[0] = BatchArgs {
+            b: b as u32, m: 4096, k: 256, pos0: pos0 as u32, max_seq: 512, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&p_attn);
+        ctx.bind_buf(&b_q, 0, 0);
+        ctx.bind_buf(&b_qraw, 0, 1);
+        ctx.bind_buf(&b_ktbl, 0, 2);
+        ctx.bind_buf(&b_vtbl, 0, 3);
+        ctx.bind_buf(&b_out, 0, 4);
+        ctx.bind_buf(&b_args, 0, 5);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (b + 3) / 4, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        let got = buf_slice::<f32>(&b_out, b * 4096);
+        let mut max_err = 0.0f32;
+        for bi in 0..b {
+            let sl = pos0 + bi + 1;
+            for hq in 0..16 {
+                let hkv = hq >> 3;
+                let mut scores = vec![0.0f32; sl];
+                let mut mx = f32::NEG_INFINITY;
+                for t in 0..sl {
+                    let mut dot = 0.0f32;
+                    for d in 0..256 {
+                        dot += q_cpu[bi * 4096 + hq * 256 + d] * k_cpu[(hkv * tot_seq + t) * 256 + d];
+                    }
+                    scores[t] = dot * 0.0625;
+                    mx = mx.max(scores[t]);
+                }
+                let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for d in 0..256 {
+                    let mut acc = 0.0f32;
+                    for t in 0..sl {
+                        acc += (exps[t] / sum) * v_cpu[(hkv * tot_seq + t) * 256 + d];
+                    }
+                    let g = 1.0 / (1.0 + (-qraw_cpu[bi * 8192 + hq * 512 + 256 + d]).exp());
+                    let ref_v = acc * g;
+                    let err = (got[bi * 4096 + hq * 256 + d] - ref_v).abs();
+                    max_err = max_err.max(err);
+                }
+            }
+        }
+        assert!(max_err < 3e-3, "q4_fa_attn_batch MMA FlashAttention-2 max_err={max_err}");
+        assert_eq!(
+            p_attn.maxTotalThreadsPerThreadgroup(),
+            1024,
+            "q4_fa_attn_batch spilled registers (maxTotalThreadsPerThreadgroup < 1024)"
+        );
+        eprintln!(
+            "q4_fa_attn_batch Zero-Spill Hardware-MMA GQA-8 FlashAttention-2: max_err={max_err:.6}, max_threads_per_tg={}, tg_mem={}",
+            p_attn.maxTotalThreadsPerThreadgroup(),
+            p_attn.staticThreadgroupMemoryLength()
+        );
+        // Micro-benchmark 1 layer at pos0=16384, B=1024 (reusing kp0/vp0 across all 68 page table slots)
+        let bench_b = 1024usize;
+        let bench_pos0 = 16384usize;
+        let b_qb = ctx.alloc_shared(bench_b * 4096 * 4).unwrap();
+        let b_qrb = ctx.alloc_shared(bench_b * 8192 * 4).unwrap();
+        let b_ob = ctx.alloc_shared(bench_b * 4096 * 4).unwrap();
+        let b_ktb = ctx.alloc_shared(72 * 8).unwrap();
+        let b_vtb = ctx.alloc_shared(72 * 8).unwrap();
+        ctx.commit_residency();
+        for i in 0..72 {
+            buf_slice_mut::<u64>(&b_ktb, 72)[i] = kp0.gpuAddress();
+            buf_slice_mut::<u64>(&b_vtb, 72)[i] = vp0.gpuAddress();
+        }
+        buf_slice_mut::<BatchArgs>(&b_args, 1)[0] = BatchArgs {
+            b: bench_b as u32, m: 4096, k: 256, pos0: bench_pos0 as u32, max_seq: 32768, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+        let t0 = std::time::Instant::now();
+        let cb2 = ctx.new_command_buffer4().unwrap();
+        let enc2 = cb2.computeCommandEncoder().unwrap();
+        enc2.setComputePipelineState(&p_attn);
+        ctx.bind_buf(&b_qb, 0, 0);
+        ctx.bind_buf(&b_qrb, 0, 1);
+        ctx.bind_buf(&b_ktb, 0, 2);
+        ctx.bind_buf(&b_vtb, 0, 3);
+        ctx.bind_buf(&b_ob, 0, 4);
+        ctx.bind_buf(&b_args, 0, 5);
+        enc2.setArgumentTable(Some(&ctx.arg_table));
+        enc2.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (bench_b + 3) / 4, 1), mtl_size(256, 1, 1));
+        enc2.endEncoding();
+        ctx.submit_and_wait4(&cb2).unwrap();
+        eprintln!(
+            "q4_fa_attn_batch GPU bench (pos0=16384, B=1024, 1 layer): {:.2} ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }

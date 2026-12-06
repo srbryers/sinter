@@ -23,6 +23,7 @@ use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
 use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
+use crate::schema_guard::{JsonSchemaGuard, ToolCallGuard};
 use crate::speculate::{PromptLookup, RequestDrafter, SessionNgramBank, MAX_SPEC_DRAFT};
 use crate::tokenizer::{
     apply_chat_template, detect_chat_format, detect_thinking_default, ChatFormat, ChatMessage,
@@ -462,7 +463,8 @@ struct GenerateJob {
     stop_sequences: Vec<String>,
     started_in_thinking: bool,
     speculative: bool,
-    json_object: bool,
+    schema_guard: Option<JsonSchemaGuard>,
+    tool_guard: Option<ToolCallGuard>,
     event_tx: mpsc::UnboundedSender<GenEvent>,
 }
 
@@ -543,127 +545,6 @@ fn check_stop_suffix(text: &str, stops: &[String]) -> Option<usize> {
     earliest
 }
 
-/// Lightweight, zero-overhead JSON object syntax guard for `response_format: { "type": "json_object" }`.
-/// Tracks opening `{`, string/escape state, value-start expectations after `:`, and balanced closing `}`.
-#[derive(Debug, Clone, Default)]
-struct JsonObjectGuard {
-    started: bool,
-    depth: i32,
-    in_string: bool,
-    escape: bool,
-    expect_value: bool,
-    done: bool,
-}
-
-impl JsonObjectGuard {
-    fn is_json_value_starter(b: u8) -> bool {
-        matches!(b, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-    }
-
-    fn needs_check(&self) -> bool {
-        !self.done && (!self.started || (!self.in_string && self.expect_value))
-    }
-
-    fn is_valid_next_text(&self, piece: &str) -> bool {
-        if self.done {
-            return false;
-        }
-        let trimmed = piece.trim_start();
-        if trimmed.is_empty() {
-            return true;
-        }
-        let first = trimmed.as_bytes()[0];
-        if !self.started {
-            return first == b'{';
-        }
-        if !self.in_string && self.expect_value {
-            return Self::is_json_value_starter(first);
-        }
-        true
-    }
-
-    fn feed(&mut self, piece: &str) {
-        for b in piece.bytes() {
-            if self.done {
-                break;
-            }
-            if !self.started {
-                if b == b'{' {
-                    self.started = true;
-                    self.depth = 1;
-                }
-                continue;
-            }
-            if self.in_string {
-                if self.escape {
-                    self.escape = false;
-                } else if b == b'\\' {
-                    self.escape = true;
-                } else if b == b'"' {
-                    self.in_string = false;
-                }
-                continue;
-            }
-            if b.is_ascii_whitespace() {
-                continue;
-            }
-            if self.expect_value {
-                self.expect_value = false;
-            }
-            match b {
-                b'"' => self.in_string = true,
-                b'{' => self.depth += 1,
-                b'}' => {
-                    self.depth -= 1;
-                    if self.depth <= 0 {
-                        self.done = true;
-                    }
-                }
-                b':' => self.expect_value = true,
-                _ => {}
-            }
-        }
-    }
-
-    fn constrain_token(&self, tok: u32, logits: &[f32], tokenizer: &QwenTokenizer) -> u32 {
-        if !self.needs_check() || logits.is_empty() {
-            return tok;
-        }
-        if let Ok(piece) = tokenizer.decode(&[tok], true) {
-            if self.is_valid_next_text(&piece) {
-                return tok;
-            }
-        }
-        // Scan top-64 logits for the highest-scoring syntactically valid JSON continuation.
-        let mut top: Vec<(u32, f32)> = Vec::with_capacity(65);
-        let mut min_val = f32::NEG_INFINITY;
-        for (i, &val) in logits.iter().enumerate() {
-            if top.len() < 64 || val > min_val {
-                top.push((i as u32, val));
-                if top.len() > 64 {
-                    if let Some((mi, _)) = top
-                        .iter()
-                        .enumerate()
-                        .min_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
-                    {
-                        top.swap_remove(mi);
-                    }
-                    min_val = top.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
-                }
-            }
-        }
-        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        for (cand_id, _) in top {
-            if let Ok(piece) = tokenizer.decode(&[cand_id], true) {
-                if !piece.trim().is_empty() && self.is_valid_next_text(&piece) {
-                    return cand_id;
-                }
-            }
-        }
-        tok
-    }
-}
-
 const INTERLEAVE_QUANTUM: usize = 16;
 
 struct ActiveSlot {
@@ -679,7 +560,8 @@ struct ActiveSlot {
     generated_ids: Vec<u32>,
     splitter: StreamTextSplitter,
     full_content_so_far: String,
-    json_guard: JsonObjectGuard,
+    schema_guard: Option<JsonSchemaGuard>,
+    tool_guard: Option<ToolCallGuard>,
     drafter: RequestDrafter,
     prompt_lookup: PromptLookup,
     eco: crate::mtp::EcoSpecEstimator,
@@ -698,6 +580,69 @@ struct ActiveSlot {
 }
 
 impl ActiveSlot {
+    fn has_active_guard(&self) -> bool {
+        if self.splitter.in_thinking() {
+            return false;
+        }
+        self.schema_guard.as_ref().is_some_and(|g| !g.is_done())
+            || self.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call())
+    }
+
+    fn constrain_token(
+        &self,
+        tok: u32,
+        logits: &[f32],
+        tokenizer: &QwenTokenizer,
+        eos_ids: &[u32],
+    ) -> u32 {
+        if self.splitter.in_thinking() {
+            return tok;
+        }
+        if let Some(ref g) = self.schema_guard {
+            if !g.is_done() {
+                return g.constrain_token(tok, logits, tokenizer, eos_ids);
+            }
+        }
+        if let Some(ref tg) = self.tool_guard {
+            if tg.is_inside_tool_call() {
+                return tg.constrain_token(tok, logits, tokenizer, eos_ids);
+            }
+        }
+        tok
+    }
+
+    fn can_accept_draft_seq(&self, drafts: &[u32], tokenizer: &QwenTokenizer) -> bool {
+        if self.splitter.in_thinking() {
+            return true;
+        }
+        if let Some(ref g) = self.schema_guard {
+            if !g.is_done() {
+                let mut sim = g.clone();
+                for &dt in drafts {
+                    if let Ok(piece) = tokenizer.decode(&[dt], true) {
+                        if !piece.is_empty() && !sim.try_feed(&piece) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref tg) = self.tool_guard {
+            if tg.is_inside_tool_call() {
+                let mut sim = tg.clone();
+                for &dt in drafts {
+                    if let Ok(piece) = tokenizer.decode(&[dt], true) {
+                        if !sim.can_accept_inside(&piece) {
+                            return false;
+                        }
+                        sim.feed(&piece);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Emit a single verified token; returns true if this request is now finished.
     fn emit_verified(&mut self, tok: u32, eos_ids: &[u32], tokenizer: &QwenTokenizer) -> bool {
         if eos_ids.contains(&tok) {
@@ -712,10 +657,15 @@ impl ActiveSlot {
         let (r_delta, mut c_delta) = self.splitter.push(tokenizer, tok);
 
         let mut hit_stop = false;
-        if self.job.json_object && !c_delta.is_empty() {
-            self.json_guard.feed(&c_delta);
-            if self.json_guard.done {
-                hit_stop = true;
+        if !c_delta.is_empty() {
+            if let Some(ref mut g) = self.schema_guard {
+                g.feed(&c_delta);
+                if g.is_done() {
+                    hit_stop = true;
+                }
+            }
+            if let Some(ref mut tg) = self.tool_guard {
+                tg.feed(&c_delta);
             }
         }
         if !self.job.stop_sequences.is_empty() && !c_delta.is_empty() {
@@ -1267,9 +1217,12 @@ fn admit_job_into_slot(
 
     let mut sampler = Sampler::new(job.sampling.clone());
     let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &[]);
-    let json_guard = JsonObjectGuard::default();
-    if job.json_object && !job.started_in_thinking {
-        next_tok = json_guard.constrain_token(next_tok, eng.logits_slice(), tokenizer);
+    let schema_guard = job.schema_guard.take();
+    let tool_guard = job.tool_guard.take();
+    if !job.started_in_thinking {
+        if let Some(ref g) = schema_guard {
+            next_tok = g.constrain_token(next_tok, eng.logits_slice(), tokenizer, &eos_ids);
+        }
     }
     let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
     let decode_t0 = Instant::now();
@@ -1292,7 +1245,8 @@ fn admit_job_into_slot(
         generated_ids: Vec::with_capacity(max_gen.min(4096)),
         splitter: StreamTextSplitter::new(started_in_thinking),
         full_content_so_far: String::new(),
-        json_guard,
+        schema_guard,
+        tool_guard,
         drafter,
         prompt_lookup,
         eco: crate::mtp::EcoSpecEstimator::new(eng.top_k()),
@@ -1352,7 +1306,8 @@ fn step_single_slot_quantum(
         _ => false,
     } && slot.job.sampling.temperature <= 0.0
         && !slot.apply_rep
-        && !slot.job.json_object;
+        && slot.schema_guard.is_none()
+        && slot.tool_guard.is_none();
 
     if use_burst {
         match eng {
@@ -1429,7 +1384,7 @@ fn step_single_slot_quantum(
     while !slot.done && slot.generated_ids.len() < target_len {
         let remaining = target_len.saturating_sub(slot.generated_ids.len());
         let seq_room = eng.max_seq().saturating_sub(eng.pos() as usize + 1);
-        let max_k = if slot.job.speculative && !(slot.job.json_object && slot.json_guard.needs_check()) {
+        let max_k = if slot.job.speculative {
             remaining.saturating_sub(1).min(seq_room).min(eng.max_spec_draft())
         } else {
             0
@@ -1627,22 +1582,8 @@ fn step_single_slot_quantum(
             crate::mtp::SpecPlan::Abort
         };
 
-        if slot.job.json_object && plan != crate::mtp::SpecPlan::Abort {
-            let mut sim = slot.json_guard.clone();
-            let mut ok = true;
-            for &dt in &draft_buf {
-                if let Ok(piece) = tokenizer.decode(&[dt], true) {
-                    if sim.needs_check() && !sim.is_valid_next_text(&piece) {
-                        ok = false;
-                        break;
-                    }
-                    sim.feed(&piece);
-                }
-            }
-            if sim.needs_check() {
-                ok = false;
-            }
-            if !ok {
+        if slot.has_active_guard() && plan != crate::mtp::SpecPlan::Abort {
+            if !slot.can_accept_draft_seq(&draft_buf, tokenizer) {
                 if used_mtp {
                     mtp_aborted = true;
                     used_mtp = false;
@@ -1660,8 +1601,8 @@ fn step_single_slot_quantum(
             match step_res {
                 Ok((argmax_id, _)) => {
                     let mut new_tok = slot.sampler.sample(eng.logits_slice(), argmax_id, &slot.generated_ids);
-                    if slot.job.json_object {
-                        new_tok = slot.json_guard.constrain_token(new_tok, eng.logits_slice(), tokenizer);
+                    if slot.has_active_guard() {
+                        new_tok = slot.constrain_token(new_tok, eng.logits_slice(), tokenizer, &eos_ids);
                     }
                     if slot.emit_verified(new_tok, &eos_ids, tokenizer) {
                         break;
@@ -1701,7 +1642,7 @@ fn step_single_slot_quantum(
         let mut path_slots = Vec::with_capacity(6);
         path_slots.push(0usize);
         let mut accepted_toks = Vec::with_capacity(5);
-        let next_after_batch: u32;
+        let mut next_after_batch: u32;
         let mut recent_scratch: Vec<u32> = if slot.apply_rep {
             slot.generated_ids.clone()
         } else {
@@ -1847,6 +1788,18 @@ fn step_single_slot_quantum(
             if slot.emit_verified(t, &eos_ids, tokenizer) {
                 stopped_mid_batch = true;
                 break;
+            }
+        }
+        if !stopped_mid_batch && slot.has_active_guard() {
+            let bonus_slot_idx = *path_slots.last().unwrap_or(&0);
+            next_after_batch = slot.constrain_token(
+                next_after_batch,
+                eng.spec_logits_slice(bonus_slot_idx),
+                tokenizer,
+                &eos_ids,
+            );
+            if let Some(last) = step_emitted.last_mut() {
+                *last = next_after_batch;
             }
         }
         let stopped_on_bonus = if !stopped_mid_batch {
@@ -2270,7 +2223,7 @@ fn spawn_gpu_worker(
                                 && ((active.len() >= 2 && active.len() <= 3)
                                     || (active.len() == 1 && active[0].slot_id != 0))
                                 && active.iter().all(|s| q4.dflash2_slot_synced(s.slot_id))
-                                && !active.iter().any(|s| s.job.json_object)
+                                && !active.iter().any(|s| s.has_active_guard())
                         }
                         _ => false,
                     };
@@ -2431,10 +2384,8 @@ fn spawn_gpu_worker(
                                     let logits = eng.batch_logits_slice(bi);
                                     let mut new_tok =
                                         slot.sampler.sample(logits, argmax_id, &slot.generated_ids);
-                                    if slot.job.json_object {
-                                        new_tok = slot
-                                            .json_guard
-                                            .constrain_token(new_tok, logits, &tokenizer);
+                                    if slot.has_active_guard() {
+                                        new_tok = slot.constrain_token(new_tok, logits, &tokenizer, &eos_ids);
                                     }
                                     if !slot.emit_verified(new_tok, &eos_ids, &tokenizer) {
                                         slot.next_tok = new_tok;
@@ -2769,12 +2720,11 @@ async fn handle_chat_completions(
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
 
-    let json_object = req
+    let schema_guard = req
         .response_format
         .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|t| t.as_str())
-        .is_some_and(|t| t == "json_object" || t == "json_schema");
+        .and_then(JsonSchemaGuard::from_response_format);
+    let tool_guard = req.tools.as_deref().and_then(ToolCallGuard::from_tools);
 
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = req
@@ -2793,7 +2743,8 @@ async fn handle_chat_completions(
         stop_sequences,
         started_in_thinking,
         speculative: req.speculative.unwrap_or(st.default_speculative),
-        json_object,
+        schema_guard,
+        tool_guard,
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
@@ -3142,7 +3093,8 @@ async fn handle_completions(
         stop_sequences,
         started_in_thinking: false,
         speculative: req.speculative.unwrap_or(st.default_speculative),
-        json_object: false,
+        schema_guard: None,
+        tool_guard: None,
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
@@ -4384,7 +4336,8 @@ async fn handle_anthropic_messages(
         stop_sequences,
         started_in_thinking,
         speculative: req.speculative.unwrap_or(st.default_speculative),
-        json_object: false,
+        schema_guard: None,
+        tool_guard: openai_tools.as_deref().and_then(ToolCallGuard::from_tools),
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {

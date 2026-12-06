@@ -3214,13 +3214,15 @@ kernel void q4_fa_idx_cache_batch(
     }
 }
 
-// Full-Attn Causal GQA + Sigmoid Gate for batch B (Grid: (16, B, 1), TG: (256, 1, 1))
-// Note: handles dense causal for seq_len <= 2048; for >2048 also works cleanly (exact dense or QSA).
+// Full-Attn Causal Zero-Spill Hardware-MMA GQA-8 FlashAttention-2 + Sigmoid Gate for batch B
+// Grid: (2, ceil(B / 4), 1), TG: (256, 1, 1) -> 1 TG = 1 KV head x 4 tokens x 8 Q heads = 32 query rows (32x KV reuse!)
+// 2 SGs cooperate per token (d_half = sg & 1 splits D=256 into 128+128 -> only 16 q_mat + 16 o_mat tiles/SG -> ZERO register spill!)
+// TG-SRAM: 8,448 B (s_kv) + 4,096 B (s_S) + 1,024 B (s_P) + 272 B (m/l/flag) = 13,840 B (< 16 KB -> 2 TGs/core!).
 kernel void q4_fa_attn_batch(
     device const float* q_rope   [[buffer(0)]], // [B, 4096]
     device const float* q_raw    [[buffer(1)]], // [B, 8192] (for sigmoid gate)
-    device const half*  k_cache  [[buffer(2)]], // [2, max_seq, 256]
-    device const half*  v_cache  [[buffer(3)]], // [2, max_seq, 256]
+    device const half*  k_cache  [[buffer(2)]], // [max_pages] u64 GPU addresses
+    device const half*  v_cache  [[buffer(3)]], // [max_pages] u64 GPU addresses
     device float*       attn_out [[buffer(4)]], // [B, 4096]
     constant BatchArgs& args     [[buffer(5)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
@@ -3228,80 +3230,244 @@ kernel void q4_fa_attn_batch(
     uint sg                      [[simdgroup_index_in_threadgroup]],
     uint lane                    [[thread_index_in_simdgroup]]
 ) {
-    const uint hq = tgid.x;
-    const uint b = tgid.y;
-    if (hq >= 16u || b >= args.B) return;
+    const uint hkv = tgid.x;
+    const uint b0  = tgid.y * 4u;
+    if (hkv >= 2u || b0 >= args.B) return;
 
-    threadgroup float s_buf[2048];
-    threadgroup float s_m[8];
-    threadgroup float s_l[8];
+    threadgroup half  s_kv[16 * 264]; // [16 rows, 256 cols], stride 264 (bank-free!)
+    threadgroup float s_S[8 * 128];   // per-SG [8, 16] partial scores; even SG also holds [8, 8] d_alpha
+    threadgroup half  s_P[4 * 128];   // per-token [8, 16] softmax weights shared by even/odd SG pair
+    threadgroup float s_m[4 * 8];
+    threadgroup float s_l[4 * 8];
+    threadgroup uint  s_rescale[4];
 
-    const uint hkv = hq >> 3;
-    const uint seq_len = args.pos0 + b + 1u;
+    const uint tok    = sg >> 1;      // 0..3
+    const uint d_half = sg & 1u;      // 0 -> d=0..127, 1 -> d=128..255
+    const uint d_off  = d_half * 128u;
+    const uint my_b   = b0 + tok;
+    const bool valid_b = (my_b < args.B);
+    const uint my_seq_len = valid_b ? (args.pos0 + my_b + 1u) : 0u;
+    const uint tg_b_end   = min(b0 + 4u, args.B);
+    const uint tg_max_seq = args.pos0 + tg_b_end;
     const float scale = 0.0625f;
 
-    device const float4* qp = (device const float4*)(q_rope + (ulong)b * 4096ul + (ulong)(hq * 256u + lane * 8u));
-    const float4 q0 = qp[0], q1 = qp[1];
-
-    float m_local = -INFINITY;
-    float l_local = 0.0f;
-    float4 a0 = float4(0.0f), a1 = float4(0.0f);
-    device const ulong* k_pages = (device const ulong*)k_cache;
-    device const ulong* v_pages = (device const ulong*)v_cache;
-
-    for (uint t = sg; t < seq_len; t += 8u) {
-        const uint p_idx = t >> 8;
-        const uint t_in = t & 255u;
-        device const uchar* kp_raw = (device const uchar*)k_pages[p_idx];
-        device const uchar* vp_raw = (device const uchar*)v_pages[p_idx];
-        const ulong toff = ((ulong)hkv * 256ul + (ulong)t_in) * 256ul + (ulong)(lane * 8u);
-#if Q4_KV_INT8
-        device const char4* kp = (device const char4*)((device const char*)kp_raw + toff);
-        device const char4* vp = (device const char4*)((device const char*)vp_raw + toff);
-        const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
-        float k_sc = ((device const float*)(kp_raw + 131072ul))[soff];
-        float v_sc = ((device const float*)(vp_raw + 131072ul))[soff];
-        float score = simd_sum((dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * k_sc) * scale;
-        float m_new = max(m_local, score);
-        float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
-        float p = exp(score - m_new);
-        l_local = l_local * alpha + p;
-        float pv = p * v_sc;
-        a0 = a0 * alpha + float4(vp[0]) * pv;
-        a1 = a1 * alpha + float4(vp[1]) * pv;
-        m_local = m_new;
-#else
-        device const half4* kp = (device const half4*)((device const half*)kp_raw + toff);
-        device const half4* vp = (device const half4*)((device const half*)vp_raw + toff);
-        float score = simd_sum(dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]))) * scale;
-        float m_new = max(m_local, score);
-        float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
-        float p = exp(score - m_new);
-        l_local = l_local * alpha + p;
-        a0 = a0 * alpha + float4(vp[0]) * p;
-        a1 = a1 * alpha + float4(vp[1]) * p;
-        m_local = m_new;
-#endif
+    // 1. Prolog: stage each SG's [8 Q heads, 128] half-dim slice into register-resident MMA tiles (2 tiny passes!)
+    simdgroup_matrix<half, 8, 8> q_mat[16];
+    for (uint tok_pair = 0u; tok_pair < 2u; ++tok_pair) {
+        const uint t_a = tok_pair * 2u;
+        const uint t_b = t_a + 1u;
+        if (tok == t_a || tok == t_b) {
+            const uint row_off = (tok == t_a) ? 0u : 8u;
+            if (valid_b) {
+                device const float* qb = q_rope + (ulong)my_b * 4096ul + (ulong)(hkv * 8u * 256u + d_off);
+                for (uint r = 0u; r < 8u; ++r) {
+                    float4 qv = ((device const float4*)(qb + (ulong)r * 256ul))[lane];
+                    ((threadgroup half4*)(s_kv + (row_off + r) * 264u + d_off))[lane] = half4(qv * scale);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((tok == t_a || tok == t_b) && valid_b) {
+            const uint row_off = (tok == t_a) ? 0u : 8u;
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) {
+                simdgroup_load(q_mat[k], s_kv + row_off * 264u + d_off + k * 8u, 264u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0u) { s_m[sg] = m_local; s_l[sg] = l_local; }
-    ((threadgroup float4*)(s_buf + sg * 256u + lane * 8u))[0] = a0;
-    ((threadgroup float4*)(s_buf + sg * 256u + lane * 8u))[1] = a1;
+
+    // Output accumulator [8 Q heads, 128] per SG (only 16 fp32 MMA tiles = 32 regs -> ZERO spill!)
+    simdgroup_matrix<float, 8, 8> o_mat[16];
+    #pragma unroll
+    for (uint k = 0u; k < 16u; ++k) {
+        o_mat[k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    if (d_half == 0u && lane < 8u) {
+        s_m[tok * 8u + lane] = -INFINITY;
+        s_l[tok * 8u + lane] = 0.0f;
+    }
+    if (d_half == 0u && lane == 0u) {
+        s_rescale[tok] = 0u;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float m_global = -INFINITY;
-    #pragma unroll
-    for (uint s = 0u; s < 8u; ++s) { if (s_l[s] > 0.0f) m_global = max(m_global, s_m[s]); }
-    float l_global = 0.0f, val_sum = 0.0f;
-    #pragma unroll
-    for (uint s = 0u; s < 8u; ++s) {
-        if (s_l[s] > 0.0f) {
-            float w = exp(s_m[s] - m_global);
-            l_global += s_l[s] * w;
-            val_sum += s_buf[s * 256u + tid] * w;
+    device const ulong* k_pages = (device const ulong*)k_cache;
+    device const ulong* v_pages = (device const ulong*)v_cache;
+    threadgroup float* my_S    = s_S + sg * 128u;
+    threadgroup float* tok_Slo = s_S + (tok * 2u) * 128u;
+    threadgroup float* tok_Shi = s_S + (tok * 2u + 1u) * 128u;
+    threadgroup half*  tok_P   = s_P + tok * 128u;
+    threadgroup float* tok_m   = s_m + tok * 8u;
+    threadgroup float* tok_l   = s_l + tok * 8u;
+
+    // 2. Main KV loop: 16 KV tokens per tile, shared across all 32 query rows in the TG!
+    for (uint t0 = 0u; t0 < tg_max_seq; t0 += 16u) {
+        // 2a. Cooperative load of K[16, 256] into s_kv (each of 8 SGs loads 2 rows, 8 dims/lane)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint tr = pass * 8u + sg;
+            const uint t = t0 + tr;
+            threadgroup half4* dst = (threadgroup half4*)(s_kv + tr * 264u + lane * 8u);
+            if (t < tg_max_seq) {
+                const uint p_idx = t >> 8;
+                const uint t_in  = t & 255u;
+                device const uchar* kp_raw = (device const uchar*)k_pages[p_idx];
+                const ulong toff = ((ulong)hkv * 256ul + (ulong)t_in) * 256ul + (ulong)(lane * 8u);
+#if Q4_KV_INT8
+                device const char4* kp = (device const char4*)((device const char*)kp_raw + toff);
+                const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
+                float k_sc = ((device const float*)(kp_raw + 131072ul))[soff];
+                dst[0] = half4(float4(kp[0]) * k_sc);
+                dst[1] = half4(float4(kp[1]) * k_sc);
+#else
+                device const half4* kp = (device const half4*)((device const half*)kp_raw + toff);
+                dst[0] = kp[0];
+                dst[1] = kp[1];
+#endif
+            } else {
+                dst[0] = half4(0.0h);
+                dst[1] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2b. Parallel Hardware MMA: S_half[8, 16] = Q_half[8, 128] @ K_half[16, 128]^T
+        if (valid_b && t0 < my_seq_len) {
+            simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) {
+                simdgroup_matrix<half, 8, 8> mk0, mk1;
+                simdgroup_load(mk0, s_kv + 0u * 264u + d_off + k * 8u, 264u, 0, true);
+                simdgroup_load(mk1, s_kv + 8u * 264u + d_off + k * 8u, 264u, 0, true);
+                simdgroup_multiply_accumulate(acc0, q_mat[k], mk0, acc0);
+                simdgroup_multiply_accumulate(acc1, q_mat[k], mk1, acc1);
+            }
+            simdgroup_store(acc0, my_S + 0u, 16u);
+            simdgroup_store(acc1, my_S + 8u, 16u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2c. Even SG combines S = S_lo + S_hi & computes per-head causal online softmax (disjoint from s_kv!)
+        if (d_half == 0u && valid_b && t0 < my_seq_len) {
+            #pragma unroll
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                const uint idx = pass * 32u + lane;
+                tok_Slo[idx] += tok_Shi[idx];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            float alpha_r = 1.0f;
+            if (lane < 8u) {
+                const uint r = lane;
+                float m_tile = -INFINITY;
+                #pragma unroll
+                for (uint c = 0u; c < 16u; ++c) {
+                    if (t0 + c < my_seq_len) {
+                        m_tile = max(m_tile, tok_Slo[r * 16u + c]);
+                    }
+                }
+                const float m_old = tok_m[r];
+                const float l_old = tok_l[r];
+                const float m_new = max(m_old, m_tile);
+                alpha_r = (l_old == 0.0f) ? 0.0f : exp(m_old - m_new);
+                float l_tile = 0.0f;
+                #pragma unroll
+                for (uint c = 0u; c < 16u; ++c) {
+                    float pv = (t0 + c < my_seq_len) ? exp(tok_Slo[r * 16u + c] - m_new) : 0.0f;
+                    tok_P[r * 16u + c] = half(pv);
+                    l_tile += pv;
+                }
+                tok_m[r] = m_new;
+                tok_l[r] = l_old * alpha_r + l_tile;
+            }
+            bool need_rescale = simd_any(lane < 8u && alpha_r != 1.0f && tok_l[lane] > 0.0f);
+            if (lane == 0u) {
+                s_rescale[tok] = need_rescale ? 1u : 0u;
+            }
+            if (need_rescale) {
+                tok_Slo[lane]       = 0.0f;
+                tok_Slo[lane + 32u] = 0.0f;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane < 8u) {
+                    tok_Slo[lane * 8u + lane] = alpha_r;
+                }
+            }
+        }
+
+        // 2d. Cooperative load of V[16, 256] into s_kv (completely disjoint from 2c's s_S/s_P -> NO extra barrier!)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint tr = pass * 8u + sg;
+            const uint t = t0 + tr;
+            threadgroup half4* dst = (threadgroup half4*)(s_kv + tr * 264u + lane * 8u);
+            if (t < tg_max_seq) {
+                const uint p_idx = t >> 8;
+                const uint t_in  = t & 255u;
+                device const uchar* vp_raw = (device const uchar*)v_pages[p_idx];
+                const ulong toff = ((ulong)hkv * 256ul + (ulong)t_in) * 256ul + (ulong)(lane * 8u);
+#if Q4_KV_INT8
+                device const char4* vp = (device const char4*)((device const char*)vp_raw + toff);
+                const ulong soff = ((ulong)hkv * 256ul + (ulong)t_in) * 4ul + (ulong)(lane >> 3);
+                float v_sc = ((device const float*)(vp_raw + 131072ul))[soff];
+                dst[0] = half4(float4(vp[0]) * v_sc);
+                dst[1] = half4(float4(vp[1]) * v_sc);
+#else
+                device const half4* vp = (device const half4*)((device const half*)vp_raw + toff);
+                dst[0] = vp[0];
+                dst[1] = vp[1];
+#endif
+            } else {
+                dst[0] = half4(0.0h);
+                dst[1] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2e. Parallel Hardware MMA: O_half[8, 128] = d_alpha * O_half + P[8, 16] @ V_half[16, 128]
+        if (valid_b && t0 < my_seq_len) {
+            if (s_rescale[tok] != 0u) {
+                simdgroup_matrix<float, 8, 8> d_alpha;
+                simdgroup_load(d_alpha, tok_Slo, 8u);
+                #pragma unroll
+                for (uint k = 0u; k < 16u; ++k) {
+                    simdgroup_multiply(o_mat[k], d_alpha, o_mat[k]);
+                }
+            }
+            simdgroup_matrix<half, 8, 8> mp0, mp1;
+            simdgroup_load(mp0, tok_P + 0u, 16u);
+            simdgroup_load(mp1, tok_P + 8u, 16u);
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) {
+                simdgroup_matrix<half, 8, 8> mv0, mv1;
+                simdgroup_load(mv0, s_kv + 0u * 264u + d_off + k * 8u, 264u);
+                simdgroup_load(mv1, s_kv + 8u * 264u + d_off + k * 8u, 264u);
+                simdgroup_multiply_accumulate(o_mat[k], mp0, mv0, o_mat[k]);
+                simdgroup_multiply_accumulate(o_mat[k], mp1, mv1, o_mat[k]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Epilog: normalize by 1/l_row, apply sigmoid gate from q_raw, and write attn_out[my_b, hq, d_off + 0..128]!
+    if (valid_b) {
+        const ulong qraw_base = (ulong)my_b * 8192ul;
+        const ulong out_base  = (ulong)my_b * 4096ul;
+        for (uint k = 0u; k < 16u; ++k) {
+            simdgroup_store(o_mat[k], my_S, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                const uint e = pass * 32u + lane;
+                const uint r = e >> 3;
+                const uint c = e & 7u;
+                const uint hq = hkv * 8u + r;
+                const uint dim = d_off + k * 8u + c;
+                const float inv_l = (tok_l[r] > 0.0f) ? (1.0f / tok_l[r]) : 0.0f;
+                const float gate = sigmoid_f(q_raw[qraw_base + (ulong)(hq * 512u + 256u + dim)]);
+                attn_out[out_base + (ulong)(hq * 256u + dim)] = (my_S[e] * inv_l) * gate;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    float gate = sigmoid_f(q_raw[(ulong)b * 8192ul + (ulong)(hq * 512u + 256u + tid)]);
-    attn_out[(ulong)b * 4096ul + (ulong)(hq * 256u + tid)] = (val_sum / l_global) * gate;
 }
 
 // Batched MoE Top-8 Routing from router_logits[B, 257]: Grid (B, 1, 1), TG (256, 1, 1)

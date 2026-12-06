@@ -321,6 +321,98 @@ struct Qwen4LoopState {
     device coherent(device) float* echolock_state; // [16]: [0]=ema, [1]=burst_lock, [2]=halt_flag, [3]=halt_cnt, [4]=tot_cnt, [5]=sr_clean, [6]=exit_cos
 };
 
+// Fast O(N) 4-pass 8-bit MSB radix top-512 selector (exact IEEE-754 non-negative float order + ascending index tie-break).
+// Uses 272 uints (~1.08 KB) of caller-supplied 4-byte-aligned threadgroup scratch `s_raw` (0 extra TG-SRAM in persistent kernel!).
+inline void q4_radix_topk512_tg(
+    device const coherent(device) float* scores,
+    uint nb,
+    device coherent(device) uint* blks,
+    threadgroup uint* s_raw,
+    uint tid,
+    uint sg,
+    uint lane
+) {
+    threadgroup atomic_uint* s_hist = (threadgroup atomic_uint*)s_raw; // [256]
+    threadgroup uint* s_meta = s_raw + 256u;                           // [0]=prefix, [1]=need, [2..11]=sg prefix
+    threadgroup atomic_uint* s_out_cnt = (threadgroup atomic_uint*)(s_raw + 268u);
+
+    if (tid == 0u) {
+        s_meta[0] = 0u;
+        s_meta[1] = Q4_IDX_TOPK;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = 24u - pass * 8u;
+        atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint pref = s_meta[0];
+        for (uint x = tid; x < nb; x += 256u) {
+            const uint kv = as_type<uint>(max(scores[x], 0.0f));
+            if (pass == 0u || ((kv >> (shift + 8u)) == pref)) {
+                atomic_fetch_add_explicit(&s_hist[(kv >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint rem = s_meta[1];
+            uint chosen = 0u;
+            for (int bin = 255; bin >= 0; --bin) {
+                uint c = atomic_load_explicit(&s_hist[bin], memory_order_relaxed);
+                if (c >= rem) {
+                    chosen = uint(bin);
+                    break;
+                }
+                rem -= c;
+            }
+            s_meta[0] = (pref << 8u) | chosen;
+            s_meta[1] = rem;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint thresh = s_meta[0];
+    if (tid == 0u) atomic_store_explicit(s_out_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Emit Pass A: all blocks strictly greater than `thresh`
+    for (uint x = tid; x < nb; x += 256u) {
+        const uint kv = as_type<uint>(max(scores[x], 0.0f));
+        if (kv > thresh) {
+            uint pos = atomic_fetch_add_explicit(s_out_cnt, 1u, memory_order_relaxed);
+            if (pos < Q4_IDX_TOPK) blks[pos] = x;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Emit Pass B: deterministic ascending-index tie fill for `kv == thresh` until count == 512
+    uint cur = atomic_load_explicit(s_out_cnt, memory_order_relaxed);
+    for (uint base = 0u; base < nb && cur < Q4_IDX_TOPK; base += 256u) {
+        const uint x = base + tid;
+        const uint is_tie = (x < nb && as_type<uint>(max(scores[x], 0.0f)) == thresh) ? 1u : 0u;
+        const uint sg_off = simd_prefix_exclusive_sum(is_tie);
+        const uint sg_tot = simd_sum(is_tie);
+        if (lane == 0u) s_meta[2u + sg] = sg_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            uint v = (lane < 8u) ? s_meta[2u + lane] : 0u;
+            uint pfx = simd_prefix_exclusive_sum(v);
+            uint tot = simd_sum(v);
+            if (lane < 8u) s_meta[2u + lane] = pfx;
+            if (lane == 0u) s_meta[10u] = tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_tie != 0u) {
+            uint dst = cur + s_meta[2u + sg] + sg_off;
+            if (dst < Q4_IDX_TOPK) blks[dst] = x;
+        }
+        cur += s_meta[10u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // ============================================================================
 // 1. PERSISTENT SINGLE-DISPATCH B=1 DECODE MEGAKERNEL (ALL 40/56/72 LAYERS!)
 //    Unified `step = 0 .. 2*num_layers` loop gives ONE single inline Hyper-Connection
@@ -1093,8 +1185,8 @@ kernel void qwen4_persistent_step_tpl(
         } else {
             device coherent(device) half* k_cache     = (device coherent(device) half*)L.state0;
             device coherent(device) half* v_cache     = (device coherent(device) half*)L.state1;
-            device coherent(device) half* idx_raw_k   = (device coherent(device) half*)L.state2;
-            device coherent(device) half* idx_blk_k   = (device coherent(device) half*)L.state3;
+            device const ulong* idx_raw_pages = (device const ulong*)L.state2;
+            device const ulong* idx_blk_pages = (device const ulong*)L.state3;
             const uint seq_len = args.pos + 1u;
 
             // Stage B1: Q/K norm + RoPE(64) + KV cache write (work 0..17) + QSA indexer cache/Q (work 18..19)
@@ -1159,16 +1251,17 @@ kernel void qwen4_persistent_step_tpl(
 #endif
                 }
             } else if (work == 18u) {
-                // QSA indexer raw_k store + pooled block_k on every 4th token
+                // QSA indexer raw_k store + pooled block_k on every 4th token (256-token paged!)
+                device coherent(device) half* raw_p = (device coherent(device) half*)idx_raw_pages[args.pos >> 8];
+                const uint t_in = args.pos & 255u;
                 if (tid < 128u) {
                     float rk = sc.idx_qk[512u + tid];
-                    idx_raw_k[(ulong)args.pos * 128ul + (ulong)tid] = half(rk);
+                    raw_p[(ulong)t_in * 128ul + (ulong)tid] = half(rk);
                     if ((seq_len % Q4_IDX_COMPRESS) == 0u) {
-                        uint blk = args.pos / Q4_IDX_COMPRESS;
-                        ulong b0 = (ulong)(blk * Q4_IDX_COMPRESS) * 128ul + (ulong)tid;
-                        float pooled = 0.25f * (float(idx_raw_k[b0])
-                                              + float(idx_raw_k[b0 + 128ul])
-                                              + float(idx_raw_k[b0 + 256ul])
+                        ulong b0 = (ulong)(t_in & ~3u) * 128ul + (ulong)tid;
+                        float pooled = 0.25f * (float(raw_p[b0])
+                                              + float(raw_p[b0 + 128ul])
+                                              + float(raw_p[b0 + 256ul])
                                               + rk);
                         float psq = simd_sum(pooled * pooled);
                         if (lane == 0u) s_aux[sg] = psq;
@@ -1198,7 +1291,8 @@ kernel void qwen4_persistent_step_tpl(
                             float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
                             ov = s_buf[tid] * cos(ang) + s_buf[idx] * sin(ang);
                         }
-                        idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+                        device coherent(device) half* blk_p = (device coherent(device) half*)idx_blk_pages[blk >> 6];
+                        blk_p[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
                     }
                 }
             } else if (work == 19u && seq_len > Q4_IDX_BUDGET) {
@@ -1242,10 +1336,11 @@ kernel void qwen4_persistent_step_tpl(
             const bool use_qsa = (seq_len > Q4_IDX_BUDGET);
             const uint n_blocks = seq_len / Q4_IDX_COMPRESS;
             if (use_qsa) {
-                // Score all complete blocks across all SGs
+                // Score all complete blocks across all SGs (256-token paged!)
                 const float inv_sq = rsqrt(128.0f);
                 for (uint b = global_sg; b < n_blocks; b += total_sgs) {
-                    device const coherent(device) half4* kb = (device const coherent(device) half4*)(idx_blk_k + (ulong)b * 128ul);
+                    device const coherent(device) half* bp = (device const coherent(device) half*)idx_blk_pages[b >> 6];
+                    device const coherent(device) half4* kb = (device const coherent(device) half4*)(bp + (ulong)(b & 63u) * 128ul);
                     float4 k4 = float4(kb[lane]);
                     float sum_h = 0.0f;
                     #pragma unroll
@@ -1258,38 +1353,9 @@ kernel void qwen4_persistent_step_tpl(
                 }
                 grid_barrier(bar, tid, num_tgs, expected_epoch);
 
-                // Select top-512 block indices (tgid == 0, 256 threads)
+                // Select top-512 block indices via O(N) 4-pass radix select (tgid == 0, reuses s_buf -> 0 extra TG-SRAM!)
                 if (tgid == 0u) {
-                    // Iterative top-512 via 256-thread max reduction (exact, ~8 us for 8K ctx)
-                    for (uint k = 0u; k < Q4_IDX_TOPK; ++k) {
-                        float bv = -INFINITY;
-                        uint bi = 0u;
-                        for (uint b = tid; b < n_blocks; b += 256u) {
-                            float v = sc.qsa_scores[b];
-                            if (v > bv) { bv = v; bi = b; }
-                        }
-                        for (uint off = 16u; off > 0u; off >>= 1) {
-                            float ov = simd_shuffle_xor(bv, off);
-                            uint oi = simd_shuffle_xor(bi, off);
-                            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                        }
-                        if (lane == 0u) { s_aux[sg] = bv; ((threadgroup uint*)s_gsum)[sg] = bi; }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (sg == 0u) {
-                            float rv = (lane < 8u) ? s_aux[lane] : -INFINITY;
-                            uint ri = (lane < 8u) ? ((threadgroup uint*)s_gsum)[lane] : 0u;
-                            for (uint off = 4u; off > 0u; off >>= 1) {
-                                float ov = simd_shuffle_xor(rv, off);
-                                uint oi = simd_shuffle_xor(ri, off);
-                                if (ov > rv || (ov == rv && oi < ri)) { rv = ov; ri = oi; }
-                            }
-                            if (lane == 0u) {
-                                sc.qsa_blocks[k] = ri;
-                                sc.qsa_scores[ri] = -INFINITY;
-                            }
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                    }
+                    q4_radix_topk512_tg(sc.qsa_scores, n_blocks, sc.qsa_blocks, (threadgroup uint*)s_buf, tid, sg, lane);
                 }
                 grid_barrier(bar, tid, num_tgs, expected_epoch);
             }
@@ -3100,17 +3166,22 @@ kernel void q4_fa_idx_cache_batch(
 ) {
     threadgroup float s_buf[128];
     threadgroup float s_aux[4];
+    const bool is_flat_mtp = (args.add_residual != 0u);
+    device const ulong* raw_pages = (device const ulong*)idx_raw_k;
+    device const ulong* blk_pages = (device const ulong*)idx_blk_k;
     for (uint b = 0u; b < args.B; ++b) {
         const uint pos = args.pos0 + b;
         float rk = idx_qk[(ulong)b * 640ul + 512ul + (ulong)tid];
-        idx_raw_k[(ulong)pos * 128ul + (ulong)tid] = half(rk);
+        device half* raw_p = is_flat_mtp ? idx_raw_k : (device half*)raw_pages[pos >> 8];
+        const uint r_pos = is_flat_mtp ? pos : (pos & 255u);
+        raw_p[(ulong)r_pos * 128ul + (ulong)tid] = half(rk);
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         if (((pos + 1u) % Q4_IDX_COMPRESS) == 0u) {
             uint blk = pos / Q4_IDX_COMPRESS;
-            ulong b0 = (ulong)(blk * Q4_IDX_COMPRESS) * 128ul + (ulong)tid;
-            float pooled = 0.25f * (float(idx_raw_k[b0])
-                                  + float(idx_raw_k[b0 + 128ul])
-                                  + float(idx_raw_k[b0 + 256ul])
+            ulong b0 = (ulong)(r_pos & ~3u) * 128ul + (ulong)tid;
+            float pooled = 0.25f * (float(raw_p[b0])
+                                  + float(raw_p[b0 + 128ul])
+                                  + float(raw_p[b0 + 256ul])
                                   + rk);
             float psq = simd_sum(pooled * pooled);
             if (lane == 0u) s_aux[sg] = psq;
@@ -3133,7 +3204,12 @@ kernel void q4_fa_idx_cache_batch(
                 float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
                 ov = s_buf[tid] * cos(ang) + s_buf[idx] * sin(ang);
             }
-            idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+            if (is_flat_mtp) {
+                idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+            } else {
+                device half* blk_p = (device half*)blk_pages[blk >> 6];
+                blk_p[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
+            }
         }
     }
 }

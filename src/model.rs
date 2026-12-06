@@ -51,6 +51,9 @@ pub struct StateSnapshot {
     kv_v: Vec<Vec<u8>>,    // 10 x (2 heads x tail_or_full_len)
     q4_cow_k_pages: Vec<Vec<SharedKvPage>>,
     q4_cow_v_pages: Vec<Vec<SharedKvPage>>,
+    q4_cow_idx_pages: Vec<Vec<SharedKvPage>>,
+    rope_pos_delta: i32,
+    vision_hash: u64,
     mtp: Option<MtpSnapshot>,
     dflash2: Option<crate::dflash2::Dflash2Snapshot>,
 }
@@ -66,6 +69,9 @@ impl StateSnapshot {
             kv_v,
             q4_cow_k_pages: Vec::new(),
             q4_cow_v_pages: Vec::new(),
+            q4_cow_idx_pages: Vec::new(),
+            rope_pos_delta: 0,
+            vision_hash: 0,
             mtp: None,
             dflash2: None,
         }
@@ -89,6 +95,9 @@ impl StateSnapshot {
             kv_v,
             q4_cow_k_pages: Vec::new(),
             q4_cow_v_pages: Vec::new(),
+            q4_cow_idx_pages: Vec::new(),
+            rope_pos_delta: 0,
+            vision_hash: 0,
             mtp,
             dflash2: None,
         }
@@ -104,8 +113,35 @@ impl StateSnapshot {
         self
     }
 
+    pub fn with_q4_cow_idx_pages(mut self, idx_pages: Vec<Vec<SharedKvPage>>) -> Self {
+        self.q4_cow_idx_pages = idx_pages;
+        self
+    }
+
+    pub fn with_multimodal_meta(mut self, rope_pos_delta: i32, vision_hash: u64) -> Self {
+        self.rope_pos_delta = rope_pos_delta;
+        self.vision_hash = vision_hash;
+        self
+    }
+
+    pub fn set_vision_hash(&mut self, vision_hash: u64) {
+        self.vision_hash = vision_hash;
+    }
+
     pub fn q4_cow_pages(&self) -> (&[Vec<SharedKvPage>], &[Vec<SharedKvPage>]) {
         (&self.q4_cow_k_pages, &self.q4_cow_v_pages)
+    }
+
+    pub fn q4_cow_idx_pages(&self) -> &[Vec<SharedKvPage>] {
+        &self.q4_cow_idx_pages
+    }
+
+    pub fn rope_pos_delta(&self) -> i32 {
+        self.rope_pos_delta
+    }
+
+    pub fn vision_hash(&self) -> u64 {
+        self.vision_hash
     }
 
     pub fn with_dflash2(mut self, df: Option<crate::dflash2::Dflash2Snapshot>) -> Self {
@@ -182,14 +218,16 @@ impl StateSnapshot {
             Ok(())
         };
         let write_cow_pages = |w: &mut BufWriter<std::fs::File>,
-                               layers: &[Vec<SharedKvPage>]|
+                               layers: &[Vec<SharedKvPage>],
+                               page_bytes_hint: usize|
          -> std::io::Result<()> {
             write_u32(w, layers.len() as u32)?;
             for pages in layers {
                 write_u32(w, pages.len() as u32)?;
                 for p in pages {
-                    write_u64(w, kv_page_bytes as u64)?;
-                    let slice = buf_slice::<u8>(p, kv_page_bytes);
+                    let plen = if page_bytes_hint > 0 { page_bytes_hint } else { p.length() };
+                    write_u64(w, plen as u64)?;
+                    let slice = buf_slice::<u8>(p, plen);
                     w.write_all(slice)?;
                 }
             }
@@ -197,7 +235,7 @@ impl StateSnapshot {
         };
 
         (|| -> std::io::Result<()> {
-            w.write_all(b"SPFX0001")?;
+            w.write_all(b"SPFX0002")?;
             let sig_b = engine_sig.as_bytes();
             write_u32(&mut w, sig_b.len() as u32)?;
             w.write_all(sig_b)?;
@@ -206,12 +244,15 @@ impl StateSnapshot {
                 write_u32(&mut w, t)?;
             }
             write_u64(&mut w, self.kv_len as u64)?;
+            write_u32(&mut w, self.rope_pos_delta as u32)?;
+            write_u64(&mut w, self.vision_hash)?;
             write_vec_bytes(&mut w, &self.dn_conv)?;
             write_vec_bytes(&mut w, &self.dn_rec)?;
             write_vec_bytes(&mut w, &self.kv_k)?;
             write_vec_bytes(&mut w, &self.kv_v)?;
-            write_cow_pages(&mut w, &self.q4_cow_k_pages)?;
-            write_cow_pages(&mut w, &self.q4_cow_v_pages)?;
+            write_cow_pages(&mut w, &self.q4_cow_k_pages, kv_page_bytes)?;
+            write_cow_pages(&mut w, &self.q4_cow_v_pages, kv_page_bytes)?;
+            write_cow_pages(&mut w, &self.q4_cow_idx_pages, 0)?;
             if let Some(ref df) = self.dflash2 {
                 w.write_all(&[1u8])?;
                 write_u32(&mut w, df.pos)?;
@@ -277,7 +318,7 @@ impl StateSnapshot {
             };
 
         let mut magic = [0u8; 8];
-        if r.read_exact(&mut magic).is_err() || &magic != b"SPFX0001" {
+        if r.read_exact(&mut magic).is_err() || &magic != b"SPFX0002" {
             return Ok(None);
         }
         let sig_len = read_u32(&mut r).map_err(|e| format!("read sig len: {e}"))? as usize;
@@ -302,6 +343,8 @@ impl StateSnapshot {
             return Ok(None);
         }
         let kv_len = read_u64(&mut r).map_err(|e| format!("read kv_len: {e}"))? as usize;
+        let rope_pos_delta = read_u32(&mut r).map_err(|e| format!("read rope_delta: {e}"))? as i32;
+        let vision_hash = read_u64(&mut r).map_err(|e| format!("read vision_hash: {e}"))?;
         let dn_conv = read_vec_bytes(&mut r).map_err(|e| format!("read dn_conv: {e}"))?;
         let dn_rec = read_vec_bytes(&mut r).map_err(|e| format!("read dn_rec: {e}"))?;
         let kv_k = read_vec_bytes(&mut r).map_err(|e| format!("read kv_k: {e}"))?;
@@ -332,6 +375,7 @@ impl StateSnapshot {
 
         let q4_cow_k_pages = read_cow_pages(&mut r, &mut alloc_page)?;
         let q4_cow_v_pages = read_cow_pages(&mut r, &mut alloc_page)?;
+        let q4_cow_idx_pages = read_cow_pages(&mut r, &mut alloc_page)?;
 
         let mut has_df = [0u8; 1];
         r.read_exact(&mut has_df)
@@ -358,6 +402,9 @@ impl StateSnapshot {
             kv_v,
             q4_cow_k_pages,
             q4_cow_v_pages,
+            q4_cow_idx_pages,
+            rope_pos_delta,
+            vision_hash,
             mtp: None,
             dflash2,
         }))
@@ -1394,6 +1441,9 @@ impl Qwen36Engine {
             kv_v,
             q4_cow_k_pages: Vec::new(),
             q4_cow_v_pages: Vec::new(),
+            q4_cow_idx_pages: Vec::new(),
+            rope_pos_delta: 0,
+            vision_hash: 0,
             mtp,
             dflash2: None,
         }

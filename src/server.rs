@@ -669,6 +669,7 @@ const INTERLEAVE_QUANTUM: usize = 16;
 struct ActiveSlot {
     slot_id: usize,
     job: GenerateJob,
+    vision_hash: u64,
     prompt_len: usize,
     cached_tokens: usize,
     cache_creation_tokens: usize,
@@ -812,12 +813,16 @@ fn finalize_active_slot(
         }
 
         // Cache post-turn state from this request's GPU slot for fast multi-turn conversations
-        if !slot.generated_ids.is_empty() && slot.job.images.is_empty() {
+        // (including multimodal image sessions via `vision_hash` + `rope_pos_delta`!)
+        if !slot.generated_ids.is_empty() {
             let cur_pos = eng.slot_pos(slot.slot_id) as usize;
             if cur_pos < eng.max_seq().saturating_sub(16) {
                 let all_toks = slot.processed_tokens(cur_pos);
                 if all_toks.len() == cur_pos && all_toks.len() >= 8 {
-                    if let Ok(snap) = eng.snapshot_slot(slot.slot_id, all_toks) {
+                    if let Ok(mut snap) = eng.snapshot_slot(slot.slot_id, all_toks) {
+                        if slot.vision_hash != 0 {
+                            snap.set_vision_hash(slot.vision_hash);
+                        }
                         push_prefix_snapshot(prefix_cache, snap, false, metrics);
                     }
                 }
@@ -847,6 +852,64 @@ fn finalize_active_slot(
     metrics.requests_served.fetch_add(1, Ordering::Relaxed);
 }
 
+fn compute_vision_hash(images: &[Vec<u8>]) -> u64 {
+    if images.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut h, &(images.len() as u64).to_le_bytes());
+    for img in images {
+        mix(&mut h, &(img.len() as u64).to_le_bytes());
+        mix(&mut h, img);
+    }
+    h | 1
+}
+
+fn expand_prompt_with_cached_image_runs(
+    raw_prompt: &[u32],
+    snap_tokens: &[u32],
+    image_token_id: u32,
+    expected_images: usize,
+) -> Option<Vec<u32>> {
+    // Extract contiguous run lengths of `image_token_id` in `snap_tokens`
+    let mut run_lens = Vec::with_capacity(expected_images);
+    let mut i = 0usize;
+    while i < snap_tokens.len() {
+        if snap_tokens[i] == image_token_id {
+            let start = i;
+            while i < snap_tokens.len() && snap_tokens[i] == image_token_id {
+                i += 1;
+            }
+            run_lens.push(i - start);
+        } else {
+            i += 1;
+        }
+    }
+    if run_lens.len() != expected_images {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(raw_prompt.len() + run_lens.iter().sum::<usize>());
+    let mut img_i = 0usize;
+    for &t in raw_prompt {
+        if t == image_token_id && img_i < run_lens.len() {
+            expanded.resize(expanded.len() + run_lens[img_i], image_token_id);
+            img_i += 1;
+        } else {
+            expanded.push(t);
+        }
+    }
+    if img_i != expected_images || expanded.len() <= snap_tokens.len() || !expanded.starts_with(snap_tokens) {
+        return None;
+    }
+    Some(expanded)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admit_job_into_slot(
     slot_id: usize,
@@ -861,6 +924,7 @@ fn admit_job_into_slot(
 ) -> Option<ActiveSlot> {
     let req_t0 = Instant::now();
     let mut prompt_len = job.prompt_tokens.len();
+    let vision_hash = compute_vision_hash(&job.images);
 
     if prompt_len == 0 {
         let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
@@ -900,80 +964,182 @@ fn admit_job_into_slot(
         }
         let image_token_id = q4.vision.as_ref().unwrap().cfg.image_token_id;
         let vis_out_dim = q4.vision.as_ref().unwrap().cfg.out_hidden_size;
-        let mut encoded_imgs: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(job.images.len());
-        for (idx, img_bytes) in job.images.iter().enumerate() {
-            match q4.encode_image_bytes(img_bytes, crate::vision::DEFAULT_VISION_MAX_PIXELS) {
-                Ok(enc) => encoded_imgs.push(enc),
-                Err(e) => {
-                    let _ = job
-                        .event_tx
-                        .send(GenEvent::Error(format!("Failed encoding image #{}: {e}", idx + 1)));
-                    return None;
+
+        // Fast multi-turn multimodal prefix cache hit: if the same image set is already cached,
+        // skip ViT encoding completely, restore KV/DeltaNet/QSA + M-RoPE delta, and prefill ONLY the new text suffix!
+        let mut best_mm: Option<(usize, Vec<u32>)> = None;
+        let mut best_mm_len = 0usize;
+        for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+            if snap.vision_hash() == vision_hash && snap.tokens.len() > best_mm_len {
+                if let Some(exp) = expand_prompt_with_cached_image_runs(
+                    &job.prompt_tokens,
+                    &snap.tokens,
+                    image_token_id,
+                    job.images.len(),
+                ) {
+                    best_mm_len = snap.tokens.len();
+                    best_mm = Some((idx, exp));
                 }
             }
         }
 
-        let mut expanded_tokens: Vec<u32> = Vec::with_capacity(job.prompt_tokens.len() + 512 * encoded_imgs.len());
-        let mut mrope_pos: Vec<[u32; 3]> = Vec::with_capacity(job.prompt_tokens.len() + 512 * encoded_imgs.len());
-        let mut vis_spans: Vec<(usize, usize, usize)> = Vec::new(); // (expanded_pos, img_idx, patch_idx)
-        let mut mrope_cursor = 0u32;
-        let mut img_cursor = 0usize;
-
-        for &tok in &job.prompt_tokens {
-            if tok == image_token_id && img_cursor < encoded_imgs.len() {
-                let (mh, mw, _) = &encoded_imgs[img_cursor];
-                let mh = *mh;
-                let mw = *mw;
-                let mut patch_i = 0usize;
-                for r in 0..mh {
-                    for c in 0..mw {
-                        vis_spans.push((expanded_tokens.len(), img_cursor, patch_i));
-                        expanded_tokens.push(image_token_id);
-                        mrope_pos.push([mrope_cursor, mrope_cursor + r as u32, mrope_cursor + c as u32]);
-                        patch_i += 1;
+        if let Some((mm_idx, expanded_tokens)) = best_mm {
+            if expanded_tokens.len() >= q4.max_seq {
+                let _ = job.event_tx.send(GenEvent::Error(format!(
+                    "Multimodal prompt length {} exceeds max_seq {}",
+                    expanded_tokens.len(),
+                    q4.max_seq
+                )));
+                return None;
+            }
+            let (snap, pinned) = prefix_cache.remove(mm_idx).unwrap();
+            let cached_n = snap.tokens.len();
+            let rope_delta = snap.rope_pos_delta();
+            let restore_res = q4.restore_slot(0, &snap);
+            prefix_cache.push_back((snap, pinned));
+            if let Err(e) = restore_res {
+                let _ = job.event_tx.send(GenEvent::Error(e));
+                return None;
+            }
+            job.prompt_tokens = expanded_tokens;
+            prompt_len = job.prompt_tokens.len();
+            let ckpt = job
+                .prompt_tokens
+                .iter()
+                .rposition(|&t| t == crate::tokenizer::EOS_IM_END)
+                .map(|p| p + 1)
+                .filter(|&p| p > cached_n && p < prompt_len);
+            let res = if let Some(bp) = ckpt {
+                let mrope_a: Vec<[u32; 3]> = (cached_n..bp)
+                    .map(|p| {
+                        let rp = (p as i32 + rope_delta).max(0) as u32;
+                        [rp, rp, rp]
+                    })
+                    .collect();
+                match q4.prefill_tokens_multimodal(&job.prompt_tokens[cached_n..bp], &[], &mrope_a, rope_delta, false) {
+                    Ok(_) => {
+                        let mut snap = q4.snapshot_state(job.prompt_tokens[..bp].to_vec());
+                        snap.set_vision_hash(vision_hash);
+                        push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                        let mrope_b: Vec<[u32; 3]> = (bp..prompt_len)
+                            .map(|p| {
+                                let rp = (p as i32 + rope_delta).max(0) as u32;
+                                [rp, rp, rp]
+                            })
+                            .collect();
+                        q4.prefill_tokens_multimodal(&job.prompt_tokens[bp..], &[], &mrope_b, rope_delta, true)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let suffix = &job.prompt_tokens[cached_n..];
+                let suffix_mrope: Vec<[u32; 3]> = (cached_n..prompt_len)
+                    .map(|p| {
+                        let rp = (p as i32 + rope_delta).max(0) as u32;
+                        [rp, rp, rp]
+                    })
+                    .collect();
+                q4.prefill_tokens_multimodal(suffix, &[], &suffix_mrope, rope_delta, true)
+            };
+            (cached_n, 0usize, res)
+        } else {
+            let mut encoded_imgs: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(job.images.len());
+            for (idx, img_bytes) in job.images.iter().enumerate() {
+                match q4.encode_image_bytes(img_bytes, crate::vision::DEFAULT_VISION_MAX_PIXELS) {
+                    Ok(enc) => encoded_imgs.push(enc),
+                    Err(e) => {
+                        let _ = job
+                            .event_tx
+                            .send(GenEvent::Error(format!("Failed encoding image #{}: {e}", idx + 1)));
+                        return None;
                     }
                 }
-                mrope_cursor += mh.max(mw).max(1) as u32;
-                img_cursor += 1;
-            } else {
-                expanded_tokens.push(tok);
-                mrope_pos.push([mrope_cursor, mrope_cursor, mrope_cursor]);
-                mrope_cursor += 1;
             }
-        }
 
-        if expanded_tokens.len() >= q4.max_seq {
-            let _ = job.event_tx.send(GenEvent::Error(format!(
-                "Multimodal prompt length {} (with {} vision tokens) exceeds max_seq {}",
-                expanded_tokens.len(),
-                vis_spans.len(),
-                q4.max_seq
-            )));
-            return None;
-        }
-        let rope_delta = (mrope_cursor as i32) - (expanded_tokens.len() as i32);
-        let vis_refs: Vec<(usize, &[f32])> = vis_spans
-            .iter()
-            .map(|&(pos, img_i, patch_i)| {
-                let off = patch_i * vis_out_dim;
-                (pos, &encoded_imgs[img_i].2[off..off + vis_out_dim])
-            })
-            .collect();
+            let mut expanded_tokens: Vec<u32> = Vec::with_capacity(job.prompt_tokens.len() + 512 * encoded_imgs.len());
+            let mut mrope_pos: Vec<[u32; 3]> = Vec::with_capacity(job.prompt_tokens.len() + 512 * encoded_imgs.len());
+            let mut vis_spans: Vec<(usize, usize, usize)> = Vec::new(); // (expanded_pos, img_idx, patch_idx)
+            let mut mrope_cursor = 0u32;
+            let mut img_cursor = 0usize;
 
-        job.prompt_tokens = expanded_tokens;
-        prompt_len = job.prompt_tokens.len();
-        if let Err(e) = q4.reset_slot(0) {
-            let _ = job.event_tx.send(GenEvent::Error(e));
-            return None;
+            for &tok in &job.prompt_tokens {
+                if tok == image_token_id && img_cursor < encoded_imgs.len() {
+                    let (mh, mw, _) = &encoded_imgs[img_cursor];
+                    let mh = *mh;
+                    let mw = *mw;
+                    let mut patch_i = 0usize;
+                    for r in 0..mh {
+                        for c in 0..mw {
+                            vis_spans.push((expanded_tokens.len(), img_cursor, patch_i));
+                            expanded_tokens.push(image_token_id);
+                            mrope_pos.push([mrope_cursor, mrope_cursor + r as u32, mrope_cursor + c as u32]);
+                            patch_i += 1;
+                        }
+                    }
+                    mrope_cursor += mh.max(mw).max(1) as u32;
+                    img_cursor += 1;
+                } else {
+                    expanded_tokens.push(tok);
+                    mrope_pos.push([mrope_cursor, mrope_cursor, mrope_cursor]);
+                    mrope_cursor += 1;
+                }
+            }
+
+            if expanded_tokens.len() >= q4.max_seq {
+                let _ = job.event_tx.send(GenEvent::Error(format!(
+                    "Multimodal prompt length {} (with {} vision tokens) exceeds max_seq {}",
+                    expanded_tokens.len(),
+                    vis_spans.len(),
+                    q4.max_seq
+                )));
+                return None;
+            }
+            let rope_delta = (mrope_cursor as i32) - (expanded_tokens.len() as i32);
+            let vis_refs: Vec<(usize, &[f32])> = vis_spans
+                .iter()
+                .map(|&(pos, img_i, patch_i)| {
+                    let off = patch_i * vis_out_dim;
+                    (pos, &encoded_imgs[img_i].2[off..off + vis_out_dim])
+                })
+                .collect();
+
+            job.prompt_tokens = expanded_tokens;
+            prompt_len = job.prompt_tokens.len();
+            if let Err(e) = q4.reset_slot(0) {
+                let _ = job.event_tx.send(GenEvent::Error(e));
+                return None;
+            }
+            // Checkpoint right after the last `<|im_end|>` (contains all images, before `<|im_start|>assistant\n<think>`)
+            // so Turn 2+ immediately restores the cached image state without re-running the ViT!
+            let ckpt = job
+                .prompt_tokens
+                .iter()
+                .rposition(|&t| t == crate::tokenizer::EOS_IM_END)
+                .map(|p| p + 1)
+                .filter(|&p| p >= 8 && p < prompt_len && vis_spans.last().is_none_or(|&(vp, _, _)| vp < p));
+            let res = if let Some(bp) = ckpt {
+                let rope_delta_bp = (mrope_pos[bp - 1][0] as i32 + 1) - (bp as i32);
+                match q4.prefill_tokens_multimodal(&job.prompt_tokens[..bp], &vis_refs, &mrope_pos[..bp], rope_delta_bp, false) {
+                    Ok(_) => {
+                        let mut snap = q4.snapshot_state(job.prompt_tokens[..bp].to_vec());
+                        snap.set_vision_hash(vision_hash);
+                        push_prefix_snapshot(prefix_cache, snap, false, metrics);
+                        q4.prefill_tokens_multimodal(&job.prompt_tokens[bp..], &[], &mrope_pos[bp..], rope_delta, true)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                q4.prefill_tokens_multimodal(&job.prompt_tokens, &vis_refs, &mrope_pos, rope_delta, true)
+            };
+            (0usize, 0usize, res)
         }
-        let res = q4.prefill_tokens_multimodal(&job.prompt_tokens, &vis_refs, &mrope_pos, rope_delta, true);
-        (0usize, 0usize, res)
     } else {
         // 1. Find longest strict prefix match in RAM LRU cache (strict so final token runs fresh -> logits!)
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
-            if snap.tokens.len() < prompt_len
+            if snap.vision_hash() == 0
+                && snap.tokens.len() < prompt_len
                 && snap.tokens.len() > best_len
                 && job.prompt_tokens.starts_with(&snap.tokens)
             {
@@ -1116,6 +1282,7 @@ fn admit_job_into_slot(
     let mut slot = ActiveSlot {
         slot_id,
         job,
+        vision_hash,
         prompt_len,
         cached_tokens,
         cache_creation_tokens,

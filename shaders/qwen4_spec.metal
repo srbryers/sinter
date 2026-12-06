@@ -378,6 +378,95 @@ struct Qwen4SpecLoopState {
 // 1. PERSISTENT SINGLE-DISPATCH B=1..5 SPECULATIVE VERIFIER (ALL 40/56/72 LAYERS!)
 //    TG memory: s_xh[5 * 2048] (20,480 B) + s_gs[5 * 32] (640 B) + small aux (~1.5 KB) = ~22.6 KB!
 // ============================================================================
+template<typename ScorePtr, typename BlkPtr>
+inline void q4s_radix_topk512_tg(
+    ScorePtr scores,
+    uint nb,
+    BlkPtr blks,
+    threadgroup uint* s_raw,
+    uint tid,
+    uint sg,
+    uint lane
+) {
+    threadgroup atomic_uint* s_hist = (threadgroup atomic_uint*)s_raw;
+    threadgroup uint* s_meta = s_raw + 256u;
+    threadgroup atomic_uint* s_out_cnt = (threadgroup atomic_uint*)(s_raw + 268u);
+
+    if (tid == 0u) {
+        s_meta[0] = 0u;
+        s_meta[1] = Q4_IDX_TOPK;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = 24u - pass * 8u;
+        atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint pref = s_meta[0];
+        for (uint x = tid; x < nb; x += 256u) {
+            const uint kv = as_type<uint>(max(scores[x], 0.0f));
+            if (pass == 0u || ((kv >> (shift + 8u)) == pref)) {
+                atomic_fetch_add_explicit(&s_hist[(kv >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint rem = s_meta[1];
+            uint chosen = 0u;
+            for (int bin = 255; bin >= 0; --bin) {
+                uint c = atomic_load_explicit(&s_hist[bin], memory_order_relaxed);
+                if (c >= rem) {
+                    chosen = uint(bin);
+                    break;
+                }
+                rem -= c;
+            }
+            s_meta[0] = (pref << 8u) | chosen;
+            s_meta[1] = rem;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint thresh = s_meta[0];
+    if (tid == 0u) atomic_store_explicit(s_out_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint x = tid; x < nb; x += 256u) {
+        const uint kv = as_type<uint>(max(scores[x], 0.0f));
+        if (kv > thresh) {
+            uint pos = atomic_fetch_add_explicit(s_out_cnt, 1u, memory_order_relaxed);
+            if (pos < Q4_IDX_TOPK) blks[pos] = x;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint cur = atomic_load_explicit(s_out_cnt, memory_order_relaxed);
+    for (uint base = 0u; base < nb && cur < Q4_IDX_TOPK; base += 256u) {
+        const uint x = base + tid;
+        const uint is_tie = (x < nb && as_type<uint>(max(scores[x], 0.0f)) == thresh) ? 1u : 0u;
+        const uint sg_off = simd_prefix_exclusive_sum(is_tie);
+        const uint sg_tot = simd_sum(is_tie);
+        if (lane == 0u) s_meta[2u + sg] = sg_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            uint v = (lane < 8u) ? s_meta[2u + lane] : 0u;
+            uint pfx = simd_prefix_exclusive_sum(v);
+            uint tot = simd_sum(v);
+            if (lane < 8u) s_meta[2u + lane] = pfx;
+            if (lane == 0u) s_meta[10u] = tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_tie != 0u) {
+            uint dst = cur + s_meta[2u + sg] + sg_off;
+            if (dst < Q4_IDX_TOPK) blks[dst] = x;
+        }
+        cur += s_meta[10u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 struct Qwen4MultiSlotMeta {
     ulong state0[8];    // dn_conv (linear) or kv_k_pages (full attn)
     ulong state1[8];    // dn_rec  (linear) or kv_v_pages (full attn)
@@ -1604,8 +1693,8 @@ kernel void qwen4_persistent_verify_b5_tpl(
             } else {
                 device coherent(device) half* k_cache_0   = (device coherent(device) half*)L.state0;
                 device coherent(device) half* v_cache_0   = (device coherent(device) half*)L.state1;
-                device coherent(device) half* idx_raw_k_0 = (device coherent(device) half*)L.state2;
-                device coherent(device) half* idx_blk_k_0 = (device coherent(device) half*)L.state3;
+                device const ulong* idx_raw_pages_0 = (device const ulong*)L.state2;
+                device const ulong* idx_blk_pages_0 = (device const ulong*)L.state3;
                 uint max_sl_fa = args.pos0 + B;
                 if constexpr (MULTI_SLOT) {
                     max_sl_fa = 0u;
@@ -1684,21 +1773,22 @@ kernel void qwen4_persistent_verify_b5_tpl(
 #endif
                     }
                 } else if (work == 18u * B) {
-                    // Sequential QSA idx_raw_k + idx_blk_k update for b=0..B-1 (in tree_mode != 0, idx_blk_k is finalized on commit!)
+                    // Sequential QSA idx_raw_k + idx_blk_k update for b=0..B-1 (256-token paged!)
                     for (uint b = 0u; b < B; ++b) {
                         const uint pos = MULTI_SLOT ? slot_metas[layer].slot_pos[b] : (args.pos0 + b);
                         const bool finalize_blk = (args.tree_mode == 0u) && (((pos + 1u) % Q4_IDX_COMPRESS) == 0u);
-                        device coherent(device) half* idx_raw_k = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state2[b] : idx_raw_k_0;
-                        device coherent(device) half* idx_blk_k = MULTI_SLOT ? (device coherent(device) half*)slot_metas[layer].state3[b] : idx_blk_k_0;
+                        device const ulong* raw_pages = MULTI_SLOT ? (device const ulong*)slot_metas[layer].state2[b] : idx_raw_pages_0;
+                        device const ulong* blk_pages = MULTI_SLOT ? (device const ulong*)slot_metas[layer].state3[b] : idx_blk_pages_0;
+                        device coherent(device) half* raw_p = (device coherent(device) half*)raw_pages[pos >> 8];
+                        const uint t_in = pos & 255u;
                         if (tid < 128u) {
                             float rk = sc.idx_qk[(ulong)b * 640ul + 512u + tid];
-                            idx_raw_k[(ulong)pos * 128ul + (ulong)tid] = half(rk);
+                            raw_p[(ulong)t_in * 128ul + (ulong)tid] = half(rk);
                             if (finalize_blk) {
-                                uint blk = pos / Q4_IDX_COMPRESS;
-                                ulong b0 = (ulong)(blk * Q4_IDX_COMPRESS) * 128ul + (ulong)tid;
-                                sf[tid] = (float(idx_raw_k[b0])
-                                         + float(idx_raw_k[b0 + 128ul])
-                                         + float(idx_raw_k[b0 + 256ul])
+                                ulong b0 = (ulong)(t_in & ~3u) * 128ul + (ulong)tid;
+                                sf[tid] = (float(raw_p[b0])
+                                         + float(raw_p[b0 + 128ul])
+                                         + float(raw_p[b0 + 256ul])
                                          + rk) * 0.25f;
                             }
                         }
@@ -1727,7 +1817,8 @@ kernel void qwen4_persistent_verify_b5_tpl(
                                     float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
                                     ov = sf[tid] * cos(ang) + sf[idx] * sin(ang);
                                 }
-                                idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+                                device coherent(device) half* blk_p = (device coherent(device) half*)blk_pages[blk >> 6];
+                                blk_p[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
                             }
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1781,8 +1872,9 @@ kernel void qwen4_persistent_verify_b5_tpl(
                             if (blk < nb) {
                                 float sc_val = 1e30f;
                                 if (blk < fb) {
-                                    device const coherent(device) half* ib = MULTI_SLOT ? (device const coherent(device) half*)slot_metas[layer].state3[b] : idx_blk_k_0;
-                                    float4 kv = float4(((device const coherent(device) half4*)(ib + (ulong)blk * 128ul))[lane]);
+                                    device const ulong* blk_pages = MULTI_SLOT ? (device const ulong*)slot_metas[layer].state3[b] : idx_blk_pages_0;
+                                    device const coherent(device) half* bp = (device const coherent(device) half*)blk_pages[blk >> 6];
+                                    float4 kv = float4(((device const coherent(device) half4*)(bp + (ulong)(blk & 63u) * 128ul))[lane]);
                                     float score_sum = 0.0f;
                                     #pragma unroll
                                     for (uint h = 0u; h < 4u; ++h) {
@@ -1804,29 +1896,7 @@ kernel void qwen4_persistent_verify_b5_tpl(
                             const uint nb = (sl + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
                             device coherent(device) float* scores = sc.qsa_scores + (ulong)b * (ulong)args.max_blocks;
                             device coherent(device) uint*  blks   = sc.qsa_blocks + (ulong)b * 512ul;
-                            for (uint k = 0u; k < Q4_IDX_TOPK; ++k) {
-                                float bv = -INFINITY; uint bi = 0u;
-                                for (uint x = tid; x < nb; x += 256u) {
-                                    float v = scores[x];
-                                    if (v > bv || (v == bv && x < bi)) { bv = v; bi = x; }
-                                }
-                                for (uint off = 16u; off > 0u; off >>= 1) {
-                                    float ov = simd_shuffle_xor(bv, off); uint oi = simd_shuffle_xor(bi, off);
-                                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                                }
-                                if (lane == 0u) { sf[sg] = bv; ((threadgroup uint*)(sf + 8))[sg] = bi; }
-                                threadgroup_barrier(mem_flags::mem_threadgroup);
-                                if (sg == 0u) {
-                                    float tv = (lane < 8u) ? sf[lane] : -INFINITY;
-                                    uint ti = (lane < 8u) ? ((threadgroup uint*)(sf + 8))[lane] : 0u;
-                                    for (uint off = 4u; off > 0u; off >>= 1) {
-                                        float ov = simd_shuffle_xor(tv, off); uint oi = simd_shuffle_xor(ti, off);
-                                        if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
-                                    }
-                                    if (lane == 0u) { blks[k] = ti; scores[ti] = -INFINITY; }
-                                }
-                                threadgroup_barrier(mem_flags::mem_threadgroup);
-                            }
+                            q4s_radix_topk512_tg(scores, nb, blks, (threadgroup uint*)mma_As, tid, sg, lane);
                         }
                     }
                     grid_barrier(bar, tid, num_tgs, expected_epoch);
@@ -2864,23 +2934,29 @@ kernel void q4_spec_commit_fa_tree(
 #endif
             }
             if (tid < 128u) {
-                D.idx_raw_k[(ulong)dst_pos * 128ul + (ulong)tid] = D.idx_raw_k[(ulong)src_pos * 128ul + (ulong)tid];
+                device const ulong* raw_pages = (device const ulong*)D.idx_raw_k;
+                device const coherent(device) half* src_rp = (device const coherent(device) half*)raw_pages[src_pos >> 8];
+                device coherent(device) half* dst_rp = (device coherent(device) half*)raw_pages[dst_pos >> 8];
+                dst_rp[(ulong)(dst_pos & 255u) * 128ul + (ulong)tid] = src_rp[(ulong)(src_pos & 255u) * 128ul + (ulong)tid];
             }
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 
     // 2. Finalize any QSA compressed key block completed in [start_pos .. start_pos + N)
+    device const ulong* raw_pages = (device const ulong*)D.idx_raw_k;
+    device const ulong* blk_pages = (device const ulong*)D.idx_blk_k;
     for (uint i = 0u; i < N; ++i) {
         const uint pos = args.start_pos + i;
         if (((pos + 1u) % Q4_IDX_COMPRESS) == 0u) {
             const uint blk = pos / Q4_IDX_COMPRESS;
             if (tid < 128u) {
-                ulong b0 = (ulong)(blk * Q4_IDX_COMPRESS) * 128ul + (ulong)tid;
-                sf[tid] = (float(D.idx_raw_k[b0])
-                         + float(D.idx_raw_k[b0 + 128ul])
-                         + float(D.idx_raw_k[b0 + 256ul])
-                         + float(D.idx_raw_k[b0 + 384ul])) * 0.25f;
+                device const coherent(device) half* rp = (device const coherent(device) half*)raw_pages[pos >> 8];
+                ulong b0 = (ulong)((pos & 255u) & ~3u) * 128ul + (ulong)tid;
+                sf[tid] = (float(rp[b0])
+                         + float(rp[b0 + 128ul])
+                         + float(rp[b0 + 256ul])
+                         + float(rp[b0 + 384ul])) * 0.25f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float val = (tid < 128u) ? sf[tid] : 0.0f;
@@ -2905,7 +2981,8 @@ kernel void q4_spec_commit_fa_tree(
                     float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
                     ov = sf[tid] * cos(ang) + sf[idx] * sin(ang);
                 }
-                D.idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+                device coherent(device) half* bp = (device coherent(device) half*)blk_pages[blk >> 6];
+                bp[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -3629,8 +3706,8 @@ kernel void q4s_stage_b_fa_prep(
     threadgroup float s_aux[8];
     device half* k_cache   = (device half*)L.state0;
     device half* v_cache   = (device half*)L.state1;
-    device half* idx_raw_k = (device half*)L.state2;
-    device half* idx_blk_k = (device half*)L.state3;
+    device const ulong* idx_raw_pages = (device const ulong*)L.state2;
+    device const ulong* idx_blk_pages = (device const ulong*)L.state3;
 
     if (tgid < 18u * B) {
         const uint b = tgid / 18u;
@@ -3697,13 +3774,14 @@ kernel void q4s_stage_b_fa_prep(
         for (uint b = 0u; b < B; ++b) {
             const uint pos = args.pos0 + b;
             const bool finalize_blk = (args.tree_mode == 0u) && (((pos + 1u) % Q4_IDX_COMPRESS) == 0u);
+            device half* raw_p = (device half*)idx_raw_pages[pos >> 8];
+            const uint t_in = pos & 255u;
             if (tid < 128u) {
                 float rk = ((device const float*)sc.idx_qk)[(ulong)b * 640ul + 512u + tid];
-                idx_raw_k[(ulong)pos * 128ul + (ulong)tid] = half(rk);
+                raw_p[(ulong)t_in * 128ul + (ulong)tid] = half(rk);
                 if (finalize_blk) {
-                    uint blk = pos / Q4_IDX_COMPRESS;
-                    ulong b0 = (ulong)(blk * Q4_IDX_COMPRESS) * 128ul + (ulong)tid;
-                    sf[tid] = (float(idx_raw_k[b0]) + float(idx_raw_k[b0 + 128ul]) + float(idx_raw_k[b0 + 256ul]) + rk) * 0.25f;
+                    ulong b0 = (ulong)(t_in & ~3u) * 128ul + (ulong)tid;
+                    sf[tid] = (float(raw_p[b0]) + float(raw_p[b0 + 128ul]) + float(raw_p[b0 + 256ul]) + rk) * 0.25f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3731,7 +3809,8 @@ kernel void q4s_stage_b_fa_prep(
                         float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
                         ov = sf[tid] * cos(ang) + sf[idx] * sin(ang);
                     }
-                    idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+                    device half* blk_p = (device half*)idx_blk_pages[blk >> 6];
+                    blk_p[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3786,8 +3865,9 @@ kernel void q4s_stage_b_fa_qsa_score(
     const uint blk = tgid * 8u + sg;
     if (blk >= max_nblk) return;
     const float idx_scale = rsqrt(128.0f);
-    device const half* idx_blk_k = (device const half*)L.state3;
-    float4 kv = float4(((device const half4*)(idx_blk_k + (ulong)blk * 128ul))[lane]);
+    device const ulong* blk_pages = (device const ulong*)L.state3;
+    device const half* blk_p = (device const half*)blk_pages[blk >> 6];
+    float4 kv = float4(((device const half4*)(blk_p + (ulong)(blk & 63u) * 128ul))[lane]);
     for (uint b = 0u; b < B; ++b) {
         const uint sl = (args.tree_mode == 0u) ? (args.pos0 + b + 1u) : (args.pos0 + B);
         const uint nb = (sl + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
@@ -3823,33 +3903,11 @@ kernel void q4s_stage_b_fa_qsa_topk(
     const uint b = tgid;
     const uint sl = (args.tree_mode == 0u) ? (args.pos0 + b + 1u) : (args.pos0 + args.B);
     if (sl <= Q4_IDX_TOPK * Q4_IDX_COMPRESS) return;
-    threadgroup float sf[16];
+    threadgroup uint s_radix[272];
     const uint nb = (sl + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
-    device float* scores = (device float*)sc.qsa_scores + (ulong)b * (ulong)args.max_blocks;
-    device uint*  blks   = (device uint*)sc.qsa_blocks + (ulong)b * 512ul;
-    for (uint k = 0u; k < Q4_IDX_TOPK; ++k) {
-        float bv = -INFINITY; uint bi = 0u;
-        for (uint x = tid; x < nb; x += 256u) {
-            float v = scores[x];
-            if (v > bv || (v == bv && x < bi)) { bv = v; bi = x; }
-        }
-        for (uint off = 16u; off > 0u; off >>= 1) {
-            float ov = simd_shuffle_xor(bv, off); uint oi = simd_shuffle_xor(bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0u) { sf[sg] = bv; ((threadgroup uint*)(sf + 8))[sg] = bi; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tv = (lane < 8u) ? sf[lane] : -INFINITY;
-            uint ti = (lane < 8u) ? ((threadgroup uint*)(sf + 8))[lane] : 0u;
-            for (uint off = 4u; off > 0u; off >>= 1) {
-                float ov = simd_shuffle_xor(tv, off); uint oi = simd_shuffle_xor(ti, off);
-                if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
-            }
-            if (lane == 0u) { blks[k] = ti; scores[ti] = -INFINITY; }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    device const float* scores = (device const float*)sc.qsa_scores + (ulong)b * (ulong)args.max_blocks;
+    device uint* blks = (device uint*)sc.qsa_blocks + (ulong)b * 512ul;
+    q4s_radix_topk512_tg(scores, nb, blks, s_radix, tid, sg, lane);
 }
 
 kernel void q4s_stage_b_fa_attn(
@@ -5059,15 +5117,16 @@ kernel void q4s_ms_stage_b_fa_prep(
         for (uint b = 0u; b < B; ++b) {
             const uint pos = M.slot_pos[b];
             const bool finalize_blk = (args.tree_mode == 0u) && (((pos + 1u) % Q4_IDX_COMPRESS) == 0u);
-            device half* idx_raw_k = (device half*)M.state2[b];
-            device half* idx_blk_k = (device half*)M.state3[b];
+            device const ulong* raw_pages = (device const ulong*)M.state2[b];
+            device const ulong* blk_pages = (device const ulong*)M.state3[b];
+            device half* raw_p = (device half*)raw_pages[pos >> 8];
+            const uint t_in = pos & 255u;
             if (tid < 128u) {
                 float rk = ((device const float*)sc.idx_qk)[(ulong)b * 640ul + 512u + tid];
-                idx_raw_k[(ulong)pos * 128ul + (ulong)tid] = half(rk);
+                raw_p[(ulong)t_in * 128ul + (ulong)tid] = half(rk);
                 if (finalize_blk) {
-                    uint blk = pos / Q4_IDX_COMPRESS;
-                    ulong b0 = (ulong)(blk * Q4_IDX_COMPRESS) * 128ul + (ulong)tid;
-                    sf[tid] = (float(idx_raw_k[b0]) + float(idx_raw_k[b0 + 128ul]) + float(idx_raw_k[b0 + 256ul]) + rk) * 0.25f;
+                    ulong b0 = (ulong)(t_in & ~3u) * 128ul + (ulong)tid;
+                    sf[tid] = (float(raw_p[b0]) + float(raw_p[b0 + 128ul]) + float(raw_p[b0 + 256ul]) + rk) * 0.25f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5095,7 +5154,8 @@ kernel void q4s_ms_stage_b_fa_prep(
                         float ang = blk_pos * Q4_ROPE_INV_FREQ[idx];
                         ov = sf[tid] * cos(ang) + sf[idx] * sin(ang);
                     }
-                    idx_blk_k[(ulong)blk * 128ul + (ulong)tid] = half(ov);
+                    device half* blk_p = (device half*)blk_pages[blk >> 6];
+                    blk_p[(ulong)(blk & 63u) * 128ul + (ulong)tid] = half(ov);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5159,8 +5219,9 @@ kernel void q4s_ms_stage_b_fa_qsa_score(
     float sc_val = 1e30f;
     if (blk < fb) {
         const float idx_scale = rsqrt(128.0f);
-        device const half* idx_blk_k = (device const half*)M.state3[b];
-        float4 kv = float4(((device const half4*)(idx_blk_k + (ulong)blk * 128ul))[lane]);
+        device const ulong* blk_pages = (device const ulong*)M.state3[b];
+        device const half* blk_p = (device const half*)blk_pages[blk >> 6];
+        float4 kv = float4(((device const half4*)(blk_p + (ulong)(blk & 63u) * 128ul))[lane]);
         float score_sum = 0.0f;
         #pragma unroll
         for (uint h = 0u; h < 4u; ++h) {
@@ -5191,33 +5252,11 @@ kernel void q4s_ms_stage_b_fa_qsa_topk(
     const uint b = tgid;
     const uint sl = M.slot_pos[b] + 1u;
     if (sl <= Q4_IDX_TOPK * Q4_IDX_COMPRESS) return;
-    threadgroup float sf[16];
+    threadgroup uint s_radix[272];
     const uint nb = (sl + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
-    device float* scores = (device float*)sc.qsa_scores + (ulong)b * (ulong)args.max_blocks;
-    device uint*  blks   = (device uint*)sc.qsa_blocks + (ulong)b * 512ul;
-    for (uint k = 0u; k < Q4_IDX_TOPK; ++k) {
-        float bv = -INFINITY; uint bi = 0u;
-        for (uint x = tid; x < nb; x += 256u) {
-            float v = scores[x];
-            if (v > bv || (v == bv && x < bi)) { bv = v; bi = x; }
-        }
-        for (uint off = 16u; off > 0u; off >>= 1) {
-            float ov = simd_shuffle_xor(bv, off); uint oi = simd_shuffle_xor(bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0u) { sf[sg] = bv; ((threadgroup uint*)(sf + 8))[sg] = bi; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tv = (lane < 8u) ? sf[lane] : -INFINITY;
-            uint ti = (lane < 8u) ? ((threadgroup uint*)(sf + 8))[lane] : 0u;
-            for (uint off = 4u; off > 0u; off >>= 1) {
-                float ov = simd_shuffle_xor(tv, off); uint oi = simd_shuffle_xor(ti, off);
-                if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
-            }
-            if (lane == 0u) { blks[k] = ti; scores[ti] = -INFINITY; }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    device const float* scores = (device const float*)sc.qsa_scores + (ulong)b * (ulong)args.max_blocks;
+    device uint* blks = (device uint*)sc.qsa_blocks + (ulong)b * 512ul;
+    q4s_radix_topk512_tg(scores, nb, blks, s_radix, tid, sg, lane);
 }
 
 // Grid: (16 * B, 1, 1), TG: (256, 1, 1) -> multi-slot Paged KV GQA + Sigmoid Gate!

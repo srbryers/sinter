@@ -449,6 +449,7 @@ struct AppState {
     thinking_default: bool,
     default_speculative: bool,
     default_system_prompt: Option<String>,
+    vision_capable: bool,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
     metrics: Arc<StatusMetrics>,
@@ -472,6 +473,7 @@ struct GenerateJob {
 enum WorkerCmd {
     Generate(GenerateJob),
     Unload(oneshot::Sender<u64>),
+    Warmup(oneshot::Sender<Result<(bool, u64), String>>),
 }
 
 enum GenEvent {
@@ -591,40 +593,62 @@ fn should_require_post_think_content(
     !in_thinking && !has_non_empty_content && (started_in_thinking || think_tokens_used > 0)
 }
 
-fn draft_seq_allowed_while_thinking<F>(
+fn draft_prefix_len_while_thinking<F>(
     drafts: &[u32],
     think_end_id: Option<u32>,
     eos_ids: &[u32],
     think_tokens_used: usize,
     budget: Option<usize>,
     mut is_non_whitespace: F,
-) -> bool
+) -> usize
 where
     F: FnMut(u32) -> bool,
 {
     let mut used = think_tokens_used;
     let mut saw_end = false;
     let mut saw_post_think_content = false;
-    for &dt in drafts {
+    for (idx, &dt) in drafts.iter().enumerate() {
         if !saw_end {
             if think_end_id == Some(dt) {
                 saw_end = true;
                 continue;
             }
             if budget.is_some_and(|b| used >= b) {
-                return false;
+                return idx;
             }
             used += 1;
         } else {
             if eos_ids.contains(&dt) && !saw_post_think_content {
-                return false;
+                return idx;
             }
             if !saw_post_think_content && is_non_whitespace(dt) {
                 saw_post_think_content = true;
             }
         }
     }
-    true
+    drafts.len()
+}
+
+#[cfg(test)]
+fn draft_seq_allowed_while_thinking<F>(
+    drafts: &[u32],
+    think_end_id: Option<u32>,
+    eos_ids: &[u32],
+    think_tokens_used: usize,
+    budget: Option<usize>,
+    is_non_whitespace: F,
+) -> bool
+where
+    F: FnMut(u32) -> bool,
+{
+    draft_prefix_len_while_thinking(
+        drafts,
+        think_end_id,
+        eos_ids,
+        think_tokens_used,
+        budget,
+        is_non_whitespace,
+    ) == drafts.len()
 }
 
 impl ActiveSlot {
@@ -701,9 +725,14 @@ impl ActiveSlot {
         tok
     }
 
-    fn can_accept_draft_seq(&self, drafts: &[u32], tokenizer: &QwenTokenizer, eos_ids: &[u32]) -> bool {
+    fn accepted_draft_prefix_len(
+        &self,
+        drafts: &[u32],
+        tokenizer: &QwenTokenizer,
+        eos_ids: &[u32],
+    ) -> usize {
         if self.splitter.in_thinking() {
-            return draft_seq_allowed_while_thinking(
+            return draft_prefix_len_while_thinking(
                 drafts,
                 tokenizer.think_end_id(),
                 eos_ids,
@@ -717,34 +746,37 @@ impl ActiveSlot {
             );
         }
         if self.needs_post_think_content() {
-            return false;
+            return 0;
         }
+        let mut limit = drafts.len();
         if let Some(ref g) = self.schema_guard {
             if !g.is_done() {
                 let mut sim = g.clone();
-                for &dt in drafts {
+                for (idx, &dt) in drafts[..limit].iter().enumerate() {
                     if let Ok(piece) = tokenizer.decode(&[dt], true) {
                         if !piece.is_empty() && !sim.try_feed(&piece) {
-                            return false;
+                            limit = idx;
+                            break;
                         }
                     }
                 }
             }
         }
         if let Some(ref tg) = self.tool_guard {
-            if tg.is_inside_tool_call() {
+            if tg.is_inside_tool_call() && limit > 0 {
                 let mut sim = tg.clone();
-                for &dt in drafts {
+                for (idx, &dt) in drafts[..limit].iter().enumerate() {
                     if let Ok(piece) = tokenizer.decode(&[dt], true) {
                         if !sim.can_accept_inside(&piece) {
-                            return false;
+                            limit = idx;
+                            break;
                         }
                         sim.feed(&piece);
                     }
                 }
             }
         }
-        true
+        limit
     }
 
     /// Emit a single verified token; returns true if this request is now finished.
@@ -1788,12 +1820,19 @@ fn step_single_slot_quantum(
         if (slot.has_active_guard() || slot.splitter.in_thinking())
             && plan != crate::mtp::SpecPlan::Abort
         {
-            if !slot.can_accept_draft_seq(&draft_buf, tokenizer, &eos_ids) {
+            let valid_len = slot.accepted_draft_prefix_len(&draft_buf, tokenizer, &eos_ids);
+            if valid_len == 0 {
                 if used_mtp {
                     mtp_aborted = true;
                     used_mtp = false;
                 }
                 draft_buf.clear();
+            } else if valid_len < draft_buf.len() {
+                // Keep all valid leading draft tokens instead of discarding the whole speculative batch.
+                if tree_mode != 0 {
+                    tree_mode = 0;
+                }
+                draft_buf.truncate(valid_len);
             }
         }
 
@@ -2292,6 +2331,7 @@ fn spawn_gpu_worker(
             let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_batch);
             let mut pending_jobs: VecDeque<GenerateJob> = VecDeque::new();
             let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
+            let mut pending_warmups: Vec<oneshot::Sender<Result<(bool, u64), String>>> = Vec::new();
             let mut rx_disconnected = false;
 
             let pick_free_slot = |active: &[ActiveSlot], max_batch: usize| -> Option<usize> {
@@ -2318,6 +2358,23 @@ fn spawn_gpu_worker(
                             let _ = reply.send(rss);
                         }
                     }
+                    if !pending_warmups.is_empty() {
+                        let already_loaded = engine.is_some();
+                        let t0 = Instant::now();
+                        let res = if already_loaded {
+                            Ok((true, 0u64))
+                        } else {
+                            load_model(&mut engine, &metrics)
+                                .map(|()| (false, t0.elapsed().as_millis() as u64))
+                        };
+                        last_active = Instant::now();
+                        metrics
+                            .last_activity_epoch_ms
+                            .store(now_unix_ms(), Ordering::Relaxed);
+                        for reply in pending_warmups.drain(..) {
+                            let _ = reply.send(res.clone());
+                        }
+                    }
                     if rx_disconnected {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                         break;
@@ -2327,6 +2384,22 @@ fn spawn_gpu_worker(
                         Ok(WorkerCmd::Unload(reply)) => {
                             unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                             let _ = reply.send(current_phys_footprint_bytes());
+                            continue;
+                        }
+                        Ok(WorkerCmd::Warmup(reply)) => {
+                            let already_loaded = engine.is_some();
+                            let t0 = Instant::now();
+                            let res = if already_loaded {
+                                Ok((true, 0u64))
+                            } else {
+                                load_model(&mut engine, &metrics)
+                                    .map(|()| (false, t0.elapsed().as_millis() as u64))
+                            };
+                            last_active = Instant::now();
+                            metrics
+                                .last_activity_epoch_ms
+                                .store(now_unix_ms(), Ordering::Relaxed);
+                            let _ = reply.send(res);
                             continue;
                         }
                         Ok(WorkerCmd::Generate(job)) => {
@@ -2358,6 +2431,13 @@ fn spawn_gpu_worker(
                     match rx.try_recv() {
                         Ok(WorkerCmd::Generate(job)) => pending_jobs.push_back(job),
                         Ok(WorkerCmd::Unload(reply)) => pending_unloads.push(reply),
+                        Ok(WorkerCmd::Warmup(reply)) => {
+                            if engine.is_some() {
+                                let _ = reply.send(Ok((true, 0u64)));
+                            } else {
+                                pending_warmups.push(reply);
+                            }
+                        }
                         Err(std_mpsc::TryRecvError::Empty) => break,
                         Err(std_mpsc::TryRecvError::Disconnected) => {
                             rx_disconnected = true;
@@ -2854,8 +2934,49 @@ fn build_models_response(model_id: &str, max_batch: usize, loaded: bool, vision:
 async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     let max_batch = st.metrics.max_batch;
     let loaded = st.metrics.loaded.load(Ordering::Relaxed);
-    let vision = st.metrics.vision_loaded.load(Ordering::Relaxed);
+    let vision = st.metrics.vision_loaded.load(Ordering::Relaxed) || (!loaded && st.vision_capable);
     Json(build_models_response(&st.model_id, max_batch, loaded, vision))
+}
+
+async fn handle_warmup(State(st): State<AppState>) -> Response {
+    if st.metrics.loaded.load(Ordering::Relaxed) {
+        return Json(json!({
+            "status": "loaded",
+            "loaded": true,
+            "already_warm": true,
+            "elapsed_ms": 0,
+            "supports_vision": st.metrics.vision_loaded.load(Ordering::Relaxed),
+        }))
+        .into_response();
+    }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if st.worker_tx.send(WorkerCmd::Warmup(reply_tx)).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "GPU worker unavailable"})),
+        )
+            .into_response();
+    }
+    match reply_rx.await {
+        Ok(Ok((already_warm, elapsed_ms))) => Json(json!({
+            "status": "loaded",
+            "loaded": true,
+            "already_warm": already_warm,
+            "elapsed_ms": elapsed_ms,
+            "supports_vision": st.metrics.vision_loaded.load(Ordering::Relaxed),
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Warmup failed"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_unload(State(st): State<AppState>) -> Response {
@@ -3523,6 +3644,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let idle_secs = cfg.idle_unload_secs;
     let default_speculative = cfg.speculative;
     let default_system_prompt = cfg.default_system_prompt.clone();
+    let vision_capable = !cfg.no_vision
+        && (cfg.vision_dir.is_some()
+            || crate::vision::discover_qwen4_vision_path(&cfg.model_dir).is_some());
     let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
 
     let state = AppState {
@@ -3531,6 +3655,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         thinking_default,
         default_speculative,
         default_system_prompt,
+        vision_capable,
         tokenizer,
         worker_tx,
         metrics,
@@ -3545,6 +3670,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         let app = Router::new()
             .route("/health", get(handle_health))
             .route("/v1/models", get(handle_models))
+            .route("/v1/warmup", post(handle_warmup))
             .route("/v1/unload", post(handle_unload))
             .route("/v1/chat/completions", post(handle_chat_completions))
             .route("/v1/completions", post(handle_completions))

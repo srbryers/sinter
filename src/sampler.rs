@@ -29,6 +29,10 @@ impl Default for SamplingParams {
 pub struct Sampler {
     params: SamplingParams,
     rng_state: u64,
+    seen_set: HashSet<u32>,
+    seen_synced_len: usize,
+    seen_first_tok: Option<u32>,
+    seen_last_tok: Option<u32>,
 }
 
 impl Sampler {
@@ -43,6 +47,32 @@ impl Sampler {
         Self {
             params,
             rng_state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            seen_set: HashSet::new(),
+            seen_synced_len: 0,
+            seen_first_tok: None,
+            seen_last_tok: None,
+        }
+    }
+
+    /// Incrementally sync `self.seen_set` with `recent_tokens` in O(1) amortized time
+    /// when tokens are appended during decode, falling back to a clean rebuild if a
+    /// caller passes a different slice.
+    fn sync_seen(&mut self, recent_tokens: &[u32]) {
+        let can_extend = recent_tokens.len() >= self.seen_synced_len
+            && (self.seen_synced_len == 0
+                || (recent_tokens.first().copied() == self.seen_first_tok
+                    && recent_tokens[self.seen_synced_len - 1]
+                        == self.seen_last_tok.unwrap_or(u32::MAX)));
+        if !can_extend {
+            self.seen_set.clear();
+            self.seen_synced_len = 0;
+        }
+        if recent_tokens.len() > self.seen_synced_len {
+            self.seen_set
+                .extend(recent_tokens[self.seen_synced_len..].iter().copied());
+            self.seen_synced_len = recent_tokens.len();
+            self.seen_first_tok = recent_tokens.first().copied();
+            self.seen_last_tok = recent_tokens.last().copied();
         }
     }
 
@@ -66,7 +96,7 @@ impl Sampler {
     /// Compute the filtered, normalized target probability distribution `(token_id, prob)` (summing to 1.0).
     /// Returns `Err(argmax_id)` for greedy / zero-temperature shortcuts.
     fn build_filtered_probs(
-        &self,
+        &mut self,
         logits: &[f32],
         gpu_argmax: u32,
         recent_tokens: &[u32],
@@ -84,26 +114,21 @@ impl Sampler {
             (self.params.repetition_penalty - 1.0).abs() >= 1e-5 && !recent_tokens.is_empty();
         let apply_pres = self.params.presence_penalty.abs() >= 1e-5 && !recent_tokens.is_empty();
         let apply_pen = apply_rep || apply_pres;
+        if apply_pen {
+            self.sync_seen(recent_tokens);
+        }
 
-        let seen: Option<HashSet<u32>> = if apply_pen {
-            Some(recent_tokens.iter().copied().collect())
-        } else {
-            None
-        };
+        let rep = self.params.repetition_penalty;
+        let pres = self.params.presence_penalty;
+        let seen_ref = &self.seen_set;
         let adjust = |raw: f32, id: u32| -> f32 {
             let mut v = raw;
-            if let Some(ref set) = seen {
-                if set.contains(&id) {
-                    if apply_rep {
-                        v = if v > 0.0 {
-                            v / self.params.repetition_penalty
-                        } else {
-                            v * self.params.repetition_penalty
-                        };
-                    }
-                    if apply_pres {
-                        v -= self.params.presence_penalty;
-                    }
+            if apply_pen && seen_ref.contains(&id) {
+                if apply_rep {
+                    v = if v > 0.0 { v / rep } else { v * rep };
+                }
+                if apply_pres {
+                    v -= pres;
                 }
             }
             v
@@ -115,47 +140,89 @@ impl Sampler {
             256.min(logits.len())
         };
 
-        let mut max_l = f32::NEG_INFINITY;
-        let mut max_i = gpu_argmax as usize;
-        if !apply_pen {
-            max_l = logits[max_i];
-        } else if self.params.repetition_penalty >= 1.0
-            && self.params.presence_penalty >= 0.0
-            && !seen.as_ref().unwrap().contains(&gpu_argmax)
-        {
-            // Non-boosting penalties cannot raise any other token above an unpenalized argmax!
-            max_l = logits[max_i];
-        } else {
-            for (i, &val) in logits.iter().enumerate() {
-                let v = adjust(val, i as u32);
-                if v > max_l {
-                    max_l = v;
-                    max_i = i;
+        let non_boosting = !apply_pen || (rep >= 1.0 && pres >= 0.0);
+        let max_i = gpu_argmax as usize;
+
+        // Fast exact single-pass path when penalties cannot boost any token above its raw logit:
+        // `adjust(logits[gpu_argmax], gpu_argmax)` is a guaranteed lower bound on the true
+        // penalized maximum, so any token with `raw < lower_bound - 16*T` is strictly outside
+        // the softmax support without ever probing `seen_set`.
+        if non_boosting {
+            let argmax_adj = adjust(logits[max_i], gpu_argmax);
+            if self.params.temperature <= 1e-5 {
+                if !apply_pen || !seen_ref.contains(&gpu_argmax) {
+                    return Err(gpu_argmax);
                 }
+                let mut best_v = argmax_adj;
+                let mut best_i = max_i;
+                for (i, &raw) in logits.iter().enumerate() {
+                    if raw <= best_v {
+                        continue;
+                    }
+                    let v = adjust(raw, i as u32);
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+                return Err(best_i as u32);
+            }
+
+            let safe_thresh = argmax_adj - 16.0 * self.params.temperature;
+            let mut cands: Vec<(u32, f32)> = Vec::with_capacity(k_limit.max(64));
+            let mut exact_max = f32::NEG_INFINITY;
+            for (i, &raw) in logits.iter().enumerate() {
+                if raw < safe_thresh {
+                    continue;
+                }
+                let v = if apply_pen { adjust(raw, i as u32) } else { raw };
+                if v > exact_max {
+                    exact_max = v;
+                }
+                cands.push((i as u32, v));
+            }
+            if cands.is_empty() {
+                return Err(gpu_argmax);
+            }
+            let exact_thresh = exact_max - 16.0 * self.params.temperature;
+            cands.retain(|&(_, v)| v >= exact_thresh);
+            return self.finalize_probs(cands, k_limit, inv_temp, gpu_argmax);
+        }
+
+        // General path (boosting penalties: rep < 1.0 or pres < 0.0).
+        let mut max_l = f32::NEG_INFINITY;
+        let mut best_i = max_i;
+        for (i, &val) in logits.iter().enumerate() {
+            let v = adjust(val, i as u32);
+            if v > max_l {
+                max_l = v;
+                best_i = i;
             }
         }
-
         if self.params.temperature <= 1e-5 {
-            return Err(max_i as u32);
+            return Err(best_i as u32);
         }
-
         let thresh = max_l - 16.0 * self.params.temperature;
-        let can_skip_raw = !apply_pen
-            || (self.params.repetition_penalty >= 1.0 && self.params.presence_penalty >= 0.0);
         let mut cands: Vec<(u32, f32)> = Vec::with_capacity(k_limit.max(64));
         for (i, &raw) in logits.iter().enumerate() {
-            if can_skip_raw && raw < thresh {
-                continue;
-            }
-            let v = if apply_pen { adjust(raw, i as u32) } else { raw };
+            let v = adjust(raw, i as u32);
             if v >= thresh {
                 cands.push((i as u32, v));
             }
         }
-        if cands.is_empty() {
-            return Err(max_i as u32);
-        }
+        self.finalize_probs(cands, k_limit, inv_temp, best_i as u32)
+    }
 
+    fn finalize_probs(
+        &self,
+        mut cands: Vec<(u32, f32)>,
+        k_limit: usize,
+        inv_temp: f32,
+        fallback_id: u32,
+    ) -> Result<Vec<(u32, f32)>, u32> {
+        if cands.is_empty() {
+            return Err(fallback_id);
+        }
         cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         if cands.len() > k_limit {
             cands.truncate(k_limit);
@@ -176,7 +243,11 @@ impl Sampler {
 
         if self.params.min_p > 0.0 {
             let p_cut = probs[0].1 * self.params.min_p;
-            let keep = probs.iter().position(|&(_, p)| p < p_cut).unwrap_or(probs.len()).max(1);
+            let keep = probs
+                .iter()
+                .position(|&(_, p)| p < p_cut)
+                .unwrap_or(probs.len())
+                .max(1);
             probs.truncate(keep);
         }
 
@@ -295,5 +366,31 @@ mod tests {
         assert_eq!(with_pen.sample(&logits, 2, &[2, 2, 2]), 5);
         // Unseen tokens are untouched.
         assert_eq!(with_pen.sample(&logits, 2, &[7]), 2);
+    }
+
+    #[test]
+    fn fast_single_pass_penalized_probs_match_when_argmax_is_seen() {
+        let mut logits = vec![-20.0f32; 64];
+        logits[3] = 10.0; // seen argmax -> penalized down to 8.5
+        logits[9] = 9.2; // unseen -> becomes new true max (9.2)
+        logits[12] = 8.8; // unseen -> second highest
+
+        let mut sampler = Sampler::new(SamplingParams {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 1.5,
+            seed: Some(7),
+        });
+        let probs = sampler
+            .build_filtered_probs(&logits, 3, &[3, 1, 2])
+            .expect("non-greedy probs");
+        assert_eq!(probs[0].0, 9, "unseen token 9 must outrank seen argmax 3");
+        assert_eq!(probs[1].0, 12);
+        assert_eq!(probs[2].0, 3);
+        let sum: f32 = probs.iter().map(|&(_, p)| p).sum();
+        assert!((sum - 1.0).abs() < 1e-4, "probabilities must sum to 1: {sum}");
     }
 }

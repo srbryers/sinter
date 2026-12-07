@@ -7,10 +7,7 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLAllocation, MTLBuffer,
-    MTLComputePipelineState, MTLResidencySet,
-};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 use serde_json::Value;
 
 use crate::config::Qwen4Config;
@@ -525,10 +522,8 @@ impl Qwen4MtpWeights {
         enc.endEncoding();
         ctx.submit_and_wait4(&cb)?;
 
-        let stg_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*stg_buf);
-        ctx.residency_set.removeAllocation(stg_alloc);
-        let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-        ctx.residency_set.removeAllocation(args_alloc);
+        ctx.residency_set.remove_buffer(&stg_buf);
+        ctx.residency_set.remove_buffer(&args_buf);
         ctx.commit_residency();
 
         let base = priv_buf.gpuAddress();
@@ -803,10 +798,8 @@ impl Qwen4MtpWeights {
         enc.endEncoding();
         ctx.submit_and_wait4(&cb)?;
 
-        let stg_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*stg_buf);
-        ctx.residency_set.removeAllocation(stg_alloc);
-        let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-        ctx.residency_set.removeAllocation(args_alloc);
+        ctx.residency_set.remove_buffer(&stg_buf);
+        ctx.residency_set.remove_buffer(&args_buf);
         ctx.commit_residency();
 
         let base = priv_buf.gpuAddress();

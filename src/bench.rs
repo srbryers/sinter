@@ -3,13 +3,12 @@ use std::time::Instant;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLResidencySet,
-    MTLResourceOptions, MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
+    MTLComputeCommandEncoder, MTLComputePipelineState,
 };
 use serde::Serialize;
 
-use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, DeviceSummary, Metal4Context};
+use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, ComputeEncoder, DeviceSummary, Metal4Context};
 
 const PHASE0_SHADER: &str = include_str!("../shaders/phase0.metal");
 
@@ -138,6 +137,7 @@ pub struct DeltaNetBenchResult {
 #[derive(Debug, Serialize)]
 pub struct Phase0Report {
     pub device_name: String,
+    pub backend: String,
     pub supports_apple9: bool,
     pub supports_metal4: bool,
     pub persistent_api_supported: bool,
@@ -298,12 +298,7 @@ fn fill_args<T: Copy>(ctx: &Metal4Context, val: T) -> Result<Retained<ProtocolOb
 }
 
 fn alloc_private_filled(ctx: &Metal4Context, bytes: usize, tag: u8) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
-    let buf = ctx
-        .device
-        .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModePrivate)
-        .ok_or_else(|| format!("Failed to allocate private {bytes} bytes"))?;
-    let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*buf);
-    ctx.residency_set.addAllocation(alloc);
+    let buf = ctx.alloc_private(bytes)?;
     let cb = ctx.new_command_buffer3()?;
     let blit = cb.blitCommandEncoder().ok_or("blitCommandEncoder failed")?;
     blit.fillBuffer_range_value(&buf, objc2_foundation::NSRange::new(0, bytes), tag);
@@ -334,7 +329,7 @@ fn time_differential<F>(
     mut encode_once: F,
 ) -> Result<(f64, f64, f64), String>
 where
-    F: FnMut(&Metal4Context, &ProtocolObject<dyn MTL4ComputeCommandEncoder>),
+    F: FnMut(&Metal4Context, &ComputeEncoder),
 {
     let mut t1_vec = Vec::with_capacity(samples);
     let mut t3_vec = Vec::with_capacity(samples);
@@ -1127,8 +1122,8 @@ fn bench_bandwidth_suite(
     ctx.reset_residency();
 
     let raw_priv_buf = alloc_private_filled(ctx, total_bytes as usize, 0x5A)?;
-    ctx.residency_set.addAllocation(ProtocolObject::from_ref(&*raw_out));
-    ctx.residency_set.addAllocation(ProtocolObject::from_ref(&*raw_args));
+    ctx.residency_set.add_buffer(&raw_out);
+    ctx.residency_set.add_buffer(&raw_args);
     ctx.commit_residency();
     let (_, raw_p_diff, _) = time_differential(ctx, 3, 10, |c, enc| {
         enc.setComputePipelineState(p_raw);
@@ -1210,7 +1205,7 @@ fn bench_bandwidth_suite(
         p_bufs.push(p);
     }
     for buf in [&xs_buf, &xg_buf, &y_buf, &args] {
-        ctx.residency_set.addAllocation(ProtocolObject::from_ref(&**buf));
+        ctx.residency_set.add_buffer(buf);
     }
     ctx.commit_residency();
 
@@ -1266,7 +1261,7 @@ fn bench_bandwidth_suite(
         pp_bufs.push(alloc_private_filled(ctx, packed_bytes_chunk, (c + 1) as u8)?);
     }
     for buf in [&xs_buf, &xg_buf, &y_buf, &args] {
-        ctx.residency_set.addAllocation(ProtocolObject::from_ref(&**buf));
+        ctx.residency_set.add_buffer(buf);
     }
     ctx.commit_residency();
 
@@ -1580,10 +1575,10 @@ fn bench_persistent_moe_40layers(
         }
     }
     for buf in [&xa_buf, &xb_buf, &inter_buf, &bar_buf, &weights_buf, &args40, &args80, &layers_buf] {
-        ctx.residency_set.addAllocation(ProtocolObject::from_ref(&**buf));
+        ctx.residency_set.add_buffer(buf);
     }
     for ib in &ids_bufs {
-        ctx.residency_set.addAllocation(ProtocolObject::from_ref(&**ib));
+        ctx.residency_set.add_buffer(ib);
     }
     ctx.commit_residency();
 
@@ -1873,6 +1868,7 @@ pub fn run_phase0() -> Result<Phase0Report, String> {
 
     Ok(Phase0Report {
         device_name: summary.name,
+        backend: summary.backend.display_label().to_string(),
         supports_apple9: summary.supports_apple9,
         supports_metal4: summary.supports_metal4,
         persistent_api_supported: summary.persistent_api_supported,

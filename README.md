@@ -297,6 +297,7 @@ sinter --version                         Print version
 | `--abliterate` | off | Load-time Metal 4 abliteration (`--abliterate-strength`, `--abliterate-surgical`, `--abliterate-experts`) |
 | `--loop-adapter <path-or-repo>` | off | Qwen4 recurrent-depth adapter (`--loop-depth`, `--loopcd-omega`, `--echolock-thresh`) |
 | `--tgs <n>` | auto | Override auto-scaled persistent threadgroup count |
+| `--metal3` | auto | Force Metal 3 fallback backend (auto-enabled on macOS 14/15; or `SINTER_METAL3=1`) |
 | `--bench-qwen4` / `--bench-autoresearch` | — | Run built-in 4-workload exact-match benchmark suites |
 | `--xray` / `--phase0` / `--ref <dir>` | — | Stage-by-stage GPU timing X-ray, Metal 4 microbenchmarks, or MLX parity test |
 
@@ -306,7 +307,7 @@ sinter --version                         Print version
 
 ## Requirements
 
-- **Apple Silicon Mac** with **Metal 4** (macOS 26+).
+- **Apple Silicon Mac** with **Metal 4** (macOS 26+) or automatic **Metal 3 fallback** (macOS 14/15). Pass `--metal3` (or `SINTER_METAL3=1`) to force Metal 3 mode explicitly.
 - **Memory:** 32 GB+ unified memory for 35B MoE models (48 GB+ recommended); 8 GB+ for 0.6B–4B dense models.
 - **Dependencies:** None for prebuilt binaries; Rust 2024 toolchain only when building from source.
 

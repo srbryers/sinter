@@ -8,13 +8,12 @@ use std::time::Instant;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLBlitCommandEncoder,
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputePipelineState,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputePipelineState,
 };
 use serde_json::Value;
 
 use crate::config::Qwen4Config;
-use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
+use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, ComputeEncoder, Metal4Context};
 
 const DFLASH2_SHADER: &str = include_str!("../shaders/dflash2.metal");
 const MAX_COMMIT_CHUNK: usize = 1024;
@@ -1102,7 +1101,7 @@ impl Dflash2State {
     pub fn encode_commit_offset(
         &mut self,
         ctx: &mut Metal4Context,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         arg_slot: &mut usize,
         taps_buf: &ProtocolObject<dyn MTLBuffer>,
         taps_row_offset: usize,
@@ -1296,7 +1295,7 @@ impl Dflash2State {
     pub fn encode_draft_with_conf(
         &mut self,
         ctx: &mut Metal4Context,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         arg_slot: &mut usize,
         anchor_tok: u32,
         pos: u32,

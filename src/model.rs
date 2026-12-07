@@ -4,14 +4,11 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTLBuffer, MTLComputePipelineState, MTL4CommandBuffer, MTL4CommandEncoder,
-    MTL4ComputeCommandEncoder,
-};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ModelConfig;
-use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
+use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, ComputeEncoder, Metal4Context};
 use crate::mtp::{MtpBatchArgs, MtpSnapshot, MtpState, MtpStepArgs};
 use crate::weights::{AttnWeights, QWeight, Qwen36Weights};
 
@@ -1529,7 +1526,7 @@ impl Qwen36Engine {
 
     fn encode_prefill_q4_mma(
         &self,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         qw: &QWeight,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
         out: &ProtocolObject<dyn MTLBuffer>,
@@ -1835,7 +1832,7 @@ impl Qwen36Engine {
 
     fn encode_q4_pre(
         &self,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         qw: &QWeight,
         out: &ProtocolObject<dyn MTLBuffer>,
         args: &ProtocolObject<dyn MTLBuffer>,
@@ -1851,7 +1848,7 @@ impl Qwen36Engine {
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(tgs, 1, 1), mtl_size(128, 1, 1));
     }
 
-    fn encode_lm_head_argmax(&self, enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>) {
+    fn encode_lm_head_argmax(&self, enc: &ComputeEncoder) {
         self.encode_q4_pre(enc, &self.weights.lm_head, &self.scratch.logits, &self.static_args.mv_vocab_2048);
         self.ctx.barrier_dispatch(enc);
         self.encode_argmax(enc);
@@ -1859,7 +1856,7 @@ impl Qwen36Engine {
 
     fn encode_rmsnorm(
         &self,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         norm_w_addr: u64,
     ) {
         enc.setComputePipelineState(&self.p_rmsnorm);
@@ -1873,7 +1870,7 @@ impl Qwen36Engine {
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
     }
 
-    fn encode_argmax(&self, enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>) {
+    fn encode_argmax(&self, enc: &ComputeEncoder) {
         enc.setComputePipelineState(&self.p_argmax_part);
         self.ctx.bind_buf(&self.scratch.logits, 0, 0);
         self.ctx.bind_buf(&self.scratch.argmax_part_val, 0, 1);
@@ -1894,7 +1891,7 @@ impl Qwen36Engine {
 
     fn encode_layer_attn(
         &self,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         layer_idx: usize,
         dn_idx: usize,
         fa_idx: usize,
@@ -2027,7 +2024,7 @@ impl Qwen36Engine {
 
     fn encode_layer_mlp(
         &self,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         layer_idx: usize,
     ) {
         let lw = &self.weights.layers[layer_idx];
@@ -2177,7 +2174,7 @@ impl Qwen36Engine {
         self.refresh_commit_descriptors();
     }
 
-    fn encode_pending_dn_commit(&mut self, enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>) -> bool {
+    fn encode_pending_dn_commit(&mut self, enc: &ComputeEncoder) -> bool {
         if !self.pending_dn_commit {
             return false;
         }
@@ -3923,7 +3920,7 @@ impl Qwen36Engine {
         let n_warm = 3usize;
         let n_runs = 15usize;
 
-        let mut measure = |label: &str, mut f: Box<dyn FnMut(&mut Qwen36Engine, &ProtocolObject<dyn MTL4ComputeCommandEncoder>)>| -> Result<f64, String> {
+        let mut measure = |label: &str, mut f: Box<dyn FnMut(&mut Qwen36Engine, &ComputeEncoder)>| -> Result<f64, String> {
             let mut times = Vec::with_capacity(n_runs);
             for i in 0..(n_warm + n_runs) {
                 let cb = self.ctx.new_command_buffer4()?;

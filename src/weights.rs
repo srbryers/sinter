@@ -7,10 +7,7 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLAllocation, MTLBuffer,
-    MTLResidencySet,
-};
+use objc2_metal::MTLBuffer;
 use serde_json::Value;
 
 use crate::config::ModelConfig;
@@ -692,14 +689,12 @@ impl Qwen36Weights {
 
             let staging_rs = ctx.new_residency_set(staging_bufs.len() + 2)?;
             for b in staging_bufs {
-                let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&***b);
-                staging_rs.addAllocation(alloc);
+                staging_rs.add_buffer(b);
             }
             let args_buf = ctx.alloc_shared_untracked((planner.jobs.len() * 16).max(256))?;
-            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-            staging_rs.addAllocation(args_alloc);
+            staging_rs.add_buffer(&args_buf);
             staging_rs.commit();
-            staging_rs.requestResidency();
+            staging_rs.request_residency();
             ctx.commit_residency();
 
             {
@@ -861,7 +856,7 @@ impl Qwen36Weights {
                 ctx.submit_and_wait4(&cb)?;
             }
 
-            staging_rs.removeAllAllocations();
+            staging_rs.remove_all();
             staging_rs.commit();
             drop(args_buf);
             drop(staging_rs);
@@ -1325,16 +1320,14 @@ impl Qwen36Weights {
                 *(args_buf.contents().as_ptr() as *mut u32) = (alloc_sz / 4) as u32;
             }
             let staging_rs = ctx.new_residency_set(4)?;
-            let stage_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**stage_buf);
-            staging_rs.addAllocation(stage_alloc);
-            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-            staging_rs.addAllocation(args_alloc);
+            staging_rs.add_buffer(stage_buf);
+            staging_rs.add_buffer(&args_buf);
             staging_rs.commit();
-            staging_rs.requestResidency();
+            staging_rs.request_residency();
             ctx.commit_residency();
 
             let cb = ctx.new_command_buffer4()?;
-            cb.useResidencySet(&staging_rs);
+            cb.use_residency_set(&staging_rs);
             let enc = cb.computeCommandEncoder().ok_or("hybrid gguf copy encoder failed")?;
             enc.setComputePipelineState(&p_copy_u32);
             ctx.bind_addr(stage_buf.gpuAddress(), 0);
@@ -1348,7 +1341,7 @@ impl Qwen36Weights {
             enc.endEncoding();
             ctx.submit_and_wait4(&cb)?;
 
-            staging_rs.removeAllAllocations();
+            staging_rs.remove_all();
             staging_rs.commit();
             drop(args_buf);
             drop(staging_rs);

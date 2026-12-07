@@ -9,14 +9,11 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLAllocation, MTLBuffer,
-    MTLComputePipelineState, MTLResidencySet,
-};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 use serde_json::Value;
 
 use crate::config::Qwen4Config;
-use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
+use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, ComputeEncoder, Metal4Context};
 use crate::model::{SharedKvPage, StateSnapshot};
 use crate::mtp::{choose_mtp_vocab_limit, MtpDraftCand};
 use crate::qwen4_mtp::{Q4MtpBatchArgs, Qwen4MtpState};
@@ -1328,10 +1325,8 @@ impl<'a> ArenaLoader<'a> {
         enc.endEncoding();
         self.ctx.submit_and_wait4(&cb)?;
 
-        let stg_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*stg_buf);
-        self.ctx.residency_set.removeAllocation(stg_alloc);
-        let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-        self.ctx.residency_set.removeAllocation(args_alloc);
+        self.ctx.residency_set.remove_buffer(&stg_buf);
+        self.ctx.residency_set.remove_buffer(&args_buf);
         self.ctx.residency_set.commit();
 
         let base_addr = priv_buf.gpuAddress();
@@ -2116,10 +2111,8 @@ impl Qwen4Weights {
             );
             enc.endEncoding();
             ctx.submit_and_wait4(&cb)?;
-            let stg_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*stg_buf);
-            ctx.residency_set.removeAllocation(stg_alloc);
-            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-            ctx.residency_set.removeAllocation(args_alloc);
+            ctx.residency_set.remove_buffer(&stg_buf);
+            ctx.residency_set.remove_buffer(&args_buf);
             ctx.residency_set.commit();
             let base = priv_buf.gpuAddress();
             total_weight_bytes += sz as u64;
@@ -6567,7 +6560,7 @@ impl Qwen4Engine {
 
     fn encode_spec_fast(
         &self,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         b: usize,
         pos0: u32,
         stage_mask: u32,
@@ -6714,7 +6707,7 @@ impl Qwen4Engine {
 
     fn encode_multi_slot_fast(
         &self,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        enc: &ComputeEncoder,
         b: usize,
         max_slot_pos: u32,
         stage_mask: u32,
@@ -10907,7 +10900,7 @@ mod tests {
             buf_slice_mut::<u32>(&qsa_blocks, 256 * 512)[i] = (i % 512) as u32;
         }
 
-        let mut time_op = |label: &str, mult: usize, f: &mut dyn FnMut(&mut Metal4Context, &ProtocolObject<dyn MTL4ComputeCommandEncoder>)| -> f64 {
+        let mut time_op = |label: &str, mult: usize, f: &mut dyn FnMut(&mut Metal4Context, &ComputeEncoder)| -> f64 {
             // Warmup + 3 timed runs
             for run in 0..4 {
                 let t0 = std::time::Instant::now();

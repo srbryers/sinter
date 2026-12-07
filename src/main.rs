@@ -193,7 +193,8 @@ fn print_usage() {
          \t--loop-depth <n>         Recurrent loop depth T for --loop-adapter: 2 or 3 (default: 3)\n\
          \t--loopcd-omega <f>       Optional LoopCD-Hidden extrapolation weight (default: 0.0; e.g. 0.15)\n\
          \t--echolock-thresh <f>    Optional EchoLock adaptive T=2/T=3 halting threshold (default: 0.0; e.g. 0.25)\n\
-         \t--tgs <n>                Override auto-scaled persistent threadgroup count",
+         \t--tgs <n>                Override auto-scaled persistent threadgroup count\n\
+         \t--metal3                 Force Metal 3 fallback backend (auto-enabled on macOS 14/15; or SINTER_METAL3=1)",
         weights::DEFAULT_MODEL_REPO
     );
 }
@@ -208,6 +209,10 @@ fn main() {
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("sinter {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
+    }
+
+    if args.iter().any(|a| a == "--metal3") {
+        metal4::set_force_metal3(true);
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("pull") {
@@ -512,8 +517,9 @@ fn main() {
 
         let mut engine = moe::MoeEngine::load(&model_dir, 2048).expect("MoeEngine::load failed");
         println!(
-            "Model={} | {} | weights={:.3} GB ({:.2}s) | {} GPU cores ({} TGs)",
+            "Model={} | Backend: {} | {} | weights={:.3} GB ({:.2}s) | {} GPU cores ({} TGs)",
             model_id,
+            engine.ctx.backend.display_label(),
             engine.cfg.summary_line(),
             engine.total_weight_bytes() as f64 / 1e9,
             engine.weights.load_seconds,
@@ -611,6 +617,7 @@ fn main() {
             }
         });
         let ctx = metal4::Metal4Context::new().expect("Metal4Context");
+        println!("Backend: {}", ctx.backend.display_label());
         let mut eng = qwen4::Qwen4Engine::new_with_loop(ctx, &model_dir, cfg, max_seq, qwen4_loop.as_ref())
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4Engine::new_with_loop failed: {e}");
@@ -677,8 +684,9 @@ fn main() {
             return;
         }
         println!(
-            "Model={} | {} | weights={:.3} GB ({:.2}s) | {} GPU cores ({} TGs)",
+            "Model={} | Backend: {} | {} | weights={:.3} GB ({:.2}s) | {} GPU cores ({} TGs)",
             model_id,
+            engine.ctx.backend.display_label(),
             engine.cfg.summary_line(),
             engine.total_weight_bytes() as f64 / 1e9,
             engine.weights.load_seconds,
@@ -886,8 +894,9 @@ fn run_phase0_cli(out_path: PathBuf) {
         Ok(report) => {
             println!("=== Sinter Phase 0 (All-Out): Metal 4 Persistent + Pre-Scaled Shiftless Q4 ===");
             println!(
-                "Device: {} | Apple9={} | Metal4={} | PersistentAPI={} | WorkingSet={} MB",
+                "Device: {} | Backend: {} | Apple9={} | Metal4={} | PersistentAPI={} | WorkingSet={} MB",
                 report.device_name,
+                report.backend,
                 report.supports_apple9,
                 report.supports_metal4,
                 report.persistent_api_supported,

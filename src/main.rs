@@ -171,6 +171,8 @@ fn print_usage() {
          \t--abliterate-strength <f> Refusal orthogonalization strength (default: 1.0)\n\
          \t--abliterate-experts     Also orthogonalize 3D MoE expert down_proj weights during abliteration\n\
          \t--system-prompt <text>   Default system prompt injected when a request omits a system message\n\
+         \t--presence-penalty <f>   Default presence_penalty when request omits it (Qwen thinking defaults to 1.5 at temp>0; pass 0 to disable)\n\
+         \t--thinking-budget <n>    Default thinking token cap when request omits thinking_budget (closes cleanly via </think>)\n\
          \t--mtp <path-or-repo>     MTP draft head directory or HF repo ID (auto-extracts Qwen4 MTP via Range)\n\
          \t--dflash <path-or-repo>  DFlash2 block-diffusion drafter dir or HF repo (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)\n\
          \t--dflash-full-head       Use full 248K DFlash2 draft head instead of compact 65K + 512-tok supplement\n\
@@ -434,6 +436,11 @@ fn main() {
         });
 
         let default_system_prompt = flag_val(&args, "--system-prompt");
+        let default_presence_penalty: Option<f32> = flag_val(&args, "--presence-penalty")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite());
+        let default_thinking_budget: Option<usize> = flag_val(&args, "--thinking-budget")
+            .and_then(|s| s.parse::<usize>().ok());
         let no_disk_prefix_cache = args.iter().any(|a| a == "--no-disk-prefix-cache");
         let prefix_cache_dir = if no_disk_prefix_cache {
             None
@@ -488,6 +495,8 @@ fn main() {
             kv_int8,
             qwen4_loop,
             default_system_prompt,
+            default_presence_penalty,
+            default_thinking_budget,
             prefix_cache_dir,
             prefix_cache_max_gb,
         };

@@ -422,6 +422,8 @@ pub struct ServerConfig {
     pub kv_int8: bool,
     pub qwen4_loop: Option<Qwen4LoopOptions>,
     pub default_system_prompt: Option<String>,
+    pub default_presence_penalty: Option<f32>,
+    pub default_thinking_budget: Option<usize>,
     pub prefix_cache_dir: Option<PathBuf>,
     pub prefix_cache_max_gb: u64,
 }
@@ -448,8 +450,11 @@ struct AppState {
     model_id: String,
     chat_format: ChatFormat,
     thinking_default: bool,
+    is_qwen_thinking_model: bool,
     default_speculative: bool,
     default_system_prompt: Option<String>,
+    default_presence_penalty: Option<f32>,
+    default_thinking_budget: Option<usize>,
     vision_capable: bool,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -563,6 +568,8 @@ struct ActiveSlot {
     sampler: Sampler,
     generated_ids: Vec<u32>,
     think_tokens_used: usize,
+    thinking_tokens_start: usize,
+    thinking_loop_detected: bool,
     has_non_empty_content: bool,
     splitter: StreamTextSplitter,
     full_content_so_far: String,
@@ -583,6 +590,81 @@ struct ActiveSlot {
     spec_drafted: usize,
     spec_accepted: usize,
     done: bool,
+}
+
+/// Alibaba Qwen team's recommended thinking-mode `presence_penalty` for Qwen4 / Qwen3.5 / Qwen3.6
+/// at `temperature > 0.0` to prevent degenerate repetition loops inside `<think>`.
+const QWEN_THINKING_DEFAULT_PRESENCE_PENALTY: f32 = 1.5;
+
+/// Conservative degenerate thinking-loop detector parameters:
+/// triggers ONLY inside `<think>` at `temperature > 0.0` when the tail ends with 4 strictly
+/// consecutive, token-for-token identical blocks of length `16..=128` (`64..=512` tokens).
+/// Any exact shorter cycle of period `1..=15` also has a multiple in `16..=30`, so this O(1)
+/// check catches all exact periodic thinking loops of period `1..=128` with zero false positives.
+const THINKING_LOOP_MIN_BLOCK: usize = 16;
+const THINKING_LOOP_MAX_BLOCK: usize = 128;
+const THINKING_LOOP_REPEATS: usize = 4;
+
+fn resolve_presence_penalty(
+    req_presence: Option<f32>,
+    req_repetition: Option<f32>,
+    server_default: Option<f32>,
+    temperature: f32,
+    started_in_thinking: bool,
+    is_qwen_thinking_model: bool,
+) -> f32 {
+    if let Some(p) = req_presence {
+        return p;
+    }
+    // Greedy (`temp <= 1e-5`) MUST stay 100% lossless exact parity unless the caller
+    // explicitly passed `presence_penalty` in the request.
+    if temperature <= 1e-5 {
+        return 0.0;
+    }
+    if let Some(p) = server_default {
+        return p;
+    }
+    if started_in_thinking && is_qwen_thinking_model && req_repetition.is_none() {
+        return QWEN_THINKING_DEFAULT_PRESENCE_PENALTY;
+    }
+    0.0
+}
+
+fn resolve_thinking_budget(
+    req_top_level: Option<usize>,
+    req_nested: Option<usize>,
+    server_default: Option<usize>,
+) -> Option<usize> {
+    req_top_level.or(req_nested).or(server_default)
+}
+
+fn should_detect_thinking_loop(in_thinking: bool, temperature: f32) -> bool {
+    in_thinking && temperature > 1e-5
+}
+
+fn detect_thinking_repetition_loop(think_tokens: &[u32]) -> bool {
+    let n = think_tokens.len();
+    if n < THINKING_LOOP_MIN_BLOCK * THINKING_LOOP_REPEATS {
+        return false;
+    }
+    let max_p = (n / THINKING_LOOP_REPEATS).min(THINKING_LOOP_MAX_BLOCK);
+    let last = think_tokens[n - 1];
+    for p in THINKING_LOOP_MIN_BLOCK..=max_p {
+        if think_tokens[n - 1 - p] != last
+            || think_tokens[n - 1 - 2 * p] != last
+            || think_tokens[n - 1 - 3 * p] != last
+        {
+            continue;
+        }
+        let b0 = &think_tokens[n - 4 * p..n - 3 * p];
+        let b1 = &think_tokens[n - 3 * p..n - 2 * p];
+        let b2 = &think_tokens[n - 2 * p..n - p];
+        let b3 = &think_tokens[n - p..n];
+        if b2 == b3 && b1 == b3 && b0 == b3 {
+            return true;
+        }
+    }
+    false
 }
 
 fn should_require_post_think_content(
@@ -661,9 +743,14 @@ impl ActiveSlot {
                 .is_some_and(|budget| self.think_tokens_used >= budget)
     }
 
-    /// True right after `</think>` closes (whether naturally or via `thinking_budget`)
-    /// until the model emits at least one non-whitespace visible content token
-    /// (preventing reflexive empty EOS completions immediately after thinking).
+    fn should_force_think_end(&self) -> bool {
+        self.splitter.in_thinking()
+            && (self.thinking_budget_exhausted() || self.thinking_loop_detected)
+    }
+
+    /// True right after `</think>` closes (whether naturally, via `thinking_budget`, or via
+    /// thinking-loop escape) until the model emits at least one non-whitespace visible content
+    /// token (preventing reflexive empty EOS completions immediately after thinking).
     fn needs_post_think_content(&self) -> bool {
         should_require_post_think_content(
             self.splitter.in_thinking(),
@@ -675,10 +762,11 @@ impl ActiveSlot {
 
     fn has_active_guard(&self) -> bool {
         if self.splitter.in_thinking() {
-            return self
-                .job
-                .thinking_budget
-                .is_some_and(|budget| self.think_tokens_used + 8 >= budget);
+            return self.thinking_loop_detected
+                || self
+                    .job
+                    .thinking_budget
+                    .is_some_and(|budget| self.think_tokens_used + 8 >= budget);
         }
         self.needs_post_think_content()
             || self.schema_guard.as_ref().is_some_and(|g| !g.is_done())
@@ -693,7 +781,7 @@ impl ActiveSlot {
         eos_ids: &[u32],
     ) -> u32 {
         if self.splitter.in_thinking() {
-            if self.thinking_budget_exhausted() {
+            if self.should_force_think_end() {
                 if let Some(end_id) = tokenizer.think_end_id() {
                     return end_id;
                 }
@@ -733,6 +821,9 @@ impl ActiveSlot {
         eos_ids: &[u32],
     ) -> usize {
         if self.splitter.in_thinking() {
+            if self.thinking_loop_detected {
+                return 0;
+            }
             return draft_prefix_len_while_thinking(
                 drafts,
                 tokenizer.think_end_id(),
@@ -791,10 +882,27 @@ impl ActiveSlot {
         self.generated_ids.push(tok);
         self.drafter.push_token(tok);
         self.prompt_lookup.push_token(tok);
-        if self.splitter.in_thinking() {
+        let was_in_thinking = self.splitter.in_thinking();
+        if was_in_thinking {
             self.think_tokens_used += 1;
         }
         let (r_delta, mut c_delta) = self.splitter.push(tokenizer, tok);
+        let now_in_thinking = self.splitter.in_thinking();
+        if !was_in_thinking && now_in_thinking {
+            self.thinking_tokens_start = self.generated_ids.len();
+            self.thinking_loop_detected = false;
+        } else if was_in_thinking && !now_in_thinking {
+            self.thinking_loop_detected = false;
+        } else if should_detect_thinking_loop(now_in_thinking, self.job.sampling.temperature)
+            && !self.thinking_loop_detected
+            && detect_thinking_repetition_loop(&self.generated_ids[self.thinking_tokens_start..])
+        {
+            self.thinking_loop_detected = true;
+            eprintln!(
+                "[sinter] Detected degenerate thinking repetition loop after {} thinking tokens; forcing </think>.",
+                self.think_tokens_used
+            );
+        }
 
         let mut hit_stop = false;
         if !c_delta.is_empty() {
@@ -1472,6 +1580,8 @@ fn admit_job_into_slot(
         sampler,
         generated_ids: Vec::with_capacity(max_gen.min(4096)),
         think_tokens_used: 0,
+        thinking_tokens_start: 0,
+        thinking_loop_detected: false,
         has_non_empty_content: false,
         splitter: StreamTextSplitter::new(started_in_thinking),
         full_content_so_far: String::new(),
@@ -1886,31 +1996,29 @@ fn step_single_slot_quantum(
 
         let mut path_slots = Vec::with_capacity(6);
         path_slots.push(0usize);
-        let mut accepted_toks = Vec::with_capacity(5);
+        let mut accepted_toks = Vec::with_capacity(QWEN4_MAX_SPEC_B);
         let mut next_after_batch: u32;
-        let mut recent_scratch: Vec<u32> = if slot.apply_rep {
-            slot.generated_ids.clone()
+        let base_recent: &[u32] = if slot.apply_rep {
+            slot.generated_ids.as_slice()
         } else {
-            Vec::new()
+            &[]
         };
 
         if tree_mode == 0 {
             let mut correction_tok = 0u32;
             let mut matched_all = true;
             for i in 0..k {
-                let recent_ref: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                match slot.sampler.verify_draft_token(
+                let extra: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                match slot.sampler.verify_draft_token_with_extra(
                     draft_buf[i],
                     eng.spec_logits_slice(i),
                     argmaxes[i].0,
-                    recent_ref,
+                    base_recent,
+                    extra,
                 ) {
                     Ok(()) => {
                         path_slots.push(i + 1);
                         accepted_toks.push(draft_buf[i]);
-                        if slot.apply_rep {
-                            recent_scratch.push(draft_buf[i]);
-                        }
                     }
                     Err(correction) => {
                         correction_tok = correction;
@@ -1920,36 +2028,45 @@ fn step_single_slot_quantum(
                 }
             }
             if matched_all {
-                let recent_ref: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                next_after_batch = slot.sampler.sample(eng.spec_logits_slice(k), argmaxes[k].0, recent_ref);
+                let extra: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                next_after_batch = slot.sampler.sample_with_extra(
+                    eng.spec_logits_slice(k),
+                    argmaxes[k].0,
+                    base_recent,
+                    extra,
+                );
             } else {
                 next_after_batch = correction_tok;
             }
         } else if tree_mode == 1 {
-            let r0: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-            match slot
-                .sampler
-                .verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0)
-            {
+            match slot.sampler.verify_draft_token_with_extra(
+                draft_buf[0],
+                eng.spec_logits_slice(0),
+                argmaxes[0].0,
+                base_recent,
+                &[],
+            ) {
                 Ok(()) => {
                     path_slots.push(1);
                     accepted_toks.push(draft_buf[0]);
-                    if slot.apply_rep {
-                        recent_scratch.push(draft_buf[0]);
-                    }
-                    let r1: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                    match slot
-                        .sampler
-                        .verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1)
-                    {
+                    let e1: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                    match slot.sampler.verify_draft_token_with_extra(
+                        draft_buf[1],
+                        eng.spec_logits_slice(1),
+                        argmaxes[1].0,
+                        base_recent,
+                        e1,
+                    ) {
                         Ok(()) => {
                             path_slots.push(2);
                             accepted_toks.push(draft_buf[1]);
-                            if slot.apply_rep {
-                                recent_scratch.push(draft_buf[1]);
-                            }
-                            let r2: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                            next_after_batch = slot.sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
+                            let e2: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                            next_after_batch = slot.sampler.sample_with_extra(
+                                eng.spec_logits_slice(2),
+                                argmaxes[2].0,
+                                base_recent,
+                                e2,
+                            );
                         }
                         Err(c1) => {
                             next_after_batch = c1;
@@ -1959,50 +2076,58 @@ fn step_single_slot_quantum(
                 Err(c0) if c0 == draft_buf[2] => {
                     path_slots.push(3);
                     accepted_toks.push(draft_buf[2]);
-                    if slot.apply_rep {
-                        recent_scratch.push(draft_buf[2]);
-                    }
-                    let r3: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                    next_after_batch = slot.sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
+                    let e3: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                    next_after_batch = slot.sampler.sample_with_extra(
+                        eng.spec_logits_slice(3),
+                        argmaxes[3].0,
+                        base_recent,
+                        e3,
+                    );
                 }
                 Err(c0) => {
                     next_after_batch = c0;
                 }
             }
         } else {
-            let r0: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-            match slot
-                .sampler
-                .verify_draft_token(draft_buf[0], eng.spec_logits_slice(0), argmaxes[0].0, r0)
-            {
+            match slot.sampler.verify_draft_token_with_extra(
+                draft_buf[0],
+                eng.spec_logits_slice(0),
+                argmaxes[0].0,
+                base_recent,
+                &[],
+            ) {
                 Ok(()) => {
                     path_slots.push(1);
                     accepted_toks.push(draft_buf[0]);
-                    if slot.apply_rep {
-                        recent_scratch.push(draft_buf[0]);
-                    }
-                    let r1: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                    match slot
-                        .sampler
-                        .verify_draft_token(draft_buf[1], eng.spec_logits_slice(1), argmaxes[1].0, r1)
-                    {
+                    let e1: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                    match slot.sampler.verify_draft_token_with_extra(
+                        draft_buf[1],
+                        eng.spec_logits_slice(1),
+                        argmaxes[1].0,
+                        base_recent,
+                        e1,
+                    ) {
                         Ok(()) => {
                             path_slots.push(2);
                             accepted_toks.push(draft_buf[1]);
-                            if slot.apply_rep {
-                                recent_scratch.push(draft_buf[1]);
-                            }
-                            let r2: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                            next_after_batch = slot.sampler.sample(eng.spec_logits_slice(2), argmaxes[2].0, r2);
+                            let e2: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                            next_after_batch = slot.sampler.sample_with_extra(
+                                eng.spec_logits_slice(2),
+                                argmaxes[2].0,
+                                base_recent,
+                                e2,
+                            );
                         }
                         Err(c1) if c1 == draft_buf[2] => {
                             path_slots.push(3);
                             accepted_toks.push(draft_buf[2]);
-                            if slot.apply_rep {
-                                recent_scratch.push(draft_buf[2]);
-                            }
-                            let r3: &[u32] = if slot.apply_rep { &recent_scratch } else { &[] };
-                            next_after_batch = slot.sampler.sample(eng.spec_logits_slice(3), argmaxes[3].0, r3);
+                            let e3: &[u32] = if slot.apply_rep { accepted_toks.as_slice() } else { &[] };
+                            next_after_batch = slot.sampler.sample_with_extra(
+                                eng.spec_logits_slice(3),
+                                argmaxes[3].0,
+                                base_recent,
+                                e3,
+                            );
                         }
                         Err(c1) => {
                             next_after_batch = c1;
@@ -2065,6 +2190,7 @@ fn step_single_slot_quantum(
             && !used_dflash_lookup
             && allow_mtp
             && !slot.done
+            && !slot.thinking_loop_detected
             && slot.generated_ids.len() + 1 < slot.max_gen
             && matches!(eng, SinterEngine::Qwen4(q4) if q4.dflash2_slot_synced(0));
 
@@ -2613,10 +2739,10 @@ fn spawn_gpu_worker(
                                     for (si, slot) in active.iter_mut().enumerate() {
                                         let toks = &group_toks[si];
                                         let k_draft = toks.len() - 1;
-                                        let mut recent_scratch: Vec<u32> = if slot.apply_rep {
-                                            slot.generated_ids.clone()
+                                        let base_recent: &[u32] = if slot.apply_rep {
+                                            slot.generated_ids.as_slice()
                                         } else {
-                                            Vec::new()
+                                            &[]
                                         };
                                         let mut accepted_in = Vec::with_capacity(toks.len());
                                         accepted_in.push(toks[0]);
@@ -2625,20 +2751,21 @@ fn spawn_gpu_worker(
                                         let mut bonus_or_corr = 0u32;
                                         for j in 0..k_draft {
                                             let bi = g_start + j;
-                                            let recent_ref: &[u32] =
-                                                if slot.apply_rep { &recent_scratch } else { &[] };
-                                            match slot.sampler.verify_draft_token(
+                                            let extra: &[u32] = if slot.apply_rep {
+                                                emit_list.as_slice()
+                                            } else {
+                                                &[]
+                                            };
+                                            match slot.sampler.verify_draft_token_with_extra(
                                                 toks[j + 1],
                                                 q4.batch_logits_slice(bi),
                                                 argmaxes[bi].0,
-                                                recent_ref,
+                                                base_recent,
+                                                extra,
                                             ) {
                                                 Ok(()) => {
                                                     accepted_in.push(toks[j + 1]);
                                                     emit_list.push(toks[j + 1]);
-                                                    if slot.apply_rep {
-                                                        recent_scratch.push(toks[j + 1]);
-                                                    }
                                                 }
                                                 Err(correction) => {
                                                     bonus_or_corr = correction;
@@ -2649,12 +2776,16 @@ fn spawn_gpu_worker(
                                         }
                                         if matched_all {
                                             let bi = g_start + k_draft;
-                                            let recent_ref: &[u32] =
-                                                if slot.apply_rep { &recent_scratch } else { &[] };
-                                            bonus_or_corr = slot.sampler.sample(
+                                            let extra: &[u32] = if slot.apply_rep {
+                                                emit_list.as_slice()
+                                            } else {
+                                                &[]
+                                            };
+                                            bonus_or_corr = slot.sampler.sample_with_extra(
                                                 q4.batch_logits_slice(bi),
                                                 argmaxes[bi].0,
-                                                recent_ref,
+                                                base_recent,
+                                                extra,
                                             );
                                         }
                                         emit_list.push(bonus_or_corr);
@@ -3105,16 +3236,27 @@ async fn handle_chat_completions(
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048);
-    let thinking_budget = req
-        .thinking_budget
-        .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget));
+    let thinking_budget = resolve_thinking_budget(
+        req.thinking_budget,
+        req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget),
+        st.default_thinking_budget,
+    );
+    let temperature = req.temperature.unwrap_or(0.7);
+    let presence_penalty = resolve_presence_penalty(
+        req.presence_penalty,
+        req.repetition_penalty,
+        st.default_presence_penalty,
+        temperature,
+        started_in_thinking,
+        st.is_qwen_thinking_model,
+    );
     let sampling = SamplingParams {
-        temperature: req.temperature.unwrap_or(0.7),
+        temperature,
         top_p: req.top_p.unwrap_or(0.95),
         top_k: req.top_k.unwrap_or(20),
         min_p: req.min_p.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
-        presence_penalty: req.presence_penalty.unwrap_or(0.0),
+        presence_penalty,
         seed: req.seed,
     };
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -3482,13 +3624,22 @@ async fn handle_completions(
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_tokens.unwrap_or(512);
+    let temperature = req.temperature.unwrap_or(0.7);
+    let presence_penalty = resolve_presence_penalty(
+        req.presence_penalty,
+        req.repetition_penalty,
+        st.default_presence_penalty,
+        temperature,
+        false,
+        false,
+    );
     let sampling = SamplingParams {
-        temperature: req.temperature.unwrap_or(0.7),
+        temperature,
         top_p: req.top_p.unwrap_or(0.95),
         top_k: req.top_k.unwrap_or(20),
         min_p: req.min_p.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
-        presence_penalty: req.presence_penalty.unwrap_or(0.0),
+        presence_penalty,
         seed: req.seed,
     };
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -3645,6 +3796,10 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let tokenizer = Arc::new(QwenTokenizer::load(&cfg.model_dir)?);
     let chat_format = detect_chat_format(&cfg.model_dir);
     let thinking_default = detect_thinking_default(&cfg.model_dir, chat_format);
+    let is_qwen_thinking_model = matches!(
+        detect_model_family(&cfg.model_dir),
+        Ok(ModelFamily::Qwen4Moe(_) | ModelFamily::HybridMoe(_))
+    );
     let lazy_load = cfg.lazy_load;
     let max_batch = cfg.max_batch.clamp(1, max_supported_batch_for_dir(&cfg.model_dir));
     let preferred_backend = detect_preferred_backend();
@@ -3670,6 +3825,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let idle_secs = cfg.idle_unload_secs;
     let default_speculative = cfg.speculative;
     let default_system_prompt = cfg.default_system_prompt.clone();
+    let default_presence_penalty = cfg.default_presence_penalty;
+    let default_thinking_budget = cfg.default_thinking_budget;
     let vision_capable = !cfg.no_vision
         && (cfg.vision_dir.is_some()
             || crate::vision::discover_qwen4_vision_path(&cfg.model_dir).is_some());
@@ -3679,8 +3836,11 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         model_id: model_id.clone(),
         chat_format,
         thinking_default,
+        is_qwen_thinking_model,
         default_speculative,
         default_system_prompt,
+        default_presence_penalty,
+        default_thinking_budget,
         vision_capable,
         tokenizer,
         worker_tx,
@@ -4816,19 +4976,31 @@ async fn handle_anthropic_messages(
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_tokens.unwrap_or(4096);
-    let thinking_budget = req
-        .thinking
-        .as_ref()
-        .and_then(|t| t.get("budget_tokens"))
-        .and_then(|b| b.as_u64())
-        .map(|b| b as usize);
+    let thinking_budget = resolve_thinking_budget(
+        req.thinking
+            .as_ref()
+            .and_then(|t| t.get("budget_tokens"))
+            .and_then(|b| b.as_u64())
+            .map(|b| b as usize),
+        None,
+        st.default_thinking_budget,
+    );
+    let temperature = req.temperature.unwrap_or(0.7);
+    let presence_penalty = resolve_presence_penalty(
+        None,
+        None,
+        st.default_presence_penalty,
+        temperature,
+        started_in_thinking,
+        st.is_qwen_thinking_model,
+    );
     let sampling = SamplingParams {
-        temperature: req.temperature.unwrap_or(0.7),
+        temperature,
         top_p: req.top_p.unwrap_or(0.95),
         top_k: req.top_k.unwrap_or(20),
         min_p: 0.0,
         repetition_penalty: 1.0,
-        presence_penalty: 0.0,
+        presence_penalty,
         seed: None,
     };
     let stop_sequences = req.stop_sequences.unwrap_or_default();
@@ -5435,5 +5607,102 @@ mod models_api_tests {
                 t0.elapsed()
             );
         });
+    }
+
+    #[test]
+    fn qwen_thinking_presence_penalty_default_and_greedy_parity() {
+        // Qwen4 / Qwen3.5 / Qwen3.6 in thinking mode at temp > 0 omits penalties -> auto 1.5
+        assert_eq!(
+            resolve_presence_penalty(None, None, None, 0.7, true, true),
+            QWEN_THINKING_DEFAULT_PRESENCE_PENALTY
+        );
+        // Greedy temp=0 MUST stay strictly 0.0 even in thinking mode or with server --presence-penalty
+        assert_eq!(resolve_presence_penalty(None, None, None, 0.0, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, Some(1.5), 0.0, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, Some(1.5), 1e-6, true, true), 0.0);
+        // Explicit request presence_penalty=0.0 overrides auto-1.5 and server default
+        assert_eq!(resolve_presence_penalty(Some(0.0), None, None, 0.7, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(Some(0.0), None, Some(1.5), 0.7, true, true), 0.0);
+        // Explicit request presence_penalty at temp=0 is honored when explicitly requested
+        assert_eq!(resolve_presence_penalty(Some(1.2), None, None, 0.0, true, true), 1.2);
+        // Explicit request repetition_penalty disables auto presence_penalty (no double penalty)
+        assert_eq!(resolve_presence_penalty(None, Some(1.05), None, 0.7, true, true), 0.0);
+        // Server --presence-penalty 0.0 disables auto-1.5; explicit server value (e.g. 0.8) applies
+        assert_eq!(resolve_presence_penalty(None, None, Some(0.0), 0.7, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, Some(0.8), 0.7, true, true), 0.8);
+        // Non-thinking mode or non-Qwen models stay 0.0 unless server default is set
+        assert_eq!(resolve_presence_penalty(None, None, None, 0.7, false, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, None, 0.7, true, false), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, Some(0.6), 0.7, false, false), 0.6);
+    }
+
+    #[test]
+    fn thinking_budget_server_default_respects_request_precedence() {
+        assert_eq!(resolve_thinking_budget(None, None, Some(4096)), Some(4096));
+        assert_eq!(resolve_thinking_budget(None, Some(1024), Some(4096)), Some(1024));
+        assert_eq!(resolve_thinking_budget(Some(512), Some(1024), Some(4096)), Some(512));
+        assert_eq!(resolve_thinking_budget(Some(0), None, Some(4096)), Some(0));
+        assert_eq!(resolve_thinking_budget(None, None, None), None);
+    }
+
+    #[test]
+    fn thinking_loop_detector_positive_and_zero_false_positives() {
+        // Gate check: disabled outside <think> and strictly disabled at greedy temp=0
+        assert!(should_detect_thinking_loop(true, 0.7));
+        assert!(!should_detect_thinking_loop(false, 0.7));
+        assert!(!should_detect_thinking_loop(true, 0.0));
+        assert!(!should_detect_thinking_loop(true, 1e-6));
+
+        // Positive: 4 consecutive identical blocks of length 16, 32, 64, and 96 after a normal prefix
+        for blk_len in [16usize, 32, 64, 96] {
+            let mut toks: Vec<u32> = (1000..1047).collect();
+            let block: Vec<u32> = (0..blk_len).map(|i| 5000 + i as u32).collect();
+            for rep in 0..3 {
+                toks.extend_from_slice(&block);
+                assert!(
+                    !detect_thinking_repetition_loop(&toks),
+                    "must NOT trigger on only {} repeats (len={blk_len})",
+                    rep + 1
+                );
+            }
+            toks.extend_from_slice(&block);
+            assert!(
+                detect_thinking_repetition_loop(&toks),
+                "must trigger on 4 consecutive identical blocks (len={blk_len})"
+            );
+        }
+
+        // Positive: shorter degenerate cycle (e.g. 6-token mantra repeated 12x = 72 tokens)
+        let mut short_cycle: Vec<u32> = (100..140).collect();
+        let mantra = [42u32, 43, 44, 45, 46, 47];
+        for _ in 0..12 {
+            short_cycle.extend_from_slice(&mantra);
+        }
+        assert!(detect_thinking_repetition_loop(&short_cycle));
+
+        // Zero false positives: normal prose / code / math derivations with repeated structure
+        // but changing step numbers, indices, or variables (e.g., Step 1..Step 8).
+        let mut numbered_steps = Vec::new();
+        for step in 1u32..=12 {
+            numbered_steps.extend_from_slice(&[
+                10, 20, step, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170,
+            ]);
+        }
+        assert!(!detect_thinking_repetition_loop(&numbered_steps));
+
+        // Zero false positives: non-consecutive repeated 24-token blocks separated by new reasoning
+        let mut spaced = Vec::new();
+        let blk24: Vec<u32> = (700..724).collect();
+        for sep in 0u32..6 {
+            spaced.extend_from_slice(&blk24);
+            spaced.push(9000 + sep);
+        }
+        assert!(!detect_thinking_repetition_loop(&spaced));
+
+        // Zero false positives: short sequence below minimum 4 * 16 = 64 tokens
+        let short_ident = vec![7u32; 63];
+        assert!(!detect_thinking_repetition_loop(&short_ident));
+        let long_ident = vec![7u32; 64];
+        assert!(detect_thinking_repetition_loop(&long_ident));
     }
 }

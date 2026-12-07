@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused Metal 4 persistent LLM inference engine for Apple Silicon.**
 
-[![Release](https://img.shields.io/badge/release-v0.25.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.25.1-blue)](https://github.com/srbryers/sinter/releases)
 [![Platform](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -279,6 +279,8 @@ sinter --version                         Print version
 | `--idle-unload-secs <n>` | `300` | Unload GPU weights after idle seconds (`0` disables) |
 | `--lazy` | off | Defer loading weights until first request (or `/v1/warmup`) |
 | `--vision <path-or-repo>` | auto | Explicit Qwen4 Vision weights (disable with `--no-vision`) |
+| `--presence-penalty <f>` | `1.5` (Qwen think, `T>0`) / `0.0` | Server default `presence_penalty` when omitted (`0` disables Qwen thinking auto-default; `T=0` stays `0.0`) |
+| `--thinking-budget <n>` | off | Server default thinking-token cap when omitted (closes cleanly via `</think>`) |
 | `--prefix-cache-dir <dir>` | `~/.cache/sinter/prefixes` | Disk prefix cache directory (disable with `--no-disk-prefix-cache`) |
 
 <details>
@@ -302,6 +304,13 @@ sinter --version                         Print version
 | `--xray` / `--phase0` / `--ref <dir>` | — | Stage-by-stage GPU timing X-ray, Metal 4 microbenchmarks, or MLX parity test |
 
 </details>
+
+### Qwen4 Thinking-Mode Sampling & Long Output
+
+Qwen4 / Qwen3.5 / Qwen3.6 thinking models can enter self-reinforcing `<think>` repetition loops when sampled at `temperature > 0` with `presence_penalty = 0` (the default in many OpenAI/Anthropic clients that do not expose `presence_penalty`).
+
+- **Automatic Qwen thinking default:** When a thinking-mode request on Qwen4 / Qwen3.5 / Qwen3.6 uses `temperature > 0` and omits both `presence_penalty` and `repetition_penalty`, `sinter` applies Alibaba's recommended `presence_penalty = 1.5` (O(1) zero-allocation even at 128K output with DFlash2). Pass `--presence-penalty 0` on the CLI or `"presence_penalty": 0.0` per request to opt out. Greedy `temperature = 0` always stays strictly `0.0` (100% lossless parity).
+- **Hard thinking cap & loop escape:** Pass `--thinking-budget <n>` (e.g. `--thinking-budget 8192`) to set a server-wide default cap when clients omit `thinking_budget`. At `temperature > 0`, `sinter` also detects deterministic degenerate repetition loops inside `<think>` (4 consecutive identical 16–128 token blocks) and cleanly closes `</think>` so the model proceeds to its final answer.
 
 ---
 

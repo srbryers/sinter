@@ -66,6 +66,8 @@ impl Sampler {
         if !can_extend {
             self.seen_set.clear();
             self.seen_synced_len = 0;
+            self.seen_first_tok = None;
+            self.seen_last_tok = None;
         }
         if recent_tokens.len() > self.seen_synced_len {
             self.seen_set
@@ -95,11 +97,15 @@ impl Sampler {
 
     /// Compute the filtered, normalized target probability distribution `(token_id, prob)` (summing to 1.0).
     /// Returns `Err(argmax_id)` for greedy / zero-temperature shortcuts.
-    fn build_filtered_probs(
+    ///
+    /// `extra_seen` allows speculative verification to account for draft tokens accepted within
+    /// the current batch without cloning `recent_tokens` (staying O(1) even at 128K+ output tokens).
+    fn build_filtered_probs_with_extra(
         &mut self,
         logits: &[f32],
         gpu_argmax: u32,
         recent_tokens: &[u32],
+        extra_seen: &[u32],
     ) -> Result<Vec<(u32, f32)>, u32> {
         if self.is_greedy() {
             return Err(gpu_argmax);
@@ -110,9 +116,9 @@ impl Sampler {
         } else {
             1.0
         };
-        let apply_rep =
-            (self.params.repetition_penalty - 1.0).abs() >= 1e-5 && !recent_tokens.is_empty();
-        let apply_pres = self.params.presence_penalty.abs() >= 1e-5 && !recent_tokens.is_empty();
+        let has_seen = !recent_tokens.is_empty() || !extra_seen.is_empty();
+        let apply_rep = (self.params.repetition_penalty - 1.0).abs() >= 1e-5 && has_seen;
+        let apply_pres = self.params.presence_penalty.abs() >= 1e-5 && has_seen;
         let apply_pen = apply_rep || apply_pres;
         if apply_pen {
             self.sync_seen(recent_tokens);
@@ -121,9 +127,12 @@ impl Sampler {
         let rep = self.params.repetition_penalty;
         let pres = self.params.presence_penalty;
         let seen_ref = &self.seen_set;
+        let is_seen = |id: u32| -> bool {
+            seen_ref.contains(&id) || (!extra_seen.is_empty() && extra_seen.contains(&id))
+        };
         let adjust = |raw: f32, id: u32| -> f32 {
             let mut v = raw;
-            if apply_pen && seen_ref.contains(&id) {
+            if apply_pen && is_seen(id) {
                 if apply_rep {
                     v = if v > 0.0 { v / rep } else { v * rep };
                 }
@@ -150,7 +159,7 @@ impl Sampler {
         if non_boosting {
             let argmax_adj = adjust(logits[max_i], gpu_argmax);
             if self.params.temperature <= 1e-5 {
-                if !apply_pen || !seen_ref.contains(&gpu_argmax) {
+                if !apply_pen || !is_seen(gpu_argmax) {
                     return Err(gpu_argmax);
                 }
                 let mut best_v = argmax_adj;
@@ -287,7 +296,19 @@ impl Sampler {
 
     /// Sample next token from full vocab logits. If greedy with no repetition penalty, returns GPU argmax directly!
     pub fn sample(&mut self, logits: &[f32], gpu_argmax: u32, recent_tokens: &[u32]) -> u32 {
-        match self.build_filtered_probs(logits, gpu_argmax, recent_tokens) {
+        self.sample_with_extra(logits, gpu_argmax, recent_tokens, &[])
+    }
+
+    /// Zero-allocation variant of `sample` that treats `recent_tokens ∪ extra_seen` as seen
+    /// without cloning `recent_tokens`.
+    pub fn sample_with_extra(
+        &mut self,
+        logits: &[f32],
+        gpu_argmax: u32,
+        recent_tokens: &[u32],
+        extra_seen: &[u32],
+    ) -> u32 {
+        match self.build_filtered_probs_with_extra(logits, gpu_argmax, recent_tokens, extra_seen) {
             Err(id) => id,
             Ok(probs) => self.draw_from_probs(&probs),
         }
@@ -297,6 +318,7 @@ impl Sampler {
     /// - Greedy: accepts iff target argmax == draft_tok (100% bit-exact).
     /// - Sampling: Leviathan rejection sampling (accept with prob p(draft_tok); on reject, sample from residual
     ///   p'(x) = p(x) / (1 - p(draft_tok)) for x != draft_tok -> exact 100% identical target distribution!).
+    #[allow(dead_code)]
     pub fn verify_draft_token(
         &mut self,
         draft_tok: u32,
@@ -304,7 +326,20 @@ impl Sampler {
         gpu_argmax: u32,
         recent_tokens: &[u32],
     ) -> Result<(), u32> {
-        match self.build_filtered_probs(logits, gpu_argmax, recent_tokens) {
+        self.verify_draft_token_with_extra(draft_tok, logits, gpu_argmax, recent_tokens, &[])
+    }
+
+    /// Zero-allocation variant of `verify_draft_token` that treats `recent_tokens ∪ extra_seen`
+    /// as seen without cloning `recent_tokens` on every speculative step.
+    pub fn verify_draft_token_with_extra(
+        &mut self,
+        draft_tok: u32,
+        logits: &[f32],
+        gpu_argmax: u32,
+        recent_tokens: &[u32],
+        extra_seen: &[u32],
+    ) -> Result<(), u32> {
+        match self.build_filtered_probs_with_extra(logits, gpu_argmax, recent_tokens, extra_seen) {
             Err(best_id) => {
                 if best_id == draft_tok {
                     Ok(())
@@ -385,12 +420,105 @@ mod tests {
             seed: Some(7),
         });
         let probs = sampler
-            .build_filtered_probs(&logits, 3, &[3, 1, 2])
+            .build_filtered_probs_with_extra(&logits, 3, &[3, 1, 2], &[])
             .expect("non-greedy probs");
         assert_eq!(probs[0].0, 9, "unseen token 9 must outrank seen argmax 3");
         assert_eq!(probs[1].0, 12);
         assert_eq!(probs[2].0, 3);
         let sum: f32 = probs.iter().map(|&(_, p)| p).sum();
         assert!((sum - 1.0).abs() < 1e-4, "probabilities must sum to 1: {sum}");
+    }
+
+    #[test]
+    fn extra_seen_speculative_penalties_match_full_slice_reference() {
+        let mut logits = vec![-12.0f32; 128];
+        logits[5] = 9.5;
+        logits[11] = 9.1;
+        logits[17] = 8.9;
+        logits[23] = 8.6;
+        logits[42] = 8.2;
+        logits[77] = -1.5;
+
+        let configs = [
+            // Non-boosting presence penalty (Qwen thinking default)
+            SamplingParams {
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: 20,
+                min_p: 0.05,
+                repetition_penalty: 1.0,
+                presence_penalty: 1.5,
+                seed: Some(12345),
+            },
+            // Combined repetition + presence penalty (non-boosting)
+            SamplingParams {
+                temperature: 0.6,
+                top_p: 0.95,
+                top_k: 20,
+                min_p: 0.0,
+                repetition_penalty: 1.15,
+                presence_penalty: 1.2,
+                seed: Some(67890),
+            },
+            // Boosting negative presence penalty (general path)
+            SamplingParams {
+                temperature: 0.8,
+                top_p: 0.9,
+                top_k: 16,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                presence_penalty: -0.5,
+                seed: Some(11111),
+            },
+            // Greedy with explicit presence penalty
+            SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                presence_penalty: 1.5,
+                seed: Some(22222),
+            },
+        ];
+
+        for params in configs {
+            let mut inc = Sampler::new(params.clone());
+            let mut full_ref = Sampler::new(params.clone());
+
+            // Also test empty base + non-empty extra_seen
+            let mut base: Vec<u32> = Vec::new();
+            let draft_batches: &[&[u32]] = &[
+                &[5, 11, 17],
+                &[17, 23, 42, 77],
+                &[5, 42, 11, 99, 23],
+            ];
+            for &batch in draft_batches {
+                let mut extra: Vec<u32> = Vec::new();
+                let mut ref_recent = base.clone();
+                for &dt in batch {
+                    let p_inc = inc.build_filtered_probs_with_extra(&logits, 5, &base, &extra);
+                    let p_ref = full_ref.build_filtered_probs_with_extra(&logits, 5, &ref_recent, &[]);
+                    assert_eq!(p_inc, p_ref, "filtered probs mismatch for params={params:?}");
+
+                    let r_inc = inc.verify_draft_token_with_extra(dt, &logits, 5, &base, &extra);
+                    let r_ref = full_ref.verify_draft_token(dt, &logits, 5, &ref_recent);
+                    assert_eq!(r_inc, r_ref, "verify_draft_token mismatch for params={params:?}");
+
+                    extra.push(dt);
+                    ref_recent.push(dt);
+                }
+                let s_inc = inc.sample_with_extra(&logits, 5, &base, &extra);
+                let s_ref = full_ref.sample(&logits, 5, &ref_recent);
+                assert_eq!(s_inc, s_ref, "bonus sample mismatch for params={params:?}");
+
+                base.extend_from_slice(&extra);
+                base.push(s_inc);
+            }
+            // Confirm `seen_set` stayed synced to `base` without rebuilding on `extra`
+            assert_eq!(inc.seen_synced_len, base.len() - (draft_batches.last().unwrap().len() + 1));
+            let _ = inc.sample(&logits, 5, &base);
+            assert_eq!(inc.seen_synced_len, base.len());
+        }
     }
 }

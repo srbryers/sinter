@@ -7,10 +7,7 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLAllocation, MTLBuffer,
-    MTLComputePipelineState, MTLResidencySet,
-};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 use serde_json::Value;
 
 use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
@@ -364,8 +361,7 @@ impl MtpWeights {
 
         let staging_rs = ctx.new_residency_set(4)?;
         let staging_buf = ctx.alloc_shared_untracked(staging_bytes)?;
-        let st_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*staging_buf);
-        staging_rs.addAllocation(st_alloc);
+        staging_rs.add_buffer(&staging_buf);
 
         let base_gpu = staging_buf.gpuAddress();
         let base_ptr = staging_buf.contents().as_ptr() as *mut u8;
@@ -494,10 +490,9 @@ impl MtpWeights {
         let arena_addr = private_arena.gpuAddress();
 
         let args_buf = ctx.alloc_shared_untracked((jobs.len() * 16).max(256))?;
-        let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-        staging_rs.addAllocation(args_alloc);
+        staging_rs.add_buffer(&args_buf);
         staging_rs.commit();
-        staging_rs.requestResidency();
+        staging_rs.request_residency();
         ctx.commit_residency();
 
         let pack_lib = ctx.compile_library(PACK_SHADER)?;
@@ -586,7 +581,7 @@ impl MtpWeights {
             ctx.submit_and_wait4(&cb)?;
         }
 
-        staging_rs.removeAllAllocations();
+        staging_rs.remove_all();
         staging_rs.commit();
         drop(args_buf);
         drop(staging_buf);

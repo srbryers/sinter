@@ -18,7 +18,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
-use crate::metal4::Metal4Context;
+use crate::metal4::{detect_preferred_backend, Metal4Context, MetalBackend};
 use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
 use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
@@ -431,6 +431,7 @@ struct StatusMetrics {
     load_failed: AtomicBool,
     loaded: AtomicBool,
     vision_loaded: AtomicBool,
+    metal3_backend: AtomicBool,
     weight_bytes: AtomicU64,
     prefix_cache_entries: AtomicUsize,
     prefix_cache_bytes: AtomicU64,
@@ -2152,7 +2153,7 @@ fn spawn_gpu_worker(
                         cfg.model_dir.display()
                     );
                     let t0 = Instant::now();
-                    let (wrapped, wbytes, dev_name, gpu_cores, ptgs, mtgs) = match detect_model_family(&cfg.model_dir)? {
+                    let (wrapped, wbytes, dev_name, backend, gpu_cores, ptgs, mtgs) = match detect_model_family(&cfg.model_dir)? {
                         ModelFamily::HybridMoe(_) => {
                             let mut eng = Qwen36Engine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.moe_3bit, cfg.kv_int8)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
@@ -2180,10 +2181,11 @@ fn spawn_gpu_worker(
                             }
                             let wb = eng.total_weight_bytes();
                             let dev = eng.ctx.summary().name;
+                            let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
                             let mt = eng.ctx.mtp_persistent_tgs;
-                            (SinterEngine::Hybrid(eng), wb, dev, gc, pt, mt)
+                            (SinterEngine::Hybrid(eng), wb, dev, bk, gc, pt, mt)
                         }
                         ModelFamily::Qwen4Moe(mut q4cfg) => {
                             q4cfg.kv_int8 = cfg.kv_int8;
@@ -2245,11 +2247,12 @@ fn spawn_gpu_worker(
                             let wb = eng.total_weight_bytes()
                                 + eng.vision.as_ref().map(|v| v.total_weight_bytes as u64).unwrap_or(0);
                             let dev = eng.ctx.summary().name;
+                            let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
                             let mt = if eng.mtp.is_some() { eng.ctx.mtp_persistent_tgs } else { 0 };
                             metrics.vision_loaded.store(vis_ok, Ordering::Relaxed);
-                            (SinterEngine::Qwen4(eng), wb, dev, gc, pt, mt)
+                            (SinterEngine::Qwen4(eng), wb, dev, bk, gc, pt, mt)
                         }
                         ModelFamily::StandardMoe(_) => {
                             let mut eng = MoeEngine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.kv_int8)?;
@@ -2259,9 +2262,10 @@ fn spawn_gpu_worker(
                             }
                             let wb = eng.total_weight_bytes();
                             let dev = eng.ctx.summary().name;
+                            let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
-                            (SinterEngine::StandardMoe(eng), wb, dev, gc, pt, 0)
+                            (SinterEngine::StandardMoe(eng), wb, dev, bk, gc, pt, 0)
                         }
                         ModelFamily::Dense(_) => {
                             let mut eng = DenseEngine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.kv_int8)?;
@@ -2271,16 +2275,19 @@ fn spawn_gpu_worker(
                             }
                             let wb = eng.total_weight_bytes();
                             let dev = eng.ctx.summary().name;
+                            let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
-                            (SinterEngine::Dense(eng), wb, dev, gc, pt, 0)
+                            (SinterEngine::Dense(eng), wb, dev, bk, gc, pt, 0)
                         }
                     };
+                    metrics.metal3_backend.store(backend.is_metal3(), Ordering::Relaxed);
                     eprintln!(
-                        "[sinter] Ready: {:.3} GB weights loaded in {:.2}s on {} ({} GPU cores, {}/{} TGs, moe_budget={}, phys {:.2} GB)",
+                        "[sinter] Ready: {:.3} GB weights loaded in {:.2}s on {} | Backend: {} ({} GPU cores, {}/{} TGs, moe_budget={}, phys {:.2} GB)",
                         wbytes as f64 / 1e9,
                         t0.elapsed().as_secs_f64(),
                         dev_name,
+                        backend.display_label(),
                         gpu_cores,
                         ptgs,
                         mtgs,
@@ -2890,11 +2897,16 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
     } else {
         (StatusCode::OK, "ok")
     };
+    let engine_tag = if st.metrics.metal3_backend.load(Ordering::Relaxed) {
+        "sinter-metal3"
+    } else {
+        "sinter-metal4"
+    };
     (
         code,
         Json(HealthResponse {
             status,
-            engine: "sinter-metal4",
+            engine: engine_tag,
             model: st.model_id.clone(),
             loaded: st.metrics.loaded.load(Ordering::Relaxed),
             vision: st.metrics.vision_loaded.load(Ordering::Relaxed),
@@ -2912,7 +2924,13 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
     )
 }
 
-fn build_models_response(model_id: &str, max_batch: usize, loaded: bool, vision: bool) -> Value {
+fn build_models_response(
+    model_id: &str,
+    max_batch: usize,
+    loaded: bool,
+    vision: bool,
+    metal_backend: MetalBackend,
+) -> Value {
     json!({
         "object": "list",
         "data": [{
@@ -2922,6 +2940,7 @@ fn build_models_response(model_id: &str, max_batch: usize, loaded: bool, vision:
             "owned_by": "sinter",
             "sinter": {
                 "version": env!("CARGO_PKG_VERSION"),
+                "metal_backend": metal_backend.as_str(),
                 "max_batch": max_batch,
                 "loaded": loaded,
                 "supports_vision": vision,
@@ -2935,7 +2954,12 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     let max_batch = st.metrics.max_batch;
     let loaded = st.metrics.loaded.load(Ordering::Relaxed);
     let vision = st.metrics.vision_loaded.load(Ordering::Relaxed) || (!loaded && st.vision_capable);
-    Json(build_models_response(&st.model_id, max_batch, loaded, vision))
+    let metal_backend = if st.metrics.metal3_backend.load(Ordering::Relaxed) {
+        MetalBackend::Metal3
+    } else {
+        MetalBackend::Metal4
+    };
+    Json(build_models_response(&st.model_id, max_batch, loaded, vision, metal_backend))
 }
 
 async fn handle_warmup(State(st): State<AppState>) -> Response {
@@ -3623,11 +3647,13 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let thinking_default = detect_thinking_default(&cfg.model_dir, chat_format);
     let lazy_load = cfg.lazy_load;
     let max_batch = cfg.max_batch.clamp(1, max_supported_batch_for_dir(&cfg.model_dir));
+    let preferred_backend = detect_preferred_backend();
     let metrics = Arc::new(StatusMetrics {
         initializing: AtomicBool::new(!lazy_load),
         load_failed: AtomicBool::new(false),
         loaded: AtomicBool::new(false),
         vision_loaded: AtomicBool::new(false),
+        metal3_backend: AtomicBool::new(preferred_backend.is_metal3()),
         weight_bytes: AtomicU64::new(0),
         prefix_cache_entries: AtomicUsize::new(0),
         prefix_cache_bytes: AtomicU64::new(0),
@@ -3685,12 +3711,14 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
 
         if lazy_load {
             eprintln!(
-                "[sinter] Listening on http://{bind_addr} | model={model_id} | lazy mode | idle_unload={}s",
+                "[sinter] Listening on http://{bind_addr} | model={model_id} | Backend: {} | lazy mode | idle_unload={}s",
+                preferred_backend.display_label(),
                 idle_secs
             );
         } else {
             eprintln!(
-                "[sinter] Listening on http://{bind_addr} | model={model_id} | loading weights (/health returns 503 until ready) | idle_unload={}s",
+                "[sinter] Listening on http://{bind_addr} | model={model_id} | Backend: {} | loading weights (/health returns 503 until ready) | idle_unload={}s",
+                preferred_backend.display_label(),
                 idle_secs
             );
         }
@@ -5287,7 +5315,7 @@ mod models_api_tests {
 
     #[test]
     fn build_models_response_includes_openai_and_sinter_fields() {
-        let resp = build_models_response("test-model", 8, true, false);
+        let resp = build_models_response("test-model", 8, true, false, MetalBackend::Metal4);
 
         assert_eq!(resp["object"], json!("list"));
         let data = resp["data"].as_array().expect("data array");
@@ -5301,10 +5329,14 @@ mod models_api_tests {
 
         let sinter = &model["sinter"];
         assert_eq!(sinter["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(sinter["metal_backend"], json!("metal4"));
         assert_eq!(sinter["max_batch"], json!(8));
         assert_eq!(sinter["loaded"], json!(true));
         assert_eq!(sinter["supports_vision"], json!(false));
         assert_eq!(sinter["supports_thinking_budget"], json!(true));
+
+        let resp_m3 = build_models_response("test-model", 4, false, false, MetalBackend::Metal3);
+        assert_eq!(resp_m3["data"][0]["sinter"]["metal_backend"], json!("metal3"));
     }
 
     #[test]

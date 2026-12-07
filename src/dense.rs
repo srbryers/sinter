@@ -7,14 +7,11 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder,
-    MTLAllocation, MTLBuffer, MTLComputePipelineState, MTLDevice, MTLResidencySet,
-};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 use serde_json::Value;
 
 use crate::config::DenseConfig;
-use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
+use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, DecodeCommandSlot, Metal4Context};
 use crate::model::StateSnapshot;
 use crate::weights::QWeight;
 
@@ -559,13 +556,11 @@ impl DenseWeights {
             let priv_addr = priv_buf.gpuAddress();
 
             let staging_rs = ctx.new_residency_set(4)?;
-            let stage_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**stage_buf);
-            staging_rs.addAllocation(stage_alloc);
+            staging_rs.add_buffer(stage_buf);
             let args_buf = ctx.alloc_shared_untracked((planner.jobs.len() * 16).max(256))?;
-            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-            staging_rs.addAllocation(args_alloc);
+            staging_rs.add_buffer(&args_buf);
             staging_rs.commit();
-            staging_rs.requestResidency();
+            staging_rs.request_residency();
             ctx.commit_residency();
 
             {
@@ -631,7 +626,7 @@ impl DenseWeights {
                 ctx.submit_and_wait4(&cb)?;
             }
 
-            staging_rs.removeAllAllocations();
+            staging_rs.remove_all();
             staging_rs.commit();
             drop(args_buf);
             drop(staging_rs);
@@ -862,16 +857,14 @@ impl DenseWeights {
                 *(args_buf.contents().as_ptr() as *mut u32) = (alloc_sz / 4) as u32;
             }
             let staging_rs = ctx.new_residency_set(4)?;
-            let stage_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**stage_buf);
-            staging_rs.addAllocation(stage_alloc);
-            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-            staging_rs.addAllocation(args_alloc);
+            staging_rs.add_buffer(stage_buf);
+            staging_rs.add_buffer(&args_buf);
             staging_rs.commit();
-            staging_rs.requestResidency();
+            staging_rs.request_residency();
             ctx.commit_residency();
 
             let cb = ctx.new_command_buffer4()?;
-            cb.useResidencySet(&staging_rs);
+            cb.use_residency_set(&staging_rs);
             let enc = cb.computeCommandEncoder().ok_or("gguf copy encoder failed")?;
             enc.setComputePipelineState(&p_copy_u32);
             ctx.bind_addr(stage_buf.gpuAddress(), 0);
@@ -885,7 +878,7 @@ impl DenseWeights {
             enc.endEncoding();
             ctx.submit_and_wait4(&cb)?;
 
-            staging_rs.removeAllAllocations();
+            staging_rs.remove_all();
             staging_rs.commit();
             drop(args_buf);
             drop(staging_rs);
@@ -1272,9 +1265,7 @@ pub struct DenseEngine {
     lm_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     lm_final_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     dummy_bias: Retained<ProtocolObject<dyn MTLBuffer>>,
-    #[allow(dead_code)]
-    decode_allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
-    decode_cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    decode_slot: DecodeCommandSlot,
     decode_tgs: usize,
 
     // Batched prefill / spec scratch (up to DENSE_PREFILL_CHUNK tokens)
@@ -1504,14 +1495,7 @@ impl DenseEngine {
         ctx.commit_residency();
 
         let decode_tgs = ctx.persistent_tgs;
-        let decode_allocator = ctx
-            .device
-            .newCommandAllocator()
-            .ok_or_else(|| "Dense decode newCommandAllocator failed".to_string())?;
-        let decode_cb = ctx
-            .device
-            .newCommandBuffer()
-            .ok_or_else(|| "Dense decode newCommandBuffer failed".to_string())?;
+        let decode_slot = DecodeCommandSlot::new(&ctx, "Dense")?;
 
         Ok(Self {
             ctx,
@@ -1567,8 +1551,7 @@ impl DenseEngine {
             lm_args,
             lm_final_args,
             dummy_bias,
-            decode_allocator,
-            decode_cb,
+            decode_slot,
             decode_tgs,
             b_token_ids,
             b_hidden,
@@ -1787,9 +1770,8 @@ impl DenseEngine {
             pad0: 0,
         };
 
-        self.decode_allocator.reset();
-        self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
-        let enc = self.decode_cb.computeCommandEncoder().ok_or("Dense compute encoder failed")?;
+        let cb = self.decode_slot.begin(&self.ctx)?;
+        let enc = cb.computeCommandEncoder().ok_or("Dense compute encoder failed")?;
         enc.setComputePipelineState(&self.p_persistent);
         self.ctx.bind_buf(&self.persist_layers, 0, 0);
         self.ctx.bind_buf(&self.persist_scratch, 0, 1);
@@ -1801,7 +1783,7 @@ impl DenseEngine {
             mtl_size(256, 1, 1),
         );
         enc.endEncoding();
-        self.ctx.submit_and_wait4_fast(&self.decode_cb)?;
+        self.ctx.submit_and_wait4_fast(&cb)?;
         self.pos += 1;
 
         let tok = buf_slice::<u32>(&self.argmax_id, 1)[0];
@@ -1869,9 +1851,8 @@ impl DenseEngine {
                 pad0: 0,
             };
 
-            self.decode_allocator.reset();
-            self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
-            let enc = self.decode_cb.computeCommandEncoder().ok_or("Dense burst encoder failed")?;
+            let cb = self.decode_slot.begin(&self.ctx)?;
+            let enc = cb.computeCommandEncoder().ok_or("Dense burst encoder failed")?;
             enc.setComputePipelineState(&self.p_persistent);
             self.ctx.bind_buf(&self.persist_layers, 0, 0);
             self.ctx.bind_buf(&self.persist_scratch, 0, 1);
@@ -1883,7 +1864,7 @@ impl DenseEngine {
                 mtl_size(256, 1, 1),
             );
             enc.endEncoding();
-            let target = self.ctx.submit_async4(&self.decode_cb);
+            let target = self.ctx.submit_async4(&cb);
 
             let count_atomic = unsafe { &*(self.burst_count.contents().as_ptr() as *const AtomicU32) };
             let tok_ptr = self.burst_tokens.contents().as_ptr() as *const u32;
@@ -2541,10 +2522,8 @@ impl DenseEngine {
             };
 
             // 1-DISPATCH persistent all-layer multi-slot megakernel (embedding + all layers + LM head + argmax)!
-            self.decode_allocator.reset();
-            self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
-            let enc = self
-                .decode_cb
+            let cb = self.decode_slot.begin(&self.ctx)?;
+            let enc = cb
                 .computeCommandEncoder()
                 .ok_or("Dense multi-slot encoder failed")?;
             enc.setComputePipelineState(&self.p_persistent_multi_slot);
@@ -2559,7 +2538,7 @@ impl DenseEngine {
                 mtl_size(256, 1, 1),
             );
             enc.endEncoding();
-            self.ctx.submit_and_wait4_fast(&self.decode_cb)?;
+            self.ctx.submit_and_wait4_fast(&cb)?;
         } else {
             // B = 5..=8: standalone MMA + multi-slot GQA path (zero register/TG-SRAM spill)
             self.run_batch_forward_inner(&token_ids[..b], 2, true)?;

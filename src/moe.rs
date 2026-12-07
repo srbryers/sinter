@@ -7,14 +7,11 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder,
-    MTLAllocation, MTLBuffer, MTLComputePipelineState, MTLDevice, MTLResidencySet,
-};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 use serde_json::Value;
 
 use crate::config::StandardMoeConfig;
-use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, Metal4Context};
+use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, DecodeCommandSlot, Metal4Context};
 use crate::model::StateSnapshot;
 use crate::weights::QWeight;
 
@@ -734,14 +731,12 @@ impl MoeWeights {
 
             let staging_rs = ctx.new_residency_set(staging_bufs.len() + 2)?;
             for b in staging_bufs {
-                let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&***b);
-                staging_rs.addAllocation(alloc);
+                staging_rs.add_buffer(b);
             }
             let args_buf = ctx.alloc_shared_untracked((planner.jobs.len() * 16).max(256))?;
-            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-            staging_rs.addAllocation(args_alloc);
+            staging_rs.add_buffer(&args_buf);
             staging_rs.commit();
-            staging_rs.requestResidency();
+            staging_rs.request_residency();
             ctx.commit_residency();
 
             {
@@ -807,7 +802,7 @@ impl MoeWeights {
                 ctx.submit_and_wait4(&cb)?;
             }
 
-            staging_rs.removeAllAllocations();
+            staging_rs.remove_all();
             staging_rs.commit();
             drop(args_buf);
             drop(staging_rs);
@@ -1176,16 +1171,14 @@ impl MoeWeights {
                 *(args_buf.contents().as_ptr() as *mut u32) = (alloc_sz / 4) as u32;
             }
             let staging_rs = ctx.new_residency_set(4)?;
-            let stage_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**stage_buf);
-            staging_rs.addAllocation(stage_alloc);
-            let args_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*args_buf);
-            staging_rs.addAllocation(args_alloc);
+            staging_rs.add_buffer(stage_buf);
+            staging_rs.add_buffer(&args_buf);
             staging_rs.commit();
-            staging_rs.requestResidency();
+            staging_rs.request_residency();
             ctx.commit_residency();
 
             let cb = ctx.new_command_buffer4()?;
-            cb.useResidencySet(&staging_rs);
+            cb.use_residency_set(&staging_rs);
             let enc = cb.computeCommandEncoder().ok_or("moe gguf copy encoder failed")?;
             enc.setComputePipelineState(&p_copy_u32);
             ctx.bind_addr(stage_buf.gpuAddress(), 0);
@@ -1199,7 +1192,7 @@ impl MoeWeights {
             enc.endEncoding();
             ctx.submit_and_wait4(&cb)?;
 
-            staging_rs.removeAllAllocations();
+            staging_rs.remove_all();
             staging_rs.commit();
             drop(args_buf);
             drop(staging_rs);
@@ -1662,9 +1655,7 @@ pub struct MoeEngine {
     run_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     lm_args: Retained<ProtocolObject<dyn MTLBuffer>>,
     dummy_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
-    #[allow(dead_code)]
-    decode_allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
-    decode_cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    decode_slot: DecodeCommandSlot,
     decode_tgs: usize,
 
     // Batched prefill / spec scratch
@@ -1896,14 +1887,7 @@ impl MoeEngine {
         ctx.commit_residency();
 
         let decode_tgs = ctx.persistent_tgs;
-        let decode_allocator = ctx
-            .device
-            .newCommandAllocator()
-            .ok_or_else(|| "MoE decode newCommandAllocator failed".to_string())?;
-        let decode_cb = ctx
-            .device
-            .newCommandBuffer()
-            .ok_or_else(|| "MoE decode newCommandBuffer failed".to_string())?;
+        let decode_slot = DecodeCommandSlot::new(&ctx, "MoE")?;
 
         Ok(Self {
             ctx,
@@ -1963,8 +1947,7 @@ impl MoeEngine {
             run_args,
             lm_args,
             dummy_buf,
-            decode_allocator,
-            decode_cb,
+            decode_slot,
             decode_tgs,
             b_token_ids,
             b_hidden,
@@ -2156,10 +2139,8 @@ impl MoeEngine {
             pad0: 0,
         };
 
-        self.decode_allocator.reset();
-        self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
-        self.decode_cb.useResidencySet(&self.ctx.residency_set);
-        let enc = self.decode_cb.computeCommandEncoder().ok_or("MoE persistent encoder failed")?;
+        let cb = self.decode_slot.begin(&self.ctx)?;
+        let enc = cb.computeCommandEncoder().ok_or("MoE persistent encoder failed")?;
         enc.setComputePipelineState(&self.p_persistent);
         self.ctx.bind_buf(&self.persist_layers, 0, 0);
         self.ctx.bind_buf(&self.persist_scratch, 0, 1);
@@ -2168,8 +2149,7 @@ impl MoeEngine {
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(self.decode_tgs, 1, 1), mtl_size(256, 1, 1));
         enc.endEncoding();
-        self.decode_cb.endCommandBuffer();
-        let target = self.ctx.submit_async4(&self.decode_cb);
+        let target = self.ctx.submit_async4(&cb);
         self.ctx.wait_event4_fast(target)?;
 
         self.pos += 1;
@@ -2231,10 +2211,8 @@ impl MoeEngine {
                 pad0: 0,
             };
 
-            self.decode_allocator.reset();
-            self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
-            self.decode_cb.useResidencySet(&self.ctx.residency_set);
-            let enc = self.decode_cb.computeCommandEncoder().ok_or("MoE burst encoder failed")?;
+            let cb = self.decode_slot.begin(&self.ctx)?;
+            let enc = cb.computeCommandEncoder().ok_or("MoE burst encoder failed")?;
             enc.setComputePipelineState(&self.p_persistent);
             self.ctx.bind_buf(&self.persist_layers, 0, 0);
             self.ctx.bind_buf(&self.persist_scratch, 0, 1);
@@ -2243,9 +2221,8 @@ impl MoeEngine {
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(self.decode_tgs, 1, 1), mtl_size(256, 1, 1));
             enc.endEncoding();
-            self.decode_cb.endCommandBuffer();
 
-            let target = self.ctx.submit_async4(&self.decode_cb);
+            let target = self.ctx.submit_async4(&cb);
             self.ctx.wait_event4_fast(target)?;
 
             let emitted = (buf_slice::<u32>(&self.burst_count, 1)[0] as usize).min(chunk);
@@ -2796,9 +2773,8 @@ impl MoeEngine {
         buf_slice_mut::<MoeBatchArgs>(&self.b_args_o, 1)[0] = mk(h, q_dim, 1, 0);
         buf_slice_mut::<MoeBatchArgs>(&self.b_args_attn, 1)[0] = mk(h, h, 0, if self.weights.has_qk_norm { 1 } else { 0 });
 
-        self.decode_allocator.reset();
-        self.decode_cb.beginCommandBufferWithAllocator(&self.decode_allocator);
-        let enc = self.decode_cb.computeCommandEncoder().ok_or("MoE multi-slot encoder failed")?;
+        let cb = self.decode_slot.begin(&self.ctx)?;
+        let enc = cb.computeCommandEncoder().ok_or("MoE multi-slot encoder failed")?;
 
         enc.setComputePipelineState(&self.p_embed_batch);
         self.ctx.bind_addr(self.weights.embed_tokens.packed, 0);
@@ -2992,7 +2968,7 @@ impl MoeEngine {
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(32, 1, 1));
 
         enc.endEncoding();
-        self.ctx.submit_and_wait4_fast(&self.decode_cb)?;
+        self.ctx.submit_and_wait4_fast(&cb)?;
 
         for &(slot, _) in active {
             if slot == 0 { self.pos += 1; } else { self.extra_slot_pos[slot] += 1; }

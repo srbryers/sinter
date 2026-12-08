@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused Metal 4 persistent LLM inference engine for Apple Silicon.**
 
-[![Release](https://img.shields.io/badge/release-v0.26.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.26.1-blue)](https://github.com/srbryers/sinter/releases)
 [![Platform](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 

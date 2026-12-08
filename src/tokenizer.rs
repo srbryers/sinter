@@ -192,6 +192,113 @@ mod thinking_default_tests {
         }
     }
 
+fn prefix_message_content(content: &Option<Value>, prefix: &str) -> Option<Value> {
+    match content {
+        None | Some(Value::Null) => Some(Value::String(prefix.trim_end().to_string())),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                Some(Value::String(String::new()))
+            } else {
+                Some(Value::String(format!("{prefix}{s}")))
+            }
+        }
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len() + 1);
+            out.push(serde_json::json!({"type": "text", "text": prefix}));
+            out.extend(items.iter().cloned());
+            Some(Value::Array(out))
+        }
+        Some(other) => Some(Value::String(format!("{prefix}{other}"))),
+    }
+}
+
+fn append_message_content(base: &mut Option<Value>, extra: &Option<Value>) {
+    let extra_text = render_content(extra);
+    let extra_trimmed = extra_text.trim();
+    if extra_trimmed.is_empty() {
+        return;
+    }
+    match base {
+        None | Some(Value::Null) => {
+            *base = Some(Value::String(extra_trimmed.to_string()));
+        }
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                *s = extra_trimmed.to_string();
+            } else {
+                s.push_str("\n\n");
+                s.push_str(extra_trimmed);
+            }
+        }
+        Some(Value::Array(items)) => {
+            items.push(serde_json::json!({"type": "text", "text": format!("\n\n{extra_trimmed}")}));
+        }
+        Some(other) => {
+            let prev = other.to_string();
+            *base = Some(Value::String(format!("{prev}\n\n{extra_trimmed}")));
+        }
+    }
+}
+
+/// Normalize chat messages across OpenAI/agent clients before applying any chat template:
+/// - Maps `developer` -> `system` and `function` -> `tool` (case-insensitive).
+/// - Maps any other unrecognized role -> `user` (preserving a `[<role>]\n` label).
+/// - Merges consecutive leading `system` messages into a single leading `system` message.
+/// - Converts mid-conversation `system` messages (e.g. context-compaction summaries) into
+///   `user` messages prefixed with `[System note]\n` instead of failing with HTTP 400.
+pub fn normalize_chat_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    let mut seen_non_system = false;
+
+    for msg in messages {
+        let raw_role = msg.role.trim();
+        let lower = raw_role.to_ascii_lowercase();
+        let mut norm = msg.clone();
+        match lower.as_str() {
+            "system" | "developer" => {
+                if !seen_non_system {
+                    if let Some(first) = out.first_mut() {
+                        if first.role == "system" {
+                            append_message_content(&mut first.content, &norm.content);
+                            if first.cache_control.is_none() {
+                                first.cache_control = norm.cache_control;
+                            }
+                            continue;
+                        }
+                    }
+                    norm.role = "system".to_string();
+                    out.push(norm);
+                } else {
+                    norm.role = "user".to_string();
+                    norm.content = prefix_message_content(&norm.content, "[System note]\n");
+                    out.push(norm);
+                }
+            }
+            "function" | "tool" => {
+                seen_non_system = true;
+                norm.role = "tool".to_string();
+                out.push(norm);
+            }
+            "user" | "assistant" => {
+                seen_non_system = true;
+                norm.role = lower;
+                out.push(norm);
+            }
+            _ => {
+                seen_non_system = true;
+                norm.role = "user".to_string();
+                if !raw_role.is_empty() {
+                    let prefix = format!("[{raw_role}]\n");
+                    norm.content = prefix_message_content(&norm.content, &prefix);
+                }
+                out.push(norm);
+            }
+        }
+    }
+
+    out
+}
+
 pub fn apply_llama3_chat_template(
     messages: &[ChatMessage],
     opts: &ChatTemplateOptions,
@@ -199,6 +306,8 @@ pub fn apply_llama3_chat_template(
     if messages.is_empty() {
         return Err("No messages provided.".into());
     }
+    let normalized = normalize_chat_messages(messages);
+    let messages = normalized.as_slice();
     let mut out = String::with_capacity(1024);
     out.push_str("<|begin_of_text|>");
     let last_idx = messages.len() - 1;
@@ -229,6 +338,8 @@ pub fn apply_tulu_chat_template(
     if messages.is_empty() {
         return Err("No messages provided.".into());
     }
+    let normalized = normalize_chat_messages(messages);
+    let messages = normalized.as_slice();
     let mut out = String::with_capacity(1024);
     out.push_str("<|endoftext|>");
     let last_idx = messages.len() - 1;
@@ -291,6 +402,8 @@ pub fn apply_qwen36_chat_template(
     if messages.is_empty() {
         return Err("No messages provided.".into());
     }
+    let normalized = normalize_chat_messages(messages);
+    let messages = normalized.as_slice();
 
     let mut out = String::with_capacity(2048);
 
@@ -747,5 +860,48 @@ mod tests {
         assert_eq!(imgs.len(), 2);
         assert_eq!(&imgs[0][..4], b"\x89PNG");
         assert_eq!(imgs[0], imgs[1]);
+    }
+
+    #[test]
+    fn normalizes_developer_function_unknown_and_mid_conversation_system_roles() {
+        let mk = |role: &str, text: &str| ChatMessage {
+            role: role.to_string(),
+            content: Some(Value::String(text.to_string())),
+            reasoning_content: None,
+            tool_calls: None,
+            cache_control: None,
+        };
+        let msgs = vec![
+            mk("developer", "You are a helpful coding assistant."),
+            mk("system", "Always answer concisely."),
+            mk("user", "Read main.rs"),
+            mk("assistant", "Checking now."),
+            mk("function", r#"{"ok":true}"#),
+            mk("system", "Context compacted: previous 12 turns summarized."),
+            mk("critic", "Double check edge cases."),
+            mk("user", "Continue."),
+        ];
+        let opts = ChatTemplateOptions::default();
+        let rendered = apply_chat_template(ChatFormat::QwenChatMl, &msgs, None, &opts)
+            .expect("must not fail with 400 on developer/function/mid-system/unknown roles");
+
+        // Leading developer + system merged into single leading system block
+        assert!(
+            rendered.starts_with(
+                "<|im_start|>system\nYou are a helpful coding assistant.\n\nAlways answer concisely.<|im_end|>\n"
+            ),
+            "unexpected leading system block: {rendered}"
+        );
+        // Legacy `function` mapped to tool_response
+        assert!(rendered.contains("<tool_response>\n{\"ok\":true}\n</tool_response>"));
+        // Mid-conversation system converted to user note instead of rejecting
+        assert!(rendered.contains(
+            "<|im_start|>user\n[System note]\nContext compacted: previous 12 turns summarized.<|im_end|>\n"
+        ));
+        // Unknown role converted to labeled user message instead of rejecting
+        assert!(rendered.contains("<|im_start|>user\n[critic]\nDouble check edge cases.<|im_end|>\n"));
+        // Also works on Llama3 and Tulu without error
+        assert!(apply_chat_template(ChatFormat::Llama3, &msgs, None, &opts).is_ok());
+        assert!(apply_chat_template(ChatFormat::Tulu, &msgs, None, &opts).is_ok());
     }
 }

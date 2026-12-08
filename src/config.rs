@@ -1294,6 +1294,22 @@ impl Qwen4Config {
                 self.quant_bits, self.quant_group_size
             ));
         }
+        if self.hidden_size == 2560 && self.num_experts == 512 {
+            return Err(format!(
+                "Model '{}' uses the 125B-A6B Qwen4 / Qwen3.8-Flash-Next geometry (H={}, L={}, E={}, top_k={}, GQA {}/{}, V-heads={}, hc_lowrank={}). \
+                 Sinter's fused Qwen4 Metal 4 kernels currently target the 35B-A3B geometry (H=2048, L=40, E=256, top_k=8, GQA 16/2, V-heads=32, hc_lowrank=256). \
+                 Parameterized 125B-A6B kernels are tracked at https://github.com/srbryers/sinter/issues/1.",
+                self.model_type,
+                self.hidden_size,
+                self.num_layers,
+                self.num_experts,
+                self.top_k,
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.linear_num_value_heads,
+                self.hc_lowrank,
+            ));
+        }
         if self.hidden_size != 2048 || self.hc_count != 4 || self.hc_lowrank != 256 {
             return Err(format!(
                 "Unsupported Qwen4 dims: H={} hc_count={} hc_lowrank={} (expected 2048/4/256)",
@@ -1636,5 +1652,46 @@ mod tests {
             .expect("compile qwen4.metal for Qwen4-35B-A3B");
 
         let _ = std::fs::remove_dir_all(&q4_dir);
+    }
+
+    #[test]
+    fn qwen38_flash_next_125b_reports_clear_geometry_error() {
+        let q38_dir = write_temp_config(
+            "qwen38_flash_next",
+            r#"{
+              "model_type": "qwen4_exp",
+              "eos_token_id": [248046, 248044],
+              "quantization": { "bits": 4, "group_size": 64 },
+              "text_config": {
+                "model_type": "qwen4_exp_text",
+                "vocab_size": 248320,
+                "hidden_size": 2560,
+                "num_hidden_layers": 48,
+                "full_attention_interval": 4,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "rms_norm_eps": 1e-6,
+                "eos_token_id": 248044,
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "moe_intermediate_size": 640,
+                "shared_expert_intermediate_size": 640,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "hc_count": 4,
+                "hc_lowrank": 320,
+                "ple_layer_ids": [2]
+              }
+            }"#,
+        );
+        let err = detect_model_family(&q38_dir).expect_err("125B-A6B must return clear unsupported geometry error");
+        assert!(err.contains("125B-A6B"), "unexpected error: {err}");
+        assert!(err.contains("H=2560"), "unexpected error: {err}");
+        assert!(err.contains("E=512"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&q38_dir);
     }
 }

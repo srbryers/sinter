@@ -574,6 +574,7 @@ struct ActiveSlot {
     generated_ids: Vec<u32>,
     think_tokens_used: usize,
     thinking_tokens_start: usize,
+    content_tokens_start: usize,
     thinking_loop_detected: bool,
     has_non_empty_content: bool,
     splitter: StreamTextSplitter,
@@ -601,14 +602,23 @@ struct ActiveSlot {
 /// at `temperature > 0.0` to prevent degenerate repetition loops inside `<think>`.
 const QWEN_THINKING_DEFAULT_PRESENCE_PENALTY: f32 = 1.5;
 
-/// Conservative degenerate thinking-loop detector parameters:
-/// triggers ONLY inside `<think>` at `temperature > 0.0` when the tail ends with 4 strictly
-/// consecutive, token-for-token identical blocks of length `16..=128` (`64..=512` tokens).
-/// Any exact shorter cycle of period `1..=15` also has a multiple in `16..=30`, so this O(1)
-/// check catches all exact periodic thinking loops of period `1..=128` with zero false positives.
+/// Conservative degenerate repetition-loop detector parameters:
+/// - Inside `<think>` (all temperatures, including greedy `temp=0` coding-agent sessions):
+///   triggers when the tail ends with either 5 strictly consecutive identical blocks of length
+///   `8..=15` (`40..=75` tokens) or 4 strictly consecutive identical blocks of length `16..=256`
+///   (`64..=1024` tokens). Forces a clean `</think>` close so the model emits a visible answer.
+/// - Outside `<think>` (visible `content`, all temperatures):
+///   triggers when the tail ends with 5 strictly consecutive identical blocks of length `12..=256`
+///   (`60..=1280` tokens) and cleanly stops generation with `finish_reason: "stop"`.
+const THINKING_LOOP_SHORT_MIN_BLOCK: usize = 8;
+const THINKING_LOOP_SHORT_REPEATS: usize = 5;
 const THINKING_LOOP_MIN_BLOCK: usize = 16;
-const THINKING_LOOP_MAX_BLOCK: usize = 128;
+const THINKING_LOOP_MAX_BLOCK: usize = 256;
 const THINKING_LOOP_REPEATS: usize = 4;
+
+const CONTENT_LOOP_MIN_BLOCK: usize = 12;
+const CONTENT_LOOP_MAX_BLOCK: usize = 256;
+const CONTENT_LOOP_REPEATS: usize = 5;
 
 fn resolve_presence_penalty(
     req_presence: Option<f32>,
@@ -643,33 +653,87 @@ fn resolve_thinking_budget(
     req_top_level.or(req_nested).or(server_default)
 }
 
-fn should_detect_thinking_loop(in_thinking: bool, temperature: f32) -> bool {
-    in_thinking && temperature > 1e-5
+/// Reserve room for `</think>` + a visible final answer so thinking never exhausts `max_tokens`
+/// and returns an empty `content: ""`. Preserves explicit `Some(0)` and leaves non-thinking
+/// turns untouched.
+fn clamp_thinking_budget_for_max_tokens(
+    budget: Option<usize>,
+    max_tokens: usize,
+    started_in_thinking: bool,
+) -> Option<usize> {
+    if !started_in_thinking {
+        return budget;
+    }
+    if budget == Some(0) {
+        return Some(0);
+    }
+    let reserve = (max_tokens / 4).clamp(16, 512);
+    let max_safe = max_tokens.saturating_sub(reserve);
+    match budget {
+        Some(b) => Some(b.min(max_safe)),
+        None => Some(max_safe),
+    }
 }
 
-fn detect_thinking_repetition_loop(think_tokens: &[u32]) -> bool {
-    let n = think_tokens.len();
-    if n < THINKING_LOOP_MIN_BLOCK * THINKING_LOOP_REPEATS {
+fn should_detect_thinking_loop(in_thinking: bool, _temperature: f32) -> bool {
+    in_thinking
+}
+
+fn has_consecutive_identical_blocks(
+    tokens: &[u32],
+    min_block: usize,
+    max_block: usize,
+    repeats: usize,
+) -> bool {
+    let n = tokens.len();
+    if repeats < 2 || n < min_block * repeats {
         return false;
     }
-    let max_p = (n / THINKING_LOOP_REPEATS).min(THINKING_LOOP_MAX_BLOCK);
-    let last = think_tokens[n - 1];
-    for p in THINKING_LOOP_MIN_BLOCK..=max_p {
-        if think_tokens[n - 1 - p] != last
-            || think_tokens[n - 1 - 2 * p] != last
-            || think_tokens[n - 1 - 3 * p] != last
-        {
-            continue;
+    let max_p = (n / repeats).min(max_block);
+    let last = tokens[n - 1];
+    'period: for p in min_block..=max_p {
+        for r in 1..repeats {
+            if tokens[n - 1 - r * p] != last {
+                continue 'period;
+            }
         }
-        let b0 = &think_tokens[n - 4 * p..n - 3 * p];
-        let b1 = &think_tokens[n - 3 * p..n - 2 * p];
-        let b2 = &think_tokens[n - 2 * p..n - p];
-        let b3 = &think_tokens[n - p..n];
-        if b2 == b3 && b1 == b3 && b0 == b3 {
+        let tail = &tokens[n - p..n];
+        let mut all_match = true;
+        for r in 1..repeats {
+            let blk = &tokens[n - (r + 1) * p..n - r * p];
+            if blk != tail {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
             return true;
         }
     }
     false
+}
+
+fn detect_thinking_repetition_loop(think_tokens: &[u32]) -> bool {
+    has_consecutive_identical_blocks(
+        think_tokens,
+        THINKING_LOOP_SHORT_MIN_BLOCK,
+        THINKING_LOOP_MIN_BLOCK - 1,
+        THINKING_LOOP_SHORT_REPEATS,
+    ) || has_consecutive_identical_blocks(
+        think_tokens,
+        THINKING_LOOP_MIN_BLOCK,
+        THINKING_LOOP_MAX_BLOCK,
+        THINKING_LOOP_REPEATS,
+    )
+}
+
+fn detect_content_repetition_loop(content_tokens: &[u32]) -> bool {
+    has_consecutive_identical_blocks(
+        content_tokens,
+        CONTENT_LOOP_MIN_BLOCK,
+        CONTENT_LOOP_MAX_BLOCK,
+        CONTENT_LOOP_REPEATS,
+    )
 }
 
 fn should_require_post_think_content(
@@ -892,12 +956,14 @@ impl ActiveSlot {
             self.think_tokens_used += 1;
         }
         let (r_delta, mut c_delta) = self.splitter.push(tokenizer, tok);
+        let mut hit_stop = false;
         let now_in_thinking = self.splitter.in_thinking();
         if !was_in_thinking && now_in_thinking {
             self.thinking_tokens_start = self.generated_ids.len();
             self.thinking_loop_detected = false;
         } else if was_in_thinking && !now_in_thinking {
             self.thinking_loop_detected = false;
+            self.content_tokens_start = self.generated_ids.len();
         } else if should_detect_thinking_loop(now_in_thinking, self.job.sampling.temperature)
             && !self.thinking_loop_detected
             && detect_thinking_repetition_loop(&self.generated_ids[self.thinking_tokens_start..])
@@ -907,9 +973,16 @@ impl ActiveSlot {
                 "[sinter] Detected degenerate thinking repetition loop after {} thinking tokens; forcing </think>.",
                 self.think_tokens_used
             );
+        } else if !now_in_thinking
+            && detect_content_repetition_loop(&self.generated_ids[self.content_tokens_start..])
+        {
+            let content_len = self.generated_ids.len().saturating_sub(self.content_tokens_start);
+            eprintln!(
+                "[sinter] Detected degenerate output repetition loop after {content_len} content tokens; stopping cleanly."
+            );
+            hit_stop = true;
         }
 
-        let mut hit_stop = false;
         if !c_delta.is_empty() {
             if !c_delta.trim().is_empty() {
                 self.has_non_empty_content = true;
@@ -1612,6 +1685,7 @@ fn admit_job_into_slot(
         generated_ids: Vec::with_capacity(max_gen.min(4096)),
         think_tokens_used: 0,
         thinking_tokens_start: 0,
+        content_tokens_start: 0,
         thinking_loop_detected: false,
         has_non_empty_content: false,
         splitter: StreamTextSplitter::new(started_in_thinking),
@@ -3247,7 +3321,12 @@ async fn handle_chat_completions(
 
     let mut messages = req.messages.clone();
     if let Some(ref sys) = st.default_system_prompt {
-        if !messages.first().is_some_and(|m| m.role == "system") {
+        if !messages.first().is_some_and(|m| {
+            matches!(
+                m.role.trim().to_ascii_lowercase().as_str(),
+                "system" | "developer"
+            )
+        }) {
             messages.insert(
                 0,
                 ChatMessage {
@@ -3315,10 +3394,14 @@ async fn handle_chat_completions(
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048);
-    let thinking_budget = resolve_thinking_budget(
-        req.thinking_budget,
-        req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget),
-        st.default_thinking_budget,
+    let thinking_budget = clamp_thinking_budget_for_max_tokens(
+        resolve_thinking_budget(
+            req.thinking_budget,
+            req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget),
+            st.default_thinking_budget,
+        ),
+        max_tokens,
+        started_in_thinking,
     );
     let temperature = req.temperature.unwrap_or(0.7);
     let presence_penalty = resolve_presence_penalty(
@@ -4537,7 +4620,13 @@ fn compute_cache_breakpoints(
     };
 
     // 1. Default reusable system-prompt breakpoint (>= 64 tokens)
-    if messages.first().is_some_and(|m| m.role == "system") && messages.len() >= 2 {
+    if messages.first().is_some_and(|m| {
+        matches!(
+            m.role.trim().to_ascii_lowercase().as_str(),
+            "system" | "developer"
+        )
+    }) && messages.len() >= 2
+    {
         push_lcp_prefix(&messages[..1], 64);
     }
 
@@ -5061,14 +5150,18 @@ async fn handle_anthropic_messages(
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let max_tokens = req.max_tokens.unwrap_or(4096);
-    let thinking_budget = resolve_thinking_budget(
-        req.thinking
-            .as_ref()
-            .and_then(|t| t.get("budget_tokens"))
-            .and_then(|b| b.as_u64())
-            .map(|b| b as usize),
-        None,
-        st.default_thinking_budget,
+    let thinking_budget = clamp_thinking_budget_for_max_tokens(
+        resolve_thinking_budget(
+            req.thinking
+                .as_ref()
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(|b| b.as_u64())
+                .map(|b| b as usize),
+            None,
+            st.default_thinking_budget,
+        ),
+        max_tokens,
+        started_in_thinking,
     );
     let temperature = req.temperature.unwrap_or(0.7);
     let presence_penalty = resolve_presence_penalty(
@@ -5731,15 +5824,31 @@ mod models_api_tests {
     }
 
     #[test]
-    fn thinking_loop_detector_positive_and_zero_false_positives() {
-        // Gate check: disabled outside <think> and strictly disabled at greedy temp=0
-        assert!(should_detect_thinking_loop(true, 0.7));
-        assert!(!should_detect_thinking_loop(false, 0.7));
-        assert!(!should_detect_thinking_loop(true, 0.0));
-        assert!(!should_detect_thinking_loop(true, 1e-6));
+    fn thinking_budget_clamps_safely_below_max_tokens() {
+        // Explicit budget larger than max_tokens is clamped so </think> + answer always fit
+        assert_eq!(clamp_thinking_budget_for_max_tokens(Some(4096), 512, true), Some(384));
+        assert_eq!(clamp_thinking_budget_for_max_tokens(Some(100), 512, true), Some(100));
+        // Unset budget in thinking mode auto-reserves answer headroom
+        assert_eq!(clamp_thinking_budget_for_max_tokens(None, 256, true), Some(192));
+        assert_eq!(clamp_thinking_budget_for_max_tokens(None, 1024, true), Some(768));
+        assert_eq!(clamp_thinking_budget_for_max_tokens(None, 2048, true), Some(1536));
+        assert_eq!(clamp_thinking_budget_for_max_tokens(None, 16, true), Some(0));
+        // Explicit Some(0) stays 0; non-thinking mode stays untouched
+        assert_eq!(clamp_thinking_budget_for_max_tokens(Some(0), 512, true), Some(0));
+        assert_eq!(clamp_thinking_budget_for_max_tokens(None, 512, false), None);
+        assert_eq!(clamp_thinking_budget_for_max_tokens(Some(256), 512, false), Some(256));
+    }
 
-        // Positive: 4 consecutive identical blocks of length 16, 32, 64, and 96 after a normal prefix
-        for blk_len in [16usize, 32, 64, 96] {
+    #[test]
+    fn thinking_loop_detector_positive_and_zero_false_positives() {
+        // Gate check: active inside <think> at all temperatures (including greedy temp=0 coding agents)
+        assert!(should_detect_thinking_loop(true, 0.7));
+        assert!(should_detect_thinking_loop(true, 0.0));
+        assert!(should_detect_thinking_loop(true, 1e-6));
+        assert!(!should_detect_thinking_loop(false, 0.7));
+
+        // Positive: 4 consecutive identical blocks of length 16, 32, 64, 96, and 192 after a normal prefix
+        for blk_len in [16usize, 32, 64, 96, 192] {
             let mut toks: Vec<u32> = (1000..1047).collect();
             let block: Vec<u32> = (0..blk_len).map(|i| 5000 + i as u32).collect();
             for rep in 0..3 {
@@ -5757,6 +5866,16 @@ mod models_api_tests {
             );
         }
 
+        // Positive: shorter 10-token sentence repeated 5x consecutively inside <think>
+        let mut short_sent: Vec<u32> = (100..120).collect();
+        let sent10: Vec<u32> = (300..310).collect();
+        for _ in 0..4 {
+            short_sent.extend_from_slice(&sent10);
+        }
+        assert!(!detect_thinking_repetition_loop(&short_sent));
+        short_sent.extend_from_slice(&sent10);
+        assert!(detect_thinking_repetition_loop(&short_sent));
+
         // Positive: shorter degenerate cycle (e.g. 6-token mantra repeated 12x = 72 tokens)
         let mut short_cycle: Vec<u32> = (100..140).collect();
         let mantra = [42u32, 43, 44, 45, 46, 47];
@@ -5764,6 +5883,16 @@ mod models_api_tests {
             short_cycle.extend_from_slice(&mantra);
         }
         assert!(detect_thinking_repetition_loop(&short_cycle));
+
+        // Positive: visible content repetition loop (5 consecutive identical 18-token sentences)
+        let mut content_loop: Vec<u32> = (200..250).collect();
+        let sentence: Vec<u32> = (8000..8018).collect();
+        for _ in 0..4 {
+            content_loop.extend_from_slice(&sentence);
+            assert!(!detect_content_repetition_loop(&content_loop));
+        }
+        content_loop.extend_from_slice(&sentence);
+        assert!(detect_content_repetition_loop(&content_loop));
 
         // Zero false positives: normal prose / code / math derivations with repeated structure
         // but changing step numbers, indices, or variables (e.g., Step 1..Step 8).
@@ -5774,6 +5903,7 @@ mod models_api_tests {
             ]);
         }
         assert!(!detect_thinking_repetition_loop(&numbered_steps));
+        assert!(!detect_content_repetition_loop(&numbered_steps));
 
         // Zero false positives: non-consecutive repeated 24-token blocks separated by new reasoning
         let mut spaced = Vec::new();
@@ -5783,12 +5913,15 @@ mod models_api_tests {
             spaced.push(9000 + sep);
         }
         assert!(!detect_thinking_repetition_loop(&spaced));
+        assert!(!detect_content_repetition_loop(&spaced));
 
-        // Zero false positives: short sequence below minimum 4 * 16 = 64 tokens
-        let short_ident = vec![7u32; 63];
+        // Zero false positives: short sequence below minimum 5 * 8 = 40 tokens (thinking) / 5 * 12 = 60 (content)
+        let short_ident = vec![7u32; 39];
         assert!(!detect_thinking_repetition_loop(&short_ident));
-        let long_ident = vec![7u32; 64];
+        let long_ident = vec![7u32; 40];
         assert!(detect_thinking_repetition_loop(&long_ident));
+        assert!(!detect_content_repetition_loop(&vec![7u32; 59]));
+        assert!(detect_content_repetition_loop(&vec![7u32; 60]));
     }
 
     #[test]

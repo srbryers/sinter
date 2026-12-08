@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused Metal 4 persistent LLM inference engine for Apple Silicon.**
 
-[![Release](https://img.shields.io/badge/release-v0.29.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.30.0-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
@@ -134,6 +134,23 @@ All numbers below were measured on an **Apple M3 Ultra (60-core GPU, 96 GB unifi
 
 *Notes:* Adaptive DFlash2 uses `RadixArk/Qwen4-35B-A3B-Dflash2` (539.9 MB Q8 drafter) with a compact SLC-resident 65K + 512-token dynamic supplement draft head (`-42%` draft latency, opt out via `--dflash-full-head`) and dynamic `B = 2..8` verification. On `unsloth/Qwen4-35B-A3B-MLX-4bit` (mixed `8b/4b/5b`), DFlash2 reaches **216.29 tok/s JSON** (`112.6 tok/s` avg, `23.03 GB` RAM, `max_logit_diff = 0.01583`).
 
+### Live Multi-Turn Agentic & Concurrency Benchmark (`sinter bench`)
+
+Measured live over HTTP SSE (`sinter bench --concurrency 1,4,8 --prompt-tokens 4096 --max-tokens 128`) on **Apple M3 Ultra** serving `unsloth/Qwen4-35B-A3B-MLX-4bit` (`Metal 4`, `--kv-int8`, `--dflash RadixArk/Qwen4-35B-A3B-Dflash2`) with **zero manual `cache_control` flags**:
+
+| Workload | Prompt tok | Cached tok | Cache Hit | TTFT (ms) | TTFT Speedup | Decode (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Agentic Turn 1 (cold, 4 tools)** | 6,218 | 0 | 0.0% | 4,502.2 | 1.0x | 114.3 |
+| **Agentic Turn 2 (auto prefix cache)** | 6,381 | 6,182 | **96.9%** | **713.9** | **6.3x** | **165.2** |
+| **Agentic Turn 3 (auto cache + JSON)** | 6,545 | 6,214 | **94.9%** | **494.3** | **9.1x** | **170.5** |
+| **Structured JSON Decode (`tg128`)** | 59 | 0 | 0.0% | 155.6 | — | **180.7** |
+
+| Concurrent Clients (6.2K shared prefix) | Success | Aggregate tok/s | Avg Client tok/s | p50 TTFT (ms) | p95 TTFT (ms) | Avg Cache Hit |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`B = 1`** | **1/1** | 108.4 | 131.9 | **218.0** | 218.0 | **98.8%** |
+| **`B = 4`** | **4/4** | **134.2** | 39.1 | **444.8** | 717.9 | **99.1%** |
+| **`B = 8`** | **8/8** | **196.8** | 28.4 | **730.2** | 1,106.7 | **99.4%** |
+
 <details>
 <summary><strong>Long-Context Prefill, 1M Context, Prefix Cache & Vision</strong></summary>
 
@@ -258,6 +275,10 @@ for chunk in stream:
 
 ```text
 sinter serve [model-or-repo] [OPTIONS]   Start OpenAI & Anthropic HTTP server
+sinter bench [--url <http://...>] [--concurrency 1,4,8] [--markdown|--json]
+                                         Benchmark any live OpenAI-compatible server (cold/warm TTFT, prefix cache, JSON, concurrency)
+sinter update [--check] [--version vX.Y.Z]
+                                         Self-update from GitHub Releases (verifies SHA256SUMS)
 sinter --device [--json]                 Print detected Apple Silicon profile and adaptive defaults
 sinter pull <org/repo>                   Download a Hugging Face model into the local HF cache
 sinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range
@@ -328,6 +349,9 @@ Qwen4 / Qwen3.5 / Qwen3.6 thinking models can enter self-reinforcing `<think>` r
 ## Reproducing Benchmarks
 
 ```bash
+# Built-in one-command live agentic + concurrency benchmark (works against Sinter, oMLX, mlx_lm, llama-server)
+sinter bench --url http://127.0.0.1:8089 --concurrency 1,4,8 --markdown
+
 # HTTP streaming benchmark against mlx_lm (or standalone with --mlx-url none)
 python3 scripts/bench_vs_mlx.py \
   --sinter-url http://127.0.0.1:8089 \

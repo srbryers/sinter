@@ -1,5 +1,6 @@
 mod abliterate;
 mod bench;
+mod bench_cli;
 mod config;
 mod dense;
 mod device;
@@ -150,6 +151,8 @@ fn print_usage() {
          \tsinter --version | -V                  Print the sinter version and exit\n\
          \tsinter update [--check] [--version vX.Y.Z]\n\
          \t                                         Update sinter from GitHub Releases (verifies SHA256SUMS)\n\
+         \tsinter bench [--url <http://...>] [--concurrency 1,4,8] [--prompt-tokens 4096] [--markdown|--json]\n\
+         \t                                         Benchmark any live OpenAI-compatible server (cold/warm TTFT, prefix cache, JSON, concurrency)\n\
          \tsinter pull <org/repo>                   Download a Hugging Face model into the local HF cache\n\
          \tsinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range\n\
          \tsinter merge-lora --model <base> --lora <adapter> --out <dir>\n\
@@ -234,6 +237,50 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("bench") {
+        let mut opts = bench_cli::BenchCliOptions::default();
+        if let Some(u) = flag_val(&args, "--url") {
+            opts.base_url = u;
+        }
+        if let Some(m) = flag_val(&args, "--model") {
+            opts.model = Some(m);
+        }
+        if let Some(k) = flag_val(&args, "--api-key") {
+            opts.api_key = Some(k);
+        }
+        if let Some(v) = flag_val(&args, "--max-tokens").and_then(|s| s.parse::<usize>().ok()) {
+            opts.max_tokens = v.clamp(16, 4096);
+        }
+        if let Some(v) = flag_val(&args, "--prompt-tokens").and_then(|s| s.parse::<usize>().ok()) {
+            opts.prompt_tokens = v.clamp(256, 65_536);
+        }
+        if let Some(csv) = flag_val(&args, "--concurrency") {
+            let parsed: Vec<usize> = csv
+                .split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 1 && n <= 32)
+                .collect();
+            if !parsed.is_empty() {
+                opts.concurrencies = parsed;
+            }
+        }
+        if args.iter().any(|a| a == "--thinking") {
+            opts.enable_thinking = true;
+        }
+        if args.iter().any(|a| a == "--json") {
+            opts.output_json = true;
+        }
+        if args.iter().any(|a| a == "--markdown") {
+            opts.output_markdown = true;
+        }
+        opts.out_path = flag_val(&args, "--out");
+        if let Err(e) = bench_cli::run_bench_cli(opts) {
+            eprintln!("sinter bench failed: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("device")

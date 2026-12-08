@@ -437,6 +437,7 @@ pub struct ServerConfig {
     pub qwen4_loop: Option<Qwen4LoopOptions>,
     pub default_system_prompt: Option<String>,
     pub default_presence_penalty: Option<f32>,
+    pub default_frequency_penalty: Option<f32>,
     pub default_thinking_budget: Option<usize>,
     pub prefix_cache_dir: Option<PathBuf>,
     pub prefix_cache_max_gb: u64,
@@ -469,6 +470,7 @@ struct AppState {
     default_speculative: bool,
     default_system_prompt: Option<String>,
     default_presence_penalty: Option<f32>,
+    default_frequency_penalty: Option<f32>,
     default_thinking_budget: Option<usize>,
     vision_capable: bool,
     prefill_chunk: usize,
@@ -593,6 +595,7 @@ struct ActiveSlot {
     thinking_loop_detected: bool,
     has_non_empty_content: bool,
     splitter: StreamTextSplitter,
+    content_line_tracker: ContentLineLoopTracker,
     full_content_so_far: String,
     schema_guard: Option<JsonSchemaGuard>,
     tool_guard: Option<ToolCallGuard>,
@@ -613,18 +616,28 @@ struct ActiveSlot {
     done: bool,
 }
 
-/// Alibaba Qwen team's recommended thinking-mode `presence_penalty` for Qwen4 / Qwen3.5 / Qwen3.6
-/// at `temperature > 0.0` to prevent degenerate repetition loops inside `<think>`.
-const QWEN_THINKING_DEFAULT_PRESENCE_PENALTY: f32 = 1.5;
+/// Alibaba Qwen team's recommended `presence_penalty` for Qwen4 / Qwen3.5 / Qwen3.6
+/// at `temperature > 0.0` (both thinking and non-thinking chat) to prevent degenerate
+/// repetition loops.
+const QWEN_DEFAULT_PRESENCE_PENALTY: f32 = 1.5;
 
 /// Conservative degenerate repetition-loop detector parameters:
+/// - Short-period exact loops (`period = 1` x 16, `2..=3` x 12, `4..=11` x 8): catches `"……"`,
+///   `"再见"`, and short phrase lock-ins quickly in both `<think>` and visible `content`.
 /// - Inside `<think>` (all temperatures, including greedy `temp=0` coding-agent sessions):
-///   triggers when the tail ends with either 5 strictly consecutive identical blocks of length
-///   `8..=15` (`40..=75` tokens) or 4 strictly consecutive identical blocks of length `16..=256`
-///   (`64..=1024` tokens). Forces a clean `</think>` close so the model emits a visible answer.
+///   also triggers on 5 consecutive identical blocks of `8..=15`, 4 consecutive identical blocks
+///   of `16..=256`, or 16 consecutive templated/counter-incrementing blocks (`>= 80%` identical
+///   token slots across `6..=64`). Forces a clean `</think>` close so the model emits an answer.
 /// - Outside `<think>` (visible `content`, all temperatures):
-///   triggers when the tail ends with 5 strictly consecutive identical blocks of length `12..=256`
-///   (`60..=1280` tokens) and cleanly stops generation with `finish_reason: "stop"`.
+///   triggers on exact loops (`1..=256`), 16 consecutive templated/counter-incrementing token or
+///   digit-normalized line repeats (stops `"第1条：见官网 ... 第24000条：见官网"` on line 16),
+///   2-template line alternation (`>= 24/28` non-empty lines), or low-entropy trigram collapse
+///   (`<= 14` unique 3-grams over the trailing 192 content tokens, catching non-periodic
+///   `"……再见……再见！……"` soup). Cleanly stops generation with `finish_reason: "stop"`.
+const SHORT_LOOP_P1_REPEATS: usize = 16;
+const SHORT_LOOP_P2_3_REPEATS: usize = 12;
+const SHORT_LOOP_P4_11_REPEATS: usize = 8;
+
 const THINKING_LOOP_SHORT_MIN_BLOCK: usize = 8;
 const THINKING_LOOP_SHORT_REPEATS: usize = 5;
 const THINKING_LOOP_MIN_BLOCK: usize = 16;
@@ -635,12 +648,141 @@ const CONTENT_LOOP_MIN_BLOCK: usize = 12;
 const CONTENT_LOOP_MAX_BLOCK: usize = 256;
 const CONTENT_LOOP_REPEATS: usize = 5;
 
+const TEMPLATED_LOOP_MIN_BLOCK: usize = 6;
+const TEMPLATED_LOOP_MAX_BLOCK: usize = 64;
+const TEMPLATED_LOOP_REPEATS: usize = 16;
+
+const TRIGRAM_COLLAPSE_WINDOW: usize = 192;
+const TRIGRAM_COLLAPSE_MAX_UNIQUE: usize = 14;
+
+const LINE_TEMPLATE_CONSECUTIVE_LIMIT: usize = 16;
+const LINE_TEMPLATE_WINDOW: usize = 28;
+const LINE_TEMPLATE_TOP2_LIMIT: usize = 24;
+
+/// Tracks completed non-empty lines of visible `content` after digit-normalization (`\d+` -> `#`)
+/// to detect variable-length templated/counter-incrementing loops (e.g. 24,000 lines of
+/// `"第XX条：见官网"`) and alternating 2-line collapse (`"……"` / `"再见"`).
+#[derive(Default)]
+struct ContentLineLoopTracker {
+    partial: String,
+    recent_hashes: VecDeque<u64>,
+}
+
+impl ContentLineLoopTracker {
+    fn reset(&mut self) {
+        self.partial.clear();
+        self.recent_hashes.clear();
+    }
+
+    /// Normalize a completed line by trimming whitespace and collapsing contiguous ASCII or
+    /// full-width digit runs (`0-9`, `０-９`) into `#`, returning `None` for blank or tiny
+    /// single-character structural delimiters (e.g. `{`, `}`, `]`).
+    fn normalize_line_hash(line: &str) -> Option<u64> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut norm = String::with_capacity(trimmed.len().min(256));
+        let mut in_digits = false;
+        let mut char_count = 0usize;
+        for ch in trimmed.chars() {
+            let is_digit = ch.is_ascii_digit() || ('０'..='９').contains(&ch);
+            if is_digit {
+                if !in_digits {
+                    norm.push('#');
+                    char_count += 1;
+                    in_digits = true;
+                }
+            } else {
+                in_digits = false;
+                norm.push(ch);
+                char_count += 1;
+            }
+            if char_count >= 256 {
+                break;
+            }
+        }
+        // Ignore single-character structural punctuation (`{`, `}`, `[`, `]`, `,`, `;`)
+        // and pure markdown fence delimiters (` ``` `, `---`).
+        if char_count < 2
+            || norm.chars().all(|c| matches!(c, '`' | '-' | '=' | '*' | '_' | ' ' | '\t'))
+        {
+            return None;
+        }
+        // Deterministic 64-bit FNV-1a hash
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in norm.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(h)
+    }
+
+    /// Feed incremental visible `content` text; returns `true` when a degenerate line-template
+    /// loop is detected.
+    fn feed(&mut self, delta: &str) -> bool {
+        let mut triggered = false;
+        for ch in delta.chars() {
+            if ch == '\n' {
+                if let Some(h) = Self::normalize_line_hash(&self.partial) {
+                    if self.recent_hashes.len() >= LINE_TEMPLATE_WINDOW {
+                        self.recent_hashes.pop_front();
+                    }
+                    self.recent_hashes.push_back(h);
+                    if self.is_looping() {
+                        triggered = true;
+                    }
+                }
+                self.partial.clear();
+            } else if self.partial.len() < 512 {
+                self.partial.push(ch);
+            }
+        }
+        triggered
+    }
+
+    fn is_looping(&self) -> bool {
+        let len = self.recent_hashes.len();
+        if len >= LINE_TEMPLATE_CONSECUTIVE_LIMIT {
+            let last = self.recent_hashes[len - 1];
+            let mut consec = 1usize;
+            for i in (0..len - 1).rev() {
+                if self.recent_hashes[i] == last {
+                    consec += 1;
+                    if consec >= LINE_TEMPLATE_CONSECUTIVE_LIMIT {
+                        return true;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if len >= LINE_TEMPLATE_WINDOW {
+            let mut counts: Vec<(u64, usize)> = Vec::with_capacity(16);
+            for &h in &self.recent_hashes {
+                if let Some(entry) = counts.iter_mut().find(|(k, _)| *k == h) {
+                    entry.1 += 1;
+                } else {
+                    counts.push((h, 1));
+                }
+            }
+            counts.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let top2 = counts.iter().take(2).map(|&(_, c)| c).sum::<usize>();
+            if top2 >= LINE_TEMPLATE_TOP2_LIMIT {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 fn resolve_presence_penalty(
     req_presence: Option<f32>,
     req_repetition: Option<f32>,
+    req_frequency: Option<f32>,
     server_default: Option<f32>,
     temperature: f32,
-    started_in_thinking: bool,
+    _started_in_thinking: bool,
     is_qwen_thinking_model: bool,
 ) -> f32 {
     if let Some(p) = req_presence {
@@ -654,10 +796,24 @@ fn resolve_presence_penalty(
     if let Some(p) = server_default {
         return p;
     }
-    if started_in_thinking && is_qwen_thinking_model && req_repetition.is_none() {
-        return QWEN_THINKING_DEFAULT_PRESENCE_PENALTY;
+    if is_qwen_thinking_model && req_repetition.is_none() && req_frequency.is_none() {
+        return QWEN_DEFAULT_PRESENCE_PENALTY;
     }
     0.0
+}
+
+fn resolve_frequency_penalty(
+    req_frequency: Option<f32>,
+    server_default: Option<f32>,
+    temperature: f32,
+) -> f32 {
+    if let Some(f) = req_frequency {
+        return f;
+    }
+    if temperature <= 1e-5 {
+        return 0.0;
+    }
+    server_default.unwrap_or(0.0)
 }
 
 fn resolve_thinking_budget(
@@ -744,27 +900,128 @@ fn has_consecutive_identical_blocks(
     false
 }
 
+fn has_short_period_loop(tokens: &[u32]) -> bool {
+    has_consecutive_identical_blocks(tokens, 1, 1, SHORT_LOOP_P1_REPEATS)
+        || has_consecutive_identical_blocks(tokens, 2, 3, SHORT_LOOP_P2_3_REPEATS)
+        || has_consecutive_identical_blocks(tokens, 4, 11, SHORT_LOOP_P4_11_REPEATS)
+}
+
+/// Detect fixed-stride templated / counter-incrementing loops (e.g. `"第101条：见官网\n"`
+/// repeated 16+ times where 1-2 counter tokens change per block while `>= 80%` of token
+/// positions stay identical across consecutive blocks).
+fn has_templated_periodic_blocks(
+    tokens: &[u32],
+    min_block: usize,
+    max_block: usize,
+    repeats: usize,
+) -> bool {
+    let n = tokens.len();
+    if repeats < 4 || n < min_block * repeats {
+        return false;
+    }
+    let max_p = (n / repeats).min(max_block);
+    let last = tokens[n - 1];
+    let prev1 = tokens[n - 2];
+    'period: for p in min_block..=max_p {
+        // Fast prefilter: at least one of the last 2 positions must match across >= repeats - 2 blocks
+        let mut last_hits = 1usize;
+        let mut prev_hits = 1usize;
+        for r in 1..repeats {
+            if tokens[n - 1 - r * p] == last {
+                last_hits += 1;
+            }
+            if tokens[n - 2 - r * p] == prev1 {
+                prev_hits += 1;
+            }
+        }
+        if last_hits + 2 < repeats && prev_hits + 2 < repeats {
+            continue 'period;
+        }
+        let base = n - repeats * p;
+        let tail = &tokens[n - p..n];
+        let mut stable_slots = 0usize;
+        let min_stable = (p * 4 + 4) / 5; // >= 80% of slots match tail across >= repeats - 1 blocks
+        let max_unstable = p - min_stable;
+        let mut unstable = 0usize;
+        for j in 0..p {
+            let t_tok = tail[j];
+            let mut matches = 1usize;
+            for r in 0..(repeats - 1) {
+                if tokens[base + r * p + j] == t_tok {
+                    matches += 1;
+                }
+            }
+            if matches + 1 >= repeats {
+                stable_slots += 1;
+            } else {
+                unstable += 1;
+                if unstable > max_unstable {
+                    continue 'period;
+                }
+            }
+        }
+        if stable_slots >= min_stable {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect non-periodic low-entropy repetition collapse (e.g. jittered `"……再见……再见！……"`
+/// where token periods vary but the trailing 192 tokens collapse to `<= 14` unique 3-grams).
+fn has_trigram_collapse(tokens: &[u32]) -> bool {
+    if tokens.len() < TRIGRAM_COLLAPSE_WINDOW {
+        return false;
+    }
+    let win = &tokens[tokens.len() - TRIGRAM_COLLAPSE_WINDOW..];
+    let mut seen: std::collections::HashSet<(u32, u32, u32)> =
+        std::collections::HashSet::with_capacity(TRIGRAM_COLLAPSE_MAX_UNIQUE + 4);
+    for w in win.windows(3) {
+        seen.insert((w[0], w[1], w[2]));
+        if seen.len() > TRIGRAM_COLLAPSE_MAX_UNIQUE {
+            return false;
+        }
+    }
+    true
+}
+
 fn detect_thinking_repetition_loop(think_tokens: &[u32]) -> bool {
-    has_consecutive_identical_blocks(
-        think_tokens,
-        THINKING_LOOP_SHORT_MIN_BLOCK,
-        THINKING_LOOP_MIN_BLOCK - 1,
-        THINKING_LOOP_SHORT_REPEATS,
-    ) || has_consecutive_identical_blocks(
-        think_tokens,
-        THINKING_LOOP_MIN_BLOCK,
-        THINKING_LOOP_MAX_BLOCK,
-        THINKING_LOOP_REPEATS,
-    )
+    has_short_period_loop(think_tokens)
+        || has_consecutive_identical_blocks(
+            think_tokens,
+            THINKING_LOOP_SHORT_MIN_BLOCK,
+            THINKING_LOOP_MIN_BLOCK - 1,
+            THINKING_LOOP_SHORT_REPEATS,
+        )
+        || has_consecutive_identical_blocks(
+            think_tokens,
+            THINKING_LOOP_MIN_BLOCK,
+            THINKING_LOOP_MAX_BLOCK,
+            THINKING_LOOP_REPEATS,
+        )
+        || has_templated_periodic_blocks(
+            think_tokens,
+            TEMPLATED_LOOP_MIN_BLOCK,
+            TEMPLATED_LOOP_MAX_BLOCK,
+            TEMPLATED_LOOP_REPEATS,
+        )
 }
 
 fn detect_content_repetition_loop(content_tokens: &[u32]) -> bool {
-    has_consecutive_identical_blocks(
-        content_tokens,
-        CONTENT_LOOP_MIN_BLOCK,
-        CONTENT_LOOP_MAX_BLOCK,
-        CONTENT_LOOP_REPEATS,
-    )
+    has_short_period_loop(content_tokens)
+        || has_consecutive_identical_blocks(
+            content_tokens,
+            CONTENT_LOOP_MIN_BLOCK,
+            CONTENT_LOOP_MAX_BLOCK,
+            CONTENT_LOOP_REPEATS,
+        )
+        || has_templated_periodic_blocks(
+            content_tokens,
+            TEMPLATED_LOOP_MIN_BLOCK,
+            TEMPLATED_LOOP_MAX_BLOCK,
+            TEMPLATED_LOOP_REPEATS,
+        )
+        || has_trigram_collapse(content_tokens)
 }
 
 fn should_require_post_think_content(
@@ -1006,6 +1263,7 @@ impl ActiveSlot {
         } else if was_in_thinking && !now_in_thinking {
             self.thinking_loop_detected = false;
             self.content_tokens_start = self.generated_ids.len();
+            self.content_line_tracker.reset();
         } else if should_detect_thinking_loop(now_in_thinking, self.job.sampling.temperature)
             && !self.thinking_loop_detected
             && detect_thinking_repetition_loop(&self.generated_ids[self.thinking_tokens_start..])
@@ -1028,6 +1286,13 @@ impl ActiveSlot {
         if !c_delta.is_empty() {
             if !c_delta.trim().is_empty() {
                 self.has_non_empty_content = true;
+            }
+            if !hit_stop && !now_in_thinking && self.content_line_tracker.feed(&c_delta) {
+                let content_len = self.generated_ids.len().saturating_sub(self.content_tokens_start);
+                eprintln!(
+                    "[sinter] Detected templated output line repetition loop after {content_len} content tokens; stopping cleanly."
+                );
+                hit_stop = true;
             }
             if let Some(ref mut g) = self.schema_guard {
                 g.feed(&c_delta);
@@ -1709,7 +1974,8 @@ fn admit_job_into_slot(
     let decode_t0 = Instant::now();
     let max_gen = job.max_tokens.min(eng.max_seq().saturating_sub(prompt_len));
     let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5
-        || job.sampling.presence_penalty.abs() >= 1e-5;
+        || job.sampling.presence_penalty.abs() >= 1e-5
+        || job.sampling.frequency_penalty.abs() >= 1e-5;
     let started_in_thinking = job.started_in_thinking;
     let has_tools = tool_guard.is_some();
     let drafter = RequestDrafter::new(&job.prompt_tokens);
@@ -1732,6 +1998,7 @@ fn admit_job_into_slot(
         thinking_loop_detected: false,
         has_non_empty_content: false,
         splitter: StreamTextSplitter::new_with_tools(started_in_thinking, has_tools),
+        content_line_tracker: ContentLineLoopTracker::default(),
         full_content_so_far: String::new(),
         schema_guard,
         tool_guard,
@@ -3142,6 +3409,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     presence_penalty: Option<f32>,
     #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
     thinking_budget: Option<usize>,
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -3184,6 +3453,8 @@ struct CompletionRequest {
     repetition_penalty: Option<f32>,
     #[serde(default)]
     presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
     #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
@@ -3514,10 +3785,16 @@ async fn handle_chat_completions(
     let presence_penalty = resolve_presence_penalty(
         req.presence_penalty,
         req.repetition_penalty,
+        req.frequency_penalty,
         st.default_presence_penalty,
         temperature,
         started_in_thinking,
         st.is_qwen_thinking_model,
+    );
+    let frequency_penalty = resolve_frequency_penalty(
+        req.frequency_penalty,
+        st.default_frequency_penalty,
+        temperature,
     );
     let sampling = SamplingParams {
         temperature,
@@ -3526,6 +3803,7 @@ async fn handle_chat_completions(
         min_p: req.min_p.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         presence_penalty,
+        frequency_penalty,
         seed: req.seed,
     };
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -3897,10 +4175,16 @@ async fn handle_completions(
     let presence_penalty = resolve_presence_penalty(
         req.presence_penalty,
         req.repetition_penalty,
+        req.frequency_penalty,
         st.default_presence_penalty,
         temperature,
         false,
         false,
+    );
+    let frequency_penalty = resolve_frequency_penalty(
+        req.frequency_penalty,
+        st.default_frequency_penalty,
+        temperature,
     );
     let sampling = SamplingParams {
         temperature,
@@ -3909,6 +4193,7 @@ async fn handle_completions(
         min_p: req.min_p.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         presence_penalty,
+        frequency_penalty,
         seed: req.seed,
     };
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -4095,6 +4380,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let default_speculative = cfg.speculative;
     let default_system_prompt = cfg.default_system_prompt.clone();
     let default_presence_penalty = cfg.default_presence_penalty;
+    let default_frequency_penalty = cfg.default_frequency_penalty;
     let default_thinking_budget = cfg.default_thinking_budget;
     let vision_capable = !cfg.no_vision
         && (cfg.vision_dir.is_some()
@@ -4114,6 +4400,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         default_speculative,
         default_system_prompt,
         default_presence_penalty,
+        default_frequency_penalty,
         default_thinking_budget,
         vision_capable,
         prefill_chunk,
@@ -5345,10 +5632,16 @@ async fn handle_anthropic_messages(
     let presence_penalty = resolve_presence_penalty(
         None,
         None,
+        None,
         st.default_presence_penalty,
         temperature,
         started_in_thinking,
         st.is_qwen_thinking_model,
+    );
+    let frequency_penalty = resolve_frequency_penalty(
+        None,
+        st.default_frequency_penalty,
+        temperature,
     );
     let sampling = SamplingParams {
         temperature,
@@ -5357,6 +5650,7 @@ async fn handle_anthropic_messages(
         min_p: 0.0,
         repetition_penalty: 1.0,
         presence_penalty,
+        frequency_penalty,
         seed: None,
     };
     let stop_sequences = req.stop_sequences.unwrap_or_default();
@@ -5759,6 +6053,8 @@ struct OpenAiResponsesRequest {
     #[serde(default)]
     presence_penalty: Option<f32>,
     #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
     seed: Option<u64>,
@@ -6149,10 +6445,16 @@ async fn handle_openai_responses(
     let presence_penalty = resolve_presence_penalty(
         req.presence_penalty,
         req.repetition_penalty,
+        req.frequency_penalty,
         st.default_presence_penalty,
         temperature,
         started_in_thinking,
         st.is_qwen_thinking_model,
+    );
+    let frequency_penalty = resolve_frequency_penalty(
+        req.frequency_penalty,
+        st.default_frequency_penalty,
+        temperature,
     );
     let sampling = SamplingParams {
         temperature,
@@ -6161,6 +6463,7 @@ async fn handle_openai_responses(
         min_p: req.min_p.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         presence_penalty,
+        frequency_penalty,
         seed: req.seed,
     };
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -6976,29 +7279,37 @@ mod models_api_tests {
 
     #[test]
     fn qwen_thinking_presence_penalty_default_and_greedy_parity() {
-        // Qwen4 / Qwen3.5 / Qwen3.6 in thinking mode at temp > 0 omits penalties -> auto 1.5
+        // Qwen4 / Qwen3.5 / Qwen3.6 in both thinking and non-thinking chat at temp > 0 -> auto 1.5
         assert_eq!(
-            resolve_presence_penalty(None, None, None, 0.7, true, true),
-            QWEN_THINKING_DEFAULT_PRESENCE_PENALTY
+            resolve_presence_penalty(None, None, None, None, 0.7, true, true),
+            QWEN_DEFAULT_PRESENCE_PENALTY
+        );
+        assert_eq!(
+            resolve_presence_penalty(None, None, None, None, 0.7, false, true),
+            QWEN_DEFAULT_PRESENCE_PENALTY
         );
         // Greedy temp=0 MUST stay strictly 0.0 even in thinking mode or with server --presence-penalty
-        assert_eq!(resolve_presence_penalty(None, None, None, 0.0, true, true), 0.0);
-        assert_eq!(resolve_presence_penalty(None, None, Some(1.5), 0.0, true, true), 0.0);
-        assert_eq!(resolve_presence_penalty(None, None, Some(1.5), 1e-6, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, None, None, 0.0, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, None, Some(1.5), 0.0, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, None, Some(1.5), 1e-6, true, true), 0.0);
         // Explicit request presence_penalty=0.0 overrides auto-1.5 and server default
-        assert_eq!(resolve_presence_penalty(Some(0.0), None, None, 0.7, true, true), 0.0);
-        assert_eq!(resolve_presence_penalty(Some(0.0), None, Some(1.5), 0.7, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(Some(0.0), None, None, None, 0.7, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(Some(0.0), None, None, Some(1.5), 0.7, true, true), 0.0);
         // Explicit request presence_penalty at temp=0 is honored when explicitly requested
-        assert_eq!(resolve_presence_penalty(Some(1.2), None, None, 0.0, true, true), 1.2);
-        // Explicit request repetition_penalty disables auto presence_penalty (no double penalty)
-        assert_eq!(resolve_presence_penalty(None, Some(1.05), None, 0.7, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(Some(1.2), None, None, None, 0.0, true, true), 1.2);
+        // Explicit request repetition_penalty or frequency_penalty disables auto presence_penalty (no double penalty)
+        assert_eq!(resolve_presence_penalty(None, Some(1.05), None, None, 0.7, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, Some(0.4), None, 0.7, true, true), 0.0);
         // Server --presence-penalty 0.0 disables auto-1.5; explicit server value (e.g. 0.8) applies
-        assert_eq!(resolve_presence_penalty(None, None, Some(0.0), 0.7, true, true), 0.0);
-        assert_eq!(resolve_presence_penalty(None, None, Some(0.8), 0.7, true, true), 0.8);
-        // Non-thinking mode or non-Qwen models stay 0.0 unless server default is set
-        assert_eq!(resolve_presence_penalty(None, None, None, 0.7, false, true), 0.0);
-        assert_eq!(resolve_presence_penalty(None, None, None, 0.7, true, false), 0.0);
-        assert_eq!(resolve_presence_penalty(None, None, Some(0.6), 0.7, false, false), 0.6);
+        assert_eq!(resolve_presence_penalty(None, None, None, Some(0.0), 0.7, true, true), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, None, Some(0.8), 0.7, true, true), 0.8);
+        // Non-Qwen models stay 0.0 unless server default is set
+        assert_eq!(resolve_presence_penalty(None, None, None, None, 0.7, true, false), 0.0);
+        assert_eq!(resolve_presence_penalty(None, None, None, Some(0.6), 0.7, false, false), 0.6);
+        // Frequency penalty resolution & greedy parity
+        assert_eq!(resolve_frequency_penalty(None, Some(0.5), 0.7), 0.5);
+        assert_eq!(resolve_frequency_penalty(None, Some(0.5), 0.0), 0.0);
+        assert_eq!(resolve_frequency_penalty(Some(0.3), Some(0.5), 0.0), 0.3);
     }
 
     #[test]
@@ -7102,13 +7413,76 @@ mod models_api_tests {
         assert!(!detect_thinking_repetition_loop(&spaced));
         assert!(!detect_content_repetition_loop(&spaced));
 
-        // Zero false positives: short sequence below minimum 5 * 8 = 40 tokens (thinking) / 5 * 12 = 60 (content)
-        let short_ident = vec![7u32; 39];
-        assert!(!detect_thinking_repetition_loop(&short_ident));
-        let long_ident = vec![7u32; 40];
-        assert!(detect_thinking_repetition_loop(&long_ident));
-        assert!(!detect_content_repetition_loop(&vec![7u32; 59]));
-        assert!(detect_content_repetition_loop(&vec![7u32; 60]));
+        // Short-period exact loop boundary: 15 identical single tokens do not trigger; 16 do (e.g. "……" x 16)
+        assert!(!detect_thinking_repetition_loop(&vec![7u32; 15]));
+        assert!(detect_thinking_repetition_loop(&vec![7u32; 16]));
+        assert!(!detect_content_repetition_loop(&vec![7u32; 15]));
+        assert!(detect_content_repetition_loop(&vec![7u32; 16]));
+
+        // Positive: short 2-token phrase ("再见\n") repeated 12x triggers immediately
+        let mut bye_loop = vec![100u32, 101, 102];
+        for _ in 0..11 {
+            bye_loop.extend_from_slice(&[500, 501]);
+        }
+        assert!(!detect_content_repetition_loop(&bye_loop));
+        bye_loop.extend_from_slice(&[500, 501]);
+        assert!(detect_content_repetition_loop(&bye_loop));
+
+        // Positive: fixed-width templated counter-incrementing loop (16x) catches "第101条：见官网" spam
+        let mut templated_toks = Vec::new();
+        for step in 100u32..116 {
+            templated_toks.extend_from_slice(&[10, 20, step, 30, 40, 50, 60, 70]);
+        }
+        assert!(detect_content_repetition_loop(&templated_toks));
+        assert!(detect_thinking_repetition_loop(&templated_toks));
+
+        // Positive: non-periodic low-entropy trigram collapse ("……再见……再见！……" jittered soup)
+        let mut soup = Vec::new();
+        let pattern = [801u32, 802, 801, 801, 802, 803, 801, 802, 804, 801, 802, 801, 803];
+        while soup.len() < TRIGRAM_COLLAPSE_WINDOW {
+            soup.extend_from_slice(&pattern);
+        }
+        assert!(detect_content_repetition_loop(&soup));
+
+        // Positive: variable-width digit-normalized line template loop ("第1条：见官网" .. "第16条：见官网")
+        let mut line_tracker = ContentLineLoopTracker::default();
+        for i in 1..=15 {
+            assert!(
+                !line_tracker.feed(&format!("第{i}条款：见官网\n")),
+                "must not fire before 16 consecutive template lines (at line {i})"
+            );
+        }
+        assert!(
+            line_tracker.feed("第16条款：见官网\n"),
+            "must stop 24,000-line templated clause spam cleanly at line 16"
+        );
+
+        // Positive: alternating 2-template lines ("……" and "再见" filling >= 24/28 lines)
+        let mut alt_tracker = ContentLineLoopTracker::default();
+        let mut fired = false;
+        for i in 0..28 {
+            let line = if i % 2 == 0 { "……\n" } else { "再见\n" };
+            if alt_tracker.feed(line) {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "must catch alternating ellipsis/goodbye collapse");
+
+        // Zero false positives: normal 30-line Markdown table & distinct numbered list
+        let mut ok_tracker = ContentLineLoopTracker::default();
+        let verbs = ["Build", "Verify", "Optimize", "Document", "Benchmark", "Refactor"];
+        let nouns = ["kernel", "router", "cache", "sampler", "tokenizer", "server", "cli"];
+        for i in 1..=30 {
+            let v = verbs[i % verbs.len()];
+            let n = nouns[i % nouns.len()];
+            assert!(!ok_tracker.feed(&format!("{i}. {v} the {n} subsystem for milestone {i}\n")));
+        }
+        let mut table_tracker = ContentLineLoopTracker::default();
+        for i in 1..=30 {
+            let name = format!("model_{}_{}", (b'a' + (i % 26) as u8) as char, i);
+            assert!(!table_tracker.feed(&format!("| {name} | {i}.5 tok/s | PASS |\n")));
+        }
     }
 
     #[test]

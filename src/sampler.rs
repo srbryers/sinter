@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -9,6 +9,7 @@ pub struct SamplingParams {
     pub min_p: f32,
     pub repetition_penalty: f32,
     pub presence_penalty: f32,
+    pub frequency_penalty: f32,
     pub seed: Option<u64>,
 }
 
@@ -21,6 +22,7 @@ impl Default for SamplingParams {
             min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: None,
         }
     }
@@ -29,7 +31,7 @@ impl Default for SamplingParams {
 pub struct Sampler {
     params: SamplingParams,
     rng_state: u64,
-    seen_set: HashSet<u32>,
+    seen_counts: HashMap<u32, u32>,
     seen_synced_len: usize,
     seen_first_tok: Option<u32>,
     seen_last_tok: Option<u32>,
@@ -47,14 +49,14 @@ impl Sampler {
         Self {
             params,
             rng_state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
-            seen_set: HashSet::new(),
+            seen_counts: HashMap::new(),
             seen_synced_len: 0,
             seen_first_tok: None,
             seen_last_tok: None,
         }
     }
 
-    /// Incrementally sync `self.seen_set` with `recent_tokens` in O(1) amortized time
+    /// Incrementally sync `self.seen_counts` with `recent_tokens` in O(1) amortized time
     /// when tokens are appended during decode, falling back to a clean rebuild if a
     /// caller passes a different slice.
     fn sync_seen(&mut self, recent_tokens: &[u32]) {
@@ -64,14 +66,15 @@ impl Sampler {
                     && recent_tokens[self.seen_synced_len - 1]
                         == self.seen_last_tok.unwrap_or(u32::MAX)));
         if !can_extend {
-            self.seen_set.clear();
+            self.seen_counts.clear();
             self.seen_synced_len = 0;
             self.seen_first_tok = None;
             self.seen_last_tok = None;
         }
         if recent_tokens.len() > self.seen_synced_len {
-            self.seen_set
-                .extend(recent_tokens[self.seen_synced_len..].iter().copied());
+            for &tok in &recent_tokens[self.seen_synced_len..] {
+                *self.seen_counts.entry(tok).or_insert(0) += 1;
+            }
             self.seen_synced_len = recent_tokens.len();
             self.seen_first_tok = recent_tokens.first().copied();
             self.seen_last_tok = recent_tokens.last().copied();
@@ -82,6 +85,7 @@ impl Sampler {
         self.params.temperature <= 1e-5
             && (self.params.repetition_penalty - 1.0).abs() < 1e-5
             && self.params.presence_penalty.abs() < 1e-5
+            && self.params.frequency_penalty.abs() < 1e-5
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -119,25 +123,44 @@ impl Sampler {
         let has_seen = !recent_tokens.is_empty() || !extra_seen.is_empty();
         let apply_rep = (self.params.repetition_penalty - 1.0).abs() >= 1e-5 && has_seen;
         let apply_pres = self.params.presence_penalty.abs() >= 1e-5 && has_seen;
-        let apply_pen = apply_rep || apply_pres;
+        let apply_freq = self.params.frequency_penalty.abs() >= 1e-5 && has_seen;
+        let apply_pen = apply_rep || apply_pres || apply_freq;
         if apply_pen {
             self.sync_seen(recent_tokens);
         }
 
         let rep = self.params.repetition_penalty;
         let pres = self.params.presence_penalty;
-        let seen_ref = &self.seen_set;
-        let is_seen = |id: u32| -> bool {
-            seen_ref.contains(&id) || (!extra_seen.is_empty() && extra_seen.contains(&id))
+        let freq = self.params.frequency_penalty;
+        let counts_ref = &self.seen_counts;
+        let token_count = |id: u32| -> u32 {
+            let base = counts_ref.get(&id).copied().unwrap_or(0);
+            if extra_seen.is_empty() {
+                base
+            } else {
+                let mut ex = 0u32;
+                for &t in extra_seen {
+                    if t == id {
+                        ex += 1;
+                    }
+                }
+                base + ex
+            }
         };
         let adjust = |raw: f32, id: u32| -> f32 {
             let mut v = raw;
-            if apply_pen && is_seen(id) {
-                if apply_rep {
-                    v = if v > 0.0 { v / rep } else { v * rep };
-                }
-                if apply_pres {
-                    v -= pres;
+            if apply_pen {
+                let c = token_count(id);
+                if c > 0 {
+                    if apply_rep {
+                        v = if v > 0.0 { v / rep } else { v * rep };
+                    }
+                    if apply_pres {
+                        v -= pres;
+                    }
+                    if apply_freq {
+                        v -= freq * (c as f32);
+                    }
                 }
             }
             v
@@ -149,17 +172,17 @@ impl Sampler {
             256.min(logits.len())
         };
 
-        let non_boosting = !apply_pen || (rep >= 1.0 && pres >= 0.0);
+        let non_boosting = !apply_pen || (rep >= 1.0 && pres >= 0.0 && freq >= 0.0);
         let max_i = gpu_argmax as usize;
 
         // Fast exact single-pass path when penalties cannot boost any token above its raw logit:
         // `adjust(logits[gpu_argmax], gpu_argmax)` is a guaranteed lower bound on the true
         // penalized maximum, so any token with `raw < lower_bound - 16*T` is strictly outside
-        // the softmax support without ever probing `seen_set`.
+        // the softmax support without ever probing `seen_counts`.
         if non_boosting {
             let argmax_adj = adjust(logits[max_i], gpu_argmax);
             if self.params.temperature <= 1e-5 {
-                if !apply_pen || !is_seen(gpu_argmax) {
+                if !apply_pen || token_count(gpu_argmax) == 0 {
                     return Err(gpu_argmax);
                 }
                 let mut best_v = argmax_adj;
@@ -383,6 +406,7 @@ mod tests {
             min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: Some(42),
         });
         assert_eq!(no_pen.sample(&logits, 2, &[2]), 2);
@@ -394,6 +418,7 @@ mod tests {
             min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.8,
+            frequency_penalty: 0.0,
             seed: Some(42),
         });
         assert!(!with_pen.is_greedy());
@@ -401,6 +426,33 @@ mod tests {
         assert_eq!(with_pen.sample(&logits, 2, &[2, 2, 2]), 5);
         // Unseen tokens are untouched.
         assert_eq!(with_pen.sample(&logits, 2, &[7]), 2);
+    }
+
+    #[test]
+    fn frequency_penalty_scales_linearly_with_token_count() {
+        let mut logits = vec![0.0f32; 8];
+        logits[2] = 6.0;
+        logits[5] = 4.5;
+
+        let mut freq = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.5,
+            seed: Some(42),
+        });
+        assert!(!freq.is_greedy());
+        // Seen 1x: 6.0 - 0.5 = 5.5 > 4.5 -> token 2 still wins
+        assert_eq!(freq.sample(&logits, 2, &[2]), 2);
+        // Seen 2x: 6.0 - 1.0 = 5.0 > 4.5 -> token 2 still wins
+        assert_eq!(freq.sample(&logits, 2, &[2, 2]), 2);
+        // Seen 4x: 6.0 - 2.0 = 4.0 < 4.5 -> token 5 wins!
+        assert_eq!(freq.sample(&logits, 2, &[2, 2, 2, 2]), 5);
+        // Speculative extra_seen counts add linearly to base counts (2 base + 2 extra = 4x -> token 5)
+        assert_eq!(freq.sample_with_extra(&logits, 2, &[2, 2], &[2, 2]), 5);
     }
 
     #[test]
@@ -417,6 +469,7 @@ mod tests {
             min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 1.5,
+            frequency_penalty: 0.0,
             seed: Some(7),
         });
         let probs = sampler
@@ -440,7 +493,7 @@ mod tests {
         logits[77] = -1.5;
 
         let configs = [
-            // Non-boosting presence penalty (Qwen thinking default)
+            // Non-boosting presence penalty (Qwen default)
             SamplingParams {
                 temperature: 0.7,
                 top_p: 0.95,
@@ -448,9 +501,10 @@ mod tests {
                 min_p: 0.05,
                 repetition_penalty: 1.0,
                 presence_penalty: 1.5,
+                frequency_penalty: 0.0,
                 seed: Some(12345),
             },
-            // Combined repetition + presence penalty (non-boosting)
+            // Combined repetition + presence + frequency penalty (non-boosting)
             SamplingParams {
                 temperature: 0.6,
                 top_p: 0.95,
@@ -458,6 +512,7 @@ mod tests {
                 min_p: 0.0,
                 repetition_penalty: 1.15,
                 presence_penalty: 1.2,
+                frequency_penalty: 0.35,
                 seed: Some(67890),
             },
             // Boosting negative presence penalty (general path)
@@ -468,9 +523,10 @@ mod tests {
                 min_p: 0.0,
                 repetition_penalty: 1.0,
                 presence_penalty: -0.5,
+                frequency_penalty: 0.0,
                 seed: Some(11111),
             },
-            // Greedy with explicit presence penalty
+            // Greedy with explicit presence + frequency penalty
             SamplingParams {
                 temperature: 0.0,
                 top_p: 1.0,
@@ -478,6 +534,7 @@ mod tests {
                 min_p: 0.0,
                 repetition_penalty: 1.0,
                 presence_penalty: 1.5,
+                frequency_penalty: 0.25,
                 seed: Some(22222),
             },
         ];

@@ -23,7 +23,10 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::config::{ModelFamily, detect_model_family};
+use crate::cuda::CudaDeviceSummary;
 use crate::cuda_dense::{CudaKvSnapshot, DenseCudaEngine};
+use crate::cuda_qwen4::{Qwen4CudaEngine, Qwen4CudaSnapshot};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::{
     ChatFormat, ChatMessage, ChatTemplateOptions, QwenTokenizer, StreamTextSplitter,
@@ -32,13 +35,121 @@ use crate::tokenizer::{
 
 const MAX_RAM_PREFIX_SLOTS: usize = 16;
 
+enum CudaEngine {
+    Dense(DenseCudaEngine),
+    Qwen4(Qwen4CudaEngine),
+}
+
+enum CudaPrefixSnap {
+    Dense(CudaKvSnapshot),
+    Qwen4(Qwen4CudaSnapshot),
+}
+
+impl CudaEngine {
+    fn load(model_path: &std::path::Path, max_seq: usize) -> Result<Self, String> {
+        match detect_model_family(model_path)? {
+            ModelFamily::Dense(_) => Ok(Self::Dense(DenseCudaEngine::load(model_path, max_seq)?)),
+            ModelFamily::Qwen4Moe(_) => Ok(Self::Qwen4(Qwen4CudaEngine::load(model_path, max_seq)?)),
+            other => Err(format!(
+                "CUDA backend supports Dense (Qwen3/Qwen2/Llama3/Mistral) and Qwen4 MoE; got `{:?}`",
+                other
+            )),
+        }
+    }
+
+    fn device_summary(&self) -> &CudaDeviceSummary {
+        match self {
+            Self::Dense(e) => &e.ctx.summary,
+            Self::Qwen4(e) => &e.ctx.summary,
+        }
+    }
+
+    fn max_seq(&self) -> usize {
+        match self {
+            Self::Dense(e) => e.max_seq,
+            Self::Qwen4(e) => e.max_seq,
+        }
+    }
+
+    fn is_eos(&self, tok: u32) -> bool {
+        match self {
+            Self::Dense(e) => e.cfg.is_eos(tok),
+            Self::Qwen4(e) => e.cfg.is_eos(tok),
+        }
+    }
+
+    fn forward_tokens(&mut self, tokens: &[u32], start_pos: usize, compute_logits: bool) -> Result<u32, String> {
+        match self {
+            Self::Dense(e) => e.forward_tokens(tokens, start_pos, compute_logits),
+            Self::Qwen4(e) => e.forward_tokens(tokens, start_pos, compute_logits),
+        }
+    }
+
+    fn read_logits(&self) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Dense(e) => e.read_logits(),
+            Self::Qwen4(e) => e.read_logits(),
+        }
+    }
+
+    fn snapshot(&self, tokens: &[u32]) -> Result<CudaPrefixSnap, String> {
+        match self {
+            Self::Dense(e) => Ok(CudaPrefixSnap::Dense(e.snapshot_kv(tokens)?)),
+            Self::Qwen4(e) => Ok(CudaPrefixSnap::Qwen4(e.snapshot_state(tokens)?)),
+        }
+    }
+
+    fn restore_best(&mut self, cache: &VecDeque<CudaPrefixSnap>, prompt_tokens: &[u32]) -> Result<usize, String> {
+        let prompt_len = prompt_tokens.len();
+        match self {
+            Self::Dense(e) => {
+                let mut best: Option<(usize, &CudaKvSnapshot)> = None;
+                for item in cache.iter() {
+                    if let CudaPrefixSnap::Dense(snap) = item {
+                        let lcp = common_prefix_len(&snap.tokens, prompt_tokens).min(prompt_len.saturating_sub(1));
+                        if lcp >= 64 && best.map(|(b, _)| lcp > b).unwrap_or(true) {
+                            best = Some((lcp, snap));
+                        }
+                    }
+                }
+                if let Some((lcp, snap)) = best {
+                    e.restore_kv_prefix(snap, lcp)?;
+                    Ok(lcp)
+                } else {
+                    Ok(0)
+                }
+            }
+            Self::Qwen4(e) => {
+                // Recurrent DeltaNet + PLE requires exact prefix boundary match (`snap.tokens` is a strict prefix)
+                let mut best: Option<(usize, &Qwen4CudaSnapshot)> = None;
+                for item in cache.iter() {
+                    if let CudaPrefixSnap::Qwen4(snap) = item {
+                        let n = snap.tokens.len();
+                        if n >= 64 && n < prompt_len && prompt_tokens[..n] == snap.tokens[..] {
+                            if best.map(|(b, _)| n > b).unwrap_or(true) {
+                                best = Some((n, snap));
+                            }
+                        }
+                    }
+                }
+                if let Some((n, snap)) = best {
+                    e.restore_state(snap)?;
+                    Ok(n)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+    }
+}
+
 struct CudaServerState {
     model_id: String,
-    engine: Mutex<DenseCudaEngine>,
+    engine: Mutex<CudaEngine>,
     tokenizer: QwenTokenizer,
     chat_format: ChatFormat,
     default_thinking: bool,
-    prefix_cache: Mutex<VecDeque<CudaKvSnapshot>>,
+    prefix_cache: Mutex<VecDeque<CudaPrefixSnap>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,7 +212,7 @@ async fn handle_health() -> Json<Value> {
 
 async fn handle_models(State(st): State<Arc<CudaServerState>>) -> Json<Value> {
     let eng = st.engine.lock().unwrap();
-    let dev = &eng.ctx.summary;
+    let dev = eng.device_summary();
     Json(json!({
         "object": "list",
         "data": [{
@@ -315,32 +426,44 @@ fn run_generation_sync(
     let mut eng = st.engine.lock().unwrap();
     let prompt_len = prompt_tokens.len();
 
-    // Match longest cached KV prefix in RAM (pure causal attention allows restoring ANY prefix 0..lcp!)
-    let mut cached_len = 0usize;
-    {
+    // Match longest cached prefix in RAM (arbitrary prefix for Dense; exact boundary for hybrid Qwen4)
+    let cached_len = {
         let cache = st.prefix_cache.lock().unwrap();
-        let mut best: Option<(usize, &CudaKvSnapshot)> = None;
-        for snap in cache.iter() {
-            let lcp = common_prefix_len(&snap.tokens, prompt_tokens).min(prompt_len.saturating_sub(1));
-            if lcp >= 64 {
-                if best.map(|(b, _)| lcp > b).unwrap_or(true) {
-                    best = Some((lcp, snap));
+        eng.restore_best(&cache, prompt_tokens)?
+    };
+
+    // For hybrid recurrent models (Qwen4), snapshot at the last `<|im_end|>` message boundary
+    // BEFORE `<|im_start|>assistant\n<think>...` so Turn 2+ matches cleanly even when thinking tags differ.
+    let mut cur_pos = cached_len;
+    if matches!(*eng, CudaEngine::Qwen4(_)) {
+        if let Some(im_end) = st.tokenizer.token_to_id("<|im_end|>") {
+            if let Some(last_end) = prompt_tokens[..prompt_len.saturating_sub(1)]
+                .iter()
+                .rposition(|&t| t == im_end)
+            {
+                let boundary = last_end + 1;
+                if boundary > cur_pos && boundary >= 64 {
+                    let _ = eng.forward_tokens(&prompt_tokens[cur_pos..boundary], cur_pos, false)?;
+                    if let Ok(snap) = eng.snapshot(&prompt_tokens[..boundary]) {
+                        let mut cache = st.prefix_cache.lock().unwrap();
+                        if cache.len() >= MAX_RAM_PREFIX_SLOTS {
+                            cache.pop_front();
+                        }
+                        cache.push_back(snap);
+                    }
+                    cur_pos = boundary;
                 }
             }
-        }
-        if let Some((lcp, snap)) = best {
-            eng.restore_kv_prefix(snap, lcp)?;
-            cached_len = lcp;
         }
     }
 
     // Prefill uncached suffix (computing logits on final prompt token)
-    let suffix = &prompt_tokens[cached_len..];
-    let first_argmax = eng.forward_tokens(suffix, cached_len, true)?;
+    let suffix = &prompt_tokens[cur_pos..];
+    let first_argmax = eng.forward_tokens(suffix, cur_pos, true)?;
 
-    // Save prefix snapshot of the prompt (minus final token so future turns match cleanly)
+    // Save prefix snapshot of the full prompt (for identical re-runs or Dense partial-prefix matches)
     if prompt_len >= 128 {
-        if let Ok(snap) = eng.snapshot_kv(&prompt_tokens[..prompt_len]) {
+        if let Ok(snap) = eng.snapshot(&prompt_tokens[..prompt_len]) {
             let mut cache = st.prefix_cache.lock().unwrap();
             if cache.len() >= MAX_RAM_PREFIX_SLOTS {
                 cache.pop_front();
@@ -367,7 +490,7 @@ fn run_generation_sync(
     let mut all_tokens = prompt_tokens.to_vec();
 
     while generated < max_tokens {
-        if eng.cfg.is_eos(next_tok) {
+        if eng.is_eos(next_tok) {
             break;
         }
         generated += 1;
@@ -385,7 +508,7 @@ fn run_generation_sync(
                 cb(&cc, &rc);
             }
         }
-        if generated >= max_tokens || pos + 1 >= eng.max_seq {
+        if generated >= max_tokens || pos + 1 >= eng.max_seq() {
             break;
         }
         let argmax = eng.forward_tokens(&[next_tok], pos, true)?;
@@ -411,9 +534,9 @@ fn run_generation_sync(
         }
     }
 
-    // Cache full turn (prompt + assistant reply) so Turn 2+ gets an immediate KV hit!
-    if all_tokens.len() >= 128 && all_tokens.len() < eng.max_seq {
-        if let Ok(snap) = eng.snapshot_kv(&all_tokens) {
+    // Cache full turn (prompt + assistant reply) so Turn 2+ gets an immediate prefix hit!
+    if all_tokens.len() >= 128 && all_tokens.len() < eng.max_seq() {
+        if let Ok(snap) = eng.snapshot(&all_tokens) {
             let mut cache = st.prefix_cache.lock().unwrap();
             if cache.len() >= MAX_RAM_PREFIX_SLOTS {
                 cache.pop_front();
@@ -435,8 +558,8 @@ pub fn run_cuda_server(
     let tokenizer = QwenTokenizer::load(&model_path)?;
     let chat_format = detect_chat_format(&model_path);
     let default_thinking = detect_thinking_default(&model_path, chat_format);
-    let engine = DenseCudaEngine::load(&model_path, max_seq)?;
-    let dev_name = engine.ctx.summary.name.clone();
+    let engine = CudaEngine::load(&model_path, max_seq)?;
+    let dev_name = engine.device_summary().name.clone();
 
     let state = Arc::new(CudaServerState {
         model_id: model_id.clone(),
@@ -529,6 +652,69 @@ pub fn run_cuda_bench_dense(model_path: PathBuf, max_seq: usize) -> Result<(), S
     println!("\n=== Sinter CUDA Dense Persistent Megakernel Benchmark ===");
     println!("  GPU:          {} (sm_{}{}, {} SMs)", eng.ctx.summary.name, eng.ctx.summary.compute_major, eng.ctx.summary.compute_minor, eng.ctx.summary.sm_count);
     println!("  Weights VRAM: {:.2} GB", eng.weight_bytes as f64 / 1e9);
+    println!("  Prefill:      {} tok in {:.1} ms ({:.1} tok/s)", prompt_ids.len(), prefill_ms, prefill_tok_s);
+    println!("  Decode:       {} tok in {:.1} ms ({:.1} tok/s, {:.2} ms/tok)", out_ids.len(), decode_ms, decode_tok_s, decode_ms / out_ids.len().max(1) as f64);
+    println!("  Sample out:\n{}", text.trim());
+    Ok(())
+}
+
+pub fn run_cuda_bench_qwen4(model_path: Option<PathBuf>, max_seq: usize) -> Result<(), String> {
+    crate::cuda_qwen4::verify_qwen4_cuda_parity()?;
+    println!("[PASS] Qwen4 CUDA synthetic parity (HCx4 + PLE + DeltaNet + Full GQA + 32E MoE + LM Head)");
+    let Some(path) = model_path else {
+        return Ok(());
+    };
+
+    let tok = QwenTokenizer::load(&path)?;
+    let chat_format = detect_chat_format(&path);
+    let mut eng = Qwen4CudaEngine::load(&path, max_seq)?;
+
+    let msgs = vec![ChatMessage {
+        role: "user".into(),
+        content: Some(json!("Explain in 3 concise bullet points why persistent GPU megakernels reduce MoE inference latency.")),
+        tool_calls: None,
+        reasoning_content: None,
+        cache_control: None,
+    }];
+    let prompt_str = apply_chat_template(
+        chat_format,
+        &msgs,
+        None,
+        &ChatTemplateOptions {
+            add_generation_prompt: true,
+            enable_thinking: false,
+            preserve_thinking: false,
+            continue_final_message: false,
+        },
+    )?;
+    let prompt_ids = tok.encode(&prompt_str)?;
+
+    // Warmup 1 token + reset
+    let _ = eng.forward_tokens(&prompt_ids[..1], 0, true)?;
+
+    let t_pre = Instant::now();
+    let mut next = eng.forward_tokens(&prompt_ids, 0, true)?;
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let prefill_tok_s = prompt_ids.len() as f64 / (prefill_ms / 1000.0);
+
+    let mut out_ids = Vec::with_capacity(128);
+    let t_dec = Instant::now();
+    let mut pos = prompt_ids.len();
+    for _ in 0..128 {
+        if eng.cfg.is_eos(next) {
+            break;
+        }
+        out_ids.push(next);
+        next = eng.forward_token(next, pos, true)?;
+        pos += 1;
+    }
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let decode_tok_s = out_ids.len() as f64 / (decode_ms / 1000.0);
+    let text = tok.decode(&out_ids, true)?;
+
+    println!("\n=== Sinter CUDA Qwen4-35B-A3B Persistent Megakernel Benchmark ===");
+    println!("  GPU:          {} (sm_{}{}, {} SMs)", eng.ctx.summary.name, eng.ctx.summary.compute_major, eng.ctx.summary.compute_minor, eng.ctx.summary.sm_count);
+    println!("  Weights VRAM: {:.2} GB (PLE mmap on host = 0 GB VRAM)", eng.weight_bytes as f64 / 1e9);
     println!("  Prefill:      {} tok in {:.1} ms ({:.1} tok/s)", prompt_ids.len(), prefill_ms, prefill_tok_s);
     println!("  Decode:       {} tok in {:.1} ms ({:.1} tok/s, {:.2} ms/tok)", out_ids.len(), decode_ms, decode_tok_s, decode_ms / out_ids.len().max(1) as f64);
     println!("  Sample out:\n{}", text.trim());

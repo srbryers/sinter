@@ -9,6 +9,8 @@ mod cuda;
 #[cfg(not(target_os = "macos"))]
 mod cuda_dense;
 #[cfg(not(target_os = "macos"))]
+mod cuda_qwen4;
+#[cfg(not(target_os = "macos"))]
 mod cuda_server;
 #[cfg(target_os = "macos")]
 mod dense;
@@ -163,6 +165,25 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--bench-qwen4") {
+        let model_path = flag_val(&args, "--model").map(|spec| {
+            match download::resolve_or_download_model(&spec) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error resolving model `{spec}`: {e}");
+                    std::process::exit(1);
+                }
+            }
+        });
+        let max_seq = flag_val(&args, "--max-seq")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4096);
+        if let Err(e) = cuda_server::run_cuda_bench_qwen4(model_path, max_seq) {
+            eprintln!("sinter --bench-qwen4 (CUDA) failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--phase0") {
         match cuda::run_cuda_phase0() {
             Ok(report) => {
@@ -196,7 +217,7 @@ fn main() {
         }
         return;
     }
-    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]", env!("CARGO_PKG_VERSION"));
+    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]", env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(target_os = "macos")]

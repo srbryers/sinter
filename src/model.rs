@@ -4993,6 +4993,37 @@ mod disk_prefix_cache_tests {
         .expect("wrong toks read");
         assert!(wrong_t.is_none());
 
+        // Dense / StandardMoE / HybridMoE snapshots roundtrip cleanly without Qwen4 CoW pages,
+        // and reject mismatched KV-precision signatures (`kv_int8` vs `kv_q4`).
+        let dense_sig = "dense|qwen3-4b|kv_int8=false|kv_q4=true|max_seq=8192";
+        let dense_path = dir.join(format!("{}.spfx", prefix_cache_key_hex(dense_sig, &tokens)));
+        let dense_snap = StateSnapshot::new_qwen4(
+            tokens.clone(),
+            tokens.len(),
+            vec![],
+            vec![],
+            vec![vec![41, 42, 43, 44]],
+            vec![vec![51, 52, 53, 54]],
+            None,
+        );
+        dense_snap
+            .write_disk_file(&dense_path, dense_sig, 0)
+            .expect("write dense spfx");
+        let dense_loaded = StateSnapshot::read_disk_file(&dense_path, dense_sig, &tokens, |_| {
+            Err("dense has no cow pages".to_string())
+        })
+        .expect("read dense spfx")
+        .expect("expected Some(dense snapshot)");
+        assert_eq!(dense_loaded.kv_slices().next(), Some((&[41, 42, 43, 44][..], &[51, 52, 53, 54][..])));
+        let wrong_kv_mode = StateSnapshot::read_disk_file(
+            &dense_path,
+            "dense|qwen3-4b|kv_int8=true|kv_q4=false|max_seq=8192",
+            &tokens,
+            |_| Err("unexpected".to_string()),
+        )
+        .expect("wrong kv mode read");
+        assert!(wrong_kv_mode.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

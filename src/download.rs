@@ -941,6 +941,240 @@ pub fn resolve_or_download_qwen4_loop_adapter(spec: &str, depth: usize) -> Resul
     ))
 }
 
+const GITHUB_RELEASE_REPO: &str = "srbryers/sinter";
+
+pub fn parse_semver_tuple(tag: &str) -> Option<(u64, u64, u64)> {
+    let clean = tag.trim().trim_start_matches('v');
+    let core = clean.split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver_tuple(current), parse_semver_tuple(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => current.trim().trim_start_matches('v') != candidate.trim().trim_start_matches('v'),
+    }
+}
+
+/// Extract the lowercase 64-hex SHA-256 digest for `filename` from a `SHA256SUMS` or `.sha256` file.
+pub fn parse_sha256sums_for_file(text: &str, filename: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts
+            .next()?
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        if name == filename && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn fetch_latest_release_tag() -> Result<String, String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_RELEASE_REPO}/releases/latest");
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: sinter-updater",
+            &url,
+        ])
+        .output()
+        .map_err(|e| format!("failed to run curl for release metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "GitHub release check failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid GitHub release JSON: {e}"))?;
+    val.get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "GitHub release JSON missing `tag_name`".to_string())
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let out = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run shasum: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "shasum failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hash = stdout
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "unexpected empty shasum output".to_string())?;
+    Ok(hash.to_ascii_lowercase())
+}
+
+/// Check for and optionally install a newer signed Sinter binary from GitHub Releases,
+/// verifying `SHA256SUMS` before replacing the current executable atomically.
+pub fn self_update(requested_tag: Option<&str>, check_only: bool) -> Result<String, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let tag = match requested_tag {
+        Some(t) => {
+            if t.starts_with('v') {
+                t.to_string()
+            } else {
+                format!("v{t}")
+            }
+        }
+        None => fetch_latest_release_tag()?,
+    };
+
+    if requested_tag.is_none() && !is_newer_version(current, &tag) {
+        return Ok(format!("sinter v{current} is already up to date (latest: {tag})."));
+    }
+    if check_only {
+        return Ok(format!(
+            "Update available: sinter v{current} -> {tag} (run `sinter update` to install)."
+        ));
+    }
+
+    let archive = format!("sinter-{tag}-aarch64-apple-darwin.tar.gz");
+    let base_url = format!("https://github.com/{GITHUB_RELEASE_REPO}/releases/download/{tag}");
+    let tmp_dir = std::env::temp_dir().join(format!("sinter-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("create temp update dir {}: {e}", tmp_dir.display()))?;
+
+    let cleanup = |dir: &Path| {
+        let _ = std::fs::remove_dir_all(dir);
+    };
+
+    let archive_path = tmp_dir.join(&archive);
+    let dl_status = Command::new("curl")
+        .args(["-fsSL", &format!("{base_url}/{archive}"), "-o"])
+        .arg(&archive_path)
+        .status()
+        .map_err(|e| {
+            cleanup(&tmp_dir);
+            format!("failed to download {archive}: {e}")
+        })?;
+    if !dl_status.success() {
+        cleanup(&tmp_dir);
+        return Err(format!("Failed to download {base_url}/{archive}"));
+    }
+
+    // Prefer SHA256SUMS, falling back to <archive>.sha256 for pre-v0.29.0 releases.
+    let sums_text = {
+        let try_fetch = |file: &str| -> Option<String> {
+            let out = Command::new("curl")
+                .args(["-fsSL", &format!("{base_url}/{file}")])
+                .output()
+                .ok()?;
+            if out.status.success() {
+                String::from_utf8(out.stdout).ok()
+            } else {
+                None
+            }
+        };
+        try_fetch("SHA256SUMS")
+            .or_else(|| try_fetch(&format!("{archive}.sha256")))
+            .ok_or_else(|| {
+                cleanup(&tmp_dir);
+                format!("Failed to download SHA256SUMS or {archive}.sha256 for {tag}")
+            })?
+    };
+
+    let expected_sha = parse_sha256sums_for_file(&sums_text, &archive).ok_or_else(|| {
+        cleanup(&tmp_dir);
+        format!("Checksum manifest for {tag} did not contain an entry for {archive}")
+    })?;
+    let actual_sha = sha256_file_hex(&archive_path).map_err(|e| {
+        cleanup(&tmp_dir);
+        e
+    })?;
+    if actual_sha != expected_sha {
+        cleanup(&tmp_dir);
+        return Err(format!(
+            "SHA-256 mismatch for {archive}: expected {expected_sha}, got {actual_sha}"
+        ));
+    }
+
+    let tar_status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&tmp_dir)
+        .status()
+        .map_err(|e| {
+            cleanup(&tmp_dir);
+            format!("failed to extract {archive}: {e}")
+        })?;
+    if !tar_status.success() {
+        cleanup(&tmp_dir);
+        return Err(format!("tar extraction failed for {archive}"));
+    }
+
+    let extracted_bin = tmp_dir.join("sinter");
+    if !extracted_bin.is_file() {
+        cleanup(&tmp_dir);
+        return Err(format!("Extracted archive {archive} did not contain `sinter` binary"));
+    }
+
+    let _ = Command::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&extracted_bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let exe_path = std::env::current_exe().map_err(|e| {
+        cleanup(&tmp_dir);
+        format!("failed to locate current sinter binary: {e}")
+    })?;
+    let exe_dir = exe_path.parent().ok_or_else(|| {
+        cleanup(&tmp_dir);
+        "current executable has no parent directory".to_string()
+    })?;
+    let staged_path = exe_dir.join(format!(".sinter-update-{}.tmp", std::process::id()));
+    std::fs::copy(&extracted_bin, &staged_path).map_err(|e| {
+        cleanup(&tmp_dir);
+        format!(
+            "failed to stage updated binary into {} (if installed via Homebrew, run `brew upgrade sinter`): {e}",
+            exe_dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&staged_path, &exe_path).map_err(|e| {
+        let _ = std::fs::remove_file(&staged_path);
+        cleanup(&tmp_dir);
+        format!("failed to replace {}: {e}", exe_path.display())
+    })?;
+    cleanup(&tmp_dir);
+
+    Ok(format!(
+        "Updated sinter v{current} -> {tag} at {} (SHA-256 verified: {}).",
+        exe_path.display(),
+        &actual_sha[..12]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,6 +1188,31 @@ mod tests {
         assert!(!looks_like_repo_id("~/models/qwen"));
         assert!(!looks_like_repo_id("single-segment"));
         assert!(!looks_like_repo_id("a/b/c"));
+    }
+
+    #[test]
+    fn self_update_semver_and_sha256sums_parsing() {
+        assert!(is_newer_version("0.28.2", "v0.29.0"));
+        assert!(is_newer_version("0.28.2", "0.28.3"));
+        assert!(!is_newer_version("0.29.0", "v0.29.0"));
+        assert!(!is_newer_version("0.29.0", "v0.28.2"));
+
+        let manifest = "\
+# Release checksums
+c122048f7fa3649dd83a4eb1935f5e9e2dcd69e1fec4d65f57c26c13fa1de99a  sinter-v0.28.2-aarch64-apple-darwin.tar.gz
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA *./sinter-v0.29.0-aarch64-apple-darwin.tar.gz
+";
+        assert_eq!(
+            parse_sha256sums_for_file(manifest, "sinter-v0.28.2-aarch64-apple-darwin.tar.gz")
+                .as_deref(),
+            Some("c122048f7fa3649dd83a4eb1935f5e9e2dcd69e1fec4d65f57c26c13fa1de99a")
+        );
+        assert_eq!(
+            parse_sha256sums_for_file(manifest, "sinter-v0.29.0-aarch64-apple-darwin.tar.gz")
+                .as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(parse_sha256sums_for_file(manifest, "other.tar.gz").is_none());
     }
 
     #[test]

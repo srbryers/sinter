@@ -134,6 +134,7 @@ ARCHIVE="sinter-${TAG}-aarch64-apple-darwin.tar.gz"
   cd "$STAGE_DIR"
   tar -czf "$ARCHIVE" sinter
   shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+  cp "${ARCHIVE}.sha256" "SHA256SUMS"
 )
 SHA256="$(awk '{print $1}' "$STAGE_DIR/${ARCHIVE}.sha256")"
 echo "[release] Packaged ${ARCHIVE} (sha256: ${SHA256})"
@@ -155,12 +156,14 @@ if [[ -n "$NOTES_FILE" ]]; then
   gh release create "$TAG" \
     "$STAGE_DIR/$ARCHIVE" \
     "$STAGE_DIR/${ARCHIVE}.sha256" \
+    "$STAGE_DIR/SHA256SUMS" \
     --title "sinter ${TAG}" \
     --notes-file "$NOTES_FILE"
 else
   gh release create "$TAG" \
     "$STAGE_DIR/$ARCHIVE" \
     "$STAGE_DIR/${ARCHIVE}.sha256" \
+    "$STAGE_DIR/SHA256SUMS" \
     --title "sinter ${TAG}" \
     --generate-notes
 fi

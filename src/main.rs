@@ -148,6 +148,8 @@ fn print_usage() {
          Supports 4-bit MLX Qwen4 (HC+PLE+QSA+MTP), Qwen3.5 / Qwen3.6 / Qwen3-Next Hybrid MoE, Standard MoE, AND Dense Qwen3 / Llama 3 / Mistral models.\n\n\
          USAGE:\n\
          \tsinter --version | -V                  Print the sinter version and exit\n\
+         \tsinter update [--check] [--version vX.Y.Z]\n\
+         \t                                         Update sinter from GitHub Releases (verifies SHA256SUMS)\n\
          \tsinter pull <org/repo>                   Download a Hugging Face model into the local HF cache\n\
          \tsinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range\n\
          \tsinter merge-lora --model <base> --lora <adapter> --out <dir>\n\
@@ -217,6 +219,21 @@ fn main() {
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("sinter {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("update") {
+        let check_only = args.iter().any(|a| a == "--check");
+        let requested_tag = flag_val(&args, "--version");
+        match download::self_update(requested_tag.as_deref(), check_only) {
+            Ok(msg) => {
+                println!("{msg}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("sinter update failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("device")

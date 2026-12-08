@@ -2,7 +2,7 @@
 set -eu
 
 REPO="srbryers/sinter"
-VERSION="${SINTER_VERSION:-v0.28.2}"
+VERSION="${SINTER_VERSION:-v0.29.0}"
 INSTALL_DIR="${SINTER_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s)"
@@ -21,10 +21,14 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading sinter ${VERSION} (Apple Silicon arm64)..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
-
-echo "Verifying SHA-256 checksum..."
-(cd "$TMP_DIR" && shasum -a 256 -c "${ARCHIVE}.sha256")
+if curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
+  echo "Verifying SHA-256 checksum against SHA256SUMS..."
+  (cd "$TMP_DIR" && shasum -a 256 -c SHA256SUMS --ignore-missing)
+else
+  curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
+  echo "Verifying SHA-256 checksum..."
+  (cd "$TMP_DIR" && shasum -a 256 -c "${ARCHIVE}.sha256")
+fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"

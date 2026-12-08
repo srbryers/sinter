@@ -259,15 +259,24 @@ impl SinterEngine {
                 e.kv_page_bytes(),
             ),
             SinterEngine::Hybrid(e) => (
-                format!("hybrid|{}|max_seq={}", model_id, e.max_seq),
+                format!(
+                    "hybrid|{}|kv_int8={}|kv_q4={}|max_seq={}",
+                    model_id, e.cfg.kv_int8, e.cfg.kv_q4, e.max_seq
+                ),
                 0,
             ),
             SinterEngine::StandardMoe(e) => (
-                format!("stdmoe|{}|max_seq={}", model_id, e.max_seq),
+                format!(
+                    "stdmoe|{}|kv_int8={}|kv_q4={}|max_seq={}",
+                    model_id, e.cfg.kv_int8, e.cfg.kv_q4, e.max_seq
+                ),
                 0,
             ),
             SinterEngine::Dense(e) => (
-                format!("dense|{}|max_seq={}", model_id, e.max_seq),
+                format!(
+                    "dense|{}|kv_int8={}|kv_q4={}|max_seq={}",
+                    model_id, e.cfg.kv_int8, e.cfg.kv_q4, e.max_seq
+                ),
                 0,
             ),
         }
@@ -397,8 +406,9 @@ impl DiskPrefixCache {
     }
 }
 
-const PREFIX_CACHE_SLOTS: usize = 8;
-const SYS_PREFIX_CACHE_SLOTS: usize = 8;
+const PREFIX_CACHE_SLOTS: usize = 16;
+const SYS_PREFIX_CACHE_SLOTS: usize = 16;
+const PERIODIC_PREFIX_CHECKPOINT_STRIDE: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -4702,8 +4712,38 @@ fn encode_for_format(
     }
 }
 
+/// Insert periodic DeltaNet/KV prefix checkpoints every `stride` tokens along long prompts
+/// (`prompt_len >= stride + stride/2`), skipping points within `min_gap` tokens of an existing
+/// semantic breakpoint and leaving at least `tail_guard` tokens before `prompt_len`.
+fn append_periodic_cache_breakpoints(
+    breakpoints: &mut Vec<usize>,
+    prompt_len: usize,
+    stride: usize,
+) {
+    if stride == 0 || prompt_len < stride + stride / 2 {
+        return;
+    }
+    let min_gap = stride / 4;
+    let tail_guard = 512usize.min(stride / 2);
+    let max_bp = prompt_len.saturating_sub(tail_guard);
+    let mut pos = stride;
+    while pos <= max_bp && breakpoints.len() < 12 {
+        let too_close = breakpoints
+            .iter()
+            .any(|&existing| existing.abs_diff(pos) < min_gap);
+        if !too_close {
+            breakpoints.push(pos);
+        }
+        pos = pos.saturating_add(stride);
+    }
+    breakpoints.sort_unstable();
+    breakpoints.dedup();
+}
+
 /// Resolve all prefix-cache token breakpoints from explicit `cache_control` markers
-/// (message-level or intra-message content parts) plus the default system-prompt prefix.
+/// (message-level or intra-message content parts), automatic semantic boundaries
+/// (`system`+`tools`, leading workspace-context user turn, and penultimate turn),
+/// plus periodic 4K checkpoints for long DeltaNet/KV transcripts.
 fn compute_cache_breakpoints(
     chat_format: ChatFormat,
     tokenizer: &QwenTokenizer,
@@ -4736,18 +4776,27 @@ fn compute_cache_breakpoints(
         }
     };
 
-    // 1. Default reusable system-prompt breakpoint (>= 64 tokens)
-    if messages.first().is_some_and(|m| {
+    let has_leading_system = messages.first().is_some_and(|m| {
         matches!(
             m.role.trim().to_ascii_lowercase().as_str(),
             "system" | "developer"
         )
-    }) && messages.len() >= 2
-    {
+    });
+
+    // 1. Default reusable system+tools breakpoint (>= 64 tokens)
+    if has_leading_system && messages.len() >= 2 {
         push_lcp_prefix(&messages[..1], 64);
     }
 
-    // 2. Explicit `cache_control` breakpoints (both intra-message content parts & full messages, max 4)
+    // 2. Leading workspace-context turn boundary (system + first user turn when multi-turn, >= 128 tokens)
+    if has_leading_system
+        && messages.len() >= 3
+        && messages[1].role.trim().eq_ignore_ascii_case("user")
+    {
+        push_lcp_prefix(&messages[..2], 128);
+    }
+
+    // 3. Explicit `cache_control` breakpoints (both intra-message content parts & full messages, max 4)
     let mut explicit_seen = 0usize;
     for (idx, msg) in messages.iter().enumerate() {
         if explicit_seen >= 4 {
@@ -4780,8 +4829,20 @@ fn compute_cache_breakpoints(
         }
     }
 
+    // 4. Penultimate turn boundary for multi-turn OpenAI / Responses loops & append-only compaction forks
+    if messages.len() >= 3 {
+        push_lcp_prefix(&messages[..messages.len() - 1], 256);
+    }
+
     breakpoints.sort_unstable();
     breakpoints.dedup();
+
+    // 5. Periodic 4K checkpoints along long transcripts so Qwen4/HybridMoE DeltaNet states are jumpable
+    append_periodic_cache_breakpoints(
+        &mut breakpoints,
+        prompt_tokens.len(),
+        PERIODIC_PREFIX_CHECKPOINT_STRIDE,
+    );
     breakpoints
 }
 
@@ -7103,5 +7164,19 @@ mod models_api_tests {
         assert_eq!(dev["kv_int8"], false);
         assert_eq!(dev["kv_q4"], true);
         assert_eq!(dev["kv_mode"], "q4");
+    }
+
+    #[test]
+    fn periodic_prefix_checkpoints_space_4k_steps_around_semantic_breakpoints() {
+        // Short prompt (< 6144) adds no periodic checkpoints
+        let mut short_bps = vec![512, 1800];
+        append_periodic_cache_breakpoints(&mut short_bps, 5000, 4096);
+        assert_eq!(short_bps, vec![512, 1800]);
+
+        // 15K prompt with semantic breakpoints at 600 and 4200 skips 4096 (too close to 4200)
+        // and inserts 8192 and 12288 cleanly.
+        let mut long_bps = vec![600, 4200];
+        append_periodic_cache_breakpoints(&mut long_bps, 15_000, 4096);
+        assert_eq!(long_bps, vec![600, 4200, 8192, 12_288]);
     }
 }

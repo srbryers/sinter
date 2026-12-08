@@ -3745,7 +3745,10 @@ impl Qwen4Engine {
             dn_conv_states.push(ctx.alloc_shared(8192 * 4 * 4)?);
             dn_rec_states.push(ctx.alloc_shared(32 * 128 * 128 * 4)?);
         }
-        let kv_page_bytes = if cfg.kv_int8 {
+        let kv_page_bytes = if cfg.kv_q4 {
+            // 128 packed 4-bit bytes + 8 half2(scale, min) (group_size=32) = 160 bytes/token/head (68.75% smaller than FP16)
+            2 * QWEN4_KV_PAGE_TOKENS * 160
+        } else if cfg.kv_int8 {
             // 256 int8 values + 4 f32 scales (group_size=64) = 272 bytes/token/head (~46.9% smaller than FP16)
             2 * QWEN4_KV_PAGE_TOKENS * 272
         } else {
@@ -4756,7 +4759,27 @@ impl Qwen4Engine {
         }
         if prev_pos > 0 {
             let p0_toks = prev_pos.min(QWEN4_KV_PAGE_TOKENS);
-            if self.cfg.kv_int8 {
+            if self.cfg.kv_q4 {
+                let head_stride = QWEN4_KV_PAGE_TOKENS * 128;
+                let head_zero = p0_toks * 128;
+                let sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 128;
+                let sc_stride = QWEN4_KV_PAGE_TOKENS * 32;
+                let sc_zero = p0_toks * 32;
+                for fi in 0..self.kv_k_pages.len() {
+                    for b in [self.kv_k_pages[fi].first(), self.kv_v_pages[fi].first()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        unsafe {
+                            let p = b.contents().as_ptr() as *mut u8;
+                            for h in 0..2 {
+                                std::ptr::write_bytes(p.add(h * head_stride), 0, head_zero);
+                                std::ptr::write_bytes(p.add(sc_base + h * sc_stride), 0, sc_zero);
+                            }
+                        }
+                    }
+                }
+            } else if self.cfg.kv_int8 {
                 let head_stride = QWEN4_KV_PAGE_TOKENS * 256;
                 let head_zero = p0_toks * 256;
                 let sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 256;
@@ -4866,7 +4889,50 @@ impl Qwen4Engine {
         let mut cow_v: Vec<Vec<SharedKvPage>> = Vec::with_capacity(self.kv_v_pages.len());
         let mut kv_k = Vec::with_capacity(self.kv_k_pages.len());
         let mut kv_v = Vec::with_capacity(self.kv_v_pages.len());
-        if self.cfg.kv_int8 {
+        if self.cfg.kv_q4 {
+            let tail_data = tail_len * 128;
+            let tail_sc = tail_len * 32;
+            let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 128;
+            let pg_sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 128;
+            let pg_sc_stride = QWEN4_KV_PAGE_TOKENS * 32;
+            for (kps, vps) in self.kv_k_pages.iter().zip(self.kv_v_pages.iter()) {
+                let n_full = full_pages.min(kps.len()).min(vps.len());
+                cow_k.push(kps[..n_full].iter().map(Arc::clone).collect());
+                cow_v.push(vps[..n_full].iter().map(Arc::clone).collect());
+                let mut kc = vec![0u8; 2 * (tail_data + tail_sc)];
+                let mut vc = vec![0u8; 2 * (tail_data + tail_sc)];
+                if tail_len > 0 && full_pages < kps.len() && full_pages < vps.len() {
+                    unsafe {
+                        let ks = kps[full_pages].contents().as_ptr() as *const u8;
+                        let vs = vps[full_pages].contents().as_ptr() as *const u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(
+                                ks.add(h * pg_head_stride),
+                                kc.as_mut_ptr().add(h * tail_data),
+                                tail_data,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vs.add(h * pg_head_stride),
+                                vc.as_mut_ptr().add(h * tail_data),
+                                tail_data,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                ks.add(pg_sc_base + h * pg_sc_stride),
+                                kc.as_mut_ptr().add(2 * tail_data + h * tail_sc),
+                                tail_sc,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vs.add(pg_sc_base + h * pg_sc_stride),
+                                vc.as_mut_ptr().add(2 * tail_data + h * tail_sc),
+                                tail_sc,
+                            );
+                        }
+                    }
+                }
+                kv_k.push(kc);
+                kv_v.push(vc);
+            }
+        } else if self.cfg.kv_int8 {
             let tail_data = tail_len * 256;
             let tail_sc = tail_len * 16;
             let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256;
@@ -5079,7 +5145,39 @@ impl Qwen4Engine {
                 ) {
                     if tail_len > 0 {
                         if let Some(&(ks, vs)) = kv_slices.get(fi) {
-                            if self.cfg.kv_int8 {
+                            if self.cfg.kv_q4 {
+                                let tail_data = tail_len * 128;
+                                let tail_sc = tail_len * 32;
+                                let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 128;
+                                let pg_sc_base = 2 * QWEN4_KV_PAGE_TOKENS * 128;
+                                let pg_sc_stride = QWEN4_KV_PAGE_TOKENS * 32;
+                                unsafe {
+                                    let kd = tk.contents().as_ptr() as *mut u8;
+                                    let vd = tv.contents().as_ptr() as *mut u8;
+                                    for h in 0..2 {
+                                        std::ptr::copy_nonoverlapping(
+                                            ks.as_ptr().add(h * tail_data),
+                                            kd.add(h * pg_head_stride),
+                                            tail_data,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            vs.as_ptr().add(h * tail_data),
+                                            vd.add(h * pg_head_stride),
+                                            tail_data,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            ks.as_ptr().add(2 * tail_data + h * tail_sc),
+                                            kd.add(pg_sc_base + h * pg_sc_stride),
+                                            tail_sc,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            vs.as_ptr().add(2 * tail_data + h * tail_sc),
+                                            vd.add(pg_sc_base + h * pg_sc_stride),
+                                            tail_sc,
+                                        );
+                                    }
+                                }
+                            } else if self.cfg.kv_int8 {
                                 let tail_data = tail_len * 256;
                                 let tail_sc = tail_len * 16;
                                 let pg_head_stride = QWEN4_KV_PAGE_TOKENS * 256;
@@ -7443,7 +7541,11 @@ impl Qwen4Engine {
     }
 
     pub fn kv_int8_enabled(&self) -> bool {
-        self.cfg.kv_int8
+        self.cfg.kv_int8 && !self.cfg.kv_q4
+    }
+
+    pub fn kv_q4_enabled(&self) -> bool {
+        self.cfg.kv_q4
     }
 
     /// True when Multi-Slot Batched DFlash2 (`1..=4` concurrent speculative streams) is ready.
@@ -9637,7 +9739,7 @@ mod tests {
     #[test]
     fn qwen4_mixed_precision_8_4_5_compiles_and_matches_fp32() {
         let mut ctx = Metal4Context::new().expect("Metal 4 context");
-        let make_cfg = |ne: usize, egu: usize, edn: usize, kv_int8: bool| Qwen4Config {
+        let make_cfg = |ne: usize, egu: usize, edn: usize, kv_int8: bool, kv_q4: bool| Qwen4Config {
             model_type: "qwen4_moe".to_string(),
             vocab_size: 248_320,
             hidden_size: 2048,
@@ -9683,16 +9785,19 @@ mod tests {
             expert_gu_bits: egu,
             expert_down_bits: edn,
             kv_int8,
+            kv_q4,
         };
         // 1. Verify exact Unsloth recipe (8-bit non-expert, 4-bit expert gate/up, 5-bit expert down),
-        //    pure 8-bit, AND KV-int8 compile cleanly across ALL 3 Qwen4 shader suites (decode, spec, MTP)!
-        for (ne, egu, edn, kv_i8) in [
-            (8usize, 4usize, 5usize, false),
-            (8, 8, 8, false),
-            (4, 4, 4, true),
-            (8, 4, 5, true),
+        //    pure 8-bit, KV-int8, AND KV-q4 compile cleanly across ALL 3 Qwen4 shader suites (decode, spec, MTP)!
+        for (ne, egu, edn, kv_i8, kv_q4) in [
+            (8usize, 4usize, 5usize, false, false),
+            (8, 8, 8, false, false),
+            (4, 4, 4, true, false),
+            (8, 4, 5, true, false),
+            (4, 4, 4, false, true),
+            (8, 4, 5, false, true),
         ] {
-            let cfg = make_cfg(ne, egu, edn, kv_i8);
+            let cfg = make_cfg(ne, egu, edn, kv_i8, kv_q4);
             let hdr = cfg.shader_header();
             let lib_main = ctx
                 .compile_library(&format!("{hdr}{QWEN4_SHADER}"))
@@ -9783,7 +9888,7 @@ mod tests {
         let p_pack_q8 = ctx.make_pipeline(&pack_lib, "pack_q8_rows", false, None).unwrap();
         let p_pack_q5 = ctx.make_pipeline(&pack_lib, "pack_q5_rows", false, None).unwrap();
 
-        let cfg = make_cfg(8, 4, 5, false);
+        let cfg = make_cfg(8, 4, 5, false, false);
         let lib = ctx.compile_library(&format!("{}{QWEN4_SHADER}", cfg.shader_header())).unwrap();
         let p_gemm8 = ctx.make_pipeline(&lib, "q4_gemm_mma", false, None).unwrap();
 
@@ -11103,5 +11208,249 @@ mod tests {
         let c_ultra = Dflash2AdaptiveController::for_device(&ultra);
         assert_eq!(c_ultra.choose_k(&high_conf, 7), 7, "Ultra tier must allow full B=8 (k=7)");
         assert!((c_ultra.verify_ms[1] - 9.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn qwen4_kv_q4_write_and_attn_match_fp32_reference() {
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let inv_freqs: Vec<f32> = (0..32)
+            .map(|i| 1.0f32 / 10_000_000.0f32.powf((2 * i) as f32 / 64.0))
+            .collect();
+        let freqs = inv_freqs
+            .iter()
+            .map(|v| format!("{v:.9e}f"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hdr = format!(
+            "#define Q4_OUTPUT_GATE_SIGMOID 1\n\
+             #define Q4_ROTARY_DIM 64u\n\
+             #define Q4_ROPE_HALF 32u\n\
+             #define Q4_IDX_BUDGET 2048u\n\
+             #define Q4_IDX_COMPRESS 4u\n\
+             #define Q4_IDX_TOPK 512u\n\
+             #define Q4_NE_BITS 4u\n\
+             #define Q4_EGU_BITS 4u\n\
+             #define Q4_EDN_BITS 4u\n\
+             #define Q4_KV_INT8 0\n\
+             #define Q4_KV_Q4 1\n\
+             constant float Q4_ROPE_INV_FREQ[32] = {{ {freqs} }};\n"
+        );
+        let lib = ctx
+            .compile_library(&format!("{hdr}{QWEN4_SHADER}"))
+            .expect("compile qwen4.metal with Q4_KV_Q4=1");
+        let _spec_lib = ctx
+            .compile_library(&format!("{hdr}{QWEN4_SPEC_SHADER}"))
+            .expect("compile qwen4_spec.metal with Q4_KV_Q4=1");
+        let p_qk = ctx
+            .make_pipeline(&lib, "q4_fa_qk_rope_batch", false, None)
+            .expect("p_qk");
+        let p_attn = ctx
+            .make_pipeline(&lib, "q4_fa_attn_batch", false, None)
+            .expect("p_attn");
+        assert_eq!(
+            p_attn.maxTotalThreadsPerThreadgroup(),
+            1024,
+            "q4_fa_attn_batch with Q4_KV_Q4 must not spill registers"
+        );
+
+        // Verify 68.75% KV page RAM savings vs FP16 and 41.2% vs Int8
+        let q4_page_bytes = 2 * QWEN4_KV_PAGE_TOKENS * 160;
+        let i8_page_bytes = 2 * QWEN4_KV_PAGE_TOKENS * 272;
+        let f16_page_bytes = 2 * QWEN4_KV_PAGE_TOKENS * 512;
+        assert_eq!(q4_page_bytes, 81_920);
+        assert!(q4_page_bytes * 100 / f16_page_bytes == 31);
+        assert!(q4_page_bytes < i8_page_bytes);
+
+        // Cross a 256-token page boundary (B = 270 -> page 0 full + 14 tokens on page 1)
+        let b: usize = 270;
+        let n_pages = (b + 255) / 256;
+        let b_qraw = ctx.alloc_shared(b * 8192 * 4).unwrap();
+        let b_kraw = ctx.alloc_shared(b * 512 * 4).unwrap();
+        let b_vraw = ctx.alloc_shared(b * 512 * 4).unwrap();
+        let b_qnorm = ctx.alloc_shared(256 * 4).unwrap();
+        let b_knorm = ctx.alloc_shared(256 * 4).unwrap();
+        let b_qrope = ctx.alloc_shared(b * 4096 * 4).unwrap();
+        let b_out = ctx.alloc_shared(b * 4096 * 4).unwrap();
+        let b_out_f16 = ctx.alloc_shared(b * 4096 * 2).unwrap();
+        let b_ktbl = ctx.alloc_shared(n_pages * 8).unwrap();
+        let b_vtbl = ctx.alloc_shared(n_pages * 8).unwrap();
+        let mut k_pages = Vec::with_capacity(n_pages);
+        let mut v_pages = Vec::with_capacity(n_pages);
+        for _ in 0..n_pages {
+            k_pages.push(ctx.alloc_shared(q4_page_bytes).unwrap());
+            v_pages.push(ctx.alloc_shared(q4_page_bytes).unwrap());
+        }
+        let b_args = ctx.alloc_shared(64).unwrap();
+        let b_mrope = ctx.alloc_shared(16).unwrap();
+        ctx.commit_residency();
+
+        let mut rng: u64 = 0x51a7_c0de_f00d_beef;
+        let mut next_f = || -> f32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 2.0
+        };
+        let qraw_cpu: Vec<f32> = (0..b * 8192).map(|_| next_f()).collect();
+        let kraw_cpu: Vec<f32> = (0..b * 512).map(|_| next_f()).collect();
+        let vraw_cpu: Vec<f32> = (0..b * 512).map(|_| next_f()).collect();
+        let qnorm_cpu: Vec<f32> = (0..256).map(|_| 0.8 + next_f() * 0.2).collect();
+        let knorm_cpu: Vec<f32> = (0..256).map(|_| 0.8 + next_f() * 0.2).collect();
+
+        buf_slice_mut::<f32>(&b_qraw, qraw_cpu.len()).copy_from_slice(&qraw_cpu);
+        buf_slice_mut::<f32>(&b_kraw, kraw_cpu.len()).copy_from_slice(&kraw_cpu);
+        buf_slice_mut::<f32>(&b_vraw, vraw_cpu.len()).copy_from_slice(&vraw_cpu);
+        buf_slice_mut::<f32>(&b_qnorm, 256).copy_from_slice(&qnorm_cpu);
+        buf_slice_mut::<f32>(&b_knorm, 256).copy_from_slice(&knorm_cpu);
+        for p in 0..n_pages {
+            buf_slice_mut::<u64>(&b_ktbl, n_pages)[p] = k_pages[p].gpuAddress();
+            buf_slice_mut::<u64>(&b_vtbl, n_pages)[p] = v_pages[p].gpuAddress();
+        }
+        buf_slice_mut::<BatchArgs>(&b_args, 1)[0] = BatchArgs {
+            b: b as u32,
+            m: 1, // paged KV mode
+            k: 256,
+            pos0: 0,
+            max_seq: 512,
+            eps: 1e-6,
+            add_residual: 0,
+            _pad: 0,
+        };
+
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&p_qk);
+        ctx.bind_buf(&b_qraw, 0, 0);
+        ctx.bind_buf(&b_kraw, 0, 1);
+        ctx.bind_buf(&b_vraw, 0, 2);
+        ctx.bind_buf(&b_qnorm, 0, 3);
+        ctx.bind_buf(&b_knorm, 0, 4);
+        ctx.bind_buf(&b_qrope, 0, 5);
+        ctx.bind_buf(&b_ktbl, 0, 6);
+        ctx.bind_buf(&b_vtbl, 0, 7);
+        ctx.bind_buf(&b_args, 0, 8);
+        ctx.bind_buf(&b_mrope, 0, 9);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(18, b, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_attn);
+        ctx.bind_buf(&b_qrope, 0, 0);
+        ctx.bind_buf(&b_qraw, 0, 1);
+        ctx.bind_buf(&b_ktbl, 0, 2);
+        ctx.bind_buf(&b_vtbl, 0, 3);
+        ctx.bind_buf(&b_out, 0, 4);
+        ctx.bind_buf(&b_args, 0, 5);
+        ctx.bind_buf(&b_out_f16, 0, 6);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(2, (b + 3) / 4, 1),
+            mtl_size(256, 1, 1),
+        );
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        let f16_to_f32 = |h: u16| -> f32 {
+            let s = ((h >> 15) & 1) as u32;
+            let e = ((h >> 10) & 0x1F) as u32;
+            let f = (h & 0x3FF) as u32;
+            if e == 0 {
+                if f == 0 {
+                    f32::from_bits(s << 31)
+                } else {
+                    let v = (f as f32) * 2.0f32.powi(-24);
+                    if s != 0 { -v } else { v }
+                }
+            } else if e == 31 {
+                f32::from_bits((s << 31) | 0x7F80_0000 | (f << 13))
+            } else {
+                f32::from_bits((s << 31) | ((e + 112) << 23) | (f << 13))
+            }
+        };
+
+        let mut k_deq = vec![0.0f32; 2 * b * 256];
+        let mut v_deq = vec![0.0f32; 2 * b * 256];
+        for h in 0..2 {
+            for t in 0..b {
+                let kp = buf_slice::<u8>(&k_pages[t >> 8], q4_page_bytes);
+                let vp = buf_slice::<u8>(&v_pages[t >> 8], q4_page_bytes);
+                let ti = t & 255;
+                for d in 0..256 {
+                    let boff = (h * 256 + ti) * 128 + (d >> 1);
+                    let soff = (h * 256 + ti) * 8 + (d >> 5);
+                    let kbyte = kp[boff];
+                    let vbyte = vp[boff];
+                    let kq = if (d & 1) == 0 { kbyte & 0xF } else { kbyte >> 4 } as f32;
+                    let vq = if (d & 1) == 0 { vbyte & 0xF } else { vbyte >> 4 } as f32;
+                    let ks_off = 65_536 + soff * 4;
+                    let k_sc = f16_to_f32(u16::from_le_bytes([kp[ks_off], kp[ks_off + 1]]));
+                    let k_mn = f16_to_f32(u16::from_le_bytes([kp[ks_off + 2], kp[ks_off + 3]]));
+                    let v_sc = f16_to_f32(u16::from_le_bytes([vp[ks_off], vp[ks_off + 1]]));
+                    let v_mn = f16_to_f32(u16::from_le_bytes([vp[ks_off + 2], vp[ks_off + 3]]));
+                    k_deq[(h * b + t) * 256 + d] = kq * k_sc + k_mn;
+                    v_deq[(h * b + t) * 256 + d] = vq * v_sc + v_mn;
+                }
+            }
+        }
+
+        // Check V reconstruction cosine similarity > 0.995 across all 270 tokens & both pages
+        let mut v_dot = 0.0f64;
+        let mut v_n1 = 0.0f64;
+        let mut v_n2 = 0.0f64;
+        for h in 0..2 {
+            for t in 0..b {
+                for d in 0..256 {
+                    let orig = vraw_cpu[t * 512 + h * 256 + d] as f64;
+                    let rec = v_deq[(h * b + t) * 256 + d] as f64;
+                    v_dot += orig * rec;
+                    v_n1 += orig * orig;
+                    v_n2 += rec * rec;
+                }
+            }
+        }
+        let v_cos = v_dot / (v_n1.sqrt() * v_n2.sqrt());
+        assert!(v_cos > 0.995, "Q4 KV V reconstruction cosine too low: {v_cos:.6}");
+
+        // Compare GPU q4_fa_attn_batch output vs exact CPU FP32 attention over dequantized Q4 K/V
+        let qrope_gpu = buf_slice::<f32>(&b_qrope, b * 4096);
+        let out_gpu = buf_slice::<f32>(&b_out, b * 4096);
+        let mut max_err = 0.0f32;
+        for &tok in &[0usize, 15, 255, 256, 269] {
+            for hq in 0..16 {
+                let hkv = hq >> 3;
+                let mut scores = vec![0.0f32; tok + 1];
+                let mut m_val = f32::NEG_INFINITY;
+                for t in 0..=tok {
+                    let mut s = 0.0f32;
+                    for d in 0..256 {
+                        s += qrope_gpu[tok * 4096 + hq * 256 + d] * k_deq[(hkv * b + t) * 256 + d];
+                    }
+                    s *= 0.0625;
+                    scores[t] = s;
+                    if s > m_val {
+                        m_val = s;
+                    }
+                }
+                let mut l_val = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - m_val).exp();
+                    l_val += *s;
+                }
+                for d in 0..256 {
+                    let mut acc = 0.0f32;
+                    for t in 0..=tok {
+                        acc += (scores[t] / l_val) * v_deq[(hkv * b + t) * 256 + d];
+                    }
+                    let gate = 1.0f32 / (1.0f32 + (-qraw_cpu[tok * 8192 + hq * 512 + 256 + d]).exp());
+                    let expected = acc * gate;
+                    let got = out_gpu[tok * 4096 + hq * 256 + d];
+                    max_err = max_err.max((got - expected).abs());
+                }
+            }
+        }
+        assert!(
+            max_err < 3e-3,
+            "q4_fa_attn_batch Q4 KV mismatch vs CPU dequantized reference: max_err={max_err:.6}"
+        );
     }
 }

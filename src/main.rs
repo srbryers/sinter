@@ -193,7 +193,8 @@ fn print_usage() {
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
          \t--moe-budget <n>         Optional MoE-Spec max unique experts/layer (0 = 100% exact lossless; e.g. 16)\n\
          \t--moe-3bit               Opt-in 3-bit MoE weight compression\n\
-         \t--kv-int8                Force symmetric Int8 KV cache (~49% smaller KV; auto-enabled when RAM tight or ctx >= 64K)\n\
+         \t--kv-int8                Force symmetric Int8 KV cache (~47% smaller KV; auto-enabled when RAM tight or ctx >= 64K)\n\
+         \t--kv-q4                  Enable per-group affine 4-bit KV cache on Qwen4 (~69% smaller KV than FP16; falls back to Int8 on other models)\n\
          \t--kv-fp16                Force FP16 KV cache (disables auto --kv-int8)\n\
          \t--loop-adapter <repo>    Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. sliderforthewin/Looped-Qwen4-35B-A3B)\n\
          \t--loop-depth <n>         Recurrent loop depth T for --loop-adapter: 2 or 3 (default: 3)\n\
@@ -465,6 +466,7 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let tgs_override: Option<usize> = flag_val(&args, "--tgs").and_then(|s| s.parse().ok());
+        let explicit_kv_q4 = args.iter().any(|a| a == "--kv-q4");
         let explicit_kv_int8: Option<bool> = if args.iter().any(|a| a == "--kv-int8") {
             Some(true)
         } else if args.iter().any(|a| a == "--kv-fp16") {
@@ -540,11 +542,21 @@ fn main() {
 
         let max_supported_batch = server::max_supported_batch_for_dir(&model_dir);
         let device_profile = metal4::probe_device_profile().ok();
-        let (max_batch, prefill_chunk, kv_int8, prefix_cache_max_gb) =
+        let kv_q4_effective = explicit_kv_q4 && is_qwen4;
+        if explicit_kv_q4 && !is_qwen4 {
+            eprintln!("[sinter] Note: --kv-q4 is native to Qwen4 models; falling back to --kv-int8 for this architecture.");
+        }
+        let effective_kv_int8_override = if explicit_kv_q4 && !is_qwen4 {
+            Some(true)
+        } else {
+            explicit_kv_int8
+        };
+        let (max_batch, prefill_chunk, kv_int8, kv_q4, prefix_cache_max_gb) =
             if let Some(ref profile) = device_profile {
                 let model_gpu_mb = device::estimate_model_gpu_mb(&model_dir, is_qwen4);
                 let overrides = device::AdaptiveOverrides {
-                    kv_int8: explicit_kv_int8,
+                    kv_int8: effective_kv_int8_override,
+                    kv_q4: Some(kv_q4_effective),
                     max_batch: explicit_max_batch,
                     prefill_chunk: explicit_prefill_chunk,
                     prefix_cache_max_gb: explicit_prefix_cache_max_gb,
@@ -564,13 +576,15 @@ fn main() {
                     plan.max_batch,
                     plan.prefill_chunk,
                     plan.kv_int8,
+                    plan.kv_q4,
                     plan.prefix_cache_max_gb,
                 )
             } else {
                 (
                     explicit_max_batch.unwrap_or(4).clamp(1, max_supported_batch),
                     explicit_prefill_chunk.unwrap_or(1024).clamp(128, 1024),
-                    explicit_kv_int8.unwrap_or(false),
+                    effective_kv_int8_override.unwrap_or(false) && !kv_q4_effective,
+                    kv_q4_effective,
                     explicit_prefix_cache_max_gb.unwrap_or(8),
                 )
             };
@@ -613,6 +627,7 @@ fn main() {
             moe_budget,
             tgs_override,
             kv_int8,
+            kv_q4,
             qwen4_loop,
             default_system_prompt,
             default_presence_penalty,
@@ -722,7 +737,8 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        cfg.kv_int8 = args.iter().any(|a| a == "--kv-int8");
+        cfg.kv_q4 = args.iter().any(|a| a == "--kv-q4");
+        cfg.kv_int8 = !cfg.kv_q4 && args.iter().any(|a| a == "--kv-int8");
         let qwen4_loop = flag_val(&args, "--loop-adapter").map(|spec| {
             let depth: usize = flag_val(&args, "--loop-depth")
                 .and_then(|s| s.parse().ok())

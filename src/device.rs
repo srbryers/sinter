@@ -83,6 +83,7 @@ pub struct DeviceProfile {
 #[derive(Debug, Clone, Default)]
 pub struct AdaptiveOverrides {
     pub kv_int8: Option<bool>,
+    pub kv_q4: Option<bool>,
     pub max_batch: Option<usize>,
     pub prefill_chunk: Option<usize>,
     pub prefix_cache_max_gb: Option<u64>,
@@ -96,6 +97,7 @@ pub struct AdaptivePlan {
     pub mtp_tgs: usize,
     pub kv_int8: bool,
     pub kv_int8_auto: bool,
+    pub kv_q4: bool,
     pub max_batch: usize,
     pub max_batch_auto: bool,
     pub prefill_chunk: usize,
@@ -382,15 +384,20 @@ impl DeviceProfile {
             _ => None,
         };
 
-        // 1. KV cache precision: auto-enable Int8 when memory headroom is tight (<16 GB free)
-        //    or context length is long (>=64K). Explicit --kv-int8 or --kv-fp16 always wins.
-        let (kv_int8, kv_int8_auto) = match overrides.kv_int8 {
-            Some(v) => (v, false),
-            None => {
-                let tight_mem = estimated_headroom_mb.is_some_and(|h| h < 16_384)
-                    || self.working_set_mb < 24_576;
-                let long_ctx = max_seq >= 65_536;
-                (tight_mem || long_ctx, true)
+        // 1. KV cache precision: explicit --kv-q4 selects per-group affine 4-bit KV (~69% smaller);
+        //    otherwise auto-enable Int8 when memory headroom is tight (<16 GB free) or context >= 64K.
+        let kv_q4 = overrides.kv_q4.unwrap_or(false);
+        let (kv_int8, kv_int8_auto) = if kv_q4 {
+            (false, false)
+        } else {
+            match overrides.kv_int8 {
+                Some(v) => (v, false),
+                None => {
+                    let tight_mem = estimated_headroom_mb.is_some_and(|h| h < 16_384)
+                        || self.working_set_mb < 24_576;
+                    let long_ctx = max_seq >= 65_536;
+                    (tight_mem || long_ctx, true)
+                }
             }
         };
 
@@ -446,6 +453,7 @@ impl DeviceProfile {
             mtp_tgs,
             kv_int8,
             kv_int8_auto,
+            kv_q4,
             max_batch,
             max_batch_auto,
             prefill_chunk,
@@ -460,11 +468,15 @@ impl DeviceProfile {
 
     /// Concise single-line startup summary for server logs.
     pub fn format_startup_line(&self, plan: &AdaptivePlan) -> String {
-        let kv_label = match (plan.kv_int8, plan.kv_int8_auto) {
-            (true, true) => "int8(auto)",
-            (true, false) => "int8",
-            (false, true) => "fp16(auto)",
-            (false, false) => "fp16",
+        let kv_label = if plan.kv_q4 {
+            "q4"
+        } else {
+            match (plan.kv_int8, plan.kv_int8_auto) {
+                (true, true) => "int8(auto)",
+                (true, false) => "int8",
+                (false, true) => "fp16(auto)",
+                (false, false) => "fp16",
+            }
         };
         let batch_suffix = if plan.max_batch_auto { "(auto)" } else { "" };
         let chunk_suffix = if plan.prefill_chunk_auto { "(auto)" } else { "" };
@@ -487,7 +499,14 @@ impl DeviceProfile {
     }
 
     /// Compact JSON payload embedded under `sinter.device` in `GET /v1/models`.
-    pub fn to_models_json(&self, prefill_chunk: usize, kv_int8: bool) -> serde_json::Value {
+    pub fn to_models_json(&self, prefill_chunk: usize, kv_int8: bool, kv_q4: bool) -> serde_json::Value {
+        let kv_mode = if kv_q4 {
+            "q4"
+        } else if kv_int8 {
+            "int8"
+        } else {
+            "fp16"
+        };
         serde_json::json!({
             "name": self.name,
             "generation": self.generation.as_str(),
@@ -501,6 +520,8 @@ impl DeviceProfile {
             "supports_tensor_ops": self.supports_tensor_ops,
             "prefill_chunk": prefill_chunk,
             "kv_int8": kv_int8,
+            "kv_q4": kv_q4,
+            "kv_mode": kv_mode,
         })
     }
 }
@@ -681,6 +702,7 @@ mod tests {
         let p = DeviceProfile::from_hardware("Apple M3 Pro", 18, 36, 24_576, true, true, false, true);
         let overrides = AdaptiveOverrides {
             kv_int8: Some(false),
+            kv_q4: None,
             max_batch: Some(4),
             prefill_chunk: Some(1024),
             prefix_cache_max_gb: Some(12),
@@ -689,11 +711,21 @@ mod tests {
         let plan = p.plan_for_model(Some(20_480), 131_072, 8, &overrides);
         assert!(!plan.kv_int8);
         assert!(!plan.kv_int8_auto);
+        assert!(!plan.kv_q4);
         assert_eq!(plan.max_batch, 4);
         assert!(!plan.max_batch_auto);
         assert_eq!(plan.prefill_chunk, 1024);
         assert!(!plan.prefill_chunk_auto);
         assert_eq!(plan.prefix_cache_max_gb, 12);
         assert_eq!(plan.target_tgs, 24);
+
+        let q4_overrides = AdaptiveOverrides {
+            kv_q4: Some(true),
+            ..Default::default()
+        };
+        let q4_plan = p.plan_for_model(Some(20_480), 131_072, 8, &q4_overrides);
+        assert!(q4_plan.kv_q4);
+        assert!(!q4_plan.kv_int8);
+        assert!(p.format_startup_line(&q4_plan).contains("kv=q4"));
     }
 }

@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused Metal 4 persistent LLM inference engine for Apple Silicon.**
 
-[![Release](https://img.shields.io/badge/release-v0.26.1-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.27.0-blue)](https://github.com/srbryers/sinter/releases)
 [![Platform](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -142,7 +142,7 @@ All numbers below were measured on an **Apple M3 Ultra (60-core GPU, 96 GB unifi
   - `65.8K` tokens: **1,544.2 tok/s** (`42.64s`) with exact needle retrieval
 - **1M-token context:** Verified at `--max-seq 1048576` in **29.45 GB** physical RAM via lazy 256-token CoW paged QSA indexers.
 - **Persistent Disk Prefix Cache (`cache_control`):** On a 1,462-token system prompt, warm RAM hits take **72.2 ms** (**28.4x** faster than 2,050.2 ms cold prefill) and cold restarts restore from `--prefix-cache-dir` in **375.2 ms** (**5.46x** faster).
-- **Per-64-group `--kv-int8`:** Cuts KV memory ~47–49% across all 4 engine families with `0.04185` max logit diff vs FP16 and 100% lossless DFlash2 parity.
+- **Per-64-group `--kv-int8` & Per-32-group `--kv-q4`:** `--kv-int8` cuts KV memory ~47–49% across all 4 engine families (`0.04185` max logit diff vs FP16, lossless DFlash2 parity). On Qwen4, `--kv-q4` packs 4-bit affine KV pages (`81,920 B` vs `139,264 B` Int8 vs `262,144 B` FP16) for **68.75% less KV RAM** than FP16 (**41.2%** less than Int8) with **1,906 tok/s** `pp1024`, **97.1 tok/s** `tg128`, and **130.4 tok/s** MTP speculative decode on M3 Ultra.
 - **Qwen4 Vision:** 27-layer ViT + 2x2 PatchMerger + 3D M-RoPE runs natively on Metal 4 with **257 ms** multimodal TTFT, **175 tok/s** DFlash2 decode, and **0 ms** ViT re-encode on subsequent turns.
 
 </details>
@@ -275,7 +275,7 @@ sinter --version                         Print version
 | `--model <path-or-repo>` | `mlx-community/Qwen3.6-35B-A3B-4bit` | Local directory, `.gguf` file, or HF repo ID |
 | `--dflash <path-or-repo>` | off | Native Metal 4 DFlash2 drafter (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`) |
 | `--mtp <path-or-repo>` | HF cache auto | MTP neural draft head (disable with `--no-mtp`) |
-| `--kv-int8` / `--kv-fp16` | auto | Per-64-group symmetric Int8 KV (~49% less KV RAM; auto-enabled when GPU headroom is tight or ctx `>= 64K`) |
+| `--kv-int8` / `--kv-q4` / `--kv-fp16` | auto | KV cache precision: Int8 (`-47%` RAM, auto when RAM tight or ctx `>= 64K`), Qwen4 affine Q4 (`-68.75%` RAM), or FP16 |
 | `--max-seq <n>` | `8192` | Maximum context length (up to `1048576` on Qwen4 QSA) |
 | `--max-batch <n>` | auto (`1..=8`) | Max concurrent continuous-batching slots (auto-scaled by RAM and chip tier) |
 | `--prefill-chunk <n>` | auto (`256..=1024`) | GPU prefill chunk size (auto-scaled by GPU cores for smooth UI on laptops) |
@@ -339,7 +339,7 @@ python3 scripts/bench_vs_mlx.py \
 ## Roadmap
 
 - **Apple M5 / Metal 4 TensorOps (`MTLTensor`):** TensorOps matmul path for prefill and `B >= 4` verification once M5 hardware is available.
-- **Sub-8-bit KV quantization (FP8 / Q4 KV):** Further shrink ultra-long-context KV footprints beyond `--kv-int8`.
+- **Parameterized Qwen4 125B-A6B kernels:** Generalize the fused Qwen4 Metal 4 kernels beyond 35B-A3B geometry (`H=2560`, `48L`, `512E top-10`, `Qwen3.8-Flash-Next`).
 - **Broader Vision & multimodal checkpoints:** Extend native Metal 4 ViT support beyond Qwen4 Vision.
 
 ## License

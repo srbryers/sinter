@@ -247,9 +247,10 @@ impl SinterEngine {
         match self {
             SinterEngine::Qwen4(e) => (
                 format!(
-                    "qwen4|{}|kv_int8={}|dflash={}|loop={}|max_seq={}|pg={}",
+                    "qwen4|{}|kv_int8={}|kv_q4={}|dflash={}|loop={}|max_seq={}|pg={}",
                     model_id,
                     e.kv_int8_enabled(),
+                    e.kv_q4_enabled(),
                     e.dflash2.is_some(),
                     e.loop_depth(),
                     e.max_seq,
@@ -421,6 +422,7 @@ pub struct ServerConfig {
     pub moe_budget: u32,
     pub tgs_override: Option<usize>,
     pub kv_int8: bool,
+    pub kv_q4: bool,
     pub qwen4_loop: Option<Qwen4LoopOptions>,
     pub default_system_prompt: Option<String>,
     pub default_presence_penalty: Option<f32>,
@@ -460,6 +462,7 @@ struct AppState {
     vision_capable: bool,
     prefill_chunk: usize,
     kv_int8: bool,
+    kv_q4: bool,
     device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -2424,7 +2427,8 @@ fn spawn_gpu_worker(
                             (SinterEngine::Hybrid(eng), wb, dev, bk, gc, pt, mt)
                         }
                         ModelFamily::Qwen4Moe(mut q4cfg) => {
-                            q4cfg.kv_int8 = cfg.kv_int8;
+                            q4cfg.kv_int8 = cfg.kv_int8 && !cfg.kv_q4;
+                            q4cfg.kv_q4 = cfg.kv_q4;
                             let ctx = Metal4Context::new()?;
                             let mut eng = Qwen4Engine::new_with_loop(
                                 ctx,
@@ -3185,6 +3189,7 @@ fn build_models_response(
         None,
         INTERRUPTIBLE_PREFILL_CHUNK,
         false,
+        false,
     )
 }
 
@@ -3198,6 +3203,7 @@ fn build_models_response_with_device(
     device: Option<&crate::device::DeviceProfile>,
     prefill_chunk: usize,
     kv_int8: bool,
+    kv_q4: bool,
 ) -> Value {
     let mut sinter_meta = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -3210,7 +3216,7 @@ fn build_models_response_with_device(
     if let (Some(profile), Some(obj)) = (device, sinter_meta.as_object_mut()) {
         obj.insert(
             "device".to_string(),
-            profile.to_models_json(prefill_chunk, kv_int8),
+            profile.to_models_json(prefill_chunk, kv_int8, kv_q4),
         );
     }
     json!({
@@ -3243,6 +3249,7 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         st.device_profile.as_ref(),
         st.prefill_chunk,
         st.kv_int8,
+        st.kv_q4,
     ))
 }
 
@@ -3994,6 +4001,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             || crate::vision::discover_qwen4_vision_path(&cfg.model_dir).is_some());
     let prefill_chunk = cfg.prefill_chunk.clamp(128, INTERRUPTIBLE_PREFILL_CHUNK);
     let kv_int8 = cfg.kv_int8;
+    let kv_q4 = cfg.kv_q4;
     let device_profile = cfg.device_profile.clone();
     let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
 
@@ -4009,6 +4017,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         vision_capable,
         prefill_chunk,
         kv_int8,
+        kv_q4,
         device_profile,
         tokenizer,
         worker_tx,
@@ -5964,6 +5973,7 @@ mod models_api_tests {
             MetalBackend::Metal4,
             Some(&prof),
             512,
+            false,
             true,
         );
         let dev = &resp["data"][0]["sinter"]["device"];
@@ -5971,6 +5981,8 @@ mod models_api_tests {
         assert_eq!(dev["tier"], "pro");
         assert_eq!(dev["gpu_cores"], 18);
         assert_eq!(dev["prefill_chunk"], 512);
-        assert_eq!(dev["kv_int8"], true);
+        assert_eq!(dev["kv_int8"], false);
+        assert_eq!(dev["kv_q4"], true);
+        assert_eq!(dev["kv_mode"], "q4");
     }
 }

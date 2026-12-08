@@ -656,6 +656,22 @@ fn resolve_thinking_budget(
     req_top_level.or(req_nested).or(server_default)
 }
 
+/// Map OpenAI `reasoning_effort` (`"none" | "minimal" | "low" | "medium" | "high" | "xhigh"`)
+/// into `(enable_thinking_override, thinking_budget_override)`.
+/// Explicit `enable_thinking` or `thinking_budget` in the request always takes precedence.
+fn resolve_reasoning_effort(effort: Option<&str>) -> (Option<bool>, Option<usize>) {
+    let Some(raw) = effort else {
+        return (None, None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" | "minimal" => (Some(false), Some(0)),
+        "low" => (Some(true), Some(1024)),
+        "medium" => (Some(true), Some(4096)),
+        "high" | "xhigh" | "max" => (Some(true), None),
+        _ => (None, None),
+    }
+}
+
 /// Reserve room for `</think>` + a visible final answer so thinking never exhausts `max_tokens`
 /// and returns an empty `content: ""`. Preserves explicit `Some(0)` and leaves non-thinking
 /// turns untouched.
@@ -2394,7 +2410,7 @@ fn spawn_gpu_worker(
                     let t0 = Instant::now();
                     let (wrapped, wbytes, dev_name, backend, gpu_cores, ptgs, mtgs) = match detect_model_family(&cfg.model_dir)? {
                         ModelFamily::HybridMoe(_) => {
-                            let mut eng = Qwen36Engine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.moe_3bit, cfg.kv_int8)?;
+                            let mut eng = Qwen36Engine::load_with_kv_mode(&cfg.model_dir, cfg.max_seq, cfg.moe_3bit, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             eng.moe_budget = cfg.moe_budget;
                             if let Some(tgs) = cfg.tgs_override {
@@ -2497,7 +2513,7 @@ fn spawn_gpu_worker(
                             (SinterEngine::Qwen4(eng), wb, dev, bk, gc, pt, mt)
                         }
                         ModelFamily::StandardMoe(_) => {
-                            let mut eng = MoeEngine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.kv_int8)?;
+                            let mut eng = MoeEngine::load_with_kv_mode(&cfg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -2510,7 +2526,7 @@ fn spawn_gpu_worker(
                             (SinterEngine::StandardMoe(eng), wb, dev, bk, gc, pt, 0)
                         }
                         ModelFamily::Dense(_) => {
-                            let mut eng = DenseEngine::load_with_kv_int8(&cfg.model_dir, cfg.max_seq, cfg.kv_int8)?;
+                            let mut eng = DenseEngine::load_with_kv_mode(&cfg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -3065,6 +3081,10 @@ struct ChatCompletionRequest {
     #[serde(default)]
     thinking_budget: Option<usize>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
     seed: Option<u64>,
@@ -3211,7 +3231,9 @@ fn build_models_response_with_device(
         "max_batch": max_batch,
         "loaded": loaded,
         "supports_vision": vision,
-        "supports_thinking_budget": true
+        "supports_thinking_budget": true,
+        "supports_reasoning_effort": true,
+        "supports_responses_api": true
     });
     if let (Some(profile), Some(obj)) = (device, sinter_meta.as_object_mut()) {
         obj.insert(
@@ -3314,11 +3336,19 @@ async fn handle_chat_completions(
     State(st): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    let effort_str = req.reasoning_effort.as_deref().or_else(|| {
+        req.reasoning
+            .as_ref()
+            .and_then(|r| r.get("effort"))
+            .and_then(|v| v.as_str())
+    });
+    let (effort_enable_thinking, effort_budget) = resolve_reasoning_effort(effort_str);
     let enable_thinking = req
         .chat_template_kwargs
         .as_ref()
         .and_then(|k| k.enable_thinking)
         .or(req.enable_thinking)
+        .or(effort_enable_thinking)
         .unwrap_or(st.thinking_default);
     let preserve_thinking = req
         .chat_template_kwargs
@@ -3404,7 +3434,10 @@ async fn handle_chat_completions(
     let thinking_budget = clamp_thinking_budget_for_max_tokens(
         resolve_thinking_budget(
             req.thinking_budget,
-            req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget),
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.thinking_budget)
+                .or(effort_budget),
             st.default_thinking_budget,
         ),
         max_tokens,
@@ -4037,6 +4070,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/unload", post(handle_unload))
             .route("/v1/chat/completions", post(handle_chat_completions))
             .route("/v1/completions", post(handle_completions))
+            .route("/v1/responses", post(handle_openai_responses))
             .route("/v1/messages", post(handle_anthropic_messages))
             .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -5557,6 +5591,1015 @@ async fn handle_anthropic_messages(
         }
     }))
     .into_response()
+}
+
+// ============================================================================
+// OpenAI Responses API (`POST /v1/responses`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct OpenAiResponsesRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    input: Value,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    max_output_tokens: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    stop: Option<StopParam>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(default)]
+    text: Option<Value>,
+    #[serde(default)]
+    speculative: Option<bool>,
+}
+
+/// Normalize Responses-style flat function tools (`{type: "function", name, description, parameters}`)
+/// and ChatCompletions-style nested tools (`{type: "function", function: {...}}`) into canonical
+/// OpenAI ChatCompletions tool descriptors for Sinter's template & ToolCallGuard.
+fn normalize_responses_tools(tools: Option<&[Value]>) -> Option<Vec<Value>> {
+    let list = tools?;
+    if list.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for t in list {
+        if t.get("function").is_some() {
+            out.push(t.clone());
+            continue;
+        }
+        let ttype = t.get("type").and_then(|v| v.as_str()).unwrap_or("function");
+        if ttype != "function" {
+            continue;
+        }
+        let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut func = serde_json::Map::new();
+        func.insert("name".into(), json!(name));
+        if let Some(desc) = t.get("description") {
+            func.insert("description".into(), desc.clone());
+        }
+        if let Some(params) = t.get("parameters") {
+            func.insert("parameters".into(), params.clone());
+        }
+        if let Some(strict) = t.get("strict") {
+            func.insert("strict".into(), strict.clone());
+        }
+        out.push(json!({"type": "function", "function": Value::Object(func)}));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn convert_responses_content_parts(val: &Value) -> Option<Value> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => Some(Value::String(s.clone())),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    parts.push(json!({"type": "text", "text": s}));
+                    continue;
+                }
+                let ptype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match ptype {
+                    "input_text" | "output_text" | "text" => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                            parts.push(json!({"type": "text", "text": t}));
+                        }
+                    }
+                    "input_image" | "image_url" => {
+                        let url = item
+                            .get("image_url")
+                            .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str())))
+                            .or_else(|| item.get("url").and_then(|u| u.as_str()));
+                        if let Some(u) = url {
+                            parts.push(json!({"type": "image_url", "image_url": {"url": u}}));
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                            parts.push(json!({"type": "text", "text": t}));
+                        }
+                    }
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else if parts.len() == 1 && parts[0].get("type").and_then(|v| v.as_str()) == Some("text") {
+                Some(Value::String(
+                    parts[0].get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                ))
+            } else {
+                Some(Value::Array(parts))
+            }
+        }
+        other => Some(Value::String(other.to_string())),
+    }
+}
+
+/// Convert OpenAI Responses API `instructions` + `input` into canonical `Vec<ChatMessage>`.
+fn convert_responses_input_to_messages(
+    instructions: Option<&str>,
+    input: &Value,
+    default_system_prompt: Option<&str>,
+) -> Result<Vec<ChatMessage>, String> {
+    let mut msgs: Vec<ChatMessage> = Vec::new();
+    let sys_text = instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_system_prompt.map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(sys) = sys_text {
+        msgs.push(ChatMessage {
+            role: "system".into(),
+            content: Some(Value::String(sys.to_string())),
+            reasoning_content: None,
+            tool_calls: None,
+            cache_control: None,
+        });
+    }
+
+    let push_item = |item: &Value, out: &mut Vec<ChatMessage>| {
+        if let Some(s) = item.as_str() {
+            out.push(ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String(s.to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            });
+            return;
+        }
+        let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("message");
+        match itype {
+            "function_call" => {
+                let id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("call_0");
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = match item.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
+                    None => "{}".into(),
+                };
+                let tc = json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": args}
+                });
+                if let Some(last) = out.last_mut() {
+                    if last.role == "assistant" {
+                        last.tool_calls.get_or_insert_with(Vec::new).push(tc);
+                        return;
+                    }
+                }
+                out.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: Some(Value::String(String::new())),
+                    reasoning_content: None,
+                    tool_calls: Some(vec![tc]),
+                    cache_control: None,
+                });
+            }
+            "function_call_output" => {
+                let output_str = match item.get("output") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => serde_json::to_string(other).unwrap_or_default(),
+                    None => String::new(),
+                };
+                out.push(ChatMessage {
+                    role: "tool".into(),
+                    content: Some(Value::String(output_str)),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    cache_control: None,
+                });
+            }
+            "reasoning" => {
+                let summary_text: String = item
+                    .get("summary")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if !summary_text.is_empty() {
+                    out.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: Some(Value::String(String::new())),
+                        reasoning_content: Some(summary_text),
+                        tool_calls: None,
+                        cache_control: None,
+                    });
+                }
+            }
+            _ => {
+                let role = item
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("user")
+                    .to_string();
+                let content = item
+                    .get("content")
+                    .and_then(convert_responses_content_parts);
+                out.push(ChatMessage {
+                    role,
+                    content,
+                    reasoning_content: None,
+                    tool_calls: None,
+                    cache_control: item.get("cache_control").cloned(),
+                });
+            }
+        }
+    };
+
+    match input {
+        Value::Null => {}
+        Value::String(s) => {
+            msgs.push(ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String(s.clone())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            });
+        }
+        Value::Array(items) => {
+            for item in items {
+                push_item(item, &mut msgs);
+            }
+        }
+        Value::Object(_) => {
+            push_item(input, &mut msgs);
+        }
+        other => {
+            msgs.push(ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String(other.to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            });
+        }
+    }
+
+    if msgs.is_empty() {
+        return Err("Responses request `input` cannot be empty.".into());
+    }
+    Ok(msgs)
+}
+
+/// Convert Responses API `text.format` (`{type: "json_schema", name, schema}` or `{type: "json_object"}`)
+/// into the `response_format` JSON shape accepted by `JsonSchemaGuard::from_response_format`.
+fn extract_responses_response_format(text_cfg: Option<&Value>) -> Option<Value> {
+    let fmt = text_cfg?.get("format")?;
+    let ftype = fmt.get("type").and_then(|v| v.as_str())?;
+    match ftype {
+        "json_object" => Some(json!({"type": "json_object"})),
+        "json_schema" => {
+            let schema = fmt.get("schema")?;
+            Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": fmt.get("name").and_then(|v| v.as_str()).unwrap_or("response"),
+                    "schema": schema
+                }
+            }))
+        }
+        _ => None,
+    }
+}
+
+async fn handle_openai_responses(
+    State(st): State<AppState>,
+    Json(req): Json<OpenAiResponsesRequest>,
+) -> Response {
+    let messages = match convert_responses_input_to_messages(
+        req.instructions.as_deref(),
+        &req.input,
+        st.default_system_prompt.as_deref(),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}})))
+                .into_response();
+        }
+    };
+
+    let effort_str = req.reasoning_effort.as_deref().or_else(|| {
+        req.reasoning
+            .as_ref()
+            .and_then(|r| r.get("effort"))
+            .and_then(|v| v.as_str())
+    });
+    let (effort_enable_thinking, effort_budget) = resolve_reasoning_effort(effort_str);
+    let enable_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.enable_thinking)
+        .or(req.enable_thinking)
+        .or(effort_enable_thinking)
+        .unwrap_or(st.thinking_default);
+    let preserve_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.preserve_thinking)
+        .unwrap_or(false);
+
+    let openai_tools = normalize_responses_tools(req.tools.as_deref());
+    let tpl_opts = ChatTemplateOptions {
+        enable_thinking,
+        preserve_thinking,
+        add_generation_prompt: true,
+        continue_final_message: false,
+    };
+
+    let images = match crate::tokenizer::extract_message_images(&messages) {
+        Ok(imgs) => imgs,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}})))
+                .into_response();
+        }
+    };
+    let formatted = match apply_chat_template(
+        st.chat_format,
+        &messages,
+        openai_tools.as_deref(),
+        &tpl_opts,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}})))
+                .into_response();
+        }
+    };
+    let prompt_tokens = match if st.chat_format == ChatFormat::Llama3 {
+        st.tokenizer.encode_no_special(&formatted)
+    } else {
+        st.tokenizer.encode(&formatted)
+    } {
+        Ok(ids) => ids,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": e}})),
+            )
+                .into_response();
+        }
+    };
+
+    let started_in_thinking = st.chat_format == ChatFormat::QwenChatMl && enable_thinking;
+    let cache_breakpoints = compute_cache_breakpoints(
+        st.chat_format,
+        &st.tokenizer,
+        &messages,
+        openai_tools.as_deref(),
+        &prompt_tokens,
+        enable_thinking,
+        preserve_thinking,
+    );
+
+    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let max_tokens = req.max_output_tokens.or(req.max_tokens).unwrap_or(2048);
+    let thinking_budget = clamp_thinking_budget_for_max_tokens(
+        resolve_thinking_budget(
+            req.thinking_budget,
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.thinking_budget)
+                .or(effort_budget),
+            st.default_thinking_budget,
+        ),
+        max_tokens,
+        started_in_thinking,
+    );
+    let temperature = req.temperature.unwrap_or(0.7);
+    let presence_penalty = resolve_presence_penalty(
+        req.presence_penalty,
+        req.repetition_penalty,
+        st.default_presence_penalty,
+        temperature,
+        started_in_thinking,
+        st.is_qwen_thinking_model,
+    );
+    let sampling = SamplingParams {
+        temperature,
+        top_p: req.top_p.unwrap_or(0.95),
+        top_k: req.top_k.unwrap_or(20),
+        min_p: req.min_p.unwrap_or(0.0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        presence_penalty,
+        seed: req.seed,
+    };
+    let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let response_format = extract_responses_response_format(req.text.as_ref());
+    let schema_guard = response_format
+        .as_ref()
+        .and_then(JsonSchemaGuard::from_response_format);
+    let tool_guard = openai_tools.as_deref().and_then(ToolCallGuard::from_tools);
+    let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
+    let tool_param_types = openai_tools
+        .as_deref()
+        .map(extract_tool_param_types)
+        .unwrap_or_default();
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let job = GenerateJob {
+        prompt_tokens,
+        images,
+        cache_breakpoints,
+        max_tokens,
+        sampling,
+        stop_sequences,
+        started_in_thinking,
+        thinking_budget,
+        speculative: req.speculative.unwrap_or(st.default_speculative),
+        schema_guard,
+        tool_guard,
+        event_tx: ev_tx,
+    };
+    if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": "GPU worker stopped"}})),
+        )
+            .into_response();
+    }
+
+    let resp_id = gen_req_id("resp").replace("resp-", "resp_");
+    let msg_item_id = gen_req_id("msg").replace("msg-", "msg_");
+    let rs_item_id = gen_req_id("rs").replace("rs-", "rs_");
+    let created_at = now_unix_secs();
+
+    if req.stream {
+        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        tokio::spawn(async move {
+            let send_ev = |tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
+                           name: &str,
+                           data: Value|
+             -> bool {
+                tx.send(Ok(Event::default().event(name).data(data.to_string())))
+                    .is_ok()
+            };
+
+            let base_resp = |status: &str, output: Value, usage: Option<Value>| -> Value {
+                let mut m = serde_json::Map::new();
+                m.insert("id".into(), json!(resp_id));
+                m.insert("object".into(), json!("response"));
+                m.insert("created_at".into(), json!(created_at));
+                m.insert("status".into(), json!(status));
+                m.insert("model".into(), json!(model_name));
+                m.insert("output".into(), output);
+                if let Some(u) = usage {
+                    m.insert("usage".into(), u);
+                }
+                Value::Object(m)
+            };
+
+            if !send_ev(
+                &sse_tx,
+                "response.created",
+                json!({"type": "response.created", "response": base_resp("in_progress", json!([]), None)}),
+            ) {
+                return;
+            }
+            if !send_ev(
+                &sse_tx,
+                "response.in_progress",
+                json!({"type": "response.in_progress", "response": base_resp("in_progress", json!([]), None)}),
+            ) {
+                return;
+            }
+
+            let mut tc_parser = if has_tools {
+                Some(ToolCallStreamParser::new(&resp_id, tool_param_types))
+            } else {
+                None
+            };
+            let mut full_reasoning = String::new();
+            let mut full_text = String::new();
+            let mut emitted_calls: Vec<ParsedToolCall> = Vec::new();
+            let mut next_output_index: usize = 0;
+            let mut msg_output_index: Option<usize> = None;
+
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = ev_rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
+                match ev {
+                    GenEvent::Delta { reasoning, content } => {
+                        if !reasoning.is_empty() {
+                            full_reasoning.push_str(&reasoning);
+                            if !send_ev(
+                                &sse_tx,
+                                "response.reasoning_summary_text.delta",
+                                json!({
+                                    "type": "response.reasoning_summary_text.delta",
+                                    "item_id": rs_item_id,
+                                    "output_index": 0,
+                                    "summary_index": 0,
+                                    "delta": reasoning
+                                }),
+                            ) {
+                                break;
+                            }
+                        }
+                        let (emit_content, emit_calls) = if let Some(parser) = tc_parser.as_mut() {
+                            if content.is_empty() {
+                                (String::new(), Vec::new())
+                            } else {
+                                parser.push(&content)
+                            }
+                        } else {
+                            (content, Vec::new())
+                        };
+                        if !emit_content.is_empty() {
+                            let idx = match msg_output_index {
+                                Some(i) => i,
+                                None => {
+                                    let i = next_output_index;
+                                    next_output_index += 1;
+                                    msg_output_index = Some(i);
+                                    if !send_ev(
+                                        &sse_tx,
+                                        "response.output_item.added",
+                                        json!({
+                                            "type": "response.output_item.added",
+                                            "output_index": i,
+                                            "item": {
+                                                "id": msg_item_id,
+                                                "type": "message",
+                                                "status": "in_progress",
+                                                "role": "assistant",
+                                                "content": []
+                                            }
+                                        }),
+                                    ) {
+                                        break;
+                                    }
+                                    if !send_ev(
+                                        &sse_tx,
+                                        "response.content_part.added",
+                                        json!({
+                                            "type": "response.content_part.added",
+                                            "item_id": msg_item_id,
+                                            "output_index": i,
+                                            "content_index": 0,
+                                            "part": {"type": "output_text", "text": "", "annotations": []}
+                                        }),
+                                    ) {
+                                        break;
+                                    }
+                                    i
+                                }
+                            };
+                            full_text.push_str(&emit_content);
+                            if !send_ev(
+                                &sse_tx,
+                                "response.output_text.delta",
+                                json!({
+                                    "type": "response.output_text.delta",
+                                    "item_id": msg_item_id,
+                                    "output_index": idx,
+                                    "content_index": 0,
+                                    "delta": emit_content
+                                }),
+                            ) {
+                                break;
+                            }
+                        }
+                        for tc in emit_calls {
+                            let fc_idx = next_output_index;
+                            next_output_index += 1;
+                            let fc_id = format!("fc_{}_{}", resp_id, tc.index);
+                            if !send_ev(
+                                &sse_tx,
+                                "response.output_item.added",
+                                json!({
+                                    "type": "response.output_item.added",
+                                    "output_index": fc_idx,
+                                    "item": {
+                                        "id": fc_id,
+                                        "type": "function_call",
+                                        "status": "in_progress",
+                                        "call_id": tc.id,
+                                        "name": tc.name,
+                                        "arguments": ""
+                                    }
+                                }),
+                            ) {
+                                break;
+                            }
+                            if !send_ev(
+                                &sse_tx,
+                                "response.function_call_arguments.delta",
+                                json!({
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": fc_id,
+                                    "output_index": fc_idx,
+                                    "delta": tc.arguments
+                                }),
+                            ) {
+                                break;
+                            }
+                            if !send_ev(
+                                &sse_tx,
+                                "response.function_call_arguments.done",
+                                json!({
+                                    "type": "response.function_call_arguments.done",
+                                    "item_id": fc_id,
+                                    "output_index": fc_idx,
+                                    "arguments": tc.arguments
+                                }),
+                            ) {
+                                break;
+                            }
+                            let done_item = json!({
+                                "id": fc_id,
+                                "type": "function_call",
+                                "status": "completed",
+                                "call_id": tc.id,
+                                "name": tc.name,
+                                "arguments": tc.arguments
+                            });
+                            if !send_ev(
+                                &sse_tx,
+                                "response.output_item.done",
+                                json!({
+                                    "type": "response.output_item.done",
+                                    "output_index": fc_idx,
+                                    "item": done_item
+                                }),
+                            ) {
+                                break;
+                            }
+                            emitted_calls.push(tc);
+                        }
+                    }
+                    GenEvent::Done {
+                        finish_reason,
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        ..
+                    } => {
+                        if let Some(mut parser) = tc_parser.take() {
+                            let (tail_text, tail_calls) = parser.finish();
+                            if !tail_text.is_empty() {
+                                let idx = match msg_output_index {
+                                    Some(i) => i,
+                                    None => {
+                                        let i = next_output_index;
+                                        next_output_index += 1;
+                                        msg_output_index = Some(i);
+                                        let _ = send_ev(
+                                            &sse_tx,
+                                            "response.output_item.added",
+                                            json!({
+                                                "type": "response.output_item.added",
+                                                "output_index": i,
+                                                "item": {
+                                                    "id": msg_item_id,
+                                                    "type": "message",
+                                                    "status": "in_progress",
+                                                    "role": "assistant",
+                                                    "content": []
+                                                }
+                                            }),
+                                        );
+                                        i
+                                    }
+                                };
+                                full_text.push_str(&tail_text);
+                                let _ = send_ev(
+                                    &sse_tx,
+                                    "response.output_text.delta",
+                                    json!({
+                                        "type": "response.output_text.delta",
+                                        "item_id": msg_item_id,
+                                        "output_index": idx,
+                                        "content_index": 0,
+                                        "delta": tail_text
+                                    }),
+                                );
+                            }
+                            for tc in tail_calls {
+                                let fc_idx = next_output_index;
+                                next_output_index += 1;
+                                let fc_id = format!("fc_{}_{}", resp_id, tc.index);
+                                let done_item = json!({
+                                    "id": fc_id,
+                                    "type": "function_call",
+                                    "status": "completed",
+                                    "call_id": tc.id,
+                                    "name": tc.name,
+                                    "arguments": tc.arguments
+                                });
+                                let _ = send_ev(
+                                    &sse_tx,
+                                    "response.output_item.done",
+                                    json!({
+                                        "type": "response.output_item.done",
+                                        "output_index": fc_idx,
+                                        "item": done_item
+                                    }),
+                                );
+                                emitted_calls.push(tc);
+                            }
+                        }
+
+                        if let Some(idx) = msg_output_index {
+                            let _ = send_ev(
+                                &sse_tx,
+                                "response.output_text.done",
+                                json!({
+                                    "type": "response.output_text.done",
+                                    "item_id": msg_item_id,
+                                    "output_index": idx,
+                                    "content_index": 0,
+                                    "text": full_text
+                                }),
+                            );
+                            let _ = send_ev(
+                                &sse_tx,
+                                "response.content_part.done",
+                                json!({
+                                    "type": "response.content_part.done",
+                                    "item_id": msg_item_id,
+                                    "output_index": idx,
+                                    "content_index": 0,
+                                    "part": {"type": "output_text", "text": full_text, "annotations": []}
+                                }),
+                            );
+                            let _ = send_ev(
+                                &sse_tx,
+                                "response.output_item.done",
+                                json!({
+                                    "type": "response.output_item.done",
+                                    "output_index": idx,
+                                    "item": {
+                                        "id": msg_item_id,
+                                        "type": "message",
+                                        "status": "completed",
+                                        "role": "assistant",
+                                        "content": [{"type": "output_text", "text": full_text, "annotations": []}]
+                                    }
+                                }),
+                            );
+                        }
+
+                        let mut final_output = Vec::new();
+                        if !full_reasoning.is_empty() {
+                            final_output.push(json!({
+                                "id": rs_item_id,
+                                "type": "reasoning",
+                                "status": "completed",
+                                "summary": [{"type": "summary_text", "text": full_reasoning}]
+                            }));
+                        }
+                        if !full_text.is_empty() || emitted_calls.is_empty() {
+                            final_output.push(json!({
+                                "id": msg_item_id,
+                                "type": "message",
+                                "status": "completed",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": full_text, "annotations": []}]
+                            }));
+                        }
+                        for tc in &emitted_calls {
+                            final_output.push(json!({
+                                "id": format!("fc_{}_{}", resp_id, tc.index),
+                                "type": "function_call",
+                                "status": "completed",
+                                "call_id": tc.id,
+                                "name": tc.name,
+                                "arguments": tc.arguments
+                            }));
+                        }
+                        let status = if finish_reason == "length" { "incomplete" } else { "completed" };
+                        let usage = json!({
+                            "input_tokens": prompt_tokens,
+                            "input_tokens_details": {"cached_tokens": cached_tokens},
+                            "output_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens
+                        });
+                        let mut final_resp = base_resp(status, Value::Array(final_output), Some(usage));
+                        if let Some(obj) = final_resp.as_object_mut() {
+                            obj.insert("output_text".into(), json!(full_text));
+                        }
+                        let _ = send_ev(
+                            &sse_tx,
+                            "response.completed",
+                            json!({"type": "response.completed", "response": final_resp}),
+                        );
+                        break;
+                    }
+                    GenEvent::Error(msg) => {
+                        let _ = send_ev(
+                            &sse_tx,
+                            "error",
+                            json!({"type": "error", "error": {"message": msg}}),
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stream = UnboundedReceiverStream::new(sse_rx);
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    // Non-streaming Responses API
+    let mut full_reasoning = String::new();
+    let mut full_content = String::new();
+    let mut finish_reason = "stop".to_string();
+    let mut p_toks = 0usize;
+    let mut c_cached = 0usize;
+    let mut c_toks = 0usize;
+
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            GenEvent::Delta { reasoning, content } => {
+                full_reasoning.push_str(&reasoning);
+                full_content.push_str(&content);
+            }
+            GenEvent::Done {
+                finish_reason: fr,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                ..
+            } => {
+                finish_reason = fr;
+                p_toks = prompt_tokens;
+                c_cached = cached_tokens;
+                c_toks = completion_tokens;
+            }
+            GenEvent::Error(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": msg}})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let (clean_text, parsed_calls) = if has_tools {
+        let mut parser = ToolCallStreamParser::new(&resp_id, tool_param_types);
+        let (mut txt, mut calls) = parser.push(&full_content);
+        let (tail_txt, tail_calls) = parser.finish();
+        txt.push_str(&tail_txt);
+        calls.extend(tail_calls);
+        (txt, calls)
+    } else {
+        (full_content, Vec::new())
+    };
+
+    let mut output = Vec::new();
+    if !full_reasoning.is_empty() {
+        output.push(json!({
+            "id": rs_item_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": full_reasoning}]
+        }));
+    }
+    if !clean_text.is_empty() || parsed_calls.is_empty() {
+        output.push(json!({
+            "id": msg_item_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": clean_text, "annotations": []}]
+        }));
+    }
+    for tc in &parsed_calls {
+        output.push(json!({
+            "id": format!("fc_{}_{}", resp_id, tc.index),
+            "type": "function_call",
+            "status": "completed",
+            "call_id": tc.id,
+            "name": tc.name,
+            "arguments": tc.arguments
+        }));
+    }
+
+    let status = if finish_reason == "length" { "incomplete" } else { "completed" };
+    Json(json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "model": model_name,
+        "output": output,
+        "output_text": clean_text,
+        "usage": {
+            "input_tokens": p_toks,
+            "input_tokens_details": {"cached_tokens": c_cached},
+            "output_tokens": c_toks,
+            "total_tokens": p_toks + c_toks
+        }
+    }))
+    .into_response()
+}
+
+#[cfg(test)]
+mod openai_responses_tests {
+    use super::*;
+
+    #[test]
+    fn maps_reasoning_effort_levels_cleanly() {
+        assert_eq!(resolve_reasoning_effort(None), (None, None));
+        assert_eq!(resolve_reasoning_effort(Some("none")), (Some(false), Some(0)));
+        assert_eq!(resolve_reasoning_effort(Some("minimal")), (Some(false), Some(0)));
+        assert_eq!(resolve_reasoning_effort(Some("low")), (Some(true), Some(1024)));
+        assert_eq!(resolve_reasoning_effort(Some("MEDIUM")), (Some(true), Some(4096)));
+        assert_eq!(resolve_reasoning_effort(Some("high")), (Some(true), None));
+        assert_eq!(resolve_reasoning_effort(Some("xhigh")), (Some(true), None));
+    }
+
+    #[test]
+    fn converts_responses_input_tools_and_schema_format() {
+        let input = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check Paris weather"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "21C sunny"},
+            {"type": "message", "role": "user", "content": "Give 1-line JSON"}
+        ]);
+        let msgs = convert_responses_input_to_messages(Some("Be brief."), &input, None).unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[2].tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[4].role, "user");
+
+        let flat_tools = vec![json!({
+            "type": "function",
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        })];
+        let norm_tools = normalize_responses_tools(Some(&flat_tools)).unwrap();
+        assert_eq!(norm_tools[0]["function"]["name"], "get_weather");
+
+        let text_cfg = json!({
+            "format": {
+                "type": "json_schema",
+                "name": "weather",
+                "schema": {"type": "object", "properties": {"temp": {"type": "integer"}}, "required": ["temp"]}
+            }
+        });
+        let rf = extract_responses_response_format(Some(&text_cfg)).unwrap();
+        assert!(JsonSchemaGuard::from_response_format(&rf).is_some());
+    }
 }
 
 #[cfg(test)]

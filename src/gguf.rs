@@ -581,6 +581,7 @@ impl GgufFile {
             quant_bits,
             quant_group_size: 64,
             kv_int8: false,
+            kv_q4: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -949,6 +950,7 @@ impl GgufFile {
             non_expert_bits,
             expert_bits,
             kv_int8: false,
+            kv_q4: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1078,6 +1080,7 @@ impl GgufFile {
             quant_bits,
             quant_group_size: 64,
             kv_int8: false,
+            kv_q4: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -2147,6 +2150,24 @@ mod tests {
         assert_eq!(q8_r1[0].0, q8_t1, "Qwen3.6 kv_int8 multi-slot 0 mismatch");
         assert!(q8_r1[1].1.is_finite());
 
+        // Universal --kv-q4 verification on Qwen3.6 (prefill + persistent decode + snapshot/restore + multi-slot)
+        let mut eng4 = crate::model::Qwen36Engine::load_with_kv_mode(&path, 128, false, false, true).unwrap();
+        let (q4_t0, q4_v0) = eng4.prefill_tokens(&[1, 3, 5], true).unwrap();
+        assert!(q4_v0.is_finite() && (q4_t0 as usize) < v);
+        let snap4 = eng4.snapshot_state(vec![1, 3, 5]);
+        let (q4_t1, q4_v1) = eng4.step_decode(q4_t0).unwrap();
+        assert!(q4_v1.is_finite() && (q4_t1 as usize) < v);
+        eng4.restore_state(&snap4);
+        let (q4_t1_r, _) = eng4.step_decode(q4_t0).unwrap();
+        assert_eq!(q4_t1_r, q4_t1, "Qwen3.6 kv_q4 restore mismatch");
+        eng4.reset_slot(0).unwrap();
+        eng4.reset_slot(1).unwrap();
+        let (q4_ma0, _) = eng4.prefill_tokens_slot(0, &[1, 3, 5], true).unwrap();
+        let (q4_mb0, _) = eng4.prefill_tokens_slot(1, &[2, 4, 6, 8, 10], true).unwrap();
+        let q4_r1 = eng4.step_decode_multi_slot(&[(0, q4_ma0), (1, q4_mb0)]).unwrap();
+        assert_eq!(q4_r1[0].0, q4_t1, "Qwen3.6 kv_q4 multi-slot 0 mismatch");
+        assert!(q4_r1[1].1.is_finite());
+
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2291,6 +2312,33 @@ mod tests {
             assert_eq!(q8_mr1[slot].0, q8_ref[slot].1, "Dense kv_int8 B=8 slot {slot} mismatch");
         }
 
+        // Verify universal --kv-q4 on Dense (prefill + B=1 + snapshot/restore + B=8 multi-slot)
+        let mut eng4 = crate::dense::DenseEngine::load_with_kv_mode(&path, 64, false, true).unwrap();
+        let mut q4_ref = Vec::with_capacity(8);
+        for p in &prompts {
+            eng4.reset_state();
+            let (t0, v0) = eng4.prefill_tokens(p, true).unwrap();
+            assert!(v0.is_finite());
+            let snap = eng4.snapshot_state(p.clone());
+            let (t1, v1) = eng4.step_decode(t0).unwrap();
+            assert!(v1.is_finite());
+            eng4.restore_state(&snap);
+            let (t1_r, _) = eng4.step_decode(t0).unwrap();
+            assert_eq!(t1_r, t1, "Dense kv_q4 snapshot/restore mismatch");
+            q4_ref.push((t0, t1));
+        }
+        let mut q4_act = Vec::with_capacity(8);
+        for (slot, p) in prompts.iter().enumerate() {
+            eng4.reset_slot(slot);
+            let (m0, _) = eng4.prefill_tokens_slot(slot, p, true).unwrap();
+            assert_eq!(m0, q4_ref[slot].0);
+            q4_act.push((slot, m0));
+        }
+        let q4_mr1 = eng4.step_decode_multi_slot(&q4_act).unwrap();
+        for slot in 0..8 {
+            assert_eq!(q4_mr1[slot].0, q4_ref[slot].1, "Dense kv_q4 B=8 slot {slot} mismatch");
+        }
+
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2413,6 +2461,33 @@ mod tests {
         let mr8 = eng8.step_decode_multi_slot(&act8).unwrap();
         for slot in 0..8 {
             assert_eq!(mr8[slot].0, ref8[slot].1, "MoE kv_int8 B=8 slot {slot} mismatch");
+        }
+
+        // Verify full B=8 continuous batching + universal --kv-q4 on Standard MoE
+        let mut eng4 = crate::moe::MoeEngine::load_with_kv_mode(&path, 64, false, true).unwrap();
+        let mut ref4 = Vec::with_capacity(8);
+        for p in &prompts {
+            eng4.reset_state();
+            let (t0, v0) = eng4.prefill_tokens(p, true).unwrap();
+            assert!(v0.is_finite());
+            let snap = eng4.snapshot_state(p.clone());
+            let (t1, v1) = eng4.step_decode(t0).unwrap();
+            assert!(v1.is_finite());
+            eng4.restore_state(&snap);
+            let (t1_r, _) = eng4.step_decode(t0).unwrap();
+            assert_eq!(t1_r, t1, "MoE kv_q4 snapshot/restore mismatch");
+            ref4.push((t0, t1));
+        }
+        let mut act4 = Vec::with_capacity(8);
+        for (slot, p) in prompts.iter().enumerate() {
+            eng4.reset_slot(slot);
+            let (m0, _) = eng4.prefill_tokens_slot(slot, p, true).unwrap();
+            assert_eq!(m0, ref4[slot].0);
+            act4.push((slot, m0));
+        }
+        let mr4 = eng4.step_decode_multi_slot(&act4).unwrap();
+        for slot in 0..8 {
+            assert_eq!(mr4[slot].0, ref4[slot].1, "MoE kv_q4 B=8 slot {slot} mismatch");
         }
 
         let _ = std::fs::remove_file(&path);

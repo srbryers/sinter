@@ -1699,6 +1699,10 @@ impl MoeEngine {
     }
 
     pub fn load_with_kv_int8(model_dir: &Path, max_seq: usize, kv_int8: bool) -> Result<Self, String> {
+        Self::load_with_kv_mode(model_dir, max_seq, kv_int8, false)
+    }
+
+    pub fn load_with_kv_mode(model_dir: &Path, max_seq: usize, kv_int8: bool, kv_q4: bool) -> Result<Self, String> {
         let mut ctx = Metal4Context::new()?;
         let (mut cfg, weights) = if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
             let gf = crate::gguf::GgufFile::open(&gguf_path)?;
@@ -1710,7 +1714,8 @@ impl MoeEngine {
             let weights = MoeWeights::load(&mut ctx, model_dir, &cfg)?;
             (cfg, weights)
         };
-        cfg.kv_int8 = kv_int8;
+        cfg.kv_int8 = kv_int8 && !kv_q4;
+        cfg.kv_q4 = kv_q4;
 
         let hdr = cfg.shader_header(
             weights.is_f16,
@@ -1751,7 +1756,9 @@ impl MoeEngine {
         let v = cfg.vocab_size;
         let c = MOE_PREFILL_CHUNK;
         let sb = MOE_MAX_SPEC_B.max(MOE_MAX_BATCH_SLOTS);
-        let kv_bytes = if cfg.kv_int8 {
+        let kv_bytes = if cfg.kv_q4 {
+            cfg.num_key_value_heads * max_seq * (cfg.head_dim / 2 + cfg.head_dim / 8)
+        } else if cfg.kv_int8 {
             cfg.num_key_value_heads * max_seq * (cfg.head_dim + 4)
         } else {
             cfg.num_key_value_heads * max_seq * cfg.head_dim * 2
@@ -1992,7 +1999,35 @@ impl MoeEngine {
         let hd = self.cfg.head_dim;
         let mut kv_k = Vec::with_capacity(self.cfg.num_layers);
         let mut kv_v = Vec::with_capacity(self.cfg.num_layers);
-        if self.cfg.kv_int8 {
+        if self.cfg.kv_q4 {
+            let hd_b = hd / 2;
+            let sc_b = hd / 8;
+            let row_bytes = kv_len * hd_b;
+            let sc_row_bytes = kv_len * sc_b;
+            let sc_base = nkv * self.max_seq * hd_b;
+            let buf_total = nkv * self.max_seq * (hd_b + sc_b);
+            let snap_total = nkv * (row_bytes + sc_row_bytes);
+            for kv in &self.kv_caches {
+                let mut k_bytes = vec![0u8; snap_total];
+                let mut v_bytes = vec![0u8; snap_total];
+                if kv_len > 0 {
+                    let k_src = buf_slice::<u8>(&kv.k_cache, buf_total);
+                    let v_src = buf_slice::<u8>(&kv.v_cache, buf_total);
+                    for h in 0..nkv {
+                        let src_off = h * self.max_seq * hd_b;
+                        let dst_off = h * row_bytes;
+                        k_bytes[dst_off..dst_off + row_bytes].copy_from_slice(&k_src[src_off..src_off + row_bytes]);
+                        v_bytes[dst_off..dst_off + row_bytes].copy_from_slice(&v_src[src_off..src_off + row_bytes]);
+                        let sc_src = sc_base + h * self.max_seq * sc_b;
+                        let sc_dst = nkv * row_bytes + h * sc_row_bytes;
+                        k_bytes[sc_dst..sc_dst + sc_row_bytes].copy_from_slice(&k_src[sc_src..sc_src + sc_row_bytes]);
+                        v_bytes[sc_dst..sc_dst + sc_row_bytes].copy_from_slice(&v_src[sc_src..sc_src + sc_row_bytes]);
+                    }
+                }
+                kv_k.push(k_bytes);
+                kv_v.push(v_bytes);
+            }
+        } else if self.cfg.kv_int8 {
             let row_bytes = kv_len * hd;
             let sc_row_bytes = kv_len * 4;
             let sc_base = nkv * self.max_seq * hd;
@@ -2044,7 +2079,30 @@ impl MoeEngine {
         let kv_len = snap.kv_len().min(self.max_seq);
         let nkv = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
-        if self.cfg.kv_int8 {
+        if self.cfg.kv_q4 {
+            let hd_b = hd / 2;
+            let sc_b = hd / 8;
+            let row_bytes = kv_len * hd_b;
+            let sc_row_bytes = kv_len * sc_b;
+            let sc_base = nkv * self.max_seq * hd_b;
+            let buf_total = nkv * self.max_seq * (hd_b + sc_b);
+            for (kv, (k_src, v_src)) in self.kv_caches.iter().zip(snap.kv_slices()) {
+                if kv_len > 0 {
+                    let k_dst = buf_slice_mut::<u8>(&kv.k_cache, buf_total);
+                    let v_dst = buf_slice_mut::<u8>(&kv.v_cache, buf_total);
+                    for h in 0..nkv {
+                        let src_off = h * row_bytes;
+                        let dst_off = h * self.max_seq * hd_b;
+                        k_dst[dst_off..dst_off + row_bytes].copy_from_slice(&k_src[src_off..src_off + row_bytes]);
+                        v_dst[dst_off..dst_off + row_bytes].copy_from_slice(&v_src[src_off..src_off + row_bytes]);
+                        let sc_src = nkv * row_bytes + h * sc_row_bytes;
+                        let sc_dst = sc_base + h * self.max_seq * sc_b;
+                        k_dst[sc_dst..sc_dst + sc_row_bytes].copy_from_slice(&k_src[sc_src..sc_src + sc_row_bytes]);
+                        v_dst[sc_dst..sc_dst + sc_row_bytes].copy_from_slice(&v_src[sc_src..sc_src + sc_row_bytes]);
+                    }
+                }
+            }
+        } else if self.cfg.kv_int8 {
             let row_bytes = kv_len * hd;
             let sc_row_bytes = kv_len * 4;
             let sc_base = nkv * self.max_seq * hd;
@@ -2645,7 +2703,9 @@ impl MoeEngine {
         if self.extra_kv_slots[idx].is_some() {
             return Ok(());
         }
-        let kv_bytes = if self.cfg.kv_int8 {
+        let kv_bytes = if self.cfg.kv_q4 {
+            self.cfg.num_key_value_heads * self.max_seq * (self.cfg.head_dim / 2 + self.cfg.head_dim / 8)
+        } else if self.cfg.kv_int8 {
             self.cfg.num_key_value_heads * self.max_seq * (self.cfg.head_dim + 4)
         } else {
             self.cfg.num_key_value_heads * self.max_seq * self.cfg.head_dim * 2
@@ -3063,6 +3123,7 @@ mod tests {
                 quant_bits: 4,
                 quant_group_size: 64,
                 kv_int8: false,
+                kv_q4: false,
             };
             cfg.validate().expect("cfg.validate");
             let hdr = cfg.shader_header(false, qkn, false, qkvb, has_sh, has_shg);

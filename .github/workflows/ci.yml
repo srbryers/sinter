@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: macOS Apple Silicon (build + unit tests)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets
+        run: cargo check --all-targets
+
+      - name: Build test binary
+        run: cargo test --no-run
+
+      - name: Run CPU unit tests (API, tokenizer, schema guard, sampler, device, GGUF math, LoRA, abliteration)
+        run: |
+          cargo test -- --test-threads=1 \
+            abliterate::tests:: \
+            device::tests:: \
+            download::tests:: \
+            lora::tests:: \
+            metal4::tests::address_range_map_resolves_offsets_and_bounds \
+            model::disk_prefix_cache_tests:: \
+            qwen4::tests::dflash2_controller_adapts_verify_width_and_latency_seeds_by_device \
+            sampler::tests:: \
+            schema_guard::tests:: \
+            server:: \
+            speculate::tests:: \
+            tokenizer:: \
+            dflash2::tests::dflash2_compact_head_with_supplement_finds_high_vocab_ids \
+            gguf::tests::ggml_q5_0_q5_1_dequant_packed_q5_and_qwen4exp_config_parse \
+            gguf::tests::ggml_q8_0_q4_0_q4_k_q6_k_dequant_and_packed_q4_roundtrip \
+            gguf::tests::interleaved_rope_permutation_is_bijection \
+            gguf::tests::packed_q8_bf16_roundtrip_is_high_precision
+
+      - name: Run Metal GPU parity suite (when Metal GPU is available)
+        run: |
+          if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() != nil ? 0 : 1)' 2>/dev/null; then
+            echo "Metal GPU detected; running full GPU test suite..."
+            cargo test -- --test-threads=1
+          else
+            echo "No Metal GPU on virtualized runner; skipping hardware Metal GPU parity tests."
+          fi
+
+      - name: Build release binary & verify CLI
+        run: |
+          cargo build --release
+          ./target/release/sinter --version
+          ./target/release/sinter --help >/dev/null

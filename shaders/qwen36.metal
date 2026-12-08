@@ -31,6 +31,16 @@ using namespace metal;
 #ifndef Q36_KV_INT8
 #define Q36_KV_INT8 0
 #endif
+#ifndef Q36_KV_Q4
+#define Q36_KV_Q4 0
+#endif
+
+inline void q36_kv_unpack_pair(uchar4 pk, half2 sm, thread float4& v0, thread float4& v1) {
+    const float sc = float(sm.x);
+    const float mn = float(sm.y);
+    v0 = float4(float(pk.x & 0xFu), float(pk.x >> 4), float(pk.y & 0xFu), float(pk.y >> 4)) * sc + mn;
+    v1 = float4(float(pk.z & 0xFu), float(pk.z >> 4), float(pk.w & 0xFu), float(pk.w >> 4)) * sc + mn;
+}
 #define Q36_NE_GB   ((Q36_NE_BITS  == 8u) ? 68ul : 36ul)
 #define Q36_NE_WS   ((Q36_NE_BITS  == 8u) ? 64u  : 32u)
 #define Q36_EXP_GB  ((Q36_EXP_BITS == 8u) ? 68ul : 36ul)
@@ -968,7 +978,34 @@ kernel void attn_qk_norm_rope_kv(
         q_rope[h * 256 + tid] = out_v;
     } else {
         const ulong cache_off = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 256 + (ulong)tid;
-#if Q36_KV_INT8
+#if Q36_KV_Q4
+        float vv = v_proj_out[h * 256 + tid];
+        float k_min = clamp(simd_min(out_v), -65000.0f, 65000.0f);
+        float k_max = clamp(simd_max(out_v), -65000.0f, 65000.0f);
+        float v_min = clamp(simd_min(vv), -65000.0f, 65000.0f);
+        float v_max = clamp(simd_max(vv), -65000.0f, 65000.0f);
+        half k_sc_h = half((k_max - k_min > 1e-12f) ? ((k_max - k_min) * (1.0f / 15.0f)) : 0.0f);
+        half k_mn_h = half(k_min);
+        half v_sc_h = half((v_max - v_min > 1e-12f) ? ((v_max - v_min) * (1.0f / 15.0f)) : 0.0f);
+        half v_mn_h = half(v_min);
+        float k_inv = (float(k_sc_h) > 1e-12f) ? (1.0f / float(k_sc_h)) : 0.0f;
+        float v_inv = (float(v_sc_h) > 1e-12f) ? (1.0f / float(v_sc_h)) : 0.0f;
+        uint k_q = (uint)rint(clamp((out_v - float(k_mn_h)) * k_inv, 0.0f, 15.0f));
+        uint v_q = (uint)rint(clamp((vv - float(v_mn_h)) * v_inv, 0.0f, 15.0f));
+        uint k_q_hi = simd_shuffle_xor(k_q, 1u);
+        uint v_q_hi = simd_shuffle_xor(v_q, 1u);
+        if ((tid & 1u) == 0u) {
+            const ulong boff = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 128ul + (ulong)(tid >> 1);
+            ((device uchar*)k_cache)[boff] = uchar((k_q & 0xFu) | ((k_q_hi & 0xFu) << 4));
+            ((device uchar*)v_cache)[boff] = uchar((v_q & 0xFu) | ((v_q_hi & 0xFu) << 4));
+        }
+        if (lane == 0u) {
+            const ulong sc_base = 2ul * (ulong)args.max_seq * 128ul;
+            const ulong soff = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 8ul + (ulong)sg;
+            ((device half2*)((device uchar*)k_cache + sc_base))[soff] = half2(k_sc_h, k_mn_h);
+            ((device half2*)((device uchar*)v_cache + sc_base))[soff] = half2(v_sc_h, v_mn_h);
+        }
+#elif Q36_KV_INT8
         float vv = v_proj_out[h * 256 + tid];
         float k_am = simd_max(fabs(out_v));
         if (lane == 0) sg_sq[sg] = k_am;
@@ -1039,7 +1076,11 @@ kernel void attn_gqa_decode_gated(
     float4 a1 = float4(0.0f);
 
     const ulong kv_head_base = (ulong)hkv * (ulong)args.max_seq * 256;
-#if Q36_KV_INT8
+#if Q36_KV_Q4
+    const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 128ul;
+    device const half2* k_scales = (device const half2*)((device const uchar*)k_cache + kv_sc_base);
+    device const half2* v_scales = (device const half2*)((device const uchar*)v_cache + kv_sc_base);
+#elif Q36_KV_INT8
     const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 256ul;
     device const float* k_scales = (device const float*)((device const uchar*)k_cache + kv_sc_base);
     device const float* v_scales = (device const float*)((device const uchar*)v_cache + kv_sc_base);
@@ -1047,7 +1088,23 @@ kernel void attn_gqa_decode_gated(
 
     for (uint t = sg; t < seq_len; t += 8) {
         const ulong t_off = kv_head_base + (ulong)t * 256 + (ulong)(lane * 8);
-#if Q36_KV_INT8
+#if Q36_KV_Q4
+        const ulong voff = ((ulong)hkv * (ulong)args.max_seq + (ulong)t) * 32ul + (ulong)lane;
+        const ulong soff = ((ulong)hkv * (ulong)args.max_seq + (ulong)t) * 8ul + (ulong)(lane >> 2);
+        uchar4 kpk = ((device const uchar4*)k_cache)[voff];
+        uchar4 vpk = ((device const uchar4*)v_cache)[voff];
+        float4 k0, k1, v0, v1;
+        q36_kv_unpack_pair(kpk, k_scales[soff], k0, k1);
+        q36_kv_unpack_pair(vpk, v_scales[soff], v0, v1);
+        float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+        float m_new = max(m_local, score);
+        float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
+        float p = exp(score - m_new);
+        l_local = l_local * alpha + p;
+        a0 = a0 * alpha + v0 * p;
+        a1 = a1 * alpha + v1 * p;
+        m_local = m_new;
+#elif Q36_KV_INT8
         device const char4* kp = (device const char4*)((device const char*)k_cache + t_off);
         device const char4* vp = (device const char4*)((device const char*)v_cache + t_off);
         const ulong soff = (ulong)hkv * (ulong)args.max_seq + (ulong)t;
@@ -1894,7 +1951,34 @@ kernel void qwen36_persistent_40layers(
                     sc.q_rope[h * 256 + tid] = out_v;
                 } else {
                     const ulong coff = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 256 + (ulong)tid;
-#if Q36_KV_INT8
+#if Q36_KV_Q4
+                    float vv = sc.v_tmp[h * 256 + tid];
+                    float k_min = clamp(simd_min(out_v), -65000.0f, 65000.0f);
+                    float k_max = clamp(simd_max(out_v), -65000.0f, 65000.0f);
+                    float v_min = clamp(simd_min(vv), -65000.0f, 65000.0f);
+                    float v_max = clamp(simd_max(vv), -65000.0f, 65000.0f);
+                    half k_sc_h = half((k_max - k_min > 1e-12f) ? ((k_max - k_min) * (1.0f / 15.0f)) : 0.0f);
+                    half k_mn_h = half(k_min);
+                    half v_sc_h = half((v_max - v_min > 1e-12f) ? ((v_max - v_min) * (1.0f / 15.0f)) : 0.0f);
+                    half v_mn_h = half(v_min);
+                    float k_inv = (float(k_sc_h) > 1e-12f) ? (1.0f / float(k_sc_h)) : 0.0f;
+                    float v_inv = (float(v_sc_h) > 1e-12f) ? (1.0f / float(v_sc_h)) : 0.0f;
+                    uint k_q = (uint)rint(clamp((out_v - float(k_mn_h)) * k_inv, 0.0f, 15.0f));
+                    uint v_q = (uint)rint(clamp((vv - float(v_mn_h)) * v_inv, 0.0f, 15.0f));
+                    uint k_q_hi = simd_shuffle_xor(k_q, 1u);
+                    uint v_q_hi = simd_shuffle_xor(v_q, 1u);
+                    if ((tid & 1u) == 0u) {
+                        const ulong boff = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 128ul + (ulong)(tid >> 1);
+                        ((device coherent(device) uchar*)k_cache)[boff] = uchar((k_q & 0xFu) | ((k_q_hi & 0xFu) << 4));
+                        ((device coherent(device) uchar*)v_cache)[boff] = uchar((v_q & 0xFu) | ((v_q_hi & 0xFu) << 4));
+                    }
+                    if (lane == 0u) {
+                        const ulong sc_base = 2ul * (ulong)args.max_seq * 128ul;
+                        const ulong soff = ((ulong)h * (ulong)args.max_seq + (ulong)args.pos) * 8ul + (ulong)sg;
+                        ((device coherent(device) half2*)((device coherent(device) uchar*)k_cache + sc_base))[soff] = half2(k_sc_h, k_mn_h);
+                        ((device coherent(device) half2*)((device coherent(device) uchar*)v_cache + sc_base))[soff] = half2(v_sc_h, v_mn_h);
+                    }
+#elif Q36_KV_INT8
                     float vv = sc.v_tmp[h * 256 + tid];
                     float k_am = simd_max(fabs(out_v));
                     if (lane == 0) s_aux[sg] = k_am;
@@ -1948,7 +2032,11 @@ kernel void qwen36_persistent_40layers(
                 float l_local = 0.0f;
                 float4 a0 = float4(0.0f), a1 = float4(0.0f);
                 const ulong kv_base = (ulong)hkv * (ulong)args.max_seq * 256;
-#if Q36_KV_INT8
+#if Q36_KV_Q4
+                const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 128ul;
+                device const coherent(device) half2* k_scales = (device const coherent(device) half2*)((device const coherent(device) uchar*)k_cache + kv_sc_base);
+                device const coherent(device) half2* v_scales = (device const coherent(device) half2*)((device const coherent(device) uchar*)v_cache + kv_sc_base);
+#elif Q36_KV_INT8
                 const ulong kv_sc_base = 2ul * (ulong)args.max_seq * 256ul;
                 device const coherent(device) float* k_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)k_cache + kv_sc_base);
                 device const coherent(device) float* v_scales = (device const coherent(device) float*)((device const coherent(device) uchar*)v_cache + kv_sc_base);
@@ -1956,7 +2044,23 @@ kernel void qwen36_persistent_40layers(
 
                 for (uint t = sg; t < seq_len; t += 8u) {
                     const ulong toff = kv_base + (ulong)t * 256 + (ulong)(lane * 8);
-#if Q36_KV_INT8
+#if Q36_KV_Q4
+                    const ulong voff = ((ulong)hkv * (ulong)args.max_seq + (ulong)t) * 32ul + (ulong)lane;
+                    const ulong soff = ((ulong)hkv * (ulong)args.max_seq + (ulong)t) * 8ul + (ulong)(lane >> 2);
+                    uchar4 kpk = ((device const coherent(device) uchar4*)k_cache)[voff];
+                    uchar4 vpk = ((device const coherent(device) uchar4*)v_cache)[voff];
+                    float4 k0, k1, v0, v1;
+                    q36_kv_unpack_pair(kpk, k_scales[soff], k0, k1);
+                    q36_kv_unpack_pair(vpk, v_scales[soff], v0, v1);
+                    float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+                    float m_new = max(m_local, score);
+                    float alpha = (l_local == 0.0f) ? 0.0f : exp(m_local - m_new);
+                    float p = exp(score - m_new);
+                    l_local = l_local * alpha + p;
+                    a0 = a0 * alpha + v0 * p;
+                    a1 = a1 * alpha + v1 * p;
+                    m_local = m_new;
+#elif Q36_KV_INT8
                     device const coherent(device) char4* kp = (device const coherent(device) char4*)((device const coherent(device) char*)k_cache + toff);
                     device const coherent(device) char4* vp = (device const coherent(device) char4*)((device const coherent(device) char*)v_cache + toff);
                     const ulong soff = (ulong)hkv * (ulong)args.max_seq + (ulong)t;

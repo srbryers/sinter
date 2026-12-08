@@ -30,8 +30,6 @@ const QWEN4_IDX_BLK_PAGE_BYTES: usize = (QWEN4_KV_PAGE_TOKENS / 4) * 128 * 2; //
 const QWEN4_IDX_PAGE_BYTES: usize = QWEN4_IDX_RAW_PAGE_BYTES + QWEN4_IDX_BLK_PAGE_BYTES; // 81,920 B
 
 pub const QWEN4_PREFILL_CHUNK: usize = 1024;
-const HIDDEN_SIZE: usize = 2048;
-const HC_DIM: usize = 8192;
 
 // ============================================================================
 // POSIX Zero-Copy mmap for 12 GB PLE N-Gram Embedding Tables (Saves ~12 GB RAM!)
@@ -1416,19 +1414,19 @@ impl<'b> ArenaBatchBuilder<'b> {
         Ok(self.stage_raw_bytes(bytes))
     }
 
-    fn stage_router_fp16(&mut self, layer_prefix: &str) -> Result<u64, String> {
+    fn stage_router_fp16(&mut self, layer_prefix: &str, hidden_size: usize) -> Result<u64, String> {
         let g_key = format!("{layer_prefix}.mlp.gate.weight");
         let g_s_key = format!("{layer_prefix}.mlp.gate.scales");
         let mut fp16 = if self.loader.weight_map.contains_key(&g_s_key) {
             let w = self.loader.read_tensor(&g_key)?;
             let s = self.loader.read_tensor(&g_s_key)?;
             let b = self.loader.read_tensor(&format!("{layer_prefix}.mlp.gate.biases"))?;
-            dequant_affine_to_f16(&w, &s, &b, Some(HIDDEN_SIZE))?
+            dequant_affine_to_f16(&w, &s, &b, Some(hidden_size))?
         } else {
             let gate = self.loader.read_tensor(&g_key)?;
             gate.to_f16_vec()?
         };
-        // Append shared_expert_gate as row 256
+        // Append shared_expert_gate as final router row (index `num_experts`)
         let sg_key = format!("{layer_prefix}.mlp.shared_expert_gate.weight");
         let sg_s_key = format!("{layer_prefix}.mlp.shared_expert_gate.scales");
         if self.loader.weight_map.contains_key(&sg_s_key) {
@@ -1437,7 +1435,7 @@ impl<'b> ArenaBatchBuilder<'b> {
             let b = self
                 .loader
                 .read_tensor(&format!("{layer_prefix}.mlp.shared_expert_gate.biases"))?;
-            let sh = dequant_affine_to_f16(&w, &s, &b, Some(HIDDEN_SIZE))?;
+            let sh = dequant_affine_to_f16(&w, &s, &b, Some(hidden_size))?;
             fp16.extend_from_slice(&sh);
         } else {
             let w = self.loader.read_tensor(&sg_key)?;
@@ -1590,10 +1588,10 @@ impl<'b> ArenaBatchBuilder<'b> {
         })
     }
 
-    fn stage_hc(&mut self, prefix: &str, ne_bits: usize) -> Result<HcWeights, String> {
+    fn stage_hc(&mut self, prefix: &str, cfg: &Qwen4Config, ne_bits: usize) -> Result<HcWeights, String> {
         let hc_norm = self.stage_f32_tensor(&format!("{prefix}.hc_norm.weight"), self.loader.fold_one)?;
-        let down = self.stage_quant(&format!("{prefix}.input_mix_weight_down"), HC_DIM, ne_bits)?;
-        let up = self.stage_quant(&format!("{prefix}.input_mix_weight_up"), 256, ne_bits)?;
+        let down = self.stage_quant(&format!("{prefix}.input_mix_weight_down"), cfg.hc_dim(), ne_bits)?;
+        let up = self.stage_quant(&format!("{prefix}.input_mix_weight_up"), cfg.hc_lowrank, ne_bits)?;
         Ok(HcWeights { hc_norm, down, up })
     }
 }
@@ -1686,13 +1684,16 @@ impl Qwen4Weights {
         let ne_bits = cfg.non_expert_bits;
         let egu_bits = cfg.expert_gu_bits;
         let edn_bits = cfg.expert_down_bits;
+        let h_dim = cfg.hidden_size;
+        let dn_v_dim = cfg.dn_v_dim();
+        let fa_q_dim = cfg.fa_q_dim();
 
         // Arena 0: embed_tokens + lm_head + final hyper_connection_mixer
         let (embed_tokens, lm_head, final_hc) = {
             let rel = loader.run_arena_batch(|b| {
-                let emb = b.stage_quant(&format!("{model_prefix}embed_tokens"), HIDDEN_SIZE, ne_bits)?;
-                let lm = b.stage_quant(lm_head_prefix, HIDDEN_SIZE, ne_bits)?;
-                let fhc = b.stage_hc(&format!("{model_prefix}hyper_connection_mixer"), ne_bits)?;
+                let emb = b.stage_quant(&format!("{model_prefix}embed_tokens"), h_dim, ne_bits)?;
+                let lm = b.stage_quant(lm_head_prefix, h_dim, ne_bits)?;
+                let fhc = b.stage_hc(&format!("{model_prefix}hyper_connection_mixer"), cfg, ne_bits)?;
                 Ok((emb, lm, fhc))
             })?;
             let base = loader.private_buffers.last().unwrap().gpuAddress();
@@ -1703,7 +1704,7 @@ impl Qwen4Weights {
             )
         };
 
-        // Stream 40 layers in 4-layer arenas (~1.8 GB per arena -> super low peak load RAM!)
+        // Stream layers in 4-layer arenas (~1.8 GB per arena -> super low peak load RAM!)
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for chunk_start in (0..cfg.num_layers).step_by(4) {
             let chunk_end = (chunk_start + 4).min(cfg.num_layers);
@@ -1711,42 +1712,42 @@ impl Qwen4Weights {
                 let mut out = Vec::with_capacity(chunk_end - chunk_start);
                 for i in chunk_start..chunk_end {
                     let lp = format!("{model_prefix}layers.{i}");
-                    let attn_hc = b.stage_hc(&format!("{lp}.attn_hyper_connection"), ne_bits)?;
-                    let mlp_hc = b.stage_hc(&format!("{lp}.mlp_hyper_connection"), ne_bits)?;
+                    let attn_hc = b.stage_hc(&format!("{lp}.attn_hyper_connection"), cfg, ne_bits)?;
+                    let mlp_hc = b.stage_hc(&format!("{lp}.mlp_hyper_connection"), cfg, ne_bits)?;
 
                     let attn = if cfg.layer_is_linear[i] {
                         let ap = format!("{lp}.linear_attn");
                         Qwen4AttnWeights::Linear {
-                            in_proj_qkv: b.stage_quant(&format!("{ap}.in_proj_qkv"), HIDDEN_SIZE, ne_bits)?,
-                            in_proj_z: b.stage_quant(&format!("{ap}.in_proj_z"), HIDDEN_SIZE, ne_bits)?,
-                            in_proj_a_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_a"), HIDDEN_SIZE)?,
-                            in_proj_b_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_b"), HIDDEN_SIZE)?,
+                            in_proj_qkv: b.stage_quant(&format!("{ap}.in_proj_qkv"), h_dim, ne_bits)?,
+                            in_proj_z: b.stage_quant(&format!("{ap}.in_proj_z"), h_dim, ne_bits)?,
+                            in_proj_a_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_a"), h_dim)?,
+                            in_proj_b_fp16: b.stage_q4_dequant_f16(&format!("{ap}.in_proj_b"), h_dim)?,
                             conv_w: b.stage_f32_tensor(&format!("{ap}.conv1d.weight"), false)?,
                             a_log: b.stage_f32_tensor(&format!("{ap}.A_log"), false)?,
                             dt_bias: b.stage_f32_tensor(&format!("{ap}.dt_bias"), false)?,
                             norm_w: b.stage_f32_tensor(&format!("{ap}.norm.weight"), false)?,
-                            out_proj: b.stage_quant(&format!("{ap}.out_proj"), 4096, ne_bits)?,
+                            out_proj: b.stage_quant(&format!("{ap}.out_proj"), dn_v_dim, ne_bits)?,
                         }
                     } else {
                         let ap = format!("{lp}.self_attn");
                         Qwen4AttnWeights::Full {
-                            q_proj: b.stage_quant(&format!("{ap}.q_proj"), HIDDEN_SIZE, ne_bits)?,
-                            k_proj: b.stage_quant(&format!("{ap}.k_proj"), HIDDEN_SIZE, ne_bits)?,
-                            v_proj: b.stage_quant(&format!("{ap}.v_proj"), HIDDEN_SIZE, ne_bits)?,
-                            idx_qk_proj: b.stage_quant(&format!("{ap}.indexer.index_qk_proj"), HIDDEN_SIZE, ne_bits)?,
+                            q_proj: b.stage_quant(&format!("{ap}.q_proj"), h_dim, ne_bits)?,
+                            k_proj: b.stage_quant(&format!("{ap}.k_proj"), h_dim, ne_bits)?,
+                            v_proj: b.stage_quant(&format!("{ap}.v_proj"), h_dim, ne_bits)?,
+                            idx_qk_proj: b.stage_quant(&format!("{ap}.indexer.index_qk_proj"), h_dim, ne_bits)?,
                             q_norm: b.stage_f32_tensor(&format!("{ap}.q_norm.weight"), b.loader.fold_one)?,
                             k_norm: b.stage_f32_tensor(&format!("{ap}.k_norm.weight"), b.loader.fold_one)?,
                             idx_q_norm: b.stage_f32_tensor(&format!("{ap}.indexer.q_layernorm.weight"), b.loader.fold_one)?,
                             idx_k_norm: b.stage_f32_tensor(&format!("{ap}.indexer.k_layernorm.weight"), b.loader.fold_one)?,
-                            o_proj: b.stage_quant(&format!("{ap}.o_proj"), 4096, ne_bits)?,
+                            o_proj: b.stage_quant(&format!("{ap}.o_proj"), fa_q_dim, ne_bits)?,
                         }
                     };
 
-                    let router_fp16 = b.stage_router_fp16(&lp)?;
+                    let router_fp16 = b.stage_router_fp16(&lp, h_dim)?;
                     let sw_gate_up = b.stage_quant_gate_up(
                         &format!("{lp}.mlp.switch_mlp.gate_proj"),
                         &format!("{lp}.mlp.switch_mlp.up_proj"),
-                        HIDDEN_SIZE,
+                        h_dim,
                         egu_bits,
                     )?;
                     let sw_down = b.stage_quant(
@@ -1757,7 +1758,7 @@ impl Qwen4Weights {
                     let sh_gate_up = b.stage_quant_gate_up(
                         &format!("{lp}.mlp.shared_expert.gate_proj"),
                         &format!("{lp}.mlp.shared_expert.up_proj"),
-                        HIDDEN_SIZE,
+                        h_dim,
                         ne_bits,
                     )?;
                     let sh_down = b.stage_quant(
@@ -1769,8 +1770,8 @@ impl Qwen4Weights {
                     let ple = if cfg.ple_layer_indices.contains(&i) {
                         let pp = format!("{lp}.ple");
                         Some(PleLayerWeights {
-                            key_proj: b.stage_quant(&format!("{pp}.key_proj"), HIDDEN_SIZE, ne_bits)?,
-                            val_proj: b.stage_quant(&format!("{pp}.value_proj"), HIDDEN_SIZE, ne_bits)?,
+                            key_proj: b.stage_quant(&format!("{pp}.key_proj"), h_dim, ne_bits)?,
+                            val_proj: b.stage_quant(&format!("{pp}.value_proj"), h_dim, ne_bits)?,
                             norm_key: b.stage_f32_tensor(&format!("{pp}.norm_key.weight"), b.loader.fold_one)?,
                             norm_qry: b.stage_f32_tensor(&format!("{pp}.norm_query.weight"), b.loader.fold_one)?,
                             norm_conv: b.stage_f32_tensor(&format!("{pp}.norm_conv.weight"), b.loader.fold_one)?,
@@ -2138,30 +2139,32 @@ impl Qwen4Weights {
         let ne_bits = cfg.non_expert_bits;
         let egu_bits = cfg.expert_gu_bits;
         let edn_bits = cfg.expert_down_bits;
+        let h_dim = cfg.hidden_size;
+        let hc_dim = cfg.hc_dim();
 
         // Arena 0: embed_tokens + lm_head + final hyper_connection_mixer
         let (embed_tokens, lm_head, final_hc) = {
             let mut arena = Vec::new();
-            let emb_b = quant_packed_rows("token_embd.weight", 0, cfg.vocab_size, HIDDEN_SIZE, ne_bits)?;
+            let emb_b = quant_packed_rows("token_embd.weight", 0, cfg.vocab_size, h_dim, ne_bits)?;
             let emb_off = push_bytes(&mut arena, &emb_b);
             let lm_name = if gguf.tensors.contains_key("output.weight") {
                 "output.weight"
             } else {
                 "token_embd.weight"
             };
-            let lm_b = quant_packed_rows(lm_name, 0, cfg.vocab_size, HIDDEN_SIZE, ne_bits)?;
+            let lm_b = quant_packed_rows(lm_name, 0, cfg.vocab_size, h_dim, ne_bits)?;
             let lm_off = push_bytes(&mut arena, &lm_b);
             let fhc_norm = push_f32s(&mut arena, &read_gguf_f32_all("output_hc_norm.weight")?);
-            let fhc_down_b = quant_packed_rows("output_hc_down.weight", 0, cfg.hc_lowrank, HC_DIM, ne_bits)?;
+            let fhc_down_b = quant_packed_rows("output_hc_down.weight", 0, cfg.hc_lowrank, hc_dim, ne_bits)?;
             let fhc_down = QWeight {
                 packed: push_bytes(&mut arena, &fhc_down_b),
                 m: cfg.hc_lowrank as u32,
-                k: HC_DIM as u32,
+                k: hc_dim as u32,
             };
-            let fhc_up_b = quant_packed_rows("output_hc_up.weight", 0, HC_DIM, cfg.hc_lowrank, ne_bits)?;
+            let fhc_up_b = quant_packed_rows("output_hc_up.weight", 0, hc_dim, cfg.hc_lowrank, ne_bits)?;
             let fhc_up = QWeight {
                 packed: push_bytes(&mut arena, &fhc_up_b),
-                m: HC_DIM as u32,
+                m: hc_dim as u32,
                 k: cfg.hc_lowrank as u32,
             };
             let base = upload_arena(arena)?;
@@ -2170,7 +2173,7 @@ impl Qwen4Weights {
                     QWeight {
                         packed: emb_off,
                         m: cfg.vocab_size as u32,
-                        k: HIDDEN_SIZE as u32,
+                        k: h_dim as u32,
                     },
                     base,
                 ),
@@ -2178,7 +2181,7 @@ impl Qwen4Weights {
                     QWeight {
                         packed: lm_off,
                         m: cfg.vocab_size as u32,
-                        k: HIDDEN_SIZE as u32,
+                        k: h_dim as u32,
                     },
                     base,
                 ),
@@ -2205,20 +2208,20 @@ impl Qwen4Weights {
                         push_f32s(arena, &read_gguf_f32_all(&format!("blk.{i}.hc_{tag}_norm.weight"))?);
                     let merged_name = format!("blk.{i}.hc_{tag}_down_inject.weight");
                     let down_b = if gguf.tensors.contains_key(&merged_name) {
-                        quant_packed_rows(&merged_name, 0, cfg.hc_lowrank + cfg.hc_count, HC_DIM, ne_bits)?
+                        quant_packed_rows(&merged_name, 0, cfg.hc_lowrank + cfg.hc_count, hc_dim, ne_bits)?
                     } else {
                         let mut d = quant_packed_rows(
                             &format!("blk.{i}.hc_{tag}_down.weight"),
                             0,
                             cfg.hc_lowrank,
-                            HC_DIM,
+                            hc_dim,
                             ne_bits,
                         )?;
                         let inj = quant_packed_rows(
                             &format!("blk.{i}.hc_{tag}_inject.weight"),
                             0,
                             cfg.hc_count,
-                            HC_DIM,
+                            hc_dim,
                             ne_bits,
                         )?;
                         d.extend_from_slice(&inj);
@@ -2227,18 +2230,18 @@ impl Qwen4Weights {
                     let down = QWeight {
                         packed: push_bytes(arena, &down_b),
                         m: (cfg.hc_lowrank + cfg.hc_count) as u32,
-                        k: HC_DIM as u32,
+                        k: hc_dim as u32,
                     };
                     let up_b = quant_packed_rows(
                         &format!("blk.{i}.hc_{tag}_up.weight"),
                         0,
-                        HC_DIM,
+                        hc_dim,
                         cfg.hc_lowrank,
                         ne_bits,
                     )?;
                     let up = QWeight {
                         packed: push_bytes(arena, &up_b),
-                        m: HC_DIM as u32,
+                        m: hc_dim as u32,
                         k: cfg.hc_lowrank as u32,
                     };
                     Ok(HcWeights { hc_norm, down, up })
@@ -2254,26 +2257,26 @@ impl Qwen4Weights {
                     let merged_qkvz = format!("blk.{i}.attn_qkv_gate.weight");
                     let (qkv_b, z_b) = if gguf.tensors.contains_key(&merged_qkvz) {
                         (
-                            quant_packed_rows(&merged_qkvz, 0, qkv_dim, HIDDEN_SIZE, ne_bits)?,
-                            quant_packed_rows(&merged_qkvz, qkv_dim, z_dim, HIDDEN_SIZE, ne_bits)?,
+                            quant_packed_rows(&merged_qkvz, 0, qkv_dim, h_dim, ne_bits)?,
+                            quant_packed_rows(&merged_qkvz, qkv_dim, z_dim, h_dim, ne_bits)?,
                         )
                     } else {
                         (
-                            quant_packed_rows(&format!("blk.{i}.attn_qkv.weight"), 0, qkv_dim, HIDDEN_SIZE, ne_bits)?,
-                            quant_packed_rows(&format!("blk.{i}.attn_gate.weight"), 0, z_dim, HIDDEN_SIZE, ne_bits)?,
+                            quant_packed_rows(&format!("blk.{i}.attn_qkv.weight"), 0, qkv_dim, h_dim, ne_bits)?,
+                            quant_packed_rows(&format!("blk.{i}.attn_gate.weight"), 0, z_dim, h_dim, ne_bits)?,
                         )
                     };
                     let nv = cfg.linear_num_value_heads;
                     let merged_ba = format!("blk.{i}.ssm_beta_alpha.weight");
                     let (b_f16, a_f16) = if gguf.tensors.contains_key(&merged_ba) {
                         (
-                            read_gguf_f16_rows(&merged_ba, 0, nv, HIDDEN_SIZE)?,
-                            read_gguf_f16_rows(&merged_ba, nv, nv, HIDDEN_SIZE)?,
+                            read_gguf_f16_rows(&merged_ba, 0, nv, h_dim)?,
+                            read_gguf_f16_rows(&merged_ba, nv, nv, h_dim)?,
                         )
                     } else {
                         (
-                            read_gguf_f16_rows(&format!("blk.{i}.ssm_beta.weight"), 0, nv, HIDDEN_SIZE)?,
-                            read_gguf_f16_rows(&format!("blk.{i}.ssm_alpha.weight"), 0, nv, HIDDEN_SIZE)?,
+                            read_gguf_f16_rows(&format!("blk.{i}.ssm_beta.weight"), 0, nv, h_dim)?,
+                            read_gguf_f16_rows(&format!("blk.{i}.ssm_alpha.weight"), 0, nv, h_dim)?,
                         )
                     };
                     let ssm_a_raw = read_gguf_f32_all(&format!("blk.{i}.ssm_a"))?;
@@ -2288,7 +2291,7 @@ impl Qwen4Weights {
                     let out_b = quant_packed_rows(
                         &format!("blk.{i}.ssm_out.weight"),
                         0,
-                        HIDDEN_SIZE,
+                        h_dim,
                         z_dim,
                         ne_bits,
                     )?;
@@ -2296,12 +2299,12 @@ impl Qwen4Weights {
                         in_proj_qkv: QWeight {
                             packed: push_bytes(&mut arena, &qkv_b),
                             m: qkv_dim as u32,
-                            k: HIDDEN_SIZE as u32,
+                            k: h_dim as u32,
                         },
                         in_proj_z: QWeight {
                             packed: push_bytes(&mut arena, &z_b),
                             m: z_dim as u32,
-                            k: HIDDEN_SIZE as u32,
+                            k: h_dim as u32,
                         },
                         in_proj_a_fp16: push_f16s(&mut arena, &a_f16),
                         in_proj_b_fp16: push_f16s(&mut arena, &b_f16),
@@ -2311,7 +2314,7 @@ impl Qwen4Weights {
                         norm_w: push_f32s(&mut arena, &norm_vals),
                         out_proj: QWeight {
                             packed: push_bytes(&mut arena, &out_b),
-                            m: HIDDEN_SIZE as u32,
+                            m: h_dim as u32,
                             k: z_dim as u32,
                         },
                     }
@@ -2322,21 +2325,21 @@ impl Qwen4Weights {
                         &format!("blk.{i}.attn_q.weight"),
                         0,
                         q_dim * 2,
-                        HIDDEN_SIZE,
+                        h_dim,
                         ne_bits,
                     )?;
                     let k_b = quant_packed_rows(
                         &format!("blk.{i}.attn_k.weight"),
                         0,
                         kv_dim,
-                        HIDDEN_SIZE,
+                        h_dim,
                         ne_bits,
                     )?;
                     let v_b = quant_packed_rows(
                         &format!("blk.{i}.attn_v.weight"),
                         0,
                         kv_dim,
-                        HIDDEN_SIZE,
+                        h_dim,
                         ne_bits,
                     )?;
                     let idx_q_rows = cfg.indexer_n_heads * cfg.indexer_head_dim;
@@ -2345,21 +2348,21 @@ impl Qwen4Weights {
                         &format!("blk.{i}.indexer.q_proj.weight"),
                         0,
                         idx_q_rows,
-                        HIDDEN_SIZE,
+                        h_dim,
                         ne_bits,
                     )?;
                     let idx_k_b = quant_packed_rows(
                         &format!("blk.{i}.indexer.k_proj.weight"),
                         0,
                         idx_k_rows,
-                        HIDDEN_SIZE,
+                        h_dim,
                         ne_bits,
                     )?;
                     idx_qk_b.extend_from_slice(&idx_k_b);
                     let o_b = quant_packed_rows(
                         &format!("blk.{i}.attn_output.weight"),
                         0,
-                        HIDDEN_SIZE,
+                        h_dim,
                         q_dim,
                         ne_bits,
                     )?;
@@ -2367,22 +2370,22 @@ impl Qwen4Weights {
                         q_proj: QWeight {
                             packed: push_bytes(&mut arena, &q_b),
                             m: (q_dim * 2) as u32,
-                            k: HIDDEN_SIZE as u32,
+                            k: h_dim as u32,
                         },
                         k_proj: QWeight {
                             packed: push_bytes(&mut arena, &k_b),
                             m: kv_dim as u32,
-                            k: HIDDEN_SIZE as u32,
+                            k: h_dim as u32,
                         },
                         v_proj: QWeight {
                             packed: push_bytes(&mut arena, &v_b),
                             m: kv_dim as u32,
-                            k: HIDDEN_SIZE as u32,
+                            k: h_dim as u32,
                         },
                         idx_qk_proj: QWeight {
                             packed: push_bytes(&mut arena, &idx_qk_b),
                             m: (idx_q_rows + idx_k_rows) as u32,
-                            k: HIDDEN_SIZE as u32,
+                            k: h_dim as u32,
                         },
                         q_norm: push_f32s(
                             &mut arena,
@@ -2402,7 +2405,7 @@ impl Qwen4Weights {
                         ),
                         o_proj: QWeight {
                             packed: push_bytes(&mut arena, &o_b),
-                            m: HIDDEN_SIZE as u32,
+                            m: h_dim as u32,
                             k: q_dim as u32,
                         },
                     }
@@ -2412,13 +2415,13 @@ impl Qwen4Weights {
                     &format!("blk.{i}.ffn_gate_inp.weight"),
                     0,
                     cfg.num_experts,
-                    HIDDEN_SIZE,
+                    h_dim,
                 )?;
                 let sh_gate_f16 = read_gguf_f16_rows(
                     &format!("blk.{i}.ffn_gate_inp_shexp.weight"),
                     0,
                     1,
-                    HIDDEN_SIZE,
+                    h_dim,
                 )?;
                 router_f16.extend_from_slice(&sh_gate_f16);
                 let router_fp16 = push_f16s(&mut arena, &router_f16);
@@ -2428,13 +2431,13 @@ impl Qwen4Weights {
                     &format!("blk.{i}.ffn_gate_exps.weight"),
                     &format!("blk.{i}.ffn_up_exps.weight"),
                     sw_gu_rows,
-                    HIDDEN_SIZE,
+                    h_dim,
                     egu_bits,
                 )?;
                 let sw_down_b = quant_packed_rows(
                     &format!("blk.{i}.ffn_down_exps.weight"),
                     0,
-                    cfg.num_experts * HIDDEN_SIZE,
+                    cfg.num_experts * h_dim,
                     cfg.moe_intermediate_size,
                     edn_bits,
                 )?;
@@ -2442,13 +2445,13 @@ impl Qwen4Weights {
                     &format!("blk.{i}.ffn_gate_shexp.weight"),
                     &format!("blk.{i}.ffn_up_shexp.weight"),
                     cfg.shared_expert_intermediate_size,
-                    HIDDEN_SIZE,
+                    h_dim,
                     ne_bits,
                 )?;
                 let sh_down_b = quant_packed_rows(
                     &format!("blk.{i}.ffn_down_shexp.weight"),
                     0,
-                    HIDDEN_SIZE,
+                    h_dim,
                     cfg.shared_expert_intermediate_size,
                     ne_bits,
                 )?;
@@ -2457,27 +2460,27 @@ impl Qwen4Weights {
                     let key_b = quant_packed_rows(
                         &format!("blk.{i}.ple_key.weight"),
                         0,
-                        HC_DIM,
-                        HIDDEN_SIZE,
+                        hc_dim,
+                        h_dim,
                         ne_bits,
                     )?;
                     let val_b = quant_packed_rows(
                         &format!("blk.{i}.ple_value.weight"),
                         0,
-                        HIDDEN_SIZE,
-                        HIDDEN_SIZE,
+                        h_dim,
+                        h_dim,
                         ne_bits,
                     )?;
                     Some(PleLayerWeights {
                         key_proj: QWeight {
                             packed: push_bytes(&mut arena, &key_b),
-                            m: HC_DIM as u32,
-                            k: HIDDEN_SIZE as u32,
+                            m: hc_dim as u32,
+                            k: h_dim as u32,
                         },
                         val_proj: QWeight {
                             packed: push_bytes(&mut arena, &val_b),
-                            m: HIDDEN_SIZE as u32,
-                            k: HIDDEN_SIZE as u32,
+                            m: h_dim as u32,
+                            k: h_dim as u32,
                         },
                         norm_key: push_f32s(
                             &mut arena,
@@ -2508,21 +2511,21 @@ impl Qwen4Weights {
                     sw_gate_up: QWeight {
                         packed: push_bytes(&mut arena, &sw_gu_b),
                         m: sw_gu_rows as u32,
-                        k: HIDDEN_SIZE as u32,
+                        k: h_dim as u32,
                     },
                     sw_down: QWeight {
                         packed: push_bytes(&mut arena, &sw_down_b),
-                        m: (cfg.num_experts * HIDDEN_SIZE) as u32,
+                        m: (cfg.num_experts * h_dim) as u32,
                         k: cfg.moe_intermediate_size as u32,
                     },
                     sh_gate_up: QWeight {
                         packed: push_bytes(&mut arena, &sh_gu_b),
                         m: cfg.shared_expert_intermediate_size as u32,
-                        k: HIDDEN_SIZE as u32,
+                        k: h_dim as u32,
                     },
                     sh_down: QWeight {
                         packed: push_bytes(&mut arena, &sh_down_b),
-                        m: HIDDEN_SIZE as u32,
+                        m: h_dim as u32,
                         k: cfg.shared_expert_intermediate_size as u32,
                     },
                     ple,
@@ -2828,6 +2831,7 @@ impl Qwen4LoopRuntime {
         ctx: &mut Metal4Context,
         opts: &Qwen4LoopOptions,
         base_num_layers: usize,
+        hc_dim: usize,
     ) -> Result<(Self, Vec<usize>), String> {
         let json_path = opts.adapter_dir.join("loop_adapter_mlx.json");
         let sf_path = opts.adapter_dir.join("loop_adapter_mlx.safetensors");
@@ -2960,15 +2964,15 @@ impl Qwen4LoopRuntime {
         // Workspace entry shared weights
         let we_norm_a = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &load_f32_vec("workspace_entry.norm_a.weight", 0)?)?;
         let we_norm_s = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &load_f32_vec("workspace_entry.norm_s.weight", 0)?)?;
-        let we_mat_a = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, "workspace_entry.entry_a_t", 16384, 128)?;
-        let we_mat_b = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, "workspace_entry.entry_b_t", 128, 8192)?;
+        let we_mat_a = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, "workspace_entry.entry_a_t", hc_dim * 2, 128)?;
+        let we_mat_b = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, "workspace_entry.entry_b_t", 128, hc_dim)?;
 
         // Per-mixer shared weights
         let mut mixer_shared: HashMap<usize, (u64, u64, u64)> = HashMap::new();
         for &lid in &mixer_layers {
             let norm_w = upload_f32(ctx, &mut weight_bufs, &mut adapter_bytes, &load_f32_vec(&format!("mixer.{lid}.norm.weight"), 0)?)?;
-            let ma = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, &format!("mixer.{lid}.mix_a_t"), 8192, 128)?;
-            let mb = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, &format!("mixer.{lid}.mix_b_t"), 128, 8192)?;
+            let ma = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, &format!("mixer.{lid}.mix_a_t"), hc_dim, 128)?;
+            let mb = upload_transposed_bf16(ctx, &mut weight_bufs, &mut adapter_bytes, &format!("mixer.{lid}.mix_b_t"), 128, hc_dim)?;
             mixer_shared.insert(lid, (norm_w, ma, mb));
         }
 
@@ -3061,22 +3065,22 @@ impl Qwen4LoopRuntime {
         buf_slice_mut::<Qwen4LoopStepDesc>(&steps_gpu, steps_cpu.len()).copy_from_slice(&steps_cpu);
 
         let sb = QWEN4_MAX_SPEC_B;
-        let s_anchor = ctx.alloc_shared(sb * HC_DIM * 4)?;
-        let s_m_prev = ctx.alloc_shared(sb * HC_DIM * 4)?;
-        let s_m0 = ctx.alloc_shared(sb * HC_DIM * 4)?;
-        let s_norm_cat = ctx.alloc_shared(sb * 16384 * 4)?;
+        let s_anchor = ctx.alloc_shared(sb * hc_dim * 4)?;
+        let s_m_prev = ctx.alloc_shared(sb * hc_dim * 4)?;
+        let s_m0 = ctx.alloc_shared(sb * hc_dim * 4)?;
+        let s_norm_cat = ctx.alloc_shared(sb * (hc_dim * 2) * 4)?;
         let s_low = ctx.alloc_shared(sb * 128 * 4)?;
-        let s_delta = ctx.alloc_shared(sb * HC_DIM * 4)?;
+        let s_delta = ctx.alloc_shared(sb * hc_dim * 4)?;
         let s_rms_buf = ctx.alloc_shared(sb * 4 * 4 + 64)?;
         let echolock_state = ctx.alloc_shared_zeroed(64)?;
 
         let bmax = QWEN4_PREFILL_CHUNK;
-        let pf_anchor = ctx.alloc_shared(bmax * HC_DIM * 4)?;
-        let pf_m_prev = ctx.alloc_shared(bmax * HC_DIM * 4)?;
-        let pf_m0 = ctx.alloc_shared(bmax * HC_DIM * 4)?;
-        let pf_norm_cat = ctx.alloc_shared(bmax * 16384 * 4)?;
+        let pf_anchor = ctx.alloc_shared(bmax * hc_dim * 4)?;
+        let pf_m_prev = ctx.alloc_shared(bmax * hc_dim * 4)?;
+        let pf_m0 = ctx.alloc_shared(bmax * hc_dim * 4)?;
+        let pf_norm_cat = ctx.alloc_shared(bmax * (hc_dim * 2) * 4)?;
         let pf_low = ctx.alloc_shared(bmax * 128 * 4)?;
-        let pf_delta = ctx.alloc_shared(bmax * HC_DIM * 4)?;
+        let pf_delta = ctx.alloc_shared(bmax * hc_dim * 4)?;
         let pf_rms_buf = ctx.alloc_shared(bmax * 4 * 4 + 64)?;
         let pf_think_mask = ctx.alloc_shared(bmax * 4 + 64)?;
 
@@ -3625,7 +3629,7 @@ impl Qwen4Engine {
         };
 
         let (loop_rt, exec_layers) = if let Some(opts) = loop_opts.filter(|o| o.depth > 1) {
-            let (rt, sched) = Qwen4LoopRuntime::load(&mut ctx, opts, cfg.num_layers)?;
+            let (rt, sched) = Qwen4LoopRuntime::load(&mut ctx, opts, cfg.num_layers, cfg.hc_dim())?;
             eprintln!(
                 "[sinter] Loaded Qwen4 recurrent-depth loop adapter: T={} (core L{}..{}, {} exec layers, {:.1} MB, loopcd_omega={:.2})",
                 rt.depth,
@@ -3741,9 +3745,25 @@ impl Qwen4Engine {
         let mut idx_raw_k_caches = Vec::with_capacity(num_exec_full);
         let mut idx_blk_k_caches = Vec::with_capacity(num_exec_full);
 
+        let h_dim = cfg.hidden_size;
+        let hc_dim = cfg.hc_dim();
+        let hc_lr = cfg.hc_lowrank;
+        let hc_down_out = cfg.hc_down_out_rows();
+        let fa_q_dim = cfg.fa_q_dim();
+        let fa_qraw_dim = cfg.fa_qraw_dim();
+        let dn_nv = cfg.linear_num_value_heads;
+        let dn_v_dim = cfg.dn_v_dim();
+        let dn_qkv_dim = cfg.dn_qkv_dim();
+        let attn_dim = cfg.attn_dim();
+        let qkv_scratch_dim = dn_qkv_dim.max(fa_qraw_dim);
+        let num_exp = cfg.num_experts;
+        let top_k = cfg.top_k;
+        let num_slots = cfg.num_slots();
+        let moe_i = cfg.moe_intermediate_size;
+
         for _ in 0..num_exec_linear {
-            dn_conv_states.push(ctx.alloc_shared(8192 * 4 * 4)?);
-            dn_rec_states.push(ctx.alloc_shared(32 * 128 * 128 * 4)?);
+            dn_conv_states.push(ctx.alloc_shared(dn_qkv_dim * 4 * 4)?);
+            dn_rec_states.push(ctx.alloc_shared(dn_nv * 128 * 128 * 4)?);
         }
         let kv_page_bytes = if cfg.kv_q4 {
             // 128 packed 4-bit bytes + 8 half2(scale, min) (group_size=32) = 160 bytes/token/head (68.75% smaller than FP16)
@@ -3784,45 +3804,45 @@ impl Qwen4Engine {
             idx_blk_k_caches.push(ibt);
             idx_pages.push(vec![ip0]);
         }
-        let ple_conv_state = ctx.alloc_shared(HC_DIM * 9 * 4)?;
+        let ple_conv_state = ctx.alloc_shared(hc_dim * 9 * 4)?;
 
         let sc = PersistentBufs {
-            hidden_hc: ctx.alloc_shared(HC_DIM * 4)?,
-            hc_normed: ctx.alloc_shared(HC_DIM * 4)?,
-            hc_scaled: ctx.alloc_shared(HC_DIM * 4)?,
-            hc_gsum: ctx.alloc_shared(128 * 4)?,
-            hc_down_out: ctx.alloc_shared(4 * 260 * 4)?,
+            hidden_hc: ctx.alloc_shared(hc_dim * 4)?,
+            hc_normed: ctx.alloc_shared(hc_dim * 4)?,
+            hc_scaled: ctx.alloc_shared(hc_dim * 4)?,
+            hc_gsum: ctx.alloc_shared((hc_dim / 64) * 4)?,
+            hc_down_out: ctx.alloc_shared(4 * hc_down_out * 4)?,
             hc_inject: ctx.alloc_shared(64)?,
-            x_in: ctx.alloc_shared(HIDDEN_SIZE * 4)?,
-            ple_emb: ctx.alloc_shared(HIDDEN_SIZE * 4)?,
-            ple_key_raw: ctx.alloc_shared(HC_DIM * 4)?,
-            ple_val: ctx.alloc_shared(HIDDEN_SIZE * 4)?,
-            qkv: ctx.alloc_shared(8192 * 4)?,
-            z: ctx.alloc_shared(4096 * 4)?,
-            a_in: ctx.alloc_shared(64 * 4)?,
-            b_in: ctx.alloc_shared(64 * 4)?,
+            x_in: ctx.alloc_shared(h_dim * 4)?,
+            ple_emb: ctx.alloc_shared(h_dim * 4)?,
+            ple_key_raw: ctx.alloc_shared(hc_dim * 4)?,
+            ple_val: ctx.alloc_shared(h_dim * 4)?,
+            qkv: ctx.alloc_shared(qkv_scratch_dim * 4)?,
+            z: ctx.alloc_shared(dn_v_dim * 4)?,
+            a_in: ctx.alloc_shared(dn_nv.max(64) * 4)?,
+            b_in: ctx.alloc_shared(dn_nv.max(64) * 4)?,
             k_tmp: ctx.alloc_shared(512 * 4)?,
             v_tmp: ctx.alloc_shared(512 * 4)?,
             idx_qk: ctx.alloc_shared(640 * 4)?,
             idx_q_rope: ctx.alloc_shared(512 * 4)?,
             qsa_blocks: ctx.alloc_shared(520 * 4)?,
             qsa_scores: ctx.alloc_shared((max_seq / 4).max(64) * 4)?,
-            q_rope: ctx.alloc_shared(4096 * 4)?,
-            head_out: ctx.alloc_shared(4096 * 4)?,
-            head_sq4: ctx.alloc_shared(64 * 4)?,
-            attn_half: ctx.alloc_shared(4096 * 2)?,
-            attn_gsum: ctx.alloc_shared(64 * 4)?,
-            router_logits: ctx.alloc_shared(256 * 4)?,
+            q_rope: ctx.alloc_shared(fa_q_dim * 4)?,
+            head_out: ctx.alloc_shared(dn_v_dim * 4)?,
+            head_sq4: ctx.alloc_shared((dn_nv * 2) * 4)?,
+            attn_half: ctx.alloc_shared(attn_dim * 2)?,
+            attn_gsum: ctx.alloc_shared((attn_dim / 64) * 4)?,
+            router_logits: ctx.alloc_shared(num_exp * 4)?,
             shared_logit: ctx.alloc_shared(64)?,
-            inter: ctx.alloc_shared(4608 * 2)?,
-            final_scaled: ctx.alloc_shared(HIDDEN_SIZE * 4)?,
-            final_gsum: ctx.alloc_shared(32 * 4)?,
+            inter: ctx.alloc_shared(num_slots * moe_i * 2)?,
+            final_scaled: ctx.alloc_shared(h_dim * 4)?,
+            final_gsum: ctx.alloc_shared((h_dim / 64) * 4)?,
             logits: ctx.alloc_shared(cfg.vocab_size * 4)?,
             part_val: ctx.alloc_shared(512 * 4)?,
             part_idx: ctx.alloc_shared(512 * 4)?,
             out_val: ctx.alloc_shared(64)?,
             out_idx: ctx.alloc_shared(64)?,
-            df_taps: ctx.alloc_shared(5 * HIDDEN_SIZE * 4)?,
+            df_taps: ctx.alloc_shared(5 * h_dim * 4)?,
             grid_bar: ctx.alloc_shared(256)?,
             layer_descs: ctx.alloc_shared(exec_layers.len() * std::mem::size_of::<Qwen4LayerDesc>())?,
             scratch_desc: ctx.alloc_shared(std::mem::size_of::<Qwen4ScratchDesc>())?,
@@ -3833,44 +3853,44 @@ impl Qwen4Engine {
         let bmax = QWEN4_PREFILL_CHUNK;
         let pf = PrefillBufs {
             tokens: ctx.alloc_shared(bmax * 4)?,
-            hidden_hc: ctx.alloc_shared(bmax * HC_DIM * 4)?,
-            hc_normed: ctx.alloc_shared(bmax * HC_DIM * 4)?,
-            hc_normed_f16: ctx.alloc_shared(bmax * HC_DIM * 2)?,
-            hc_down: ctx.alloc_shared(bmax * 260 * 4)?,
-            hc_w_low: ctx.alloc_shared(bmax * 256 * 2)?,
-            hc_w_up: ctx.alloc_shared(bmax * HC_DIM * 4)?,
+            hidden_hc: ctx.alloc_shared(bmax * hc_dim * 4)?,
+            hc_normed: ctx.alloc_shared(bmax * hc_dim * 4)?,
+            hc_normed_f16: ctx.alloc_shared(bmax * hc_dim * 2)?,
+            hc_down: ctx.alloc_shared(bmax * hc_down_out * 4)?,
+            hc_w_low: ctx.alloc_shared(bmax * hc_lr * 2)?,
+            hc_w_up: ctx.alloc_shared(bmax * hc_dim * 4)?,
             hc_inject: ctx.alloc_shared(bmax * 4 * 4)?,
-            x_in: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
-            x_in_f16: ctx.alloc_shared(bmax * HIDDEN_SIZE * 2)?,
-            ple_emb: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
-            ple_key_raw: ctx.alloc_shared(bmax * HC_DIM * 4)?,
-            ple_val: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
-            qkv: ctx.alloc_shared(bmax * 8192 * 4)?,
-            qkv_conv: ctx.alloc_shared(bmax * 8192 * 4)?,
-            z: ctx.alloc_shared(bmax * 4096 * 4)?,
-            a_in: ctx.alloc_shared(bmax * 32 * 4)?,
-            b_in: ctx.alloc_shared(bmax * 32 * 4)?,
+            x_in: ctx.alloc_shared(bmax * h_dim * 4)?,
+            x_in_f16: ctx.alloc_shared(bmax * h_dim * 2)?,
+            ple_emb: ctx.alloc_shared(bmax * h_dim * 4)?,
+            ple_key_raw: ctx.alloc_shared(bmax * hc_dim * 4)?,
+            ple_val: ctx.alloc_shared(bmax * h_dim * 4)?,
+            qkv: ctx.alloc_shared(bmax * qkv_scratch_dim * 4)?,
+            qkv_conv: ctx.alloc_shared(bmax * dn_qkv_dim * 4)?,
+            z: ctx.alloc_shared(bmax * dn_v_dim * 4)?,
+            a_in: ctx.alloc_shared(bmax * dn_nv * 4)?,
+            b_in: ctx.alloc_shared(bmax * dn_nv * 4)?,
             k_tmp: ctx.alloc_shared(bmax * 512 * 4)?,
             v_tmp: ctx.alloc_shared(bmax * 512 * 4)?,
             idx_qk: ctx.alloc_shared(bmax * 640 * 4)?,
-            q_rope: ctx.alloc_shared(bmax * 4096 * 4)?,
-            attn_out: ctx.alloc_shared(bmax * 4096 * 4)?,
-            attn_out_f16: ctx.alloc_shared(bmax * 4096 * 2)?,
-            block_out: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
-            router_out: ctx.alloc_shared(bmax * 257 * 4)?,
-            top_ids: ctx.alloc_shared(bmax * 8 * 4)?,
-            top_w: ctx.alloc_shared(bmax * 9 * 4)?,
-            exp_counts: ctx.alloc_shared(256 * 4)?,
-            exp_offsets: ctx.alloc_shared(256 * 4)?,
-            bucket_tok: ctx.alloc_shared(bmax * 8 * 4)?,
-            bucket_slot: ctx.alloc_shared(bmax * 8 * 4)?,
-            moe_tiles: ctx.alloc_shared(((257 + bmax) * 8).max(4096))?,
+            q_rope: ctx.alloc_shared(bmax * fa_q_dim * 4)?,
+            attn_out: ctx.alloc_shared(bmax * attn_dim * 4)?,
+            attn_out_f16: ctx.alloc_shared(bmax * attn_dim * 2)?,
+            block_out: ctx.alloc_shared(bmax * h_dim * 4)?,
+            router_out: ctx.alloc_shared(bmax * (num_exp + 1) * 4)?,
+            top_ids: ctx.alloc_shared(bmax * top_k * 4)?,
+            top_w: ctx.alloc_shared(bmax * num_slots * 4)?,
+            exp_counts: ctx.alloc_shared(num_exp * 4)?,
+            exp_offsets: ctx.alloc_shared(num_exp * 4)?,
+            bucket_tok: ctx.alloc_shared(bmax * top_k * 4)?,
+            bucket_slot: ctx.alloc_shared(bmax * top_k * 4)?,
+            moe_tiles: ctx.alloc_shared(((num_exp + 1 + (bmax * top_k + 15) / 16) * 8).max(8192))?,
             moe_ind: ctx.alloc_shared(64)?,
-            inter: ctx.alloc_shared(bmax * 9 * 512 * 2)?,
-            down_tmp: ctx.alloc_shared(bmax * 9 * 2048 * 2)?,
-            df_taps: ctx.alloc_shared(bmax * 5 * HIDDEN_SIZE * 4)?,
+            inter: ctx.alloc_shared(bmax * num_slots * moe_i * 2)?,
+            down_tmp: ctx.alloc_shared(bmax * num_slots * h_dim * 2)?,
+            df_taps: ctx.alloc_shared(bmax * 5 * h_dim * 4)?,
             mrope_pos: ctx.alloc_shared_zeroed(bmax * 3 * 4)?,
-            vis_embeds: ctx.alloc_shared(bmax * HIDDEN_SIZE * 4)?,
+            vis_embeds: ctx.alloc_shared(bmax * h_dim * 4)?,
             vis_pos: ctx.alloc_shared(bmax * 4)?,
             vis_count: ctx.alloc_shared(64)?,
             qsa_blocks: ctx.alloc_shared(((bmax + 3) / 4) * 512 * 4)?,
@@ -3883,40 +3903,40 @@ impl Qwen4Engine {
         let max_blocks = (max_seq / 4).max(64);
         let n_lin = num_exec_linear;
         let spec = SpecBufs {
-            hidden_hc: ctx.alloc_shared(sb * HC_DIM * 4)?,
-            hc_normed: ctx.alloc_shared(sb * HC_DIM * 4)?,
-            hc_down_out: ctx.alloc_shared(sb * 4 * 260 * 4)?,
+            hidden_hc: ctx.alloc_shared(sb * hc_dim * 4)?,
+            hc_normed: ctx.alloc_shared(sb * hc_dim * 4)?,
+            hc_down_out: ctx.alloc_shared(sb * 4 * hc_down_out * 4)?,
             hc_inject: ctx.alloc_shared(sb * 4 * 4)?,
-            x_in: ctx.alloc_shared(sb * HIDDEN_SIZE * 4)?,
-            x_half: ctx.alloc_shared(sb * HIDDEN_SIZE * 2)?,
-            df_taps: ctx.alloc_shared(sb * 5 * HIDDEN_SIZE * 4)?,
-            ple_emb: ctx.alloc_shared(sb * HIDDEN_SIZE * 4)?,
-            ple_key_raw: ctx.alloc_shared(sb * HC_DIM * 4)?,
-            ple_val: ctx.alloc_shared(sb * HIDDEN_SIZE * 4)?,
-            ple_conv_in: ctx.alloc_shared(sb * HC_DIM * 4)?,
-            ple_conv_work: ctx.alloc_shared(HC_DIM * 9 * 4)?,
-            qkv: ctx.alloc_shared(sb * 8192 * 4)?,
-            z: ctx.alloc_shared(sb * 4096 * 4)?,
+            x_in: ctx.alloc_shared(sb * h_dim * 4)?,
+            x_half: ctx.alloc_shared(sb * h_dim * 2)?,
+            df_taps: ctx.alloc_shared(sb * 5 * h_dim * 4)?,
+            ple_emb: ctx.alloc_shared(sb * h_dim * 4)?,
+            ple_key_raw: ctx.alloc_shared(sb * hc_dim * 4)?,
+            ple_val: ctx.alloc_shared(sb * h_dim * 4)?,
+            ple_conv_in: ctx.alloc_shared(sb * hc_dim * 4)?,
+            ple_conv_work: ctx.alloc_shared(hc_dim * 9 * 4)?,
+            qkv: ctx.alloc_shared(sb * qkv_scratch_dim * 4)?,
+            z: ctx.alloc_shared(sb * dn_v_dim * 4)?,
             k_tmp: ctx.alloc_shared(sb * 512 * 4)?,
             v_tmp: ctx.alloc_shared(sb * 512 * 4)?,
             idx_qk: ctx.alloc_shared(sb * 640 * 4)?,
             idx_q_rope: ctx.alloc_shared(sb * 512 * 4)?,
             qsa_blocks: ctx.alloc_shared(sb * 512 * 4)?,
             qsa_scores: ctx.alloc_shared(sb * max_blocks * 4)?,
-            q_rope: ctx.alloc_shared(sb * 4096 * 4)?,
-            head_out: ctx.alloc_shared(sb * 4096 * 4)?,
-            head_sq4: ctx.alloc_shared(sb * 64 * 4)?,
-            attn_half: ctx.alloc_shared(sb * 4096 * 2)?,
-            attn_gsum: ctx.alloc_shared(sb * 64 * 4)?,
-            o_tmp: ctx.alloc_shared(sb * HIDDEN_SIZE * 4)?,
-            router_logits: ctx.alloc_shared(sb * 256 * 4)?,
+            q_rope: ctx.alloc_shared(sb * fa_q_dim * 4)?,
+            head_out: ctx.alloc_shared(sb * dn_v_dim * 4)?,
+            head_sq4: ctx.alloc_shared(sb * (dn_nv * 2) * 4)?,
+            attn_half: ctx.alloc_shared(sb * attn_dim * 2)?,
+            attn_gsum: ctx.alloc_shared(sb * (attn_dim / 64) * 4)?,
+            o_tmp: ctx.alloc_shared(sb * h_dim * 4)?,
+            router_logits: ctx.alloc_shared(sb * num_exp * 4)?,
             shared_logit: ctx.alloc_shared(sb * 4 + 64)?,
-            inter: ctx.alloc_shared(sb * 9 * 512 * 2)?,
-            down_tmp: ctx.alloc_shared(sb * 9 * 2048 * 4)?,
-            final_half: ctx.alloc_shared(sb * HIDDEN_SIZE * 2)?,
-            final_gsum: ctx.alloc_shared(sb * 32 * 4)?,
-            replay_qkv: ctx.alloc_shared(n_lin * sb * 8192 * 4)?,
-            replay_ab: ctx.alloc_shared(n_lin * sb * 64 * 4)?,
+            inter: ctx.alloc_shared(sb * num_slots * moe_i * 2)?,
+            down_tmp: ctx.alloc_shared(sb * num_slots * h_dim * 4)?,
+            final_half: ctx.alloc_shared(sb * h_dim * 2)?,
+            final_gsum: ctx.alloc_shared(sb * (h_dim / 64) * 4)?,
+            replay_qkv: ctx.alloc_shared(n_lin * sb * dn_qkv_dim * 4)?,
+            replay_ab: ctx.alloc_shared(n_lin * sb * (dn_nv * 2) * 4)?,
             logits: ctx.alloc_shared(sb * cfg.vocab_size * 4)?,
             part_val: ctx.alloc_shared(sb * 256 * 4)?,
             part_idx: ctx.alloc_shared(sb * 256 * 4)?,
@@ -3967,8 +3987,8 @@ impl Qwen4Engine {
                                 dt_bias,
                                 conv_state: dn_conv_states[idx].gpuAddress(),
                                 rec_state: dn_rec_states[idx].gpuAddress(),
-                                replay_qkv: spec.replay_qkv.gpuAddress() + (idx * sb * 8192 * 4) as u64,
-                                replay_ab: spec.replay_ab.gpuAddress() + (idx * sb * 64 * 4) as u64,
+                                replay_qkv: spec.replay_qkv.gpuAddress() + (idx * sb * dn_qkv_dim * 4) as u64,
+                                replay_ab: spec.replay_ab.gpuAddress() + (idx * sb * (dn_nv * 2) * 4) as u64,
                             };
                             (
                                 1u32,
@@ -4379,6 +4399,12 @@ impl Qwen4Engine {
     }
 
     pub fn attach_mtp(&mut self, mtp_dir: &Path) -> Result<(), String> {
+        if self.cfg.hidden_size != 2048 || self.cfg.num_experts != 256 {
+            return Err(format!(
+                "Qwen4 MTP drafter currently requires H=2048, E=256 (model has H={}, E={})",
+                self.cfg.hidden_size, self.cfg.num_experts
+            ));
+        }
         let m = Qwen4MtpState::new(
             &mut self.ctx,
             &self.cfg,
@@ -4397,6 +4423,12 @@ impl Qwen4Engine {
     }
 
     pub fn attach_dflash2(&mut self, dflash_dir: &Path) -> Result<(), String> {
+        if self.cfg.hidden_size != 2048 {
+            return Err(format!(
+                "DFlash2 drafter currently requires H=2048 (model has H={})",
+                self.cfg.hidden_size
+            ));
+        }
         let df = crate::dflash2::Dflash2State::load(
             &mut self.ctx,
             dflash_dir,
@@ -4419,6 +4451,12 @@ impl Qwen4Engine {
 
     pub fn attach_vision(&mut self, vision_path: &Path) -> Result<(), String> {
         let vis = crate::vision::Qwen4VisionEncoder::load(&mut self.ctx, vision_path)?;
+        if vis.cfg.out_hidden_size != self.cfg.hidden_size {
+            return Err(format!(
+                "Vision tower out_hidden_size={} does not match Qwen4 hidden_size={}",
+                vis.cfg.out_hidden_size, self.cfg.hidden_size
+            ));
+        }
         eprintln!(
             "[sinter] Loaded Qwen4 Vision tower: {:.1} MB in {:.2}s ({}L ViT H={}, {} heads, patch={}, merge={} -> {})",
             vis.total_weight_bytes as f64 / 1e6,
@@ -5274,11 +5312,13 @@ impl Qwen4Engine {
             self.layer_limit_override = None;
             step_res?;
 
-            let hc = buf_slice::<f32>(&self.sc.hidden_hc, HC_DIM);
-            let mut v = vec![0.0f32; HIDDEN_SIZE];
+            let h_dim = self.cfg.hidden_size;
+            let hc_dim = self.cfg.hc_dim();
+            let hc = buf_slice::<f32>(&self.sc.hidden_hc, hc_dim);
+            let mut v = vec![0.0f32; h_dim];
             for s in 0..self.cfg.hc_count {
-                let base = s * HIDDEN_SIZE;
-                for j in 0..HIDDEN_SIZE {
+                let base = s * h_dim;
+                for j in 0..h_dim {
                     v[j] += hc[base + j] * inv_c;
                 }
             }
@@ -5297,12 +5337,14 @@ impl Qwen4Engine {
             self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
         }
         self.step_decode(*tokens.last().unwrap())?;
-        let hc = buf_slice::<f32>(&self.sc.hidden_hc, HC_DIM);
-        let mut out = vec![0.0f32; HIDDEN_SIZE];
+        let h_dim = self.cfg.hidden_size;
+        let hc_dim = self.cfg.hc_dim();
+        let hc = buf_slice::<f32>(&self.sc.hidden_hc, hc_dim);
+        let mut out = vec![0.0f32; h_dim];
         let inv_c = 1.0f32 / (self.cfg.hc_count as f32);
         for s in 0..self.cfg.hc_count {
-            let base = s * HIDDEN_SIZE;
-            for i in 0..HIDDEN_SIZE {
+            let base = s * h_dim;
+            for i in 0..h_dim {
                 out[i] += hc[base + i] * inv_c;
             }
         }
@@ -5317,7 +5359,7 @@ impl Qwen4Engine {
         // 1. Zero-copy mmap PLE n-gram lookup (~2 us hot, measures page faults when cold!)
         let t_ple = Instant::now();
         if let Some(ref mut pr) = self.ple_reader {
-            let dst = buf_slice_mut::<f32>(&self.sc.ple_emb, HIDDEN_SIZE);
+            let dst = buf_slice_mut::<f32>(&self.sc.ple_emb, self.cfg.hidden_size);
             pr.lookup_and_advance(&[token_id], dst);
         }
         self.last_ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
@@ -5506,6 +5548,22 @@ impl Qwen4Engine {
     ) -> Result<(u32, f32), String> {
         let b = chunk.len();
         let pos0 = self.pos;
+        let h_dim = self.cfg.hidden_size;
+        let hc_dim = self.cfg.hc_dim();
+        let hc_lr = self.cfg.hc_lowrank;
+        let hc_down_out = self.cfg.hc_down_out_rows();
+        let fa_nh = self.cfg.num_attention_heads;
+        let fa_q_dim = self.cfg.fa_q_dim();
+        let fa_qraw_dim = self.cfg.fa_qraw_dim();
+        let fa_x_tgs = 2 * ((fa_nh / 2) + 7) / 8;
+        let dn_nv = self.cfg.linear_num_value_heads;
+        let dn_v_dim = self.cfg.dn_v_dim();
+        let dn_qkv_dim = self.cfg.dn_qkv_dim();
+        let num_exp = self.cfg.num_experts;
+        let top_k = self.cfg.top_k;
+        let num_slots = self.cfg.num_slots();
+        let moe_i = self.cfg.moe_intermediate_size;
+        let h_v4_tgs = (h_dim / 4 + 255) / 256;
         buf_slice_mut::<u32>(&self.pf.tokens, b).copy_from_slice(chunk);
 
         // Track thinking state across prefill chunk for thinking-only LoopCD-Hidden gating
@@ -5524,7 +5582,7 @@ impl Qwen4Engine {
         }
 
         if let Some(ref mut pr) = self.ple_reader {
-            let dst = buf_slice_mut::<f32>(&self.pf.ple_emb, b * HIDDEN_SIZE);
+            let dst = buf_slice_mut::<f32>(&self.pf.ple_emb, b * h_dim);
             pr.lookup_and_advance(chunk, dst);
         }
 
@@ -5541,11 +5599,11 @@ impl Qwen4Engine {
         };
         let n_vis_chunk = if let Some(vis_list) = chunk_vis {
             let nv = vis_list.len().min(QWEN4_PREFILL_CHUNK);
-            let dst_e = buf_slice_mut::<f32>(&self.pf.vis_embeds, nv * HIDDEN_SIZE);
+            let dst_e = buf_slice_mut::<f32>(&self.pf.vis_embeds, nv * h_dim);
             let dst_p = buf_slice_mut::<u32>(&self.pf.vis_pos, nv);
             for (i, &(local_b, emb)) in vis_list.iter().take(nv).enumerate() {
                 dst_p[i] = local_b;
-                dst_e[i * HIDDEN_SIZE..(i + 1) * HIDDEN_SIZE].copy_from_slice(&emb[..HIDDEN_SIZE]);
+                dst_e[i * h_dim..(i + 1) * h_dim].copy_from_slice(&emb[..h_dim]);
             }
             buf_slice_mut::<u32>(&self.pf.vis_count, 1)[0] = nv as u32;
             nv
@@ -5608,9 +5666,9 @@ impl Qwen4Engine {
 
         let mma_tgs_y = (b + 63) / 64;
 
-        // 0. Embed B tokens -> pf.hidden_hc[B, 8192] (+ optional Qwen4 Vision embedding injection!)
+        // 0. Embed B tokens -> pf.hidden_hc[B, hc_dim] (+ optional Qwen4 Vision embedding injection!)
         {
-            let a_off = push_args(HIDDEN_SIZE as u32, 0, pos0);
+            let a_off = push_args(h_dim as u32, 0, pos0);
             enc.setComputePipelineState(&self.p_embed_batch);
             ctx.bind_addr(self.weights.embed_tokens.packed, 0);
             ctx.bind_buf(&self.pf.tokens, 0, 1);
@@ -5646,7 +5704,7 @@ impl Qwen4Engine {
                 let st = lrt.steps_cpu[exec_i];
                 if st.pre_op != 0 {
                     let is_entry = st.pre_op == 1;
-                    let k_in = if is_entry { 16384u32 } else { 8192u32 };
+                    let k_in = if is_entry { (hc_dim * 2) as u32 } else { hc_dim as u32 };
                     let a_prep = push_loop_args(Q4LoopBatchArgs {
                         b: b as u32,
                         op: st.pre_op,
@@ -5674,7 +5732,7 @@ impl Qwen4Engine {
                         b: b as u32,
                         op: st.pre_op,
                         delta_rms: st.delta_rms,
-                        flags: 16384, // X stride = 16384 in pf_norm_cat
+                        flags: (hc_dim * 2) as u32, // X stride = 2 * hc_dim in pf_norm_cat
                         m: 128,
                         k: k_in,
                         cd_omega: 0.0,
@@ -5694,7 +5752,7 @@ impl Qwen4Engine {
                         op: st.pre_op,
                         delta_rms: st.delta_rms,
                         flags: 128, // X stride = 128 in pf_low
-                        m: 8192,
+                        m: hc_dim as u32,
                         k: 128,
                         cd_omega: 0.0,
                         _pad: 0,
@@ -5705,7 +5763,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&lrt.pf_delta, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, a_mvb, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 8, b, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(hc_dim / 8, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
                     enc.setComputePipelineState(&self.p_loop_finish);
@@ -5723,30 +5781,30 @@ impl Qwen4Engine {
                 }
             }
 
-            // Optional PLE layer (layer == 1)
+            // Optional PLE layer
             if let Some(p) = lw.ple {
-                // key_proj [8192, 2048] + val_proj [2048, 2048] via 64x128 MMA GEMM
+                // key_proj [hc_dim, h_dim] + val_proj [h_dim, h_dim] via 64x128 MMA GEMM
                 {
-                    let a1 = push_args(8192, 2048, pos0);
+                    let a1 = push_args(hc_dim as u32, h_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_gemm_mma_64x128);
                     ctx.bind_addr(p.key_proj.packed, 0);
                     ctx.bind_buf(&self.pf.ple_emb, 0, 1);
                     ctx.bind_buf(&self.pf.ple_key_raw, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, a1, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(hc_dim / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
-                    let a2 = push_args(2048, 2048, pos0);
+                    let a2 = push_args(h_dim as u32, h_dim as u32, pos0);
                     ctx.bind_addr(p.val_proj.packed, 0);
                     ctx.bind_buf(&self.pf.ple_emb, 0, 1);
                     ctx.bind_buf(&self.pf.ple_val, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, a2, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2048 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_dim / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
                 }
                 {
-                    let a3 = push_args(8192, 2048, pos0);
+                    let a3 = push_args(hc_dim as u32, h_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_ple_apply_batch);
                     ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
                     ctx.bind_buf(&self.pf.ple_key_raw, 0, 1);
@@ -5763,10 +5821,10 @@ impl Qwen4Engine {
                 }
             }
 
-            // Helper closure for Hyper-Connection on batch B -> pf.x_in[B, 2048] + pf.hc_inject[B, 4]
+            // Helper closure for Hyper-Connection on batch B -> pf.x_in[B, h_dim] + pf.hc_inject[B, 4]
             macro_rules! encode_hc_batch {
                 ($hc:expr, $out_rows:expr) => {{
-                    let a1 = push_args(8192, 2048, pos0);
+                    let a1 = push_args(hc_dim as u32, h_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_hc_norm_batch);
                     ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
                     ctx.bind_addr($hc.hc_norm, 1);
@@ -5777,7 +5835,7 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    let a2 = push_args($out_rows, 8192, pos0);
+                    let a2 = push_args($out_rows, hc_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_gemm_mma_f16x);
                     ctx.bind_addr($hc.down.packed, 0);
                     ctx.bind_buf(&self.pf.hc_normed_f16, 0, 1);
@@ -5790,7 +5848,7 @@ impl Qwen4Engine {
                     );
                     ctx.barrier_dispatch(&enc);
 
-                    let a3 = push_args($out_rows, 256, pos0);
+                    let a3 = push_args($out_rows, hc_lr as u32, pos0);
                     enc.setComputePipelineState(&self.p_hc_silu_batch);
                     ctx.bind_buf(&self.pf.hc_down, 0, 0);
                     ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
@@ -5800,17 +5858,17 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    let a4 = push_args(8192, 256, pos0);
+                    let a4 = push_args(hc_dim as u32, hc_lr as u32, pos0);
                     enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     ctx.bind_addr($hc.up.packed, 0);
                     ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
                     ctx.bind_buf(&self.pf.hc_w_up, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, a4, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(hc_dim / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    let a5 = push_args(2048, 8192, pos0);
+                    let a5 = push_args(h_dim as u32, hc_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_hc_comb_batch);
                     ctx.bind_buf(&self.pf.hc_w_up, 0, 0);
                     ctx.bind_buf(&self.pf.hc_normed, 0, 1);
@@ -5818,30 +5876,30 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.args_ring, a5, 3);
                     ctx.bind_buf(&self.pf.x_in_f16, 0, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_v4_tgs, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
                 }};
             }
 
             // 1. Attn Hyper-Connection
-            encode_hc_batch!(lw.attn_hc, 260u32);
+            encode_hc_batch!(lw.attn_hc, hc_down_out as u32);
 
             // Capture DFlash2 5-layer hidden tap right after attn_hc (target_layer_id + 1)!
             if let Some(ref df) = self.dflash2 {
                 let taps = df.cfg.tap_layers_u32();
                 if let Some(tap_slot) = taps.iter().position(|&t| t as usize == exec_i) {
-                    let atap = push_args(tap_slot as u32, HIDDEN_SIZE as u32, pos0);
+                    let atap = push_args(tap_slot as u32, h_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_copy_tap_batch);
                     ctx.bind_buf(&self.pf.x_in, 0, 0);
                     ctx.bind_buf(&self.pf.df_taps, 0, 1);
                     ctx.bind_buf(&self.pf.args_ring, atap, 2);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, b, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h_dim + 255) / 256, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
                 }
             }
 
-            // 2. Attention block -> pf.block_out[B, 2048]
+            // 2. Attention block -> pf.block_out[B, h_dim]
             match lw.attn {
                 Qwen4AttnWeights::Linear {
                     in_proj_qkv,
@@ -5858,44 +5916,45 @@ impl Qwen4Engine {
                     lin_i += 1;
                     // MMA 64x128 FP16-X QKV + MMA 64x64 FP16-X Z
                     enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
-                    let aq = push_args(8192, 2048, pos0);
+                    let aq = push_args(dn_qkv_dim as u32, h_dim as u32, pos0);
                     ctx.bind_addr(in_proj_qkv.packed, 0);
                     ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.qkv, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, aq, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((dn_qkv_dim + 127) / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
                     enc.setComputePipelineState(&self.p_gemm_mma_f16x);
-                    let az = push_args(4096, 2048, pos0);
+                    let az = push_args(dn_v_dim as u32, h_dim as u32, pos0);
                     ctx.bind_addr(in_proj_z.packed, 0);
                     ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.z, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, az, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4096 / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((dn_v_dim + 63) / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
                     // Hardware-MMA FP16 in_proj_a + in_proj_b
                     enc.setComputePipelineState(&self.p_fp16_gemm);
-                    let aa = push_args(32, 2048, pos0);
+                    let ab_tgs_x = (dn_nv + 63) / 64;
+                    let aa = push_args(dn_nv as u32, h_dim as u32, pos0);
                     ctx.bind_addr(in_proj_a_fp16, 0);
                     ctx.bind_buf(&self.pf.x_in, 0, 1);
                     ctx.bind_buf(&self.pf.a_in, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, aa, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(ab_tgs_x, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
-                    let ab = push_args(32, 2048, pos0);
+                    let ab = push_args(dn_nv as u32, h_dim as u32, pos0);
                     ctx.bind_addr(in_proj_b_fp16, 0);
                     ctx.bind_buf(&self.pf.x_in, 0, 1);
                     ctx.bind_buf(&self.pf.b_in, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, ab, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(ab_tgs_x, mma_tgs_y, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
                     // Race-free DeltaNet causal conv1d + conv_state update
-                    let acv = push_args(8192, 4, pos0);
+                    let acv = push_args(dn_qkv_dim as u32, 4, pos0);
                     enc.setComputePipelineState(&self.p_dn_conv_batch);
                     ctx.bind_buf(&self.pf.qkv, 0, 0);
                     ctx.bind_addr(conv_w, 1);
@@ -5903,11 +5962,11 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.qkv_conv, 0, 3);
                     ctx.bind_buf(&self.pf.args_ring, acv, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 256, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((dn_qkv_dim + 255) / 256, 1, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // Race-free DeltaNet recurrence (128 TGs = 32 heads x 4 chunks, minimal Q/K reload!)
-                    let adn = push_args(4096, 2048, pos0);
+                    // Race-free DeltaNet recurrence (dn_nv * 4 TGs, minimal Q/K reload!)
+                    let adn = push_args(dn_v_dim as u32, h_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_dn_batch);
                     ctx.bind_buf(&self.pf.qkv_conv, 0, 0);
                     ctx.bind_buf(&self.pf.a_in, 0, 1);
@@ -5918,11 +5977,11 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.attn_out, 0, 6);
                     ctx.bind_buf(&self.pf.args_ring, adn, 7);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(128, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dn_nv * 4, 1, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // Zero-barrier SIMD float4 Gated RMSNorm (8 heads/TG -> 4 TGs/token, writes FP16 shadow!)
-                    let anorm = push_args(4096, 128, pos0);
+                    // Zero-barrier SIMD float4 Gated RMSNorm (8 heads/TG, writes FP16 shadow!)
+                    let anorm = push_args(dn_v_dim as u32, 128, pos0);
                     enc.setComputePipelineState(&self.p_dn_norm_batch);
                     ctx.bind_buf(&self.pf.attn_out, 0, 0);
                     ctx.bind_buf(&self.pf.z, 0, 1);
@@ -5930,18 +5989,18 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.args_ring, anorm, 3);
                     ctx.bind_buf(&self.pf.attn_out_f16, 0, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((dn_nv + 7) / 8, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
 
-                    // out_proj [2048, 4096] reading FP16 attn_out shadow
-                    let ao = push_args(2048, 4096, pos0);
+                    // out_proj [h_dim, dn_v_dim] reading FP16 attn_out shadow
+                    let ao = push_args(h_dim as u32, dn_v_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     ctx.bind_addr(out_proj.packed, 0);
                     ctx.bind_buf(&self.pf.attn_out_f16, 0, 1);
                     ctx.bind_buf(&self.pf.block_out, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, ao, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2048 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_dim / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
                 }
                 Qwen4AttnWeights::Full {
@@ -5958,16 +6017,16 @@ impl Qwen4Engine {
                     let fi = full_i;
                     full_i += 1;
                     enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
-                    let aq = push_args(8192, 2048, pos0);
+                    let aq = push_args(fa_qraw_dim as u32, h_dim as u32, pos0);
                     ctx.bind_addr(q_proj.packed, 0);
                     ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.qkv, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, aq, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_qraw_dim / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
                     enc.setComputePipelineState(&self.p_gemm_mma_f16x);
-                    let ak = push_args(512, 2048, pos0);
+                    let ak = push_args(512, h_dim as u32, pos0);
                     ctx.bind_addr(k_proj.packed, 0);
                     ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.k_tmp, 0, 2);
@@ -5975,7 +6034,7 @@ impl Qwen4Engine {
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(512 / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
-                    let av = push_args(512, 2048, pos0);
+                    let av = push_args(512, h_dim as u32, pos0);
                     ctx.bind_addr(v_proj.packed, 0);
                     ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.v_tmp, 0, 2);
@@ -5983,7 +6042,7 @@ impl Qwen4Engine {
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(512 / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
 
-                    let ai = push_args(640, 2048, pos0);
+                    let ai = push_args(640, h_dim as u32, pos0);
                     ctx.bind_addr(idx_qk_proj.packed, 0);
                     ctx.bind_buf(&self.pf.x_in_f16, 0, 1);
                     ctx.bind_buf(&self.pf.idx_qk, 0, 2);
@@ -5993,7 +6052,7 @@ impl Qwen4Engine {
                     ctx.barrier_dispatch(&enc);
 
                     // QK norm + RoPE (or 3D interleaved M-RoPE) + KV write AND QSA indexer cache update in parallel
-                    let aqk = push_args(4096, 256, pos0);
+                    let aqk = push_args(fa_q_dim as u32, 256, pos0);
                     if has_mrope {
                         unsafe {
                             (*(args_ptr.add(aqk as usize) as *mut BatchArgs))._pad = 1;
@@ -6011,7 +6070,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.args_ring, aqk, 8);
                     ctx.bind_buf(&self.pf.mrope_pos, 0, 9);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(18, b, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_nh + 2, b, 1), mtl_size(256, 1, 1));
 
                     // Pass 1: write raw_k for each token
                     let aic = push_args(128, 640, pos0);
@@ -6066,7 +6125,7 @@ impl Qwen4Engine {
                             g0 += cnt;
                         }
 
-                        let aat = push_args(4096, 256, pos0);
+                        let aat = push_args(fa_q_dim as u32, 256, pos0);
                         enc.setComputePipelineState(&self.p_fa_attn_batch_qsa);
                         ctx.bind_buf(&self.pf.q_rope, 0, 0);
                         ctx.bind_buf(&self.pf.qkv, 0, 1);
@@ -6077,11 +6136,11 @@ impl Qwen4Engine {
                         ctx.bind_buf(&self.pf.qsa_blocks, 0, 6);
                         ctx.bind_buf(&self.pf.attn_out_f16, 0, 7);
                         enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, qsa_num_groups, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_x_tgs, qsa_num_groups, 1), mtl_size(256, 1, 1));
                         ctx.barrier_dispatch(&enc);
                     } else {
-                        // Causal Zero-Spill Hardware-MMA GQA-8 FlashAttention-2 + sigmoid gate (32x KV reuse!)
-                        let aat = push_args(4096, 256, pos0);
+                        // Causal Zero-Spill Hardware-MMA FlashAttention-2 + sigmoid gate
+                        let aat = push_args(fa_q_dim as u32, 256, pos0);
                         enc.setComputePipelineState(&self.p_fa_attn_batch);
                         ctx.bind_buf(&self.pf.q_rope, 0, 0);
                         ctx.bind_buf(&self.pf.qkv, 0, 1);
@@ -6091,52 +6150,53 @@ impl Qwen4Engine {
                         ctx.bind_buf(&self.pf.args_ring, aat, 5);
                         ctx.bind_buf(&self.pf.attn_out_f16, 0, 6);
                         enc.setArgumentTable(Some(&ctx.arg_table));
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, (b + 3) / 4, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_x_tgs, (b + 3) / 4, 1), mtl_size(256, 1, 1));
                         ctx.barrier_dispatch(&enc);
                     }
 
-                    // o_proj [2048, 4096] reading FP16 attn_out shadow
-                    let ao = push_args(2048, 4096, pos0);
+                    // o_proj [h_dim, fa_q_dim] reading FP16 attn_out shadow
+                    let ao = push_args(h_dim as u32, fa_q_dim as u32, pos0);
                     enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
                     ctx.bind_addr(o_proj.packed, 0);
                     ctx.bind_buf(&self.pf.attn_out_f16, 0, 1);
                     ctx.bind_buf(&self.pf.block_out, 0, 2);
                     ctx.bind_buf(&self.pf.args_ring, ao, 3);
                     enc.setArgumentTable(Some(&ctx.arg_table));
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2048 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_dim / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
                 }
             }
 
             // 3. Inject-add attn output into 4-stream hidden_hc
             {
-                let ainj = push_args(2048, 4, pos0);
+                let ainj = push_args(h_dim as u32, 4, pos0);
                 enc.setComputePipelineState(&self.p_hc_inj_batch);
                 ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
                 ctx.bind_buf(&self.pf.block_out, 0, 1);
                 ctx.bind_buf(&self.pf.hc_inject, 0, 2);
                 ctx.bind_buf(&self.pf.args_ring, ainj, 3);
                 enc.setArgumentTable(Some(&ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_v4_tgs, b, 1), mtl_size(256, 1, 1));
                 ctx.barrier_dispatch(&enc);
             }
 
             // 4. MLP Hyper-Connection
-            encode_hc_batch!(lw.mlp_hc, 260u32);
+            encode_hc_batch!(lw.mlp_hc, hc_down_out as u32);
 
-            // 5. Router [257, 2048] FP16 + Top-8 Softmax + MoE Gate+Up + MoE Down + Inject-Add!
+            // 5. Router [num_exp + 1, h_dim] FP16 + Top-K Softmax + MoE Gate+Up + MoE Down + Inject-Add!
             {
-                let ar = push_args(257, 2048, pos0);
+                let router_rows = num_exp + 1;
+                let ar = push_args(router_rows as u32, h_dim as u32, pos0);
                 enc.setComputePipelineState(&self.p_fp16_gemm);
                 ctx.bind_addr(lw.router_fp16, 0);
                 ctx.bind_buf(&self.pf.x_in, 0, 1);
                 ctx.bind_buf(&self.pf.router_out, 0, 2);
                 ctx.bind_buf(&self.pf.args_ring, ar, 3);
                 enc.setArgumentTable(Some(&ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((257 + 63) / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((router_rows + 63) / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
                 ctx.barrier_dispatch(&enc);
 
-                let art = push_args(256, 8, pos0);
+                let art = push_args(num_exp as u32, top_k as u32, pos0);
                 enc.setComputePipelineState(&self.p_moe_route_batch);
                 ctx.bind_buf(&self.pf.router_out, 0, 0);
                 ctx.bind_buf(&self.pf.top_ids, 0, 1);
@@ -6147,7 +6207,7 @@ impl Qwen4Engine {
                 ctx.barrier_dispatch(&enc);
 
                 // Expert-Bucketed Hardware-MMA MoE Gate+Up + Down + Reduce+Inject (indirect compact tiles, 0 dead TGs!)
-                let abk = push_args(256, 8, pos0);
+                let abk = push_args(num_exp as u32, top_k as u32, pos0);
                 enc.setComputePipelineState(&self.p_moe_bucket_build);
                 ctx.bind_buf(&self.pf.top_ids, 0, 0);
                 ctx.bind_buf(&self.pf.exp_counts, 0, 1);
@@ -6162,7 +6222,7 @@ impl Qwen4Engine {
                 ctx.barrier_dispatch(&enc);
 
                 let ind_base = self.pf.moe_ind.gpuAddress();
-                let agu = push_args(512, 2048, pos0);
+                let agu = push_args(moe_i as u32, h_dim as u32, pos0);
                 enc.setComputePipelineState(&self.p_moe_gu_mma);
                 ctx.bind_addr(lw.sw_gate_up.packed, 0);
                 ctx.bind_addr(lw.sh_gate_up.packed, 1);
@@ -6183,7 +6243,7 @@ impl Qwen4Engine {
                 }
                 ctx.barrier_dispatch(&enc);
 
-                let adn = push_args(2048, 512, pos0);
+                let adn = push_args(h_dim as u32, moe_i as u32, pos0);
                 enc.setComputePipelineState(&self.p_moe_dn_mma);
                 ctx.bind_addr(lw.sw_down.packed, 0);
                 ctx.bind_addr(lw.sh_down.packed, 1);
@@ -6204,7 +6264,7 @@ impl Qwen4Engine {
                 }
                 ctx.barrier_dispatch(&enc);
 
-                let ared = push_args(2048, 9, pos0);
+                let ared = push_args(h_dim as u32, num_slots as u32, pos0);
                 enc.setComputePipelineState(&self.p_moe_reduce_inj);
                 ctx.bind_buf(&self.pf.down_tmp, 0, 0);
                 ctx.bind_buf(&self.pf.top_w, 0, 1);
@@ -6212,7 +6272,7 @@ impl Qwen4Engine {
                 ctx.bind_buf(&self.pf.hidden_hc, 0, 3);
                 ctx.bind_buf(&self.pf.args_ring, ared, 4);
                 enc.setArgumentTable(Some(&ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_v4_tgs, b, 1), mtl_size(256, 1, 1));
                 ctx.barrier_dispatch(&enc);
             }
 
@@ -6238,7 +6298,7 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.args_ring, a_cp, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(
-                        mtl_size((b * 2048 + 255) / 256, 1, 1),
+                        mtl_size((b * (hc_dim / 4) + 255) / 256, 1, 1),
                         mtl_size(256, 1, 1),
                     );
                     ctx.barrier_dispatch(&enc);
@@ -6269,7 +6329,7 @@ impl Qwen4Engine {
         if compute_logits {
             // Final Hyper-Connection Mixer (only needed on last token, or batch B -> take row B-1!)
             let fhc = self.weights.final_hc;
-            let a1 = push_args(8192, 2048, pos0);
+            let a1 = push_args(hc_dim as u32, h_dim as u32, pos0);
             enc.setComputePipelineState(&self.p_hc_norm_batch);
             ctx.bind_buf(&self.pf.hidden_hc, 0, 0);
             ctx.bind_addr(fhc.hc_norm, 1);
@@ -6280,17 +6340,17 @@ impl Qwen4Engine {
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
 
-            let a2 = push_args(256, 8192, pos0);
+            let a2 = push_args(hc_lr as u32, hc_dim as u32, pos0);
             enc.setComputePipelineState(&self.p_gemm_mma_f16x);
             ctx.bind_addr(fhc.down.packed, 0);
             ctx.bind_buf(&self.pf.hc_normed_f16, 0, 1);
             ctx.bind_buf(&self.pf.hc_down, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a2, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256 / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((hc_lr + 63) / 64, mma_tgs_y, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
 
-            let a3 = push_args(256, 256, pos0);
+            let a3 = push_args(hc_lr as u32, hc_lr as u32, pos0);
             enc.setComputePipelineState(&self.p_hc_silu_batch);
             ctx.bind_buf(&self.pf.hc_down, 0, 0);
             ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
@@ -6300,17 +6360,17 @@ impl Qwen4Engine {
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
 
-            let a4 = push_args(8192, 256, pos0);
+            let a4 = push_args(hc_dim as u32, hc_lr as u32, pos0);
             enc.setComputePipelineState(&self.p_gemm_mma_64x128_f16x);
             ctx.bind_addr(fhc.up.packed, 0);
             ctx.bind_buf(&self.pf.hc_w_low, 0, 1);
             ctx.bind_buf(&self.pf.hc_w_up, 0, 2);
             ctx.bind_buf(&self.pf.args_ring, a4, 3);
             enc.setArgumentTable(Some(&ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(hc_dim / 128, mma_tgs_y, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
 
-            let a5 = push_args(2048, 8192, pos0);
+            let a5 = push_args(h_dim as u32, hc_dim as u32, pos0);
             enc.setComputePipelineState(&self.p_hc_comb_batch);
             ctx.bind_buf(&self.pf.hc_w_up, 0, 0);
             ctx.bind_buf(&self.pf.hc_normed, 0, 1);
@@ -6318,11 +6378,11 @@ impl Qwen4Engine {
             ctx.bind_buf(&self.pf.args_ring, a5, 3);
             ctx.bind_buf(&self.pf.x_in_f16, 0, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(2, b, 1), mtl_size(256, 1, 1));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_v4_tgs, b, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(&enc);
 
             // Prescale row (b - 1) -> sc.final_scaled + sc.final_gsum
-            let apr = push_args(2048, 0, (b - 1) as u32);
+            let apr = push_args(h_dim as u32, 0, (b - 1) as u32);
             enc.setComputePipelineState(&self.p_prescale_row);
             ctx.bind_buf(&self.pf.x_in, 0, 0);
             ctx.bind_buf(&self.sc.final_scaled, 0, 1);
@@ -6381,17 +6441,18 @@ impl Qwen4Engine {
             return Ok(());
         }
         let has_prev = self.mtp.as_ref().unwrap().has_last_h;
-        let hidden_all = buf_slice::<f32>(&self.pf.hidden_hc, b * HC_DIM).to_vec();
+        let hc_dim = self.cfg.hc_dim();
+        let hidden_all = buf_slice::<f32>(&self.pf.hidden_hc, b * hc_dim).to_vec();
         if has_prev {
-            let mut h_pairs = Vec::with_capacity(b * HC_DIM);
+            let mut h_pairs = Vec::with_capacity(b * hc_dim);
             h_pairs.extend_from_slice(&self.mtp.as_ref().unwrap().last_h_cpu);
-            h_pairs.extend_from_slice(&hidden_all[..(b - 1) * HC_DIM]);
-            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * HC_DIM);
+            h_pairs.extend_from_slice(&hidden_all[..(b - 1) * hc_dim]);
+            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * hc_dim);
             self.mtp_prefill_pairs(chunk, &h_pairs)?;
         } else {
-            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * HC_DIM);
+            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * hc_dim);
             if b >= 2 {
-                self.mtp_prefill_pairs(&chunk[1..], &hidden_all[..(b - 1) * HC_DIM])?;
+                self.mtp_prefill_pairs(&chunk[1..], &hidden_all[..(b - 1) * hc_dim])?;
             }
         }
         Ok(())
@@ -6403,6 +6464,7 @@ impl Qwen4Engine {
         if b == 0 {
             return Ok(());
         }
+        let hc_dim = self.cfg.hc_dim();
         let mtp = match self.mtp.as_mut() {
             Some(m) => m,
             None => return Ok(()),
@@ -6412,7 +6474,7 @@ impl Qwen4Engine {
         }
 
         buf_slice_mut::<u32>(&mtp.pf_toks, b).copy_from_slice(toks);
-        buf_slice_mut::<f32>(&mtp.pf_h_in, b * HC_DIM).copy_from_slice(h_hc_flat);
+        buf_slice_mut::<f32>(&mtp.pf_h_in, b * hc_dim).copy_from_slice(h_hc_flat);
         buf_slice_mut::<Q4MtpBatchArgs>(&mtp.pf_batch_args, 1)[0] = Q4MtpBatchArgs {
             b: b as u32,
             eps: self.cfg.rms_norm_eps,
@@ -6684,6 +6746,16 @@ impl Qwen4Engine {
         let num_layers = self.exec_layers.len();
         let total_steps = num_layers * 2;
         let moe_ind_base = self.spec.moe_meta.gpuAddress();
+        let h_dim = self.cfg.hidden_size;
+        let hc_dim = self.cfg.hc_dim();
+        let hc_lr = self.cfg.hc_lowrank;
+        let hc_down_out = self.cfg.hc_down_out_rows();
+        let fa_nh = self.cfg.num_attention_heads;
+        let fa_qraw_dim = self.cfg.fa_qraw_dim();
+        let dn_nv = self.cfg.linear_num_value_heads;
+        let dn_v_dim = self.cfg.dn_v_dim();
+        let dn_qkv_dim = self.cfg.dn_qkv_dim();
+        let router_t8 = (self.cfg.num_experts + 1 + 7) / 8;
 
         for step in 0..=total_steps {
             let is_final = step == total_steps;
@@ -6696,7 +6768,7 @@ impl Qwen4Engine {
 
             if !is_final && !is_mlp && lw.ple.is_some() && (stage_mask & 1) != 0 {
                 enc.setComputePipelineState(&self.spec_fast.ple_proj);
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1280, 1, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((hc_dim + h_dim) / 8, 1, 1), mtl_size(256, 1, 1));
                 self.ctx.barrier_dispatch(enc);
                 enc.setComputePipelineState(&self.spec_fast.ple_conv);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, 1, 1), mtl_size(256, 1, 1));
@@ -6709,12 +6781,12 @@ impl Qwen4Engine {
                 self.ctx.barrier_dispatch(enc);
                 enc.setComputePipelineState(&self.spec_fast.hc_down);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
-                    mtl_size(if is_final { 32 } else { 33 }, 4, 1),
+                    mtl_size(if is_final { (hc_lr + 7) / 8 } else { (hc_down_out + 7) / 8 }, 4, 1),
                     mtl_size(256, 1, 1),
                 );
                 self.ctx.barrier_dispatch(enc);
                 enc.setComputePipelineState(&self.spec_fast.hc_up);
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_dim / 8, 1, 1), mtl_size(256, 1, 1));
                 self.ctx.barrier_dispatch(enc);
             }
 
@@ -6727,24 +6799,32 @@ impl Qwen4Engine {
                 if (stage_mask & 4) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_a);
                     enc.dispatchThreadgroups_threadsPerThreadgroup(
-                        mtl_size(if is_linear { 1536 } else { 1232 }, 1, 1),
+                        mtl_size(
+                            if is_linear {
+                                (dn_qkv_dim + dn_v_dim) / 8
+                            } else {
+                                (fa_qraw_dim + 1664) / 8
+                            },
+                            1,
+                            1,
+                        ),
                         mtl_size(256, 1, 1),
                     );
                     if is_linear {
                         enc.setComputePipelineState(&self.spec_fast.stage_a_ab);
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, 1, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((dn_nv / 8) * 2, 1, 1), mtl_size(256, 1, 1));
                     }
                     self.ctx.barrier_dispatch(enc);
                 }
                 if (stage_mask & 8) != 0 {
                     if is_linear {
                         enc.setComputePipelineState(&self.spec_fast.stage_b_dn);
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(64, 1, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dn_nv * 2, 1, 1), mtl_size(256, 1, 1));
                         self.ctx.barrier_dispatch(enc);
                     } else {
                         enc.setComputePipelineState(&self.spec_fast.stage_b_fa_prep);
                         enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size(18 * b + 2, 1, 1),
+                            mtl_size((fa_nh + 2) * b + 2, 1, 1),
                             mtl_size(256, 1, 1),
                         );
                         self.ctx.barrier_dispatch(enc);
@@ -6761,19 +6841,19 @@ impl Qwen4Engine {
                             self.ctx.barrier_dispatch(enc);
                         }
                         enc.setComputePipelineState(&self.spec_fast.stage_b_fa_attn);
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(16 * b, 1, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_nh * b, 1, 1), mtl_size(256, 1, 1));
                         self.ctx.barrier_dispatch(enc);
                     }
                 }
                 if (stage_mask & 16) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_c);
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_dim / 8, 1, 1), mtl_size(256, 1, 1));
                     self.ctx.barrier_dispatch(enc);
                 }
             } else {
                 if (stage_mask & 32) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_d_router);
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(33, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(router_t8, 1, 1), mtl_size(256, 1, 1));
                     self.ctx.barrier_dispatch(enc);
                     enc.setComputePipelineState(&self.spec_fast.stage_e_dedup);
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
@@ -6801,7 +6881,7 @@ impl Qwen4Engine {
                 }
                 if (stage_mask & 256) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_h_reduce);
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8 * b, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h_dim * b + 255) / 256, 1, 1), mtl_size(256, 1, 1));
                     self.ctx.barrier_dispatch(enc);
                 }
             }
@@ -6832,6 +6912,16 @@ impl Qwen4Engine {
         let num_layers = self.exec_layers.len();
         let total_steps = num_layers * 2;
         let moe_ind_base = self.spec.moe_meta.gpuAddress();
+        let h_dim = self.cfg.hidden_size;
+        let hc_dim = self.cfg.hc_dim();
+        let hc_lr = self.cfg.hc_lowrank;
+        let hc_down_out = self.cfg.hc_down_out_rows();
+        let fa_nh = self.cfg.num_attention_heads;
+        let fa_qraw_dim = self.cfg.fa_qraw_dim();
+        let dn_nv = self.cfg.linear_num_value_heads;
+        let dn_v_dim = self.cfg.dn_v_dim();
+        let dn_qkv_dim = self.cfg.dn_qkv_dim();
+        let router_t8 = (self.cfg.num_experts + 1 + 7) / 8;
 
         for step in 0..=total_steps {
             let is_final = step == total_steps;
@@ -6844,7 +6934,7 @@ impl Qwen4Engine {
 
             if !is_final && !is_mlp && lw.ple.is_some() && (stage_mask & 1) != 0 {
                 enc.setComputePipelineState(&self.spec_fast.ple_proj);
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1280, 1, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((hc_dim + h_dim) / 8, 1, 1), mtl_size(256, 1, 1));
                 self.ctx.barrier_dispatch(enc);
                 enc.setComputePipelineState(&self.spec_fast.ms_ple_conv);
                 let ple_y = spec_groups.unwrap_or(b);
@@ -6858,12 +6948,12 @@ impl Qwen4Engine {
                 self.ctx.barrier_dispatch(enc);
                 enc.setComputePipelineState(&self.spec_fast.hc_down);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
-                    mtl_size(if is_final { 32 } else { 33 }, 4, 1),
+                    mtl_size(if is_final { (hc_lr + 7) / 8 } else { (hc_down_out + 7) / 8 }, 4, 1),
                     mtl_size(256, 1, 1),
                 );
                 self.ctx.barrier_dispatch(enc);
                 enc.setComputePipelineState(&self.spec_fast.hc_up);
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_dim / 8, 1, 1), mtl_size(256, 1, 1));
                 self.ctx.barrier_dispatch(enc);
             }
 
@@ -6876,12 +6966,20 @@ impl Qwen4Engine {
                 if (stage_mask & 4) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_a);
                     enc.dispatchThreadgroups_threadsPerThreadgroup(
-                        mtl_size(if is_linear { 1536 } else { 1232 }, 1, 1),
+                        mtl_size(
+                            if is_linear {
+                                (dn_qkv_dim + dn_v_dim) / 8
+                            } else {
+                                (fa_qraw_dim + 1664) / 8
+                            },
+                            1,
+                            1,
+                        ),
                         mtl_size(256, 1, 1),
                     );
                     if is_linear {
                         enc.setComputePipelineState(&self.spec_fast.stage_a_ab);
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8, 1, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((dn_nv / 8) * 2, 1, 1), mtl_size(256, 1, 1));
                     }
                     self.ctx.barrier_dispatch(enc);
                 }
@@ -6889,7 +6987,7 @@ impl Qwen4Engine {
                     if is_linear {
                         let dn_y = spec_groups.unwrap_or(b);
                         enc.setComputePipelineState(&self.spec_fast.ms_stage_b_dn);
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(64, dn_y, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dn_nv * 2, dn_y, 1), mtl_size(256, 1, 1));
                         self.ctx.barrier_dispatch(enc);
                         if spec_groups.is_none() {
                             enc.setComputePipelineState(&self.spec_fast.ms_stage_b_dn_qk);
@@ -6899,7 +6997,7 @@ impl Qwen4Engine {
                     } else {
                         enc.setComputePipelineState(&self.spec_fast.ms_stage_b_fa_prep);
                         enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            mtl_size(18 * b + 2, 1, 1),
+                            mtl_size((fa_nh + 2) * b + 2, 1, 1),
                             mtl_size(256, 1, 1),
                         );
                         self.ctx.barrier_dispatch(enc);
@@ -6916,19 +7014,19 @@ impl Qwen4Engine {
                             self.ctx.barrier_dispatch(enc);
                         }
                         enc.setComputePipelineState(&self.spec_fast.ms_stage_b_fa_attn);
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(16 * b, 1, 1), mtl_size(256, 1, 1));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_nh * b, 1, 1), mtl_size(256, 1, 1));
                         self.ctx.barrier_dispatch(enc);
                     }
                 }
                 if (stage_mask & 16) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_c);
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(h_dim / 8, 1, 1), mtl_size(256, 1, 1));
                     self.ctx.barrier_dispatch(enc);
                 }
             } else {
                 if (stage_mask & 32) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_d_router);
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(33, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(router_t8, 1, 1), mtl_size(256, 1, 1));
                     self.ctx.barrier_dispatch(enc);
                     enc.setComputePipelineState(&self.spec_fast.stage_e_dedup);
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
@@ -6956,7 +7054,7 @@ impl Qwen4Engine {
                 }
                 if (stage_mask & 256) != 0 {
                     enc.setComputePipelineState(&self.spec_fast.stage_h_reduce);
-                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8 * b, 1, 1), mtl_size(256, 1, 1));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h_dim * b + 255) / 256, 1, 1), mtl_size(256, 1, 1));
                     self.ctx.barrier_dispatch(enc);
                 }
             }
@@ -6979,7 +7077,7 @@ impl Qwen4Engine {
         // 1. Non-mutating tree-aware PLE n-gram lookup for all B tokens!
         let t_ple = Instant::now();
         if let Some(ref pr) = self.ple_reader {
-            let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, b * HIDDEN_SIZE);
+            let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, b * self.cfg.hidden_size);
             pr.lookup_speculative_tree(tokens, tree_mode, dst);
         }
         self.last_ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
@@ -7113,9 +7211,12 @@ impl Qwen4Engine {
         let mut kv_v_caches = Vec::with_capacity(n_full);
         let mut idx_raw_k_caches = Vec::with_capacity(n_full);
         let mut idx_blk_k_caches = Vec::with_capacity(n_full);
+        let dn_qkv_dim = self.cfg.dn_qkv_dim();
+        let dn_nv = self.cfg.linear_num_value_heads;
+        let hc_dim = self.cfg.hc_dim();
         for _ in 0..n_lin {
-            dn_conv_states.push(self.ctx.alloc_shared(8192 * 4 * 4)?);
-            dn_rec_states.push(self.ctx.alloc_shared(32 * 128 * 128 * 4)?);
+            dn_conv_states.push(self.ctx.alloc_shared(dn_qkv_dim * 4 * 4)?);
+            dn_rec_states.push(self.ctx.alloc_shared(dn_nv * 128 * 128 * 4)?);
         }
         let tbl_bytes = (self.kv_max_pages * 8).max(64);
         let mut kv_k_pages: Vec<Vec<SharedKvPage>> = Vec::with_capacity(n_full);
@@ -7132,7 +7233,7 @@ impl Qwen4Engine {
             idx_blk_k_caches.push(self.ctx.alloc_shared(tbl_bytes)?);
             idx_pages.push(Vec::new());
         }
-        let ple_conv_state = self.ctx.alloc_shared(HC_DIM * 9 * 4)?;
+        let ple_conv_state = self.ctx.alloc_shared(hc_dim * 9 * 4)?;
         self.ctx.commit_residency();
 
         let zero_buf = |b: &Retained<ProtocolObject<dyn MTLBuffer>>| unsafe {
@@ -7320,10 +7421,12 @@ impl Qwen4Engine {
 
         // 1. Zero-copy mmap PLE n-gram lookup + advance per independent slot!
         let t_ple = Instant::now();
+        let h_dim = self.cfg.hidden_size;
+        let hc_dim = self.cfg.hc_dim();
         if let Some(ref mut pr) = self.ple_reader {
-            let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, b * HIDDEN_SIZE);
+            let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, b * h_dim);
             for (bi, &(slot, tok)) in active.iter().enumerate() {
-                let row = &mut dst[bi * HIDDEN_SIZE..(bi + 1) * HIDDEN_SIZE];
+                let row = &mut dst[bi * h_dim..(bi + 1) * h_dim];
                 if slot == 0 {
                     pr.lookup_and_advance(&[tok], row);
                 } else {
@@ -7491,7 +7594,7 @@ impl Qwen4Engine {
                     if m.has_last_h {
                         m.pending_sync.push((tok, m.last_h_cpu.clone()));
                     }
-                    m.set_last_h_from_buf(&self.spec.hidden_hc, bi * HC_DIM);
+                    m.set_last_h_from_buf(&self.spec.hidden_hc, bi * hc_dim);
                 }
                 p
             } else {
@@ -7619,8 +7722,9 @@ impl Qwen4Engine {
 
         // 1. Non-mutating PLE n-gram lookup for every token in every stream
         let t_ple = Instant::now();
+        let h_dim = self.cfg.hidden_size;
         if let Some(ref mut pr) = self.ple_reader {
-            let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, total_b * HIDDEN_SIZE);
+            let dst = buf_slice_mut::<f32>(&self.spec.ple_emb, total_b * h_dim);
             let mut bi = 0usize;
             for &(slot, toks) in groups {
                 let mut hist = if slot == 0 {
@@ -7629,7 +7733,7 @@ impl Qwen4Engine {
                     self.extra_slots[slot - 1].as_ref().unwrap().ple_history.clone()
                 };
                 for &tok in toks {
-                    let row = &mut dst[bi * HIDDEN_SIZE..(bi + 1) * HIDDEN_SIZE];
+                    let row = &mut dst[bi * h_dim..(bi + 1) * h_dim];
                     pr.lookup_and_advance_with_history(&mut hist, tok, row);
                     bi += 1;
                 }
@@ -7819,6 +7923,10 @@ impl Qwen4Engine {
         }
         let n_lin = self.num_exec_linear;
         let n_full = self.num_exec_full;
+        let dn_nv = self.cfg.linear_num_value_heads;
+        let dn_qkv_dim = self.cfg.dn_qkv_dim();
+        let hc_dim = self.cfg.hc_dim();
+        let h_dim = self.cfg.hidden_size;
         let lin_desc_bytes = std::mem::size_of::<Q4CommitLinearDesc>();
         let full_desc_bytes = std::mem::size_of::<Q4CommitFullDesc>();
         let qkv_base = self.spec.replay_qkv.gpuAddress();
@@ -7889,8 +7997,8 @@ impl Qwen4Engine {
                                 dt_bias,
                                 conv_state: cs,
                                 rec_state: rs,
-                                replay_qkv: qkv_base + (li * 8 * 8192 * 4) as u64,
-                                replay_ab: ab_base + (li * 8 * 64 * 4) as u64,
+                                replay_qkv: qkv_base + (li * QWEN4_MAX_SPEC_B * dn_qkv_dim * 4) as u64,
+                                replay_ab: ab_base + (li * QWEN4_MAX_SPEC_B * (dn_nv * 2) * 4) as u64,
                             };
                             li += 1;
                         }
@@ -7937,7 +8045,7 @@ impl Qwen4Engine {
             self.ctx.bind_buf(&self.spec.commit_descs, d_off, 0);
             self.ctx.bind_buf(&self.spec.commit_args, a_off, 1);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(32, n_lin, 1), mtl_size(256, 1, 1));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dn_nv, n_lin, 1), mtl_size(256, 1, 1));
         }
         self.ctx.barrier_dispatch(&enc);
 
@@ -7963,7 +8071,7 @@ impl Qwen4Engine {
             self.ctx.bind_buf(ple_buf, 0, 1);
             self.ctx.bind_buf(&self.spec.commit_args, a_off, 2);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 256, 1, 1), mtl_size(256, 1, 1));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(hc_dim / 256, 1, 1), mtl_size(256, 1, 1));
         }
         if n_full > 0 {
             enc.setComputePipelineState(&self.p_spec_commit_fa_tree);
@@ -8014,7 +8122,7 @@ impl Qwen4Engine {
                     pr.advance_history(&accepted[..n_acc]);
                 } else {
                     let ex = self.extra_slots[slot - 1].as_mut().unwrap();
-                    let mut tmp = [0.0f32; HIDDEN_SIZE];
+                    let mut tmp = vec![0.0f32; h_dim];
                     for &tok in &accepted[..n_acc] {
                         pr.lookup_and_advance_with_history(&mut ex.ple_history, tok, &mut tmp);
                     }
@@ -8117,10 +8225,13 @@ impl Qwen4Engine {
         };
 
         // Compact non-contiguous tree taps on CPU before opening the fused Metal 4 CB
+        let h_dim = self.cfg.hidden_size;
+        let hc_dim = self.cfg.hc_dim();
+        let dn_nv = self.cfg.linear_num_value_heads;
         if self.dflash2.is_some() {
             let need_compact = path_slots.iter().take(n).enumerate().any(|(i, &s)| s != i);
             if need_compact {
-                let row_elems = 5 * HIDDEN_SIZE;
+                let row_elems = 5 * h_dim;
                 let max_slot = path_slots.iter().take(n).copied().max().unwrap_or(0);
                 let src_copy =
                     buf_slice::<f32>(&self.spec.df_taps, (max_slot + 1) * row_elems).to_vec();
@@ -8141,7 +8252,7 @@ impl Qwen4Engine {
         self.ctx.bind_buf(&self.spec.commit_args, 0, 1);
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            mtl_size(32, self.num_exec_linear, 1),
+            mtl_size(dn_nv, self.num_exec_linear, 1),
             mtl_size(256, 1, 1),
         );
         self.ctx.barrier_dispatch(&enc);
@@ -8163,7 +8274,7 @@ impl Qwen4Engine {
         self.ctx.bind_buf(&self.ple_conv_state, 0, 1);
         self.ctx.bind_buf(&self.spec.commit_args, 0, 2);
         enc.setArgumentTable(Some(&self.ctx.arg_table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(8192 / 256, 1, 1), mtl_size(256, 1, 1));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(hc_dim / 256, 1, 1), mtl_size(256, 1, 1));
 
         // 3. When tree_mode != 0, compact alt-branch FullAttn KV/QSA & finalize any completed QSA block!
         if tree_mode != 0 && self.num_exec_full > 0 {
@@ -8222,7 +8333,7 @@ impl Qwen4Engine {
         // 5. Sync accepted path into MTP (if used_mtp, slot 0 was already synced at d=0 of mtp_draft_chain!)
         if let Some(ref mut m) = self.mtp {
             let max_slot = path_slots.iter().take(n).copied().max().unwrap_or(0);
-            let h_all = buf_slice::<f32>(&self.spec.hidden_hc, (max_slot + 1) * HC_DIM);
+            let h_all = buf_slice::<f32>(&self.spec.hidden_hc, (max_slot + 1) * hc_dim);
             if !used_mtp && m.has_last_h {
                 m.pending_sync.push((accepted_toks[0], m.last_h_cpu.clone()));
             }
@@ -8230,11 +8341,11 @@ impl Qwen4Engine {
                 let prev_slot = path_slots[i - 1];
                 m.pending_sync.push((
                     accepted_toks[i],
-                    h_all[prev_slot * HC_DIM..(prev_slot + 1) * HC_DIM].to_vec(),
+                    h_all[prev_slot * hc_dim..(prev_slot + 1) * hc_dim].to_vec(),
                 ));
             }
             let last_slot = path_slots[n - 1];
-            m.set_last_h_from_buf(&self.spec.hidden_hc, last_slot * HC_DIM);
+            m.set_last_h_from_buf(&self.spec.hidden_hc, last_slot * hc_dim);
         }
         if did_draft {
             Ok(self.dflash2.as_ref().map(|df| df.read_draft_output()))
@@ -11452,5 +11563,411 @@ mod tests {
             max_err < 3e-3,
             "q4_fa_attn_batch Q4 KV mismatch vs CPU dequantized reference: max_err={max_err:.6}"
         );
+    }
+
+    #[test]
+    fn qwen4_125b_a6b_geometry_compiles_and_matches_fp32_reference() {
+        // Real Qwen3.8-Flash-Next (125B-A6B) architecture geometry:
+        // H=2560, HC=10240, LR=320, E=512, top_k=10 (11 slots), I=640,
+        // FA NH=24/2 (GQA-12, Q_CHUNKS=2), DN NV=48/16 (K_RATIO=3), L=48.
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("sinter_test_q4_125b_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+              "model_type": "qwen4_exp",
+              "eos_token_id": [248046, 248044],
+              "quantization": { "bits": 4, "group_size": 64 },
+              "text_config": {
+                "model_type": "qwen4_exp_text",
+                "vocab_size": 248320,
+                "hidden_size": 2560,
+                "num_hidden_layers": 48,
+                "full_attention_interval": 4,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "rms_norm_eps": 1e-6,
+                "eos_token_id": 248044,
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "moe_intermediate_size": 640,
+                "shared_expert_intermediate_size": 640,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "output_gate_type": "sigmoid",
+                "hc_count": 4,
+                "hc_lowrank": 320,
+                "ple_layer_ids": [2]
+              }
+            }"#,
+        )
+        .unwrap();
+        let cfg = Qwen4Config::from_dir(&dir).expect("parse 125B-A6B config");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let hdr = cfg.shader_header();
+        let lib = ctx
+            .compile_library(&format!("{hdr}{QWEN4_SHADER}"))
+            .expect("compile qwen4.metal for 125B-A6B");
+        let spec_lib = ctx
+            .compile_library(&format!("{hdr}{QWEN4_SPEC_SHADER}"))
+            .expect("compile qwen4_spec.metal for 125B-A6B");
+
+        // 1. Instantiate ALL persistent + standalone + prefill pipelines to prove TG-SRAM & register bounds!
+        let _p_pers = ctx.make_pipeline(&lib, "qwen4_persistent_step", true, Some(256)).expect("qwen4_persistent_step 125B");
+        let _p_spec = ctx.make_pipeline(&spec_lib, "qwen4_persistent_verify_b5", true, Some(256)).expect("qwen4_persistent_verify_b5 125B");
+        let _p_ms = ctx.make_pipeline(&spec_lib, "qwen4_persistent_multi_slot", true, Some(256)).expect("qwen4_persistent_multi_slot 125B");
+        for name in [
+            "q4s_embed", "q4s_ple_proj", "q4s_ple_conv", "q4s_hc_norm", "q4s_hc_down", "q4s_hc_up",
+            "q4s_stage_a", "q4s_stage_a_ab", "q4s_stage_b_dn", "q4s_stage_b_fa_prep",
+            "q4s_stage_b_fa_attn", "q4s_stage_c", "q4s_stage_d_router", "q4s_stage_e_dedup",
+            "q4s_stage_f_moe_gu", "q4s_stage_g_moe_dn", "q4s_stage_h_reduce", "q4s_final_half",
+            "q4s_ms_ple_conv", "q4s_ms_stage_b_dn", "q4s_ms_stage_b_dn_qk",
+            "q4s_ms_stage_b_fa_prep", "q4s_ms_stage_b_fa_attn",
+        ] {
+            ctx.make_pipeline(&spec_lib, name, false, None)
+                .unwrap_or_else(|e| panic!("125B pipeline `{name}` failed: {e}"));
+        }
+
+        let p_qk = ctx.make_pipeline(&lib, "q4_fa_qk_rope_batch", false, None).unwrap();
+        let p_attn = ctx.make_pipeline(&lib, "q4_fa_attn_batch", false, None).unwrap();
+        let p_route = ctx.make_pipeline(&lib, "q4_moe_route_batch", false, None).unwrap();
+        let p_bucket = ctx.make_pipeline(&lib, "q4_moe_bucket_build", false, None).unwrap();
+        let p_dn = ctx.make_pipeline(&lib, "q4_deltanet_batch", false, None).unwrap();
+        let p_hc_silu = ctx.make_pipeline(&lib, "q4_hc_silu_inject_batch", false, None).unwrap();
+        let p_hc_comb = ctx.make_pipeline(&lib, "q4_hc_combine_batch", false, None).unwrap();
+
+        let mut rng: u64 = 0x125b_a6b0_cafe_babe;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 2.0
+        };
+
+        // 2. Verify GQA-12 (NH=24, NKV=2, 2 Q-chunks/KV head) FlashAttention-2 vs exact FP32 CPU reference!
+        let b_fa: usize = 12;
+        let fa_nh = cfg.num_attention_heads; // 24
+        let fa_q_dim = cfg.fa_q_dim();       // 6144
+        let fa_qraw_dim = cfg.fa_qraw_dim(); // 12288
+        let page_bytes = 2 * QWEN4_KV_PAGE_TOKENS * 256 * 2;
+        let b_qraw = ctx.alloc_shared(b_fa * fa_qraw_dim * 4).unwrap();
+        let b_kraw = ctx.alloc_shared(b_fa * 512 * 4).unwrap();
+        let b_vraw = ctx.alloc_shared(b_fa * 512 * 4).unwrap();
+        let b_qnorm = ctx.alloc_shared(256 * 4).unwrap();
+        let b_knorm = ctx.alloc_shared(256 * 4).unwrap();
+        let b_qrope = ctx.alloc_shared(b_fa * fa_q_dim * 4).unwrap();
+        let b_out = ctx.alloc_shared(b_fa * fa_q_dim * 4).unwrap();
+        let b_out_f16 = ctx.alloc_shared(b_fa * fa_q_dim * 2).unwrap();
+        let k_page = ctx.alloc_shared(page_bytes).unwrap();
+        let v_page = ctx.alloc_shared(page_bytes).unwrap();
+        let b_ktbl = ctx.alloc_shared(64).unwrap();
+        let b_vtbl = ctx.alloc_shared(64).unwrap();
+        let b_args_fa = ctx.alloc_shared(64).unwrap();
+        let b_mrope = ctx.alloc_shared(16).unwrap();
+
+        // 3. Verify 512-expert Top-10 router + bucket_build (E=512, top_k=10, slots=11) vs FP32 CPU!
+        let b_moe: usize = 16;
+        let num_exp = cfg.num_experts; // 512
+        let top_k = cfg.top_k;         // 10
+        let num_slots = cfg.num_slots(); // 11
+        let b_router_out = ctx.alloc_shared(b_moe * (num_exp + 1) * 4).unwrap();
+        let b_top_ids = ctx.alloc_shared(b_moe * top_k * 4).unwrap();
+        let b_top_w = ctx.alloc_shared(b_moe * num_slots * 4).unwrap();
+        let b_exp_counts = ctx.alloc_shared(num_exp * 4).unwrap();
+        let b_exp_offsets = ctx.alloc_shared(num_exp * 4).unwrap();
+        let b_bucket_tok = ctx.alloc_shared(b_moe * top_k * 4).unwrap();
+        let b_bucket_slot = ctx.alloc_shared(b_moe * top_k * 4).unwrap();
+        let b_moe_tiles = ctx.alloc_shared(16384).unwrap();
+        let b_moe_ind = ctx.alloc_shared(64).unwrap();
+        let b_args_moe = ctx.alloc_shared(64).unwrap();
+
+        // 4. Verify DeltaNet 48V/16K (K_RATIO=3, QKV=10240, V=6144) vs FP32 CPU!
+        let b_dn: usize = 6;
+        let dn_nv = cfg.linear_num_value_heads; // 48
+        let dn_qkv_dim = cfg.dn_qkv_dim();      // 10240
+        let dn_v_dim = cfg.dn_v_dim();          // 6144
+        let b_dn_qkv = ctx.alloc_shared(b_dn * dn_qkv_dim * 4).unwrap();
+        let b_dn_a = ctx.alloc_shared(b_dn * dn_nv * 4).unwrap();
+        let b_dn_b = ctx.alloc_shared(b_dn * dn_nv * 4).unwrap();
+        let b_dn_alog = ctx.alloc_shared(dn_nv * 4).unwrap();
+        let b_dn_dt = ctx.alloc_shared(dn_nv * 4).unwrap();
+        let b_dn_s = ctx.alloc_shared_zeroed(dn_nv * 128 * 128 * 4).unwrap();
+        let b_dn_out = ctx.alloc_shared(b_dn * dn_v_dim * 4).unwrap();
+        let b_args_dn = ctx.alloc_shared(64).unwrap();
+
+        // 5. Verify HC lowrank=320 / H=2560 / HC=10240 silu_inject + combine vs FP32 CPU!
+        let b_hc: usize = 4;
+        let h_dim = cfg.hidden_size;           // 2560
+        let hc_dim = cfg.hc_dim();             // 10240
+        let hc_lr = cfg.hc_lowrank;            // 320
+        let hc_down_out = cfg.hc_down_out_rows(); // 324
+        let b_hc_down = ctx.alloc_shared(b_hc * hc_down_out * 4).unwrap();
+        let b_hc_w_low = ctx.alloc_shared(b_hc * hc_lr * 2).unwrap();
+        let b_hc_inj = ctx.alloc_shared(b_hc * 4 * 4).unwrap();
+        let b_hc_w_up = ctx.alloc_shared(b_hc * hc_dim * 4).unwrap();
+        let b_hc_normed = ctx.alloc_shared(b_hc * hc_dim * 4).unwrap();
+        let b_hc_xin = ctx.alloc_shared(b_hc * h_dim * 4).unwrap();
+        let b_hc_xin_f16 = ctx.alloc_shared(b_hc * h_dim * 2).unwrap();
+        let b_args_hc1 = ctx.alloc_shared(64).unwrap();
+        let b_args_hc2 = ctx.alloc_shared(64).unwrap();
+
+        ctx.commit_residency();
+
+        // Populate inputs
+        let qraw_cpu: Vec<f32> = (0..b_fa * fa_qraw_dim).map(|_| next_f()).collect();
+        let kraw_cpu: Vec<f32> = (0..b_fa * 512).map(|_| next_f()).collect();
+        let vraw_cpu: Vec<f32> = (0..b_fa * 512).map(|_| next_f()).collect();
+        let qnorm_cpu: Vec<f32> = (0..256).map(|_| 0.8 + next_f() * 0.2).collect();
+        let knorm_cpu: Vec<f32> = (0..256).map(|_| 0.8 + next_f() * 0.2).collect();
+        buf_slice_mut::<f32>(&b_qraw, qraw_cpu.len()).copy_from_slice(&qraw_cpu);
+        buf_slice_mut::<f32>(&b_kraw, kraw_cpu.len()).copy_from_slice(&kraw_cpu);
+        buf_slice_mut::<f32>(&b_vraw, vraw_cpu.len()).copy_from_slice(&vraw_cpu);
+        buf_slice_mut::<f32>(&b_qnorm, 256).copy_from_slice(&qnorm_cpu);
+        buf_slice_mut::<f32>(&b_knorm, 256).copy_from_slice(&knorm_cpu);
+        buf_slice_mut::<u64>(&b_ktbl, 1)[0] = k_page.gpuAddress();
+        buf_slice_mut::<u64>(&b_vtbl, 1)[0] = v_page.gpuAddress();
+        buf_slice_mut::<BatchArgs>(&b_args_fa, 1)[0] = BatchArgs {
+            b: b_fa as u32, m: fa_q_dim as u32, k: 256, pos0: 0, max_seq: 256, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+
+        let router_cpu: Vec<f32> = (0..b_moe * (num_exp + 1)).map(|_| next_f() * 3.0).collect();
+        buf_slice_mut::<f32>(&b_router_out, router_cpu.len()).copy_from_slice(&router_cpu);
+        buf_slice_mut::<BatchArgs>(&b_args_moe, 1)[0] = BatchArgs {
+            b: b_moe as u32, m: num_exp as u32, k: top_k as u32, pos0: 0, max_seq: 256, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+
+        let dn_qkv_cpu: Vec<f32> = (0..b_dn * dn_qkv_dim).map(|_| next_f() * 0.5).collect();
+        let dn_a_cpu: Vec<f32> = (0..b_dn * dn_nv).map(|_| next_f() * 0.5).collect();
+        let dn_b_cpu: Vec<f32> = (0..b_dn * dn_nv).map(|_| next_f() * 0.5).collect();
+        let dn_alog_cpu: Vec<f32> = (0..dn_nv).map(|_| -1.0 + next_f() * 0.3).collect();
+        let dn_dt_cpu: Vec<f32> = (0..dn_nv).map(|_| next_f() * 0.2).collect();
+        buf_slice_mut::<f32>(&b_dn_qkv, dn_qkv_cpu.len()).copy_from_slice(&dn_qkv_cpu);
+        buf_slice_mut::<f32>(&b_dn_a, dn_a_cpu.len()).copy_from_slice(&dn_a_cpu);
+        buf_slice_mut::<f32>(&b_dn_b, dn_b_cpu.len()).copy_from_slice(&dn_b_cpu);
+        buf_slice_mut::<f32>(&b_dn_alog, dn_alog_cpu.len()).copy_from_slice(&dn_alog_cpu);
+        buf_slice_mut::<f32>(&b_dn_dt, dn_dt_cpu.len()).copy_from_slice(&dn_dt_cpu);
+        buf_slice_mut::<BatchArgs>(&b_args_dn, 1)[0] = BatchArgs {
+            b: b_dn as u32, m: dn_v_dim as u32, k: h_dim as u32, pos0: 0, max_seq: 256, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+
+        let hc_down_cpu: Vec<f32> = (0..b_hc * hc_down_out).map(|_| next_f()).collect();
+        let hc_w_up_cpu: Vec<f32> = (0..b_hc * hc_dim).map(|_| next_f()).collect();
+        let hc_normed_cpu: Vec<f32> = (0..b_hc * hc_dim).map(|_| next_f()).collect();
+        buf_slice_mut::<f32>(&b_hc_down, hc_down_cpu.len()).copy_from_slice(&hc_down_cpu);
+        buf_slice_mut::<f32>(&b_hc_w_up, hc_w_up_cpu.len()).copy_from_slice(&hc_w_up_cpu);
+        buf_slice_mut::<f32>(&b_hc_normed, hc_normed_cpu.len()).copy_from_slice(&hc_normed_cpu);
+        buf_slice_mut::<BatchArgs>(&b_args_hc1, 1)[0] = BatchArgs {
+            b: b_hc as u32, m: hc_down_out as u32, k: hc_lr as u32, pos0: 0, max_seq: 256, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+        buf_slice_mut::<BatchArgs>(&b_args_hc2, 1)[0] = BatchArgs {
+            b: b_hc as u32, m: h_dim as u32, k: hc_dim as u32, pos0: 0, max_seq: 256, eps: 1e-6, add_residual: 0, _pad: 0,
+        };
+
+        // Run all 125B-A6B kernels in one Metal 4 command buffer!
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+
+        // FA GQA-12 (2 Q-chunks/KV head -> fa_x_tgs = 4)
+        enc.setComputePipelineState(&p_qk);
+        ctx.bind_buf(&b_qraw, 0, 0); ctx.bind_buf(&b_kraw, 0, 1); ctx.bind_buf(&b_vraw, 0, 2);
+        ctx.bind_buf(&b_qnorm, 0, 3); ctx.bind_buf(&b_knorm, 0, 4); ctx.bind_buf(&b_qrope, 0, 5);
+        ctx.bind_buf(&b_ktbl, 0, 6); ctx.bind_buf(&b_vtbl, 0, 7); ctx.bind_buf(&b_args_fa, 0, 8);
+        ctx.bind_buf(&b_mrope, 0, 9);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_nh + 2, b_fa, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        let fa_x_tgs = 2 * ((fa_nh / 2) + 7) / 8;
+        assert_eq!(fa_x_tgs, 4);
+        enc.setComputePipelineState(&p_attn);
+        ctx.bind_buf(&b_qrope, 0, 0); ctx.bind_buf(&b_qraw, 0, 1);
+        ctx.bind_buf(&b_ktbl, 0, 2); ctx.bind_buf(&b_vtbl, 0, 3);
+        ctx.bind_buf(&b_out, 0, 4); ctx.bind_buf(&b_args_fa, 0, 5); ctx.bind_buf(&b_out_f16, 0, 6);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(fa_x_tgs, (b_fa + 3) / 4, 1), mtl_size(256, 1, 1));
+
+        // 512-expert Top-10 router + bucket build
+        enc.setComputePipelineState(&p_route);
+        ctx.bind_buf(&b_router_out, 0, 0); ctx.bind_buf(&b_top_ids, 0, 1);
+        ctx.bind_buf(&b_top_w, 0, 2); ctx.bind_buf(&b_args_moe, 0, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b_moe, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_bucket);
+        ctx.bind_buf(&b_top_ids, 0, 0); ctx.bind_buf(&b_exp_counts, 0, 1);
+        ctx.bind_buf(&b_exp_offsets, 0, 2); ctx.bind_buf(&b_bucket_tok, 0, 3);
+        ctx.bind_buf(&b_bucket_slot, 0, 4); ctx.bind_buf(&b_args_moe, 0, 5);
+        ctx.bind_buf(&b_moe_tiles, 0, 6); ctx.bind_buf(&b_moe_ind, 0, 7);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+
+        // DeltaNet 48V/16K (K_RATIO=3)
+        enc.setComputePipelineState(&p_dn);
+        ctx.bind_buf(&b_dn_qkv, 0, 0); ctx.bind_buf(&b_dn_a, 0, 1); ctx.bind_buf(&b_dn_b, 0, 2);
+        ctx.bind_buf(&b_dn_alog, 0, 3); ctx.bind_buf(&b_dn_dt, 0, 4); ctx.bind_buf(&b_dn_s, 0, 5);
+        ctx.bind_buf(&b_dn_out, 0, 6); ctx.bind_buf(&b_args_dn, 0, 7);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(dn_nv * 4, 1, 1), mtl_size(256, 1, 1));
+
+        // HC lowrank=320 silu_inject + H=2560 combine
+        enc.setComputePipelineState(&p_hc_silu);
+        ctx.bind_buf(&b_hc_down, 0, 0); ctx.bind_buf(&b_hc_w_low, 0, 1);
+        ctx.bind_buf(&b_hc_inj, 0, 2); ctx.bind_buf(&b_args_hc1, 0, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b_hc, 1, 1), mtl_size(256, 1, 1));
+
+        enc.setComputePipelineState(&p_hc_comb);
+        ctx.bind_buf(&b_hc_w_up, 0, 0); ctx.bind_buf(&b_hc_normed, 0, 1);
+        ctx.bind_buf(&b_hc_xin, 0, 2); ctx.bind_buf(&b_args_hc2, 0, 3); ctx.bind_buf(&b_hc_xin_f16, 0, 4);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h_dim / 4 + 255) / 256, b_hc, 1), mtl_size(256, 1, 1));
+
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        // Check A: GQA-12 FlashAttention-2 across ALL 24 Q heads (specifically verifying heads 8..11 and 20..23 in chunk 1!)
+        let qrope_gpu = buf_slice::<f32>(&b_qrope, b_fa * fa_q_dim);
+        let out_gpu = buf_slice::<f32>(&b_out, b_fa * fa_q_dim);
+        let kp_f16 = buf_slice::<u16>(&k_page, 2 * QWEN4_KV_PAGE_TOKENS * 256);
+        let vp_f16 = buf_slice::<u16>(&v_page, 2 * QWEN4_KV_PAGE_TOKENS * 256);
+        let mut fa_max_err = 0.0f32;
+        for tok in [0usize, 5, 11] {
+            for hq in 0..fa_nh {
+                let hkv = hq / 12;
+                let mut scores = vec![0.0f32; tok + 1];
+                let mut mv = f32::NEG_INFINITY;
+                for t in 0..=tok {
+                    let mut s = 0.0f32;
+                    for d in 0..256 {
+                        let kv = f16_to_f32(kp_f16[(hkv * 256 + t) * 256 + d]);
+                        s += qrope_gpu[tok * fa_q_dim + hq * 256 + d] * kv;
+                    }
+                    s *= 0.0625;
+                    scores[t] = s;
+                    mv = mv.max(s);
+                }
+                let mut lv = 0.0f32;
+                for s in &mut scores { *s = (*s - mv).exp(); lv += *s; }
+                for d in 0..256 {
+                    let mut acc = 0.0f32;
+                    for t in 0..=tok {
+                        let vv = f16_to_f32(vp_f16[(hkv * 256 + t) * 256 + d]);
+                        acc += (scores[t] / lv) * vv;
+                    }
+                    let gate = 1.0f32 / (1.0f32 + (-qraw_cpu[tok * fa_qraw_dim + hq * 512 + 256 + d]).exp());
+                    let exp_v = acc * gate;
+                    let got = out_gpu[tok * fa_q_dim + hq * 256 + d];
+                    fa_max_err = fa_max_err.max((got - exp_v).abs());
+                }
+            }
+        }
+        assert!(fa_max_err < 2e-3, "125B GQA-12 FA mismatch: max_err={fa_max_err:.6}");
+
+        // Check B: 512-expert Top-10 router + indirect MoE tile grid (ind_f[0]=640/32=20, ind_g[0]=2560/32=80)
+        let top_ids_gpu = buf_slice::<u32>(&b_top_ids, b_moe * top_k);
+        let top_w_gpu = buf_slice::<f32>(&b_top_w, b_moe * num_slots);
+        let moe_ind_gpu = buf_slice::<u32>(&b_moe_ind, 8);
+        assert_eq!(moe_ind_gpu[0], (cfg.moe_intermediate_size / 32) as u32); // 20
+        assert_eq!(moe_ind_gpu[4], (cfg.hidden_size / 32) as u32);           // 80
+        let mut route_max_err = 0.0f32;
+        for bi in 0..b_moe {
+            let row = &router_cpu[bi * (num_exp + 1)..(bi + 1) * (num_exp + 1)];
+            let mut pairs: Vec<(usize, f32)> = (0..num_exp).map(|e| (e, row[e])).collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let m0 = pairs[0].1;
+            let exps: Vec<f32> = pairs[..top_k].iter().map(|&(_, v)| (v - m0).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for k in 0..top_k {
+                assert_eq!(top_ids_gpu[bi * top_k + k] as usize, pairs[k].0, "router id mismatch b={bi} k={k}");
+                route_max_err = route_max_err.max((top_w_gpu[bi * num_slots + k] - exps[k] / sum).abs());
+            }
+            let sh_exp = 1.0f32 / (1.0f32 + (-row[num_exp]).exp());
+            route_max_err = route_max_err.max((top_w_gpu[bi * num_slots + top_k] - sh_exp).abs());
+        }
+        assert!(route_max_err < 1e-5, "125B 512E top-10 router mismatch: max_err={route_max_err:.6}");
+
+        // Check C: DeltaNet 48V/16K (K_RATIO=3 -> hv=0,1,2 share hk=0; hv=45,46,47 share hk=15)
+        let dn_out_gpu = buf_slice::<f32>(&b_dn_out, b_dn * dn_v_dim);
+        let mut dn_max_err = 0.0f32;
+        for hv in [0usize, 1, 2, 3, 23, 45, 47] {
+            let hk = hv / 3;
+            let mut s_mat = vec![0.0f32; 128 * 128];
+            let neg_exp_a = -dn_alog_cpu[hv].exp();
+            let dtb = dn_dt_cpu[hv];
+            for bi in 0..b_dn {
+                let base = bi * dn_qkv_dim;
+                let mut q = [0.0f32; 128];
+                let mut k = [0.0f32; 128];
+                let mut v = [0.0f32; 128];
+                let mut qsq = 0.0f32;
+                let mut ksq = 0.0f32;
+                for d in 0..128 {
+                    q[d] = dn_qkv_cpu[base + hk * 128 + d];
+                    k[d] = dn_qkv_cpu[base + 2048 + hk * 128 + d];
+                    v[d] = dn_qkv_cpu[base + 4096 + hv * 128 + d];
+                    qsq += q[d] * q[d];
+                    ksq += k[d] * k[d];
+                }
+                let qs = (qsq / 128.0 + 1e-6).sqrt().recip() / 128.0;
+                let ks = (ksq / 128.0 + 1e-6).sqrt().recip() / 128.0f32.sqrt();
+                for d in 0..128 { q[d] *= qs; k[d] *= ks; }
+                let sp_in = dn_a_cpu[bi * dn_nv + hv] + dtb;
+                let sp = if sp_in > 20.0 { sp_in } else { (1.0 + sp_in.exp()).ln() };
+                let g = (neg_exp_a * sp).exp();
+                let beta = 1.0 / (1.0 + (-dn_b_cpu[bi * dn_nv + hv]).exp());
+                for dv in 0..128 {
+                    let row = &mut s_mat[dv * 128..(dv + 1) * 128];
+                    let mut kv_mem = 0.0f32;
+                    for dk in 0..128 {
+                        row[dk] *= g;
+                        kv_mem += row[dk] * k[dk];
+                    }
+                    let delta = (v[dv] - kv_mem) * beta;
+                    let mut ov = 0.0f32;
+                    for dk in 0..128 {
+                        row[dk] += k[dk] * delta;
+                        ov += row[dk] * q[dk];
+                    }
+                    let got = dn_out_gpu[bi * dn_v_dim + hv * 128 + dv];
+                    dn_max_err = dn_max_err.max((got - ov).abs());
+                }
+            }
+        }
+        assert!(dn_max_err < 1e-4, "125B DeltaNet 48V/16K mismatch: max_err={dn_max_err:.6}");
+
+        // Check D: HC lowrank=320 silu_inject (tail indices 256..320 + inject 320..324) + H=2560 combine
+        let hc_w_low_gpu = buf_slice::<u16>(&b_hc_w_low, b_hc * hc_lr);
+        let hc_inj_gpu = buf_slice::<f32>(&b_hc_inj, b_hc * 4);
+        let hc_xin_gpu = buf_slice::<f32>(&b_hc_xin, b_hc * h_dim);
+        let mut hc_max_err = 0.0f32;
+        for bi in 0..b_hc {
+            for r in 0..hc_lr {
+                let v = hc_down_cpu[bi * hc_down_out + r] * 0.25;
+                let exp_v = v / (1.0 + (-v).exp());
+                let got = f16_to_f32(hc_w_low_gpu[bi * hc_lr + r]);
+                hc_max_err = hc_max_err.max((got - exp_v).abs());
+            }
+            for s in 0..4 {
+                let v = hc_down_cpu[bi * hc_down_out + hc_lr + s] * 0.25;
+                let exp_v = 2.0 / (1.0 + (-v).exp());
+                hc_max_err = hc_max_err.max((hc_inj_gpu[bi * 4 + s] - exp_v).abs());
+            }
+            for j in 0..h_dim {
+                let mut acc = 0.0f32;
+                for s in 0..4 {
+                    let idx = bi * hc_dim + s * h_dim + j;
+                    let sig = 1.0 / (1.0 + (-hc_w_up_cpu[idx]).exp());
+                    acc += sig * hc_normed_cpu[idx];
+                }
+                hc_max_err = hc_max_err.max((hc_xin_gpu[bi * h_dim + j] - acc * 0.25).abs());
+            }
+        }
+        assert!(hc_max_err < 2e-3, "125B HC LR=320/H=2560 mismatch: max_err={hc_max_err:.6}");
     }
 }

@@ -882,6 +882,10 @@ impl Qwen36Engine {
     }
 
     pub fn load_with_kv_int8(model_dir: &Path, max_seq: usize, moe_3bit: bool, kv_int8: bool) -> Result<Self, String> {
+        Self::load_with_kv_mode(model_dir, max_seq, moe_3bit, kv_int8, false)
+    }
+
+    pub fn load_with_kv_mode(model_dir: &Path, max_seq: usize, moe_3bit: bool, kv_int8: bool, kv_q4: bool) -> Result<Self, String> {
         let gguf_opt = crate::gguf::resolve_gguf_file(model_dir);
         let (mut cfg, effective_moe_3bit) = if let Some(ref gp) = gguf_opt {
             let gf = crate::gguf::GgufFile::open(gp)?;
@@ -889,7 +893,8 @@ impl Qwen36Engine {
         } else {
             (ModelConfig::from_dir(model_dir)?, moe_3bit)
         };
-        cfg.kv_int8 = kv_int8;
+        cfg.kv_int8 = kv_int8 && !kv_q4;
+        cfg.kv_q4 = kv_q4;
         let mut ctx = Metal4Context::new()?;
         let def_hdr = cfg.shader_header(effective_moe_3bit);
         let qwen36_src = format!("{def_hdr}{QWEN36_SHADER}");
@@ -1090,7 +1095,9 @@ impl Qwen36Engine {
             });
         }
 
-        let kv_bytes = if cfg.kv_int8 {
+        let kv_bytes = if cfg.kv_q4 {
+            2 * max_seq * (128 + 32)
+        } else if cfg.kv_int8 {
             2 * max_seq * (256 + 4)
         } else {
             2 * max_seq * 256 * 2
@@ -1384,7 +1391,32 @@ impl Qwen36Engine {
         // Pack only [0..kv_len] for each of the 2 KV heads (FP16 or Int8 + scales)
         let mut kv_k = Vec::with_capacity(self.cfg.num_full_layers);
         let mut kv_v = Vec::with_capacity(self.cfg.num_full_layers);
-        if self.cfg.kv_int8 {
+        if self.cfg.kv_q4 {
+            let head_stride = self.max_seq * 128;
+            let head_copy = kv_len * 128;
+            let sc_base = 2 * self.max_seq * 128;
+            let sc_stride = self.max_seq * 32;
+            let sc_copy = kv_len * 32;
+            let snap_bytes = 2 * (head_copy + sc_copy);
+            for kv in &self.kv_caches {
+                let mut kb = vec![0u8; snap_bytes];
+                let mut vb = vec![0u8; snap_bytes];
+                if kv_len > 0 {
+                    unsafe {
+                        let ksrc = kv.k_cache.contents().as_ptr() as *const u8;
+                        let vsrc = kv.v_cache.contents().as_ptr() as *const u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(ksrc.add(h * head_stride), kb.as_mut_ptr().add(h * head_copy), head_copy);
+                            std::ptr::copy_nonoverlapping(vsrc.add(h * head_stride), vb.as_mut_ptr().add(h * head_copy), head_copy);
+                            std::ptr::copy_nonoverlapping(ksrc.add(sc_base + h * sc_stride), kb.as_mut_ptr().add(2 * head_copy + h * sc_copy), sc_copy);
+                            std::ptr::copy_nonoverlapping(vsrc.add(sc_base + h * sc_stride), vb.as_mut_ptr().add(2 * head_copy + h * sc_copy), sc_copy);
+                        }
+                    }
+                }
+                kv_k.push(kb);
+                kv_v.push(vb);
+            }
+        } else if self.cfg.kv_int8 {
             let head_stride = self.max_seq * 256;
             let head_copy = kv_len * 256;
             let sc_base = 2 * self.max_seq * 256;
@@ -1456,7 +1488,27 @@ impl Qwen36Engine {
                 std::ptr::copy_nonoverlapping(rv.as_ptr(), s.rec_state.contents().as_ptr() as *mut u8, rv.len());
             }
         }
-        if self.cfg.kv_int8 {
+        if self.cfg.kv_q4 {
+            let head_stride = self.max_seq * 128;
+            let head_copy = snap.kv_len * 128;
+            let sc_base = 2 * self.max_seq * 128;
+            let sc_stride = self.max_seq * 32;
+            let sc_copy = snap.kv_len * 32;
+            if snap.kv_len > 0 {
+                for (kv, (kb, vb)) in self.kv_caches.iter().zip(snap.kv_k.iter().zip(snap.kv_v.iter())) {
+                    unsafe {
+                        let kdst = kv.k_cache.contents().as_ptr() as *mut u8;
+                        let vdst = kv.v_cache.contents().as_ptr() as *mut u8;
+                        for h in 0..2 {
+                            std::ptr::copy_nonoverlapping(kb.as_ptr().add(h * head_copy), kdst.add(h * head_stride), head_copy);
+                            std::ptr::copy_nonoverlapping(vb.as_ptr().add(h * head_copy), vdst.add(h * head_stride), head_copy);
+                            std::ptr::copy_nonoverlapping(kb.as_ptr().add(2 * head_copy + h * sc_copy), kdst.add(sc_base + h * sc_stride), sc_copy);
+                            std::ptr::copy_nonoverlapping(vb.as_ptr().add(2 * head_copy + h * sc_copy), vdst.add(sc_base + h * sc_stride), sc_copy);
+                        }
+                    }
+                }
+            }
+        } else if self.cfg.kv_int8 {
             let head_stride = self.max_seq * 256;
             let head_copy = snap.kv_len * 256;
             let sc_base = 2 * self.max_seq * 256;
@@ -2332,7 +2384,9 @@ impl Qwen36Engine {
             dn_conv.push(self.ctx.alloc_shared_zeroed(8192 * 4 * 4)?);
             dn_rec.push(self.ctx.alloc_shared_zeroed(32 * 128 * 128 * 4)?);
         }
-        let kv_bytes = if self.cfg.kv_int8 {
+        let kv_bytes = if self.cfg.kv_q4 {
+            2 * self.max_seq * (128 + 32)
+        } else if self.cfg.kv_int8 {
             2 * self.max_seq * (256 + 4)
         } else {
             2 * self.max_seq * 256 * 2
@@ -2646,7 +2700,30 @@ impl Qwen36Engine {
 
         // Compact Full-Attention KV cache when an alt tree branch slot moves earlier (e.g. slot 3 -> pos+1 or pos+2)
         let start_pos = self.pos as usize;
-        if self.cfg.kv_int8 {
+        if self.cfg.kv_q4 {
+            let head_stride = self.max_seq * 128;
+            let tok_bytes = 128;
+            let sc_base = 2 * self.max_seq * 128;
+            let sc_stride = self.max_seq * 32;
+            for (out_idx, &slot) in path_slots.iter().enumerate() {
+                if slot != out_idx {
+                    for kv in &self.kv_caches {
+                        unsafe {
+                            let kptr = kv.k_cache.contents().as_ptr() as *mut u8;
+                            let vptr = kv.v_cache.contents().as_ptr() as *mut u8;
+                            for h in 0..2 {
+                                let base = h * head_stride;
+                                std::ptr::copy_nonoverlapping(kptr.add(base + (start_pos + slot) * tok_bytes), kptr.add(base + (start_pos + out_idx) * tok_bytes), tok_bytes);
+                                std::ptr::copy_nonoverlapping(vptr.add(base + (start_pos + slot) * tok_bytes), vptr.add(base + (start_pos + out_idx) * tok_bytes), tok_bytes);
+                                let sbase = sc_base + h * sc_stride;
+                                std::ptr::copy_nonoverlapping(kptr.add(sbase + (start_pos + slot) * 32), kptr.add(sbase + (start_pos + out_idx) * 32), 32);
+                                std::ptr::copy_nonoverlapping(vptr.add(sbase + (start_pos + slot) * 32), vptr.add(sbase + (start_pos + out_idx) * 32), 32);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self.cfg.kv_int8 {
             let head_stride = self.max_seq * 256;
             let tok_bytes = 256;
             let sc_base = 2 * self.max_seq * 256;

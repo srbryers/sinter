@@ -1308,6 +1308,10 @@ impl DenseEngine {
     }
 
     pub fn load_with_kv_int8(model_dir: &Path, max_seq: usize, kv_int8: bool) -> Result<Self, String> {
+        Self::load_with_kv_mode(model_dir, max_seq, kv_int8, false)
+    }
+
+    pub fn load_with_kv_mode(model_dir: &Path, max_seq: usize, kv_int8: bool, kv_q4: bool) -> Result<Self, String> {
         let mut ctx = Metal4Context::new()?;
         let (mut cfg, weights) = if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
             let gf = crate::gguf::GgufFile::open(&gguf_path)?;
@@ -1319,7 +1323,8 @@ impl DenseEngine {
             let weights = DenseWeights::load(&mut ctx, model_dir, &cfg)?;
             (cfg, weights)
         };
-        cfg.kv_int8 = kv_int8;
+        cfg.kv_int8 = kv_int8 && !kv_q4;
+        cfg.kv_q4 = kv_q4;
 
         let hdr = cfg.shader_header(weights.is_f16, weights.has_qk_norm, weights.has_qkv_bias);
         let src = format!("{hdr}{DENSE_SHADER}");
@@ -1352,7 +1357,9 @@ impl DenseEngine {
         let v = cfg.vocab_size;
         let c = DENSE_PREFILL_CHUNK;
         let sb = DENSE_MAX_SPEC_B.max(DENSE_MAX_BATCH_SLOTS);
-        let kv_bytes = if cfg.kv_int8 {
+        let kv_bytes = if cfg.kv_q4 {
+            cfg.num_key_value_heads * max_seq * (cfg.head_dim / 2 + cfg.head_dim / 8)
+        } else if cfg.kv_int8 {
             cfg.num_key_value_heads * max_seq * (cfg.head_dim + 4)
         } else {
             cfg.num_key_value_heads * max_seq * cfg.head_dim * 2
@@ -1595,7 +1602,34 @@ impl DenseEngine {
         let hd = self.cfg.head_dim;
         let mut kv_k = Vec::with_capacity(self.cfg.num_layers);
         let mut kv_v = Vec::with_capacity(self.cfg.num_layers);
-        if self.cfg.kv_int8 {
+        if self.cfg.kv_q4 {
+            let hd_b = hd / 2;
+            let sc_b = hd / 8;
+            let head_stride = self.max_seq * hd_b;
+            let head_copy = kv_len * hd_b;
+            let sc_base = nkv * self.max_seq * hd_b;
+            let sc_head_stride = self.max_seq * sc_b;
+            let sc_head_copy = kv_len * sc_b;
+            let total_copy = nkv * (head_copy + sc_head_copy);
+            for kv in &self.kv_caches {
+                let mut kb = vec![0u8; total_copy];
+                let mut vb = vec![0u8; total_copy];
+                if kv_len > 0 {
+                    unsafe {
+                        let ksrc = kv.k_cache.contents().as_ptr() as *const u8;
+                        let vsrc = kv.v_cache.contents().as_ptr() as *const u8;
+                        for h in 0..nkv {
+                            std::ptr::copy_nonoverlapping(ksrc.add(h * head_stride), kb.as_mut_ptr().add(h * head_copy), head_copy);
+                            std::ptr::copy_nonoverlapping(vsrc.add(h * head_stride), vb.as_mut_ptr().add(h * head_copy), head_copy);
+                            std::ptr::copy_nonoverlapping(ksrc.add(sc_base + h * sc_head_stride), kb.as_mut_ptr().add(nkv * head_copy + h * sc_head_copy), sc_head_copy);
+                            std::ptr::copy_nonoverlapping(vsrc.add(sc_base + h * sc_head_stride), vb.as_mut_ptr().add(nkv * head_copy + h * sc_head_copy), sc_head_copy);
+                        }
+                    }
+                }
+                kv_k.push(kb);
+                kv_v.push(vb);
+            }
+        } else if self.cfg.kv_int8 {
             let head_stride = self.max_seq * hd;
             let head_copy = kv_len * hd;
             let sc_base = nkv * self.max_seq * hd;
@@ -1672,7 +1706,28 @@ impl DenseEngine {
         let nkv = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
         if snap.kv_len() > 0 {
-            if self.cfg.kv_int8 {
+            if self.cfg.kv_q4 {
+                let kv_len = snap.kv_len();
+                let hd_b = hd / 2;
+                let sc_b = hd / 8;
+                let head_stride = self.max_seq * hd_b;
+                let head_copy = kv_len * hd_b;
+                let sc_base = nkv * self.max_seq * hd_b;
+                let sc_head_stride = self.max_seq * sc_b;
+                let sc_head_copy = kv_len * sc_b;
+                for (kv, (kb, vb)) in self.kv_caches.iter().zip(snap.kv_slices()) {
+                    unsafe {
+                        let kdst = kv.k_cache.contents().as_ptr() as *mut u8;
+                        let vdst = kv.v_cache.contents().as_ptr() as *mut u8;
+                        for h in 0..nkv {
+                            std::ptr::copy_nonoverlapping(kb.as_ptr().add(h * head_copy), kdst.add(h * head_stride), head_copy);
+                            std::ptr::copy_nonoverlapping(vb.as_ptr().add(h * head_copy), vdst.add(h * head_stride), head_copy);
+                            std::ptr::copy_nonoverlapping(kb.as_ptr().add(nkv * head_copy + h * sc_head_copy), kdst.add(sc_base + h * sc_head_stride), sc_head_copy);
+                            std::ptr::copy_nonoverlapping(vb.as_ptr().add(nkv * head_copy + h * sc_head_copy), vdst.add(sc_base + h * sc_head_stride), sc_head_copy);
+                        }
+                    }
+                }
+            } else if self.cfg.kv_int8 {
                 let kv_len = snap.kv_len();
                 let head_stride = self.max_seq * hd;
                 let head_copy = kv_len * hd;
@@ -2355,7 +2410,9 @@ impl DenseEngine {
         if self.extra_kv_slots[idx].is_some() {
             return Ok(());
         }
-        let kv_bytes = if self.cfg.kv_int8 {
+        let kv_bytes = if self.cfg.kv_q4 {
+            self.cfg.num_key_value_heads * self.max_seq * (self.cfg.head_dim / 2 + self.cfg.head_dim / 8)
+        } else if self.cfg.kv_int8 {
             self.cfg.num_key_value_heads * self.max_seq * (self.cfg.head_dim + 4)
         } else {
             self.cfg.num_key_value_heads * self.max_seq * self.cfg.head_dim * 2

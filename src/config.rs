@@ -40,6 +40,7 @@ pub struct DenseConfig {
     pub quant_bits: usize,
     pub quant_group_size: usize,
     pub kv_int8: bool,
+    pub kv_q4: bool,
 }
 
 pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
@@ -159,6 +160,7 @@ impl DenseConfig {
             quant_bits,
             quant_group_size,
             kv_int8: false,
+            kv_q4: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -286,6 +288,7 @@ impl DenseConfig {
              #define DENSE_TG_GSUM_LEN {}u\n\
              #define DENSE_QUANT_BITS {}\n\
              #define DENSE_KV_INT8 {}\n\
+             #define DENSE_KV_Q4 {}\n\
              #define SB_TYPE {}\n\
              #define SB2_TYPE {}\n\
              constant float DENSE_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
@@ -311,7 +314,8 @@ impl DenseConfig {
             tg_xh_len,
             tg_gsum_len,
             self.quant_bits,
-            if self.kv_int8 { 1 } else { 0 },
+            if self.kv_int8 && !self.kv_q4 { 1 } else { 0 },
+            if self.kv_q4 { 1 } else { 0 },
             sb_type,
             sb2_type,
             rope_half,
@@ -320,10 +324,17 @@ impl DenseConfig {
     }
 
     pub fn summary_line(&self) -> String {
+        let kv_tag = if self.kv_q4 {
+            ", KV-q4"
+        } else if self.kv_int8 {
+            ", KV-int8"
+        } else {
+            ""
+        };
         format!(
             "{} (dense{}) | {}L | H={} | I={} | GQA {}/{} (hd={}) | V={} | rope_theta={:.0}{}",
             self.model_type,
-            if self.kv_int8 { ", KV-int8" } else { "" },
+            kv_tag,
             self.num_layers,
             self.hidden_size,
             self.intermediate_size,
@@ -362,6 +373,7 @@ pub struct StandardMoeConfig {
     pub quant_bits: usize,
     pub quant_group_size: usize,
     pub kv_int8: bool,
+    pub kv_q4: bool,
 }
 
 impl StandardMoeConfig {
@@ -475,6 +487,7 @@ impl StandardMoeConfig {
             quant_bits,
             quant_group_size,
             kv_int8: false,
+            kv_q4: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -628,6 +641,7 @@ impl StandardMoeConfig {
              #define MOE_TG_GSUM_LEN {}u\n\
              #define MOE_QUANT_BITS {}\n\
              #define MOE_KV_INT8 {}\n\
+             #define MOE_KV_Q4 {}\n\
              #if MOE_QUANT_BITS == 8\n\
              #define MOE_GROUP_BYTES 68ul\n\
              #define MOE_W_STRIDE 64ul\n\
@@ -666,7 +680,8 @@ impl StandardMoeConfig {
             tg_xh_len,
             tg_gsum_len,
             self.quant_bits,
-            if self.kv_int8 { 1 } else { 0 },
+            if self.kv_int8 && !self.kv_q4 { 1 } else { 0 },
+            if self.kv_q4 { 1 } else { 0 },
             sb_type,
             sb2_type,
             rope_half,
@@ -675,10 +690,17 @@ impl StandardMoeConfig {
     }
 
     pub fn summary_line(&self) -> String {
+        let kv_tag = if self.kv_q4 {
+            ", KV-q4"
+        } else if self.kv_int8 {
+            ", KV-int8"
+        } else {
+            ""
+        };
         format!(
             "{} (moe{}) | {}L | H={} | I={} | E={} (top-{}{}) | GQA {}/{} (hd={}) | V={} | rope_theta={:.0}",
             self.model_type,
-            if self.kv_int8 { ", KV-int8" } else { "" },
+            kv_tag,
             self.num_layers,
             self.hidden_size,
             self.moe_intermediate_size,
@@ -728,6 +750,7 @@ pub struct ModelConfig {
     pub non_expert_bits: usize,
     pub expert_bits: usize,
     pub kv_int8: bool,
+    pub kv_q4: bool,
 }
 
 fn read_usize(obj: &Value, key: &str, default: Option<usize>) -> Result<usize, String> {
@@ -907,6 +930,7 @@ impl ModelConfig {
             non_expert_bits,
             expert_bits,
             kv_int8: false,
+            kv_q4: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -993,6 +1017,7 @@ impl ModelConfig {
              #define Q36_NE_BITS {}u\n\
              #define Q36_EXP_BITS {}u\n\
              #define Q36_KV_INT8 {}\n\
+             #define Q36_KV_Q4 {}\n\
              #define NUM_EXPERTS {}u\n\
              #define ROUTER_ROWS {}u\n\
              #define TOP_K {}u\n\
@@ -1007,7 +1032,8 @@ impl ModelConfig {
             if moe_3bit && self.expert_bits == 4 { 1 } else { 0 },
             self.non_expert_bits,
             self.expert_bits,
-            if self.kv_int8 { 1 } else { 0 },
+            if self.kv_int8 && !self.kv_q4 { 1 } else { 0 },
+            if self.kv_q4 { 1 } else { 0 },
             self.num_experts,
             self.num_experts + 1,
             self.top_k,
@@ -1181,7 +1207,7 @@ impl Qwen4Config {
         let ngram_size = read_usize(tc, "ngram_size", Some(3))?;
         let heads_per_ngram = read_usize(tc, "heads_per_ngram", Some(8))?;
         let ngram_vocab_size_base = read_usize(tc, "ngram_vocab_size_base", Some(10_000_000))?;
-        let ple_embed_dim = read_usize(tc, "ple_embed_dim", Some(2048))?;
+        let ple_embed_dim = read_usize(tc, "ple_embed_dim", Some(hidden_size))?;
         let ple_layer_indices: Vec<usize> = tc
             .get("ple_layer_ids")
             .and_then(|v| v.as_array())
@@ -1289,6 +1315,38 @@ impl Qwen4Config {
         Ok(cfg)
     }
 
+    pub fn hc_dim(&self) -> usize {
+        self.hidden_size * self.hc_count
+    }
+
+    pub fn hc_down_out_rows(&self) -> usize {
+        self.hc_lowrank + self.hc_count
+    }
+
+    pub fn fa_q_dim(&self) -> usize {
+        self.num_attention_heads * self.head_dim
+    }
+
+    pub fn fa_qraw_dim(&self) -> usize {
+        self.num_attention_heads * self.head_dim * 2
+    }
+
+    pub fn dn_v_dim(&self) -> usize {
+        self.linear_num_value_heads * self.linear_value_head_dim
+    }
+
+    pub fn dn_qkv_dim(&self) -> usize {
+        self.linear_num_key_heads * self.linear_key_head_dim * 2 + self.dn_v_dim()
+    }
+
+    pub fn attn_dim(&self) -> usize {
+        self.fa_q_dim().max(self.dn_v_dim())
+    }
+
+    pub fn num_slots(&self) -> usize {
+        self.top_k + 1
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !matches!(self.quant_bits, 4 | 5 | 6 | 8) || !matches!(self.quant_group_size, 32 | 64 | 128) {
             return Err(format!(
@@ -1296,47 +1354,64 @@ impl Qwen4Config {
                 self.quant_bits, self.quant_group_size
             ));
         }
-        if self.hidden_size == 2560 && self.num_experts == 512 {
+        if self.hidden_size == 0 || self.hidden_size % 256 != 0 {
             return Err(format!(
-                "Model '{}' uses the 125B-A6B Qwen4 / Qwen3.8-Flash-Next geometry (H={}, L={}, E={}, top_k={}, GQA {}/{}, V-heads={}, hc_lowrank={}). \
-                 Sinter's fused Qwen4 Metal 4 kernels currently target the 35B-A3B geometry (H=2048, L=40, E=256, top_k=8, GQA 16/2, V-heads=32, hc_lowrank=256). \
-                 Parameterized 125B-A6B kernels are tracked at https://github.com/srbryers/sinter/issues/1.",
-                self.model_type,
-                self.hidden_size,
-                self.num_layers,
-                self.num_experts,
-                self.top_k,
-                self.num_attention_heads,
-                self.num_key_value_heads,
-                self.linear_num_value_heads,
-                self.hc_lowrank,
+                "Unsupported Qwen4 hidden_size={} (must be a positive multiple of 256)",
+                self.hidden_size
             ));
         }
-        if self.hidden_size != 2048 || self.hc_count != 4 || self.hc_lowrank != 256 {
+        if self.hc_count != 4 || self.hc_lowrank == 0 || self.hc_lowrank % 64 != 0 || self.hc_lowrank > 512 {
             return Err(format!(
-                "Unsupported Qwen4 dims: H={} hc_count={} hc_lowrank={} (expected 2048/4/256)",
-                self.hidden_size, self.hc_count, self.hc_lowrank
+                "Unsupported Qwen4 HC dims: hc_count={} hc_lowrank={} (expected hc_count=4, hc_lowrank multiple of 64 <= 512)",
+                self.hc_count, self.hc_lowrank
             ));
         }
-        if self.num_experts != 256 || self.top_k != 8 || self.moe_intermediate_size != 512 {
+        if self.num_experts == 0
+            || self.num_experts % 256 != 0
+            || self.num_experts > 512
+            || self.top_k == 0
+            || self.top_k > 15
+            || self.top_k > self.num_experts
+            || self.moe_intermediate_size == 0
+            || self.moe_intermediate_size % 64 != 0
+            || self.shared_expert_intermediate_size != self.moe_intermediate_size
+        {
             return Err(format!(
-                "Unsupported Qwen4 MoE: E={} top_k={} I={} (expected 256/8/512)",
-                self.num_experts, self.top_k, self.moe_intermediate_size
+                "Unsupported Qwen4 MoE: E={} top_k={} I={} shared_I={} (expected E in {{256,512}}, top_k in 1..=15, I==shared_I multiple of 64)",
+                self.num_experts, self.top_k, self.moe_intermediate_size, self.shared_expert_intermediate_size
             ));
         }
-        if self.num_attention_heads != 16 || self.num_key_value_heads != 2 || self.head_dim != 256 {
+        if self.num_attention_heads == 0
+            || self.num_attention_heads % 2 != 0
+            || self.num_key_value_heads != 2
+            || self.head_dim != 256
+        {
             return Err(format!(
-                "Unsupported Qwen4 attention: {}/{} hd={} (expected 16/2 hd=256)",
+                "Unsupported Qwen4 attention: {}/{} hd={} (expected even NH, NKV=2, hd=256)",
                 self.num_attention_heads, self.num_key_value_heads, self.head_dim
             ));
         }
         if self.linear_num_key_heads != 16
-            || self.linear_num_value_heads != 32
+            || self.linear_num_value_heads == 0
+            || self.linear_num_value_heads % 16 != 0
             || self.linear_key_head_dim != 128
             || self.linear_value_head_dim != 128
             || self.linear_conv_kernel_dim != 4
         {
-            return Err("Unsupported Qwen4 DeltaNet geometry (expected 16/32 d=128 k=4)".to_string());
+            return Err(format!(
+                "Unsupported Qwen4 DeltaNet geometry: {}/{} d={}/{} k={} (expected 16/(16*k) d=128 k=4)",
+                self.linear_num_key_heads,
+                self.linear_num_value_heads,
+                self.linear_key_head_dim,
+                self.linear_value_head_dim,
+                self.linear_conv_kernel_dim
+            ));
+        }
+        if self.ple_embed_dim != self.hidden_size {
+            return Err(format!(
+                "Unsupported Qwen4 ple_embed_dim={} != hidden_size={}",
+                self.ple_embed_dim, self.hidden_size
+            ));
         }
         Ok(())
     }
@@ -1361,8 +1436,81 @@ impl Qwen4Config {
             }
             rope_vals.push_str(&format!("{inv:.16}f"));
         }
+        let h = self.hidden_size;
+        let h_g = h / 64;
+        let hc_dim = self.hc_dim();
+        let hc_g = hc_dim / 64;
+        let hc_lr = self.hc_lowrank;
+        let hc_lr_g = hc_lr / 64;
+        let hc_down_out = self.hc_down_out_rows();
+        let fa_nh = self.num_attention_heads;
+        let fa_gqa = fa_nh / self.num_key_value_heads;
+        let fa_q_dim = self.fa_q_dim();
+        let fa_qraw_dim = self.fa_qraw_dim();
+        let dn_nv = self.linear_num_value_heads;
+        let dn_k_ratio = dn_nv / self.linear_num_key_heads;
+        let dn_vdim = self.dn_v_dim();
+        let dn_qkv_dim = self.dn_qkv_dim();
+        let attn_dim = self.attn_dim();
+        let attn_g = attn_dim / 64;
+        let num_experts = self.num_experts;
+        let top_k = self.top_k;
+        let num_slots = self.num_slots();
+        let moe_i = self.moe_intermediate_size;
+        let moe_ig = moe_i / 64;
+        let sbuf_floats = 2304usize
+            .max((num_slots * moe_i).div_ceil(2))
+            .max(attn_dim / 2)
+            .max(dn_vdim / 2 + dn_nv)
+            .max(h + 16 * top_k);
+        let gsum_len = 64usize.max(h_g).max(attn_g);
         format!(
-            "#define Q4_OUTPUT_GATE_SIGMOID {}\n\
+            "#define Q4_H {}u\n\
+             #define Q4_H_G {}u\n\
+             #define Q4_H_SB {}u\n\
+             #define Q4_H_V4 {}u\n\
+             #define Q4_H_T8 {}u\n\
+             #define Q4_H_T16 {}u\n\
+             #define Q4_HC_DIM {}u\n\
+             #define Q4_HC_G {}u\n\
+             #define Q4_HC_SB {}u\n\
+             #define Q4_HC_V4 {}u\n\
+             #define Q4_HC_LR {}u\n\
+             #define Q4_HC_LR_G {}u\n\
+             #define Q4_HC_LR_SB {}u\n\
+             #define Q4_HC_DOWN_OUT {}u\n\
+             #define Q4_HC_DOWN_STRIDE4 {}u\n\
+             #define Q4_FA_NH {}u\n\
+             #define Q4_FA_GQA {}u\n\
+             #define Q4_FA_Q_DIM {}u\n\
+             #define Q4_FA_QRAW_DIM {}u\n\
+             #define Q4_FA_PREP_N {}u\n\
+             #define Q4_FA_OUT_G {}u\n\
+             #define Q4_FA_OUT_SB {}u\n\
+             #define Q4_DN_NV {}u\n\
+             #define Q4_DN_K_RATIO {}u\n\
+             #define Q4_DN_VDIM {}u\n\
+             #define Q4_DN_QKV_DIM {}u\n\
+             #define Q4_DN_AB_DIM {}u\n\
+             #define Q4_DN_OUT_G {}u\n\
+             #define Q4_DN_OUT_SB {}u\n\
+             #define Q4_ATTN_DIM {}u\n\
+             #define Q4_ATTN_G {}u\n\
+             #define Q4_NUM_EXPERTS {}u\n\
+             #define Q4_ROUTER_ROWS {}u\n\
+             #define Q4_ROUTER_T8 {}u\n\
+             #define Q4_TOP_K {}u\n\
+             #define Q4_NUM_SLOTS {}u\n\
+             #define Q4_SH_SLOT_PACK 0x{:08X}u\n\
+             #define Q4_MOE_I {}u\n\
+             #define Q4_MOE_IG {}u\n\
+             #define Q4_MOE_ISB {}u\n\
+             #define Q4_MOE_IH {}u\n\
+             #define Q4_MOE_IT8 {}u\n\
+             #define Q4_MAX_U {}u\n\
+             #define Q4_SBUF_FLOATS {}u\n\
+             #define Q4_GSUM_LEN {}u\n\
+             #define Q4_OUTPUT_GATE_SIGMOID {}\n\
              #define Q4_ROTARY_DIM {}u\n\
              #define Q4_ROPE_HALF {}u\n\
              #define Q4_IDX_BUDGET {}u\n\
@@ -1374,6 +1522,51 @@ impl Qwen4Config {
              #define Q4_KV_INT8 {}\n\
              #define Q4_KV_Q4 {}\n\
              constant float Q4_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
+            h,
+            h_g,
+            h_g * 4,
+            h / 4,
+            h / 8,
+            h / 16,
+            hc_dim,
+            hc_g,
+            hc_g * 4,
+            hc_dim / 4,
+            hc_lr,
+            hc_lr_g,
+            hc_lr_g * 4,
+            hc_down_out,
+            hc_down_out * 4,
+            fa_nh,
+            fa_gqa,
+            fa_q_dim,
+            fa_qraw_dim,
+            fa_nh + 2,
+            fa_q_dim / 64,
+            (fa_q_dim / 64) * 4,
+            dn_nv,
+            dn_k_ratio,
+            dn_vdim,
+            dn_qkv_dim,
+            dn_nv * 2,
+            dn_vdim / 64,
+            (dn_vdim / 64) * 4,
+            attn_dim,
+            attn_g,
+            num_experts,
+            num_experts + 1,
+            (num_experts + 1).div_ceil(8),
+            top_k,
+            num_slots,
+            (top_k as u32) * 0x1111_1111u32,
+            moe_i,
+            moe_ig,
+            moe_ig * 4,
+            moe_i / 32,
+            moe_i / 8,
+            8 * top_k + 2,
+            sbuf_floats,
+            gsum_len,
             if self.output_gate_sigmoid { 1 } else { 0 },
             rotary_dim,
             rope_half,
@@ -1661,12 +1854,16 @@ mod tests {
         let full = format!("{}{}", cfg.shader_header(), q4_src);
         ctx.compile_library(&full)
             .expect("compile qwen4.metal for Qwen4-35B-A3B");
+        let q4_spec_src = include_str!("../shaders/qwen4_spec.metal");
+        let full_spec = format!("{}{}", cfg.shader_header(), q4_spec_src);
+        ctx.compile_library(&full_spec)
+            .expect("compile qwen4_spec.metal for Qwen4-35B-A3B");
 
         let _ = std::fs::remove_dir_all(&q4_dir);
     }
 
     #[test]
-    fn qwen38_flash_next_125b_reports_clear_geometry_error() {
+    fn qwen38_flash_next_125b_parses_and_compiles_metal4_shaders() {
         let q38_dir = write_temp_config(
             "qwen38_flash_next",
             r#"{
@@ -1699,10 +1896,36 @@ mod tests {
               }
             }"#,
         );
-        let err = detect_model_family(&q38_dir).expect_err("125B-A6B must return clear unsupported geometry error");
-        assert!(err.contains("125B-A6B"), "unexpected error: {err}");
-        assert!(err.contains("H=2560"), "unexpected error: {err}");
-        assert!(err.contains("E=512"), "unexpected error: {err}");
+        let fam = detect_model_family(&q38_dir).expect("detect_model_family for 125B-A6B");
+        assert!(matches!(fam, ModelFamily::Qwen4Moe(_)));
+        let mut cfg = Qwen4Config::from_dir(&q38_dir).expect("parse Qwen3.8-Flash-Next 125B-A6B");
+        assert_eq!(cfg.hidden_size, 2560);
+        assert_eq!(cfg.hc_dim(), 10240);
+        assert_eq!(cfg.hc_lowrank, 320);
+        assert_eq!(cfg.num_layers, 48);
+        assert_eq!(cfg.num_linear_layers, 36);
+        assert_eq!(cfg.num_full_layers, 12);
+        assert_eq!(cfg.num_experts, 512);
+        assert_eq!(cfg.top_k, 10);
+        assert_eq!(cfg.num_slots(), 11);
+        assert_eq!(cfg.moe_intermediate_size, 640);
+        assert_eq!(cfg.num_attention_heads, 24);
+        assert_eq!(cfg.linear_num_value_heads, 48);
+        assert_eq!(cfg.ple_layer_indices, vec![1]);
+
+        let ctx = crate::metal4::Metal4Context::new().expect("Metal4Context");
+        let q4_src = include_str!("../shaders/qwen4.metal");
+        let q4_spec_src = include_str!("../shaders/qwen4_spec.metal");
+        ctx.compile_library(&format!("{}{}", cfg.shader_header(), q4_src))
+            .expect("compile qwen4.metal for 125B-A6B (FP16 KV)");
+        ctx.compile_library(&format!("{}{}", cfg.shader_header(), q4_spec_src))
+            .expect("compile qwen4_spec.metal for 125B-A6B (FP16 KV)");
+        cfg.kv_q4 = true;
+        ctx.compile_library(&format!("{}{}", cfg.shader_header(), q4_src))
+            .expect("compile qwen4.metal for 125B-A6B (Q4 KV)");
+        ctx.compile_library(&format!("{}{}", cfg.shader_header(), q4_spec_src))
+            .expect("compile qwen4_spec.metal for 125B-A6B (Q4 KV)");
+
         let _ = std::fs::remove_dir_all(&q38_dir);
     }
 }

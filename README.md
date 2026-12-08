@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused Metal 4 persistent LLM inference engine for Apple Silicon.**
 
-[![Release](https://img.shields.io/badge/release-v0.28.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.28.1-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -280,6 +280,7 @@ sinter --version                         Print version
 | `--max-seq <n>` | `8192` | Maximum context length (up to `1048576` on Qwen4 QSA) |
 | `--max-batch <n>` | auto (`1..=8`) | Max concurrent continuous-batching slots (auto-scaled by RAM and chip tier) |
 | `--prefill-chunk <n>` | auto (`256..=1024`) | GPU prefill chunk size (auto-scaled by GPU cores for smooth UI on laptops) |
+| `--ui-friendly` | off | Reserve ~25% GPU headroom and split prefill/decode slices for smooth macOS cursor & UI during generation |
 | `--idle-unload-secs <n>` | `300` | Unload GPU weights after idle seconds (`0` disables) |
 | `--lazy` | off | Defer loading weights until first request (or `/v1/warmup`) |
 | `--vision <path-or-repo>` | auto | Explicit Qwen4 Vision weights (disable with `--no-vision`) |

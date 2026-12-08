@@ -88,6 +88,7 @@ pub struct AdaptiveOverrides {
     pub prefill_chunk: Option<usize>,
     pub prefix_cache_max_gb: Option<u64>,
     pub tgs: Option<usize>,
+    pub ui_friendly: bool,
 }
 
 /// Concrete device-adapted settings resolved for a specific model and context length.
@@ -102,6 +103,8 @@ pub struct AdaptivePlan {
     pub max_batch_auto: bool,
     pub prefill_chunk: usize,
     pub prefill_chunk_auto: bool,
+    pub prefill_layers_per_cb: usize,
+    pub ui_friendly: bool,
     pub prefix_cache_max_gb: u64,
     pub dflash_max_verify_width: usize,
     pub estimated_model_gpu_mb: Option<u64>,
@@ -248,6 +251,17 @@ pub fn recommended_persistent_tgs(gpu_cores: usize) -> (usize, usize) {
     (target_tgs, mtp_tgs)
 }
 
+/// Scale persistent threadgroup counts down by ~25% in `--ui-friendly` mode so macOS WindowServer
+/// keeps responsive cursor movement and desktop compositing headroom while Sinter is generating.
+pub fn ui_friendly_persistent_tgs(target_tgs: usize, mtp_tgs: usize) -> (usize, usize) {
+    let floor = if target_tgs <= 16 { 8 } else { 16 };
+    let scaled_target = (((target_tgs.saturating_mul(3)) / 4) & !3).max(floor);
+    let scaled_mtp = (((mtp_tgs.saturating_mul(3)) / 4) & !1)
+        .min(scaled_target)
+        .max(floor);
+    (scaled_target, scaled_mtp)
+}
+
 /// Recommended prefill chunk size balancing peak MMA throughput against macOS UI responsiveness & scratch RAM.
 pub fn recommended_prefill_chunk(gpu_cores: usize, working_set_mb: u64) -> usize {
     if gpu_cores <= 12 || working_set_mb < 16_384 {
@@ -361,6 +375,8 @@ impl DeviceProfile {
         let (target_tgs, mtp_tgs) = if let Some(explicit_tgs) = overrides.tgs {
             let clamped = (explicit_tgs & !1).max(8);
             (clamped, clamped.saturating_sub(4).max(8))
+        } else if overrides.ui_friendly {
+            ui_friendly_persistent_tgs(self.recommended_target_tgs, self.recommended_mtp_tgs)
         } else {
             (self.recommended_target_tgs, self.recommended_mtp_tgs)
         };
@@ -432,7 +448,7 @@ impl DeviceProfile {
             }
         };
 
-        // 3. Prefill chunk size: protect WindowServer & scratch RAM on smaller Macs.
+        // 3. Prefill chunk size: protect WindowServer & scratch RAM on smaller Macs (or in --ui-friendly mode).
         let (prefill_chunk, prefill_chunk_auto) = match overrides.prefill_chunk {
             Some(v) => (v.clamp(128, 1024), false),
             None => {
@@ -440,9 +456,13 @@ impl DeviceProfile {
                 if estimated_headroom_mb.is_some_and(|h| h < 4_096) {
                     chunk = chunk.min(512);
                 }
+                if overrides.ui_friendly {
+                    chunk = chunk.min(256);
+                }
                 (chunk.clamp(128, 1024), true)
             }
         };
+        let prefill_layers_per_cb = if overrides.ui_friendly { 4 } else { 8 };
 
         let prefix_cache_max_gb = overrides
             .prefix_cache_max_gb
@@ -458,6 +478,8 @@ impl DeviceProfile {
             max_batch_auto,
             prefill_chunk,
             prefill_chunk_auto,
+            prefill_layers_per_cb,
+            ui_friendly: overrides.ui_friendly,
             prefix_cache_max_gb,
             dflash_max_verify_width: self.recommended_dflash_max_verify_width,
             estimated_model_gpu_mb,
@@ -480,8 +502,9 @@ impl DeviceProfile {
         };
         let batch_suffix = if plan.max_batch_auto { "(auto)" } else { "" };
         let chunk_suffix = if plan.prefill_chunk_auto { "(auto)" } else { "" };
+        let ui_suffix = if plan.ui_friendly { ", ui_friendly=true" } else { "" };
         format!(
-            "{} ({} GPU cores, {} GB RAM, {:.1} GB GPU working set, {} / ~{} GB/s{}) -> tgs={}, max_batch={}{}, prefill_chunk={}{}, kv={}",
+            "{} ({} GPU cores, {} GB RAM, {:.1} GB GPU working set, {} / ~{} GB/s{}) -> tgs={}, max_batch={}{}, prefill_chunk={}{}, kv={}{}",
             self.name,
             self.gpu_cores,
             self.physical_ram_gb,
@@ -495,6 +518,7 @@ impl DeviceProfile {
             plan.prefill_chunk,
             chunk_suffix,
             kv_label,
+            ui_suffix,
         )
     }
 
@@ -707,6 +731,7 @@ mod tests {
             prefill_chunk: Some(1024),
             prefix_cache_max_gb: Some(12),
             tgs: Some(24),
+            ui_friendly: false,
         };
         let plan = p.plan_for_model(Some(20_480), 131_072, 8, &overrides);
         assert!(!plan.kv_int8);
@@ -727,5 +752,41 @@ mod tests {
         assert!(q4_plan.kv_q4);
         assert!(!q4_plan.kv_int8);
         assert!(p.format_startup_line(&q4_plan).contains("kv=q4"));
+    }
+
+    #[test]
+    fn ui_friendly_scales_tgs_and_caps_prefill_chunk_while_honoring_cli_overrides() {
+        let ultra = DeviceProfile::from_hardware("Apple M3 Ultra", 60, 96, 65_536, true, true, false, true);
+        let ui_plan = ultra.plan_for_model(
+            Some(20_480),
+            8192,
+            8,
+            &AdaptiveOverrides {
+                ui_friendly: true,
+                ..Default::default()
+            },
+        );
+        assert!(ui_plan.ui_friendly);
+        assert_eq!(ui_plan.target_tgs, 84); // 112 * 3/4 aligned to 4
+        assert_eq!(ui_plan.mtp_tgs, 80);    // 108 * 3/4 aligned to 2
+        assert_eq!(ui_plan.prefill_chunk, 256);
+        assert_eq!(ui_plan.prefill_layers_per_cb, 4);
+        assert!(ultra.format_startup_line(&ui_plan).contains("ui_friendly=true"));
+
+        // Explicit --tgs and --prefill-chunk still override --ui-friendly defaults.
+        let explicit_plan = ultra.plan_for_model(
+            Some(20_480),
+            8192,
+            8,
+            &AdaptiveOverrides {
+                tgs: Some(96),
+                prefill_chunk: Some(512),
+                ui_friendly: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit_plan.target_tgs, 96);
+        assert_eq!(explicit_plan.prefill_chunk, 512);
+        assert_eq!(explicit_plan.prefill_layers_per_cb, 4);
     }
 }

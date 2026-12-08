@@ -51,13 +51,17 @@ jobs:
             gguf::tests::interleaved_rope_permutation_is_bijection \
             gguf::tests::packed_q8_bf16_roundtrip_is_high_precision
 
-      - name: Run Metal GPU parity suite (when Metal GPU is available)
+      - name: Run Metal shader & GPU parity suite (when Metal GPU is available)
         run: |
-          if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() != nil ? 0 : 1)' 2>/dev/null; then
-            echo "Metal GPU detected; running full GPU test suite..."
-            cargo test -- --test-threads=1
+          GPU_NAME=$(swift -e 'import Metal; if let d = MTLCreateSystemDefaultDevice() { print(d.name) }' 2>/dev/null || true)
+          if [ -z "$GPU_NAME" ]; then
+            echo "No Metal GPU on runner; skipping Metal shader and GPU parity tests."
+          elif echo "$GPU_NAME" | grep -qi "paravirtual"; then
+            echo "Paravirtualized Metal GPU detected ($GPU_NAME); running shader & config checks (skipping persistent grid-barrier GPU kernels)..."
+            cargo test -- --test-threads=1 config::tests::
           else
-            echo "No Metal GPU on virtualized runner; skipping hardware Metal GPU parity tests."
+            echo "Hardware Apple Silicon Metal GPU detected ($GPU_NAME); running full GPU test suite..."
+            cargo test -- --test-threads=1
           fi
 
       - name: Build release binary & verify CLI

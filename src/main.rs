@@ -201,6 +201,7 @@ fn print_usage() {
          \t--loopcd-omega <f>       Optional LoopCD-Hidden extrapolation weight (default: 0.0; e.g. 0.15)\n\
          \t--echolock-thresh <f>    Optional EchoLock adaptive T=2/T=3 halting threshold (default: 0.0; e.g. 0.25)\n\
          \t--tgs <n>                Override auto-scaled persistent threadgroup count\n\
+         \t--ui-friendly            Reserve ~25% GPU headroom and split prefill/decode slices for smooth macOS UI & cursor\n\
          \t--metal3                 Force Metal 3 fallback backend (auto-enabled on macOS 14/15; or SINTER_METAL3=1)",
         weights::DEFAULT_MODEL_REPO
     );
@@ -540,6 +541,7 @@ fn main() {
         let explicit_prefix_cache_max_gb: Option<u64> = flag_val(&args, "--prefix-cache-max-gb")
             .and_then(|s| s.parse().ok());
 
+        let ui_friendly = args.iter().any(|a| a == "--ui-friendly");
         let max_supported_batch = server::max_supported_batch_for_dir(&model_dir);
         let device_profile = metal4::probe_device_profile().ok();
         let (max_batch, prefill_chunk, kv_int8, kv_q4, prefix_cache_max_gb) =
@@ -552,6 +554,7 @@ fn main() {
                     prefill_chunk: explicit_prefill_chunk,
                     prefix_cache_max_gb: explicit_prefix_cache_max_gb,
                     tgs: tgs_override,
+                    ui_friendly,
                 };
                 let plan = profile.plan_for_model(
                     model_gpu_mb,
@@ -571,9 +574,10 @@ fn main() {
                     plan.prefix_cache_max_gb,
                 )
             } else {
+                let default_chunk = if ui_friendly { 256 } else { 1024 };
                 (
                     explicit_max_batch.unwrap_or(4).clamp(1, max_supported_batch),
-                    explicit_prefill_chunk.unwrap_or(1024).clamp(128, 1024),
+                    explicit_prefill_chunk.unwrap_or(default_chunk).clamp(128, 1024),
                     explicit_kv_int8.unwrap_or(false) && !explicit_kv_q4,
                     explicit_kv_q4,
                     explicit_prefix_cache_max_gb.unwrap_or(8),
@@ -617,6 +621,7 @@ fn main() {
             moe_3bit,
             moe_budget,
             tgs_override,
+            ui_friendly,
             kv_int8,
             kv_q4,
             qwen4_loop,

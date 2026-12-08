@@ -421,6 +421,7 @@ pub struct ServerConfig {
     pub moe_3bit: bool,
     pub moe_budget: u32,
     pub tgs_override: Option<usize>,
+    pub ui_friendly: bool,
     pub kv_int8: bool,
     pub kv_q4: bool,
     pub qwen4_loop: Option<Qwen4LoopOptions>,
@@ -461,6 +462,7 @@ struct AppState {
     default_thinking_budget: Option<usize>,
     vision_capable: bool,
     prefill_chunk: usize,
+    ui_friendly: bool,
     kv_int8: bool,
     kv_q4: bool,
     device_profile: Option<crate::device::DeviceProfile>,
@@ -912,7 +914,8 @@ impl ActiveSlot {
             if self.thinking_loop_detected {
                 return 0;
             }
-            return draft_prefix_len_while_thinking(
+            let tool_start = tokenizer.tool_call_start_id();
+            let mut lim = draft_prefix_len_while_thinking(
                 drafts,
                 tokenizer.think_end_id(),
                 eos_ids,
@@ -924,6 +927,16 @@ impl ActiveSlot {
                         .is_ok_and(|p| p.chars().any(|c| !c.is_whitespace()))
                 },
             );
+            // If the draft emits `<tool_call>` inside thinking (omitting `</think>`), stop the
+            // speculative prefix right after it so `tool_guard` takes over immediately.
+            if self.tool_guard.is_some() {
+                if let Some(ts) = tool_start {
+                    if let Some(pos) = drafts[..lim].iter().position(|&dt| dt == ts) {
+                        lim = pos + 1;
+                    }
+                }
+            }
+            return lim;
         }
         if self.needs_post_think_content() {
             return 0;
@@ -1688,6 +1701,7 @@ fn admit_job_into_slot(
     let apply_rep = (job.sampling.repetition_penalty - 1.0).abs() >= 1e-5
         || job.sampling.presence_penalty.abs() >= 1e-5;
     let started_in_thinking = job.started_in_thinking;
+    let has_tools = tool_guard.is_some();
     let drafter = RequestDrafter::new(&job.prompt_tokens);
     let prompt_lookup = PromptLookup::new(&job.prompt_tokens);
 
@@ -1707,7 +1721,7 @@ fn admit_job_into_slot(
         content_tokens_start: 0,
         thinking_loop_detected: false,
         has_non_empty_content: false,
-        splitter: StreamTextSplitter::new(started_in_thinking),
+        splitter: StreamTextSplitter::new_with_tools(started_in_thinking, has_tools),
         full_content_so_far: String::new(),
         schema_guard,
         tool_guard,
@@ -1755,6 +1769,7 @@ fn step_single_slot_quantum(
     tokenizer: &QwenTokenizer,
     quantum_tokens: usize,
     allow_mtp: bool,
+    ui_friendly: bool,
 ) {
     if slot.done || slot.generated_ids.len() >= slot.max_gen {
         slot.done = true;
@@ -1762,18 +1777,21 @@ fn step_single_slot_quantum(
     }
     let eos_ids = eng.eos_token_ids().to_vec();
     let remaining_total = slot.max_gen.saturating_sub(slot.generated_ids.len());
-    let budget = remaining_total.min(quantum_tokens);
+    let eff_quantum = if ui_friendly { quantum_tokens.min(4) } else { quantum_tokens };
+    let budget = remaining_total.min(eff_quantum);
     if budget == 0 {
         slot.done = true;
         return;
     }
 
     // Fast GPU-resident greedy burst for Dense (slot 0) and StandardMoe!
-    let use_burst = match eng {
-        SinterEngine::Dense(_) => slot.slot_id == 0,
-        SinterEngine::StandardMoe(_) => true,
-        _ => false,
-    } && slot.job.sampling.temperature <= 0.0
+    let use_burst = !ui_friendly
+        && match eng {
+            SinterEngine::Dense(_) => slot.slot_id == 0,
+            SinterEngine::StandardMoe(_) => true,
+            _ => false,
+        }
+        && slot.job.sampling.temperature <= 0.0
         && !slot.apply_rep
         && slot.job.thinking_budget.is_none()
         && slot.schema_guard.is_none()
@@ -2373,6 +2391,9 @@ fn step_single_slot_quantum(
         if stopped_mid_batch || stopped_on_bonus {
             break;
         }
+        if ui_friendly {
+            std::thread::sleep(Duration::from_micros(1500));
+        }
     }
 }
 
@@ -2417,6 +2438,13 @@ fn spawn_gpu_worker(
                                 let clamped = (tgs & !1).max(16);
                                 eng.ctx.persistent_tgs = clamped;
                                 eng.ctx.mtp_persistent_tgs = clamped.saturating_sub(4).max(16);
+                            } else if cfg.ui_friendly {
+                                let (ut, um) = crate::device::ui_friendly_persistent_tgs(
+                                    eng.ctx.persistent_tgs,
+                                    eng.ctx.mtp_persistent_tgs,
+                                );
+                                eng.ctx.persistent_tgs = ut;
+                                eng.ctx.mtp_persistent_tgs = um;
                             }
                             if let Some(mtp_dir) = &cfg.mtp_dir {
                                 match eng.load_mtp(mtp_dir) {
@@ -2455,9 +2483,18 @@ fn spawn_gpu_worker(
                             )?;
                             eng.prefill_chunk =
                                 cfg.prefill_chunk.clamp(128, crate::qwen4::QWEN4_PREFILL_CHUNK);
+                            eng.prefill_layers_per_cb = if cfg.ui_friendly { 4 } else { 8 };
+                            eng.ui_friendly = cfg.ui_friendly;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !3).max(16);
+                            } else if cfg.ui_friendly {
+                                let (ut, um) = crate::device::ui_friendly_persistent_tgs(
+                                    eng.ctx.persistent_tgs,
+                                    eng.ctx.mtp_persistent_tgs,
+                                );
+                                eng.ctx.persistent_tgs = (ut & !3).max(16);
+                                eng.ctx.mtp_persistent_tgs = um;
                             }
                             if let Some(df_dir) = &cfg.dflash_dir {
                                 eng.attach_dflash2(df_dir)?;
@@ -2517,6 +2554,12 @@ fn spawn_gpu_worker(
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
+                            } else if cfg.ui_friendly {
+                                let (ut, _) = crate::device::ui_friendly_persistent_tgs(
+                                    eng.ctx.persistent_tgs,
+                                    eng.ctx.mtp_persistent_tgs,
+                                );
+                                eng.ctx.persistent_tgs = ut;
                             }
                             let wb = eng.total_weight_bytes();
                             let dev = eng.ctx.summary().name;
@@ -2530,6 +2573,12 @@ fn spawn_gpu_worker(
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
+                            } else if cfg.ui_friendly {
+                                let (ut, _) = crate::device::ui_friendly_persistent_tgs(
+                                    eng.ctx.persistent_tgs,
+                                    eng.ctx.mtp_persistent_tgs,
+                                );
+                                eng.ctx.persistent_tgs = ut;
                             }
                             let wb = eng.total_weight_bytes();
                             let dev = eng.ctx.summary().name;
@@ -2988,7 +3037,11 @@ fn spawn_gpu_worker(
                             &tokenizer,
                             INTERLEAVE_QUANTUM,
                             true,
+                            cfg.ui_friendly,
                         );
+                    }
+                    if cfg.ui_friendly && active.len() >= 2 {
+                        std::thread::sleep(Duration::from_micros(1500));
                     }
 
                     // 4. Retire finished slots immediately so waiting requests enter on the next tick.
@@ -3210,6 +3263,7 @@ fn build_models_response(
         INTERRUPTIBLE_PREFILL_CHUNK,
         false,
         false,
+        false,
     )
 }
 
@@ -3224,12 +3278,14 @@ fn build_models_response_with_device(
     prefill_chunk: usize,
     kv_int8: bool,
     kv_q4: bool,
+    ui_friendly: bool,
 ) -> Value {
     let mut sinter_meta = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "metal_backend": metal_backend.as_str(),
         "max_batch": max_batch,
         "loaded": loaded,
+        "ui_friendly": ui_friendly,
         "supports_vision": vision,
         "supports_thinking_budget": true,
         "supports_reasoning_effort": true,
@@ -3272,6 +3328,7 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         st.prefill_chunk,
         st.kv_int8,
         st.kv_q4,
+        st.ui_friendly,
     ))
 }
 
@@ -4033,6 +4090,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         && (cfg.vision_dir.is_some()
             || crate::vision::discover_qwen4_vision_path(&cfg.model_dir).is_some());
     let prefill_chunk = cfg.prefill_chunk.clamp(128, INTERRUPTIBLE_PREFILL_CHUNK);
+    let ui_friendly = cfg.ui_friendly;
     let kv_int8 = cfg.kv_int8;
     let kv_q4 = cfg.kv_q4;
     let device_profile = cfg.device_profile.clone();
@@ -4049,6 +4107,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         default_thinking_budget,
         vision_capable,
         prefill_chunk,
+        ui_friendly,
         kv_int8,
         kv_q4,
         device_profile,
@@ -4434,7 +4493,7 @@ impl ToolCallStreamParser {
         let mut emit_calls = Vec::new();
         if let Some(kind) = self.in_call.take() {
             let body = std::mem::take(&mut self.pending);
-            if body.contains(Self::FN_CLOSE_TAG) {
+            if body.contains(Self::FN_CLOSE_TAG) || body.contains("</parameter>") {
                 if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
                     let idx = self.next_index;
                     self.next_index += 1;
@@ -4603,6 +4662,21 @@ mod tool_call_tests {
 
         assert_eq!(content, input);
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn recovers_tool_call_truncated_before_closing_function_tag_at_eos() {
+        let input = "<tool_call>\n<function=Bash>\n<parameter=command>git status</parameter>\n<parameter=description>Check repo status</parameter>\n";
+        let mut parser = ToolCallStreamParser::new("chatcmpl-trunc", ToolParamTypes::new());
+        let (c1, mut calls) = parser.push(input);
+        let (c2, more) = parser.finish();
+        calls.extend(more);
+        assert!(c1.trim().is_empty() && c2.trim().is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "Bash");
+        let a: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a["command"], json!("git status"));
+        assert_eq!(a["description"], json!("Check repo status"));
     }
 }
 
@@ -7018,7 +7092,9 @@ mod models_api_tests {
             512,
             false,
             true,
+            true,
         );
+        assert_eq!(resp["data"][0]["sinter"]["ui_friendly"], true);
         let dev = &resp["data"][0]["sinter"]["device"];
         assert_eq!(dev["name"], "Apple M3 Pro");
         assert_eq!(dev["tier"], "pro");

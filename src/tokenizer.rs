@@ -608,6 +608,10 @@ impl QwenTokenizer {
         self.think_end_id
     }
 
+    pub fn tool_call_start_id(&self) -> Option<u32> {
+        self.tool_call_start_id
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         let enc = self
             .inner
@@ -637,20 +641,32 @@ impl QwenTokenizer {
 
 /// UTF-8 safe incremental token stream decoder that splits optional `<think>...</think>` into
 /// `reasoning_content` vs `content` deltas cleanly.
+///
+/// When `has_tools` is true (or whenever the dedicated `<tool_call>` special token is emitted),
+/// an unclosed `<think>` block automatically closes upon encountering `<tool_call>` or
+/// `<function=` so tool-call XML never leaks into `reasoning_content` and always reaches the
+/// structured tool-call parser.
 pub struct StreamTextSplitter {
     tokens: Vec<u32>,
     emitted_bytes: usize,
     in_thinking: bool,
+    has_tools: bool,
     pending_close_check: String,
     skip_leading_newlines: bool,
 }
 
 impl StreamTextSplitter {
+    #[allow(dead_code)]
     pub fn new(started_in_thinking: bool) -> Self {
+        Self::new_with_tools(started_in_thinking, false)
+    }
+
+    pub fn new_with_tools(started_in_thinking: bool, has_tools: bool) -> Self {
         Self {
             tokens: Vec::new(),
             emitted_bytes: 0,
             in_thinking: started_in_thinking,
+            has_tools,
             pending_close_check: String::new(),
             skip_leading_newlines: false,
         }
@@ -662,20 +678,32 @@ impl StreamTextSplitter {
 
     /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
-        if self.in_thinking && tok.think_end_id == Some(id) {
-            let reason_tail = std::mem::take(&mut self.pending_close_check);
-            self.in_thinking = false;
-            self.skip_leading_newlines = true;
-            return (reason_tail, String::new());
-        }
-        if !self.in_thinking {
-            if tok.tool_call_start_id == Some(id) {
-                self.skip_leading_newlines = false;
-                return (String::new(), "<tool_call>".to_string());
+        if tok.think_end_id == Some(id) {
+            if self.in_thinking {
+                let reason_tail = std::mem::take(&mut self.pending_close_check);
+                self.in_thinking = false;
+                self.skip_leading_newlines = true;
+                return (reason_tail, String::new());
             }
-            if tok.tool_call_end_id == Some(id) {
+            // Drop stray late `</think>` tokens after thinking already auto-closed on `<tool_call>`
+            return (String::new(), String::new());
+        }
+        if tok.tool_call_start_id == Some(id) {
+            let reason_tail = if self.in_thinking {
+                self.in_thinking = false;
+                std::mem::take(&mut self.pending_close_check)
+            } else {
+                String::new()
+            };
+            self.skip_leading_newlines = false;
+            return (reason_tail, "<tool_call>".to_string());
+        }
+        if tok.tool_call_end_id == Some(id) {
+            if !self.in_thinking {
                 return (String::new(), "</tool_call>".to_string());
             }
+            // Special `</tool_call>` inside thinking shouldn't leak raw into reasoning
+            return (String::new(), String::new());
         }
         self.tokens.push(id);
         let full = match tok.decode(&self.tokens, true) {
@@ -725,26 +753,69 @@ impl StreamTextSplitter {
             return (String::new(), delta.to_string());
         }
 
-        // Currently inside <think>: watch for "</think>" across token boundaries
+        // Currently inside <think>: watch for "</think>", literal "<tool_call>", and (when
+        // tools are declared) bare "<function=" across token boundaries so tool-call XML never
+        // leaks into `reasoning_content` if the model omits `</think>`.
+        const THINK_END: &str = "</think>";
+        const TOOL_OPEN: &str = "<tool_call>";
+        const FN_OPEN: &str = "<function=";
+
         self.pending_close_check.push_str(delta);
-        if let Some(pos) = self.pending_close_check.find("</think>") {
-            let reason_part = self.pending_close_check[..pos].to_string();
-            let after = self.pending_close_check[pos + "</think>".len()..].to_string();
-            self.pending_close_check.clear();
-            self.in_thinking = false;
-            let trimmed = after.trim_start_matches('\n').to_string();
-            self.skip_leading_newlines = trimmed.is_empty();
-            return (reason_part, trimmed);
+
+        // Find the earliest trigger in `pending_close_check`
+        let mut earliest: Option<(usize, bool)> = None; // (byte_pos, strip_tag)
+        if let Some(p) = self.pending_close_check.find(THINK_END) {
+            earliest = Some((p, true));
+        }
+        if let Some(p) = self.pending_close_check.find(TOOL_OPEN) {
+            if earliest.is_none_or(|(ep, _)| p < ep) {
+                earliest = Some((p, false));
+            }
+        }
+        if self.has_tools {
+            if let Some(p) = self.pending_close_check.find(FN_OPEN) {
+                if earliest.is_none_or(|(ep, _)| p < ep) {
+                    earliest = Some((p, false));
+                }
+            }
         }
 
-        // Keep at most 7 trailing bytes if they could be a partial prefix of "</think>"
-        const TAG: &str = "</think>";
-        let mut hold = 0usize;
+        if let Some((pos, strip_think_end)) = earliest {
+            let reason_part = self.pending_close_check[..pos].to_string();
+            let after = if strip_think_end {
+                self.pending_close_check[pos + THINK_END.len()..].to_string()
+            } else {
+                // Keep `<tool_call>` or `<function=` intact in content for ToolCallStreamParser
+                self.pending_close_check[pos..].to_string()
+            };
+            self.pending_close_check.clear();
+            self.in_thinking = false;
+            if strip_think_end {
+                let trimmed = after.trim_start_matches('\n').to_string();
+                self.skip_leading_newlines = trimmed.is_empty();
+                return (reason_part, trimmed);
+            } else {
+                self.skip_leading_newlines = false;
+                return (reason_part, after);
+            }
+        }
+
+        // Hold back trailing bytes that could be a partial prefix of any active trigger tag
         let bytes = self.pending_close_check.as_bytes();
-        for len in (1..TAG.len().min(bytes.len() + 1)).rev() {
-            if bytes.ends_with(&TAG.as_bytes()[..len]) {
-                hold = len;
-                break;
+        let mut hold = 0usize;
+        let tags: &[&str] = if self.has_tools {
+            &[THINK_END, TOOL_OPEN, FN_OPEN]
+        } else {
+            &[THINK_END, TOOL_OPEN]
+        };
+        for tag in tags {
+            for len in (1..tag.len().min(bytes.len() + 1)).rev() {
+                if bytes.ends_with(&tag.as_bytes()[..len]) {
+                    if len > hold {
+                        hold = len;
+                    }
+                    break;
+                }
             }
         }
         let emit_len = self.pending_close_check.len() - hold;
@@ -903,5 +974,52 @@ mod tests {
         // Also works on Llama3 and Tulu without error
         assert!(apply_chat_template(ChatFormat::Llama3, &msgs, None, &opts).is_ok());
         assert!(apply_chat_template(ChatFormat::Tulu, &msgs, None, &opts).is_ok());
+    }
+
+    #[test]
+    fn splitter_exits_thinking_on_leaked_tool_call_xml_and_special_token() {
+        // 1. Bare `<function=Bash>` streamed char-by-char inside unclosed `<think>` when tools exist
+        let mut sp = StreamTextSplitter::new_with_tools(true, true);
+        let stream = "I should run bash.\n<function=Bash>\n<parameter=command>ls -la</parameter>\n</function>";
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for ch in stream.chars() {
+            let (r, c) = sp.route_delta(&ch.to_string());
+            reasoning.push_str(&r);
+            content.push_str(&c);
+        }
+        let (rf, cf) = sp.flush();
+        reasoning.push_str(&rf);
+        content.push_str(&cf);
+        assert!(!sp.in_thinking(), "must exit thinking on leaked <function=");
+        assert_eq!(reasoning, "I should run bash.\n");
+        assert!(
+            content.starts_with("<function=Bash>") && content.ends_with("</function>"),
+            "tool XML must route to content: {content:?}"
+        );
+        assert!(!reasoning.contains("<function="), "XML must not leak into reasoning");
+
+        // 2. Literal `<tool_call>` inside `<think>` closes thinking even without `has_tools`
+        let mut sp2 = StreamTextSplitter::new_with_tools(true, false);
+        let mut r2 = String::new();
+        let mut c2 = String::new();
+        for chunk in ["Plan", " done.<tool", "_call><function=Read></function></tool_call>"] {
+            let (r, c) = sp2.route_delta(chunk);
+            r2.push_str(&r);
+            c2.push_str(&c);
+        }
+        let (rf, cf) = sp2.flush();
+        r2.push_str(&rf);
+        c2.push_str(&cf);
+        assert!(!sp2.in_thinking());
+        assert_eq!(r2, "Plan done.");
+        assert_eq!(c2, "<tool_call><function=Read></function></tool_call>");
+
+        // 3. Without tools, prose mentioning `<function=foo>` stays safely in reasoning
+        let mut sp3 = StreamTextSplitter::new_with_tools(true, false);
+        let (r3a, c3a) = sp3.route_delta("Note: <function=foo> is syntax.</think>\nAnswer");
+        let (r3b, c3b) = sp3.flush();
+        assert_eq!(format!("{r3a}{r3b}"), "Note: <function=foo> is syntax.");
+        assert_eq!(format!("{c3a}{c3b}"), "Answer");
     }
 }

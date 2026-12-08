@@ -3510,6 +3510,8 @@ pub struct Qwen4Engine {
     ple_reader: Option<PleNgramReader>,
     pub max_seq: usize,
     pub prefill_chunk: usize,
+    pub prefill_layers_per_cb: usize,
+    pub ui_friendly: bool,
     pub pos: u32,
     pub last_ple_ms: f64,
     pub last_gpu_ms: f64,
@@ -4229,6 +4231,8 @@ impl Qwen4Engine {
             ple_reader,
             max_seq,
             prefill_chunk: default_prefill_chunk,
+            prefill_layers_per_cb: 8,
+            ui_friendly: false,
             pos: 0,
             last_ple_ms: 0.0,
             last_gpu_ms: 0.0,
@@ -5630,9 +5634,11 @@ impl Qwen4Engine {
             }
         }
 
-        let cb = self.ctx.new_command_buffer4()?;
-        let enc = cb.computeCommandEncoder().ok_or("qwen4 prefill encoder failed")?;
+        let layers_per_cb = self.prefill_layers_per_cb.max(1);
+        let ui_friendly = self.ui_friendly;
         let ctx = &mut self.ctx;
+        let mut cb = ctx.new_command_buffer4()?;
+        let mut enc = cb.computeCommandEncoder().ok_or("qwen4 prefill encoder failed")?;
         let args_ptr = self.pf.args_ring.contents().as_ptr() as *mut u8;
         let arg_slot = std::cell::Cell::new(0usize);
 
@@ -6323,6 +6329,20 @@ impl Qwen4Engine {
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(4, b, 1), mtl_size(256, 1, 1));
                     ctx.barrier_dispatch(&enc);
                 }
+            }
+
+            // Split long prefill command buffers across layer slices so macOS WindowServer
+            // can preempt between slices without starving cursor movement or UI compositing.
+            let is_last_layer = exec_i + 1 == self.exec_layers.len();
+            if !is_last_layer && (exec_i + 1) % layers_per_cb == 0 {
+                enc.endEncoding();
+                ctx.submit_and_wait4(&cb)?;
+                arg_slot.set(0);
+                if ui_friendly {
+                    std::thread::sleep(std::time::Duration::from_micros(1000));
+                }
+                cb = ctx.new_command_buffer4()?;
+                enc = cb.computeCommandEncoder().ok_or("qwen4 prefill encoder failed")?;
             }
         }
 

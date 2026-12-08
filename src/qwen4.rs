@@ -9035,7 +9035,7 @@ impl Qwen4Engine {
         let mut steps = 0usize;
         let mut total_accepted = 0usize;
         let mut lookup_steps = 0usize;
-        let mut ctrl = Dflash2AdaptiveController::new();
+        let mut ctrl = Dflash2AdaptiveController::for_device(&self.ctx.profile);
         let mut lkp = crate::speculate::PromptLookup::new(prompt_tokens);
         lkp.push_token(first_tok);
         let mut lkp_buf: Vec<u32> = Vec::with_capacity(7);
@@ -9204,6 +9204,7 @@ pub struct Dflash2AdaptiveController {
     commit_ms: f64,
     conf_cal: f64,
     dflash_tok_per_ms: f64,
+    max_draft_k: usize,
 }
 
 impl Dflash2AdaptiveController {
@@ -9215,13 +9216,34 @@ impl Dflash2AdaptiveController {
             commit_ms: 0.9,
             conf_cal: 0.90,
             dflash_tok_per_ms: 0.145,
+            max_draft_k: 7,
         }
+    }
+
+    /// Seed initial latency curve and maximum speculative verify width from the detected Apple Silicon
+    /// `DeviceProfile` (`<= 4` on Base, `<= 6` on Pro, `<= 8` on Max/Ultra); live EMA still refines
+    /// timings on every step.
+    pub fn for_device(profile: &crate::device::DeviceProfile) -> Self {
+        let mut ctrl = Self::new();
+        let bw = (profile.estimated_bandwidth_gb_s as f64).clamp(64.0, 1200.0);
+        let scale = (800.0 / bw).clamp(0.75, 10.0);
+        for v in &mut ctrl.verify_ms[1..] {
+            *v *= scale;
+        }
+        ctrl.draft_ms *= scale;
+        ctrl.commit_ms *= scale.sqrt();
+        ctrl.dflash_tok_per_ms /= scale;
+        ctrl.max_draft_k = profile
+            .recommended_dflash_max_verify_width
+            .saturating_sub(1)
+            .clamp(1, 7);
+        ctrl
     }
 
     /// Decide whether a zero-GPU-draft PromptLookup proposal beats running DFlash2 this step.
     /// Returns `Some(k_use)` (`1..=avail_k`) when expected `tok/ms` beats DFlash2's EMA (or lookup is confident).
     pub fn choose_lookup_k(&self, lkp_prob: f64, avail_k: usize, confident: bool) -> Option<usize> {
-        let lim = avail_k.min(7);
+        let lim = avail_k.min(self.max_draft_k);
         if lim == 0 || lkp_prob < 0.35 {
             return None;
         }
@@ -9258,7 +9280,7 @@ impl Dflash2AdaptiveController {
     }
 
     pub fn choose_k(&self, confs: &[f32], max_k: usize) -> usize {
-        let lim = max_k.min(confs.len()).min(7);
+        let lim = max_k.min(confs.len()).min(self.max_draft_k);
         if lim <= 1 {
             return lim;
         }
@@ -11034,5 +11056,52 @@ mod tests {
             }
         }
         eprintln!("=== ACCOUNTED TOTAL (pos0=16384, B=1024): {total:.2} ms ({:.1} tok/s) ===", 1024.0 / (total / 1000.0));
+    }
+
+    #[test]
+    fn dflash2_controller_adapts_verify_width_and_latency_seeds_by_device() {
+        let high_conf = [0.99f32; 7];
+
+        let base = crate::device::DeviceProfile::from_hardware(
+            "Apple M4",
+            10,
+            16,
+            10_922,
+            true,
+            true,
+            false,
+            true,
+        );
+        let c_base = Dflash2AdaptiveController::for_device(&base);
+        assert_eq!(c_base.choose_k(&high_conf, 7), 3, "Base tier must cap verify width at B=4 (k=3)");
+        assert!(c_base.choose_lookup_k(0.95, 7, true).unwrap() <= 3);
+        assert!(c_base.verify_ms[1] > 40.0, "120 GB/s Base seed should scale verify latency above M3 Ultra");
+
+        let pro = crate::device::DeviceProfile::from_hardware(
+            "Apple M3 Pro",
+            18,
+            36,
+            24_576,
+            true,
+            true,
+            false,
+            true,
+        );
+        let c_pro = Dflash2AdaptiveController::for_device(&pro);
+        assert_eq!(c_pro.choose_k(&high_conf, 7), 5, "Pro tier must cap verify width at B=6 (k=5)");
+
+        let ultra = crate::device::DeviceProfile::from_hardware(
+            "Apple M3 Ultra",
+            60,
+            96,
+            79_626,
+            true,
+            true,
+            false,
+            true,
+        );
+        let c_ultra = Dflash2AdaptiveController::for_device(&ultra);
+        assert_eq!(c_ultra.choose_k(&high_conf, 7), 7, "Ultra tier must allow full B=8 (k=7)");
+        assert!((c_ultra.verify_ms[1] - 9.3).abs() < 1e-6);
     }
 }

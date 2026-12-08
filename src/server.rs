@@ -1621,7 +1621,12 @@ fn admit_job_into_slot(
         drafter,
         prompt_lookup,
         eco: crate::mtp::EcoSpecEstimator::new(eng.top_k()),
-        df_ctrl: crate::qwen4::Dflash2AdaptiveController::new(),
+        df_ctrl: match eng {
+            SinterEngine::Qwen4(q4) => {
+                crate::qwen4::Dflash2AdaptiveController::for_device(&q4.ctx.profile)
+            }
+            _ => crate::qwen4::Dflash2AdaptiveController::new(),
+        },
         prefetched_df: None,
         mtp_vocab_limit,
         next_tok,

@@ -140,6 +140,7 @@ using namespace metal;
 #endif
 #define Q4_H_PASSES ((Q4_H + 2047u) / 2048u)
 #define Q4_EXP_PER_T (Q4_NUM_EXPERTS / 256u)
+#define Q4_EXP_PER_LANE (Q4_NUM_EXPERTS / 32u)
 #define Q4_CAND_MC ((8u * Q4_TOP_K + 31u) / 32u)
 #define Q4_SPEC_AUX_LEN ((8u * Q4_TOP_K > 72u) ? (8u * Q4_TOP_K) : 72u)
 
@@ -4865,14 +4866,14 @@ kernel void q4s_stage_e_dedup(
     if (tid == 0u) atomic_store_explicit(&s_nu, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 1. All B tokens compute exact Top-K + Softmax IN PARALLEL (1 SG per token, ZERO TG barriers!)
+    // 1. All B tokens compute exact Top-K + Softmax IN PARALLEL (1 SG = 32 lanes per token, ZERO TG barriers!)
     if (sg < B) {
         const uint b = sg;
         device const float* rl = (device const float*)sc.router_logits + (ulong)b * Q4_NUM_EXPERTS;
-        float v[Q4_EXP_PER_T];
-        uint id[Q4_EXP_PER_T];
+        float v[Q4_EXP_PER_LANE];
+        uint id[Q4_EXP_PER_LANE];
         #pragma unroll
-        for (uint i = 0u; i < Q4_EXP_PER_T; ++i) {
+        for (uint i = 0u; i < Q4_EXP_PER_LANE; ++i) {
             uint e = i * 32u + lane;
             v[i] = rl[e];
             id[i] = e;
@@ -4881,7 +4882,7 @@ kernel void q4s_stage_e_dedup(
         for (uint k = 0u; k < Q4_TOP_K; ++k) {
             float bv = v[0]; uint bi = id[0]; uint bk = 0u;
             #pragma unroll
-            for (uint i = 1u; i < Q4_EXP_PER_T; ++i) {
+            for (uint i = 1u; i < Q4_EXP_PER_LANE; ++i) {
                 if (v[i] > bv || (v[i] == bv && id[i] < bi)) { bv = v[i]; bi = id[i]; bk = i; }
             }
             float wv = bv; uint wi = bi;

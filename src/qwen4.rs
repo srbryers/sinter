@@ -11990,4 +11990,162 @@ mod tests {
         }
         assert!(hc_max_err < 2e-3, "125B HC LR=320/H=2560 mismatch: max_err={hc_max_err:.6}");
     }
+
+    #[test]
+    fn qwen4_spec_dedup_selects_experts_across_full_256_and_512_range() {
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        for (num_experts, top_k) in [(256usize, 8usize), (512usize, 10usize)] {
+            let num_slots = top_k + 1;
+            let cfg = Qwen4Config {
+                model_type: "qwen4_moe".into(),
+                vocab_size: 248_320,
+                hidden_size: if num_experts == 512 { 2560 } else { 2048 },
+                num_layers: 4,
+                num_linear_layers: 3,
+                num_full_layers: 1,
+                layer_is_linear: vec![true, true, true, false],
+                num_attention_heads: if num_experts == 512 { 24 } else { 16 },
+                num_key_value_heads: 2,
+                head_dim: 256,
+                rope_theta: 10_000_000.0,
+                partial_rotary_factor: 0.25,
+                rms_norm_eps: 1e-6,
+                eos_token_ids: vec![248_044],
+                ple_eos_token_id: 248_044,
+                num_experts,
+                top_k,
+                moe_intermediate_size: if num_experts == 512 { 640 } else { 512 },
+                shared_expert_intermediate_size: if num_experts == 512 { 640 } else { 512 },
+                linear_num_key_heads: 16,
+                linear_num_value_heads: if num_experts == 512 { 48 } else { 32 },
+                linear_key_head_dim: 128,
+                linear_value_head_dim: 128,
+                linear_conv_kernel_dim: 4,
+                output_gate_sigmoid: true,
+                hc_count: 4,
+                hc_lowrank: if num_experts == 512 { 320 } else { 256 },
+                indexer_n_heads: 4,
+                indexer_kv_heads: 1,
+                indexer_head_dim: 128,
+                indexer_budget: 2048,
+                indexer_compress_ratio: 4,
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                ngram_vocab_size_base: 10_000_000,
+                ple_embed_dim: if num_experts == 512 { 2560 } else { 2048 },
+                ple_layer_indices: vec![1],
+                ple_conv_kernel_size: 4,
+                ple_seed: 1234,
+                quant_bits: 4,
+                quant_group_size: 64,
+                non_expert_bits: 8,
+                expert_gu_bits: 4,
+                expert_down_bits: 5,
+                kv_int8: false,
+                kv_q4: false,
+            };
+            let lib = ctx
+                .compile_library(&format!("{}{QWEN4_SPEC_SHADER}", cfg.shader_header()))
+                .expect("compile qwen4_spec.metal");
+            let p_dedup = ctx
+                .make_pipeline(&lib, "q4s_stage_e_dedup", false, None)
+                .expect("q4s_stage_e_dedup");
+
+            let b = 3usize;
+            let b_layers = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4LayerDesc>()).unwrap();
+            let b_rlogits = ctx.alloc_shared_zeroed(b * num_experts * 4).unwrap();
+            let b_shlogit = ctx.alloc_shared_zeroed(b * 4).unwrap();
+            let b_meta = ctx.alloc_shared_zeroed(4096).unwrap();
+            let b_sc = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4SpecScratchDesc>()).unwrap();
+            let b_args = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4SpecRunArgs>()).unwrap();
+            ctx.commit_residency();
+
+            // Place winning experts strictly in high indices (> 32, spanning up to num_experts - 1)
+            let mut expected_top: Vec<Vec<(usize, f32)>> = Vec::new();
+            let rl = buf_slice_mut::<f32>(&b_rlogits, b * num_experts);
+            for bi in 0..b {
+                for e in 0..num_experts {
+                    rl[bi * num_experts + e] = -50.0 + ((e * 7 + bi * 13) % 19) as f32 * 0.01;
+                }
+                let mut winners = Vec::new();
+                for k in 0..top_k {
+                    let eid = num_experts - 1 - k * 19 - bi * 3;
+                    let score = 20.0 - k as f32 * 0.7;
+                    rl[bi * num_experts + eid] = score;
+                    winners.push((eid, score));
+                }
+                expected_top.push(winners);
+            }
+            buf_slice_mut::<f32>(&b_shlogit, b).copy_from_slice(&[0.5, -0.5, 1.0]);
+
+            unsafe {
+                let sc_ptr = b_sc.contents().as_ptr() as *mut Qwen4SpecScratchDesc;
+                (*sc_ptr).router_logits = b_rlogits.gpuAddress();
+                (*sc_ptr).shared_logit = b_shlogit.gpuAddress();
+                (*sc_ptr).moe_meta = b_meta.gpuAddress();
+                *(b_args.contents().as_ptr() as *mut Qwen4SpecRunArgs) = Qwen4SpecRunArgs {
+                    tokens: [0; QWEN4_MAX_SPEC_B],
+                    b: b as u32,
+                    pos0: 0,
+                    max_seq: 64,
+                    num_layers: 1,
+                    eps: 1e-6,
+                    max_blocks: 16,
+                    stage_mask: 0x1FF,
+                    cd_mask: 0,
+                    tree_mode: 0,
+                    df_tap_layers: [u32::MAX; 5],
+                    multi_groups_packed: 0,
+                    num_multi_groups: 0,
+                    rope_delta: 0,
+                };
+            }
+
+            let cb = ctx.new_command_buffer4().unwrap();
+            let enc = cb.computeCommandEncoder().unwrap();
+            enc.setComputePipelineState(&p_dedup);
+            ctx.bind_buf(&b_layers, 0, 0);
+            ctx.bind_buf(&b_sc, 0, 1);
+            ctx.bind_buf(&b_args, 0, 2);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+            enc.endEncoding();
+            ctx.submit_and_wait4(&cb).unwrap();
+
+            // Read back Qwen4SpecMoeMeta: ind_f[4], ind_g[4], uexp[128], umask[128], uslots[128], top_w[128], num_u
+            let meta_u32 = buf_slice::<u32>(&b_meta, 4 + 4 + 128 * 4 + 4);
+            let meta_f32 = buf_slice::<f32>(&b_meta, 4 + 4 + 128 * 4 + 4);
+            let nu = meta_u32[8 + 128 * 4] as usize;
+            let uexp = &meta_u32[8..8 + nu];
+            let umask = &meta_u32[8 + 128..8 + 128 + nu];
+            let uslots = &meta_u32[8 + 256..8 + 256 + nu];
+            let top_w = &meta_f32[8 + 384..8 + 384 + 128];
+
+            for bi in 0..b {
+                let mut got_ids = vec![usize::MAX; top_k];
+                for u in 0..nu {
+                    if (umask[u] >> bi) & 1 != 0 {
+                        let ks = ((uslots[u] >> (bi * 4)) & 0xF) as usize;
+                        got_ids[ks] = uexp[u] as usize;
+                    }
+                }
+                let exp_ids: Vec<usize> = expected_top[bi].iter().map(|&(e, _)| e).collect();
+                assert_eq!(
+                    got_ids, exp_ids,
+                    "q4s_stage_e_dedup E={num_experts} K={top_k} token {bi} selected wrong experts"
+                );
+                let max_s = expected_top[bi][0].1;
+                let exps: Vec<f32> = expected_top[bi].iter().map(|&(_, s)| (s - max_s).exp()).collect();
+                let sum_e: f32 = exps.iter().sum();
+                for k in 0..top_k {
+                    let want = exps[k] / sum_e;
+                    let got = top_w[bi * num_slots + k];
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "E={num_experts} tok {bi} k={k}: got weight {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
 }

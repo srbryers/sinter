@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/badge/release-v0.29.0-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
 
 [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Supported Models](#supported-models) · [Clients](#clients) · [Architecture](#architecture) · [CLI](#cli-reference)
 
@@ -346,4 +346,4 @@ python3 scripts/bench_vs_mlx.py \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE).

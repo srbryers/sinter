@@ -175,7 +175,7 @@ class Sinter < Formula
   desc "Pure Rust and hand-fused Metal 4 (with Metal 3 fallback) LLM inference engine for Apple Silicon"
   homepage "https://github.com/srbryers/sinter"
   version "${VER}"
-  license "MIT"
+  license "Apache-2.0"
 
   depends_on :macos
   depends_on arch: :arm64

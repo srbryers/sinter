@@ -2,7 +2,7 @@
 name = "sinter"
 version = "0.29.0"
 edition = "2024"
-license = "MIT"
+license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/srbryers/sinter"
 description = "Pure Rust and hand-fused Metal 4 persistent LLM inference engine for Apple Silicon"

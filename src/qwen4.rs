@@ -3505,6 +3505,7 @@ pub struct Qwen4Engine {
     weights: Qwen4Weights,
     ple_reader: Option<PleNgramReader>,
     pub max_seq: usize,
+    pub prefill_chunk: usize,
     pub pos: u32,
     pub last_ple_ms: f64,
     pub last_gpu_ms: f64,
@@ -4194,12 +4195,17 @@ impl Qwen4Engine {
 
         let (think_start_id, think_end_id) = Self::detect_think_token_ids(model_dir);
 
+        let default_prefill_chunk = ctx
+            .profile
+            .recommended_prefill_chunk
+            .clamp(128, QWEN4_PREFILL_CHUNK);
         let mut eng = Self {
             ctx,
             cfg,
             weights,
             ple_reader,
             max_seq,
+            prefill_chunk: default_prefill_chunk,
             pos: 0,
             last_ple_ms: 0.0,
             last_gpu_ms: 0.0,
@@ -5327,8 +5333,9 @@ impl Qwen4Engine {
         }
 
         let mut last_res = (0u32, 0.0f32);
-        let total_chunks = (tokens.len() + QWEN4_PREFILL_CHUNK - 1) / QWEN4_PREFILL_CHUNK;
-        for (ci, chunk) in tokens.chunks(QWEN4_PREFILL_CHUNK).enumerate() {
+        let chunk_sz = self.prefill_chunk.clamp(128, QWEN4_PREFILL_CHUNK);
+        let total_chunks = (tokens.len() + chunk_sz - 1) / chunk_sz;
+        for (ci, chunk) in tokens.chunks(chunk_sz).enumerate() {
             let is_last = ci + 1 == total_chunks;
             last_res = self.prefill_chunk_with_vision(chunk, None, None, compute_logits && is_last)?;
         }
@@ -5367,10 +5374,11 @@ impl Qwen4Engine {
         self.rope_pos_delta = rope_delta;
 
         let mut last_res = (0u32, 0.0f32);
-        let total_chunks = (tokens.len() + QWEN4_PREFILL_CHUNK - 1) / QWEN4_PREFILL_CHUNK;
+        let chunk_sz = self.prefill_chunk.clamp(128, QWEN4_PREFILL_CHUNK);
+        let total_chunks = (tokens.len() + chunk_sz - 1) / chunk_sz;
         let mut vis_cursor = 0usize;
-        for (ci, chunk) in tokens.chunks(QWEN4_PREFILL_CHUNK).enumerate() {
-            let c_start = ci * QWEN4_PREFILL_CHUNK;
+        for (ci, chunk) in tokens.chunks(chunk_sz).enumerate() {
+            let c_start = ci * chunk_sz;
             let c_end = c_start + chunk.len();
             let mut chunk_vis: Vec<(u32, &[f32])> = Vec::new();
             while vis_cursor < vis_embeds_by_pos.len() && vis_embeds_by_pos[vis_cursor].0 < c_end {

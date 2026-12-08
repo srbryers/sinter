@@ -603,60 +603,36 @@ pub struct Metal4Context {
     pub arg_table: ArgTable,
     pub timestamp_freq: u64,
     pub persistent_api_supported: bool,
+    pub profile: crate::device::DeviceProfile,
     pub gpu_cores: usize,
     pub persistent_tgs: usize,
     pub mtp_persistent_tgs: usize,
     next_event_val: u64,
 }
 
-/// Detect Apple Silicon GPU core count via `ioreg -rc AGXAccelerator` with safe device-name fallback.
-pub fn detect_apple_gpu_cores(device_name: &str) -> usize {
-    if let Ok(out) = std::process::Command::new("ioreg")
-        .args(["-rc", "AGXAccelerator"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some(pos) = line.find("\"gpu-core-count\"") {
-                    if let Some(eq) = line[pos..].find('=') {
-                        let val_str = line[pos + eq + 1..].trim();
-                        if let Ok(n) = val_str.parse::<usize>() {
-                            if (8..=256).contains(&n) {
-                                return n;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let lower = device_name.to_ascii_lowercase();
-    if lower.contains("ultra") {
-        60
-    } else if lower.contains("max") {
-        32
-    } else if lower.contains("pro") {
-        16
+/// Lightweight Metal device probe used by `sinter --device` and pre-load adaptive planning
+/// without allocating command queues, heaps, or residency sets (safe on macOS 14/15 Metal 3).
+pub fn probe_device_profile() -> Result<crate::device::DeviceProfile, String> {
+    let device = MTLCreateSystemDefaultDevice()
+        .ok_or_else(|| "MTLCreateSystemDefaultDevice returned None".to_string())?;
+    let supports_metal4 = !is_force_metal3() && device_supports_metal4(&device);
+    let persistent_api_supported = if supports_metal4 {
+        let probe = MTL4ComputePipelineDescriptor::new();
+        let has_persist: Bool = unsafe {
+            msg_send![&*probe, respondsToSelector: sel!(setOptimizeForPersistentKernel:)]
+        };
+        let has_fp: Bool = unsafe {
+            msg_send![&*probe, respondsToSelector: sel!(setForwardProgressUsage:)]
+        };
+        has_persist.as_bool() && has_fp.as_bool()
     } else {
-        10
-    }
-}
-
-/// Compute safe persistent threadgroup counts `(target_tgs, mtp_tgs)` leaving headroom for macOS WindowServer
-/// so `grid_barrier` never deadlocks on smaller Apple Silicon Macs while saturating 60-core Ultra (`112 / 108`).
-pub fn recommended_persistent_tgs(gpu_cores: usize) -> (usize, usize) {
-    let max_slots = gpu_cores.saturating_mul(2);
-    let headroom = if gpu_cores >= 48 {
-        8
-    } else if gpu_cores >= 24 {
-        4
-    } else {
-        2
+        false
     };
-    let target_tgs = (max_slots.saturating_sub(headroom) & !1).max(16);
-    let mtp_tgs = (target_tgs.saturating_sub(4) & !1).max(16);
-    (target_tgs, mtp_tgs)
+    Ok(crate::device::DeviceProfile::detect(
+        &device,
+        supports_metal4,
+        persistent_api_supported,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -687,19 +663,21 @@ impl Metal4Context {
             .newSharedEvent()
             .ok_or_else(|| "newSharedEvent failed".to_string())?;
 
-        let dev_name = device.name().to_string();
-        let gpu_cores = detect_apple_gpu_cores(&dev_name);
-        let (mut persistent_tgs, mut mtp_persistent_tgs) = recommended_persistent_tgs(gpu_cores);
+        let supports_metal4 = !force_metal3 && device_supports_metal4(&device);
+        let mut profile = crate::device::DeviceProfile::detect(&device, supports_metal4, false);
+        let gpu_cores = profile.gpu_cores;
+        let mut persistent_tgs = profile.recommended_target_tgs;
+        let mut mtp_persistent_tgs = profile.recommended_mtp_tgs;
         if let Ok(val) = std::env::var("SINTER_PERSISTENT_TGS") {
             if let Ok(n) = val.trim().parse::<usize>() {
-                let clamped = (n & !1).max(16);
+                let clamped = (n & !1).max(8);
                 persistent_tgs = clamped;
-                mtp_persistent_tgs = clamped.saturating_sub(4).max(16);
+                mtp_persistent_tgs = clamped.saturating_sub(4).max(8);
             }
         }
 
         // Try Metal 4 first unless forced to Metal 3 or Metal 4 is unavailable (macOS 14/15).
-        if !force_metal3 && device_supports_metal4(&device) {
+        if supports_metal4 {
             if let Some(queue4) = device.newMTL4CommandQueue() {
                 let allocator = device
                     .newCommandAllocator()
@@ -752,6 +730,7 @@ impl Metal4Context {
                     msg_send![&*probe, respondsToSelector: sel!(setForwardProgressUsage:)]
                 };
                 let persistent_api_supported = has_persist.as_bool() && has_fp.as_bool();
+                profile.persistent_api_supported = persistent_api_supported;
 
                 return Ok(Self {
                     backend: MetalBackend::Metal4,
@@ -768,6 +747,7 @@ impl Metal4Context {
                     arg_table: ArgTable::Metal4(arg_table),
                     timestamp_freq,
                     persistent_api_supported,
+                    profile,
                     gpu_cores,
                     persistent_tgs,
                     mtp_persistent_tgs,
@@ -778,6 +758,8 @@ impl Metal4Context {
 
         // Metal 3 automatic fallback (macOS 14/15) or forced `--metal3` / `SINTER_METAL3=1`.
         // Never calls any MTL4* or MTLResidencySet API!
+        profile.supports_metal4 = false;
+        profile.supports_tensor_ops = false;
         Ok(Self {
             backend: MetalBackend::Metal3,
             device,
@@ -788,6 +770,7 @@ impl Metal4Context {
             arg_table: ArgTable::Metal3(RefCell::new(Metal3ArgTable::new())),
             timestamp_freq: 0,
             persistent_api_supported: false,
+            profile,
             gpu_cores,
             persistent_tgs,
             mtp_persistent_tgs,

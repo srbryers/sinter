@@ -244,7 +244,8 @@ for chunk in stream:
 ## Architecture
 
 - **Persistent Metal 4 Megakernels:** Uses `MTL4CommandQueue`, residency sets, argument tables, and 128-byte cache-line-padded grid barriers to run all layers inside one persistent GPU dispatch. Dense greedy decoding streams up to 32 tokens per launch via a unified-memory atomic counter.
-- **Apple9 Memory & SRAM Layout:** Packs 4-bit MLX weights into contiguous `StorageModePrivate` blocks (and native 8-bit blocks for `Q8_0`), pads 64-element activation groups to 68 elements to eliminate 32-way threadgroup SRAM bank conflicts, and scales grid size from `AGXAccelerator`'s `gpu-core-count` while reserving headroom for macOS WindowServer.
+- **Apple Silicon Device-Adaptive Tuning:** Probes GPU core count (`AGXAccelerator`), unified RAM, GPU working set (`recommendedMaxWorkingSetSize`), and GPU family (`Apple8` / `Apple9` / `Apple10+` TensorOps) at startup to auto-scale persistent threadgroups, prefill chunk size (`256` / `512` / `1024`), continuous batching slots (`1..=8`), disk prefix cache size, and `--kv-int8` (auto-enabled when GPU headroom is tight or context `>= 64K`), while keeping every CLI flag as a strict override. Inspect your Mac anytime with `sinter --device`.
+- **Apple9 Memory & SRAM Layout:** Packs 4-bit MLX weights into contiguous `StorageModePrivate` blocks (and native 8-bit blocks for `Q8_0`), pads 64-element activation groups to 68 elements to eliminate 32-way threadgroup SRAM bank conflicts, and leaves WindowServer headroom across 7-core laptops through 80-core Ultra workstations.
 - **Adaptive Speculative Decoding:** Combines zero-cost prompt-lookup n-gram drafting, single-command-buffer fused commit+draft **DFlash2** block diffusion (`B = 2..8`), official **MTP** 2-branch trees (`RootSplit` / `Depth1Split`) with hardware indirect-dispatch early stop, and EcoSpec online expert-overlap feedback.
 - **Continuous Batching & CoW Paged KV:** Serves up to `8` concurrent streams in a single GPU weight-read pass (`--max-batch 1..8`), backed by 256-token `Arc`-shared Copy-on-Write paged KV tables, multi-slot batched DFlash2 for `S = 2..3`, and zero-overhead solo fast paths when 1 stream is active.
 - **Zero-Allocation Grammar Guard & Agent Reliability:** Enforces `response_format: json_schema` and typed streaming `<tool_call>` grammars with O(1) free-string validation, XML entity decoding, hard `thinking_budget` caps with a universal post-think EOS guard, OpenAI `presence_penalty`, interruptible chunked prefill, and instant SSE client-disconnect abort.
@@ -256,6 +257,7 @@ for chunk in stream:
 
 ```text
 sinter serve [model-or-repo] [OPTIONS]   Start OpenAI & Anthropic HTTP server
+sinter --device [--json]                 Print detected Apple Silicon profile and adaptive defaults
 sinter pull <org/repo>                   Download a Hugging Face model into the local HF cache
 sinter pull --mtp [org/repo]             Extract & cache only the ~484 MB Qwen4 MTP head via HTTP Range
 sinter merge-lora --model <base> --lora <adapter> --out <dir>
@@ -273,9 +275,10 @@ sinter --version                         Print version
 | `--model <path-or-repo>` | `mlx-community/Qwen3.6-35B-A3B-4bit` | Local directory, `.gguf` file, or HF repo ID |
 | `--dflash <path-or-repo>` | off | Native Metal 4 DFlash2 drafter (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`) |
 | `--mtp <path-or-repo>` | HF cache auto | MTP neural draft head (disable with `--no-mtp`) |
-| `--kv-int8` | off | Per-64-group symmetric Int8 KV cache (~49% less KV memory) |
+| `--kv-int8` / `--kv-fp16` | auto | Per-64-group symmetric Int8 KV (~49% less KV RAM; auto-enabled when GPU headroom is tight or ctx `>= 64K`) |
 | `--max-seq <n>` | `8192` | Maximum context length (up to `1048576` on Qwen4 QSA) |
-| `--max-batch <n>` | `4` | Max concurrent continuous-batching slots (`1..=8`) |
+| `--max-batch <n>` | auto (`1..=8`) | Max concurrent continuous-batching slots (auto-scaled by RAM and chip tier) |
+| `--prefill-chunk <n>` | auto (`256..=1024`) | GPU prefill chunk size (auto-scaled by GPU cores for smooth UI on laptops) |
 | `--idle-unload-secs <n>` | `300` | Unload GPU weights after idle seconds (`0` disables) |
 | `--lazy` | off | Defer loading weights until first request (or `/v1/warmup`) |
 | `--vision <path-or-repo>` | auto | Explicit Qwen4 Vision weights (disable with `--no-vision`) |

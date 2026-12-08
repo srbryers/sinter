@@ -2,6 +2,7 @@ mod abliterate;
 mod bench;
 mod config;
 mod dense;
+mod device;
 mod dflash2;
 mod download;
 mod gguf;
@@ -154,6 +155,7 @@ fn print_usage() {
          \tsinter abliterate --model <base> --out <dir> [--surgical] [--strength <f>] [--include-experts]\n\
          \t                                         Local Metal 4 biprojected refusal-direction abliteration (0 ms overhead)\n\
          \tsinter serve [model-or-repo] [OPTIONS]   Start OpenAI/Anthropic HTTP server (auto-downloads repo IDs)\n\
+         \tsinter --device [--json]                 Print detected Apple Silicon profile and adaptive defaults\n\
          \tsinter --bench-qwen4 --model <repo>      Verify & benchmark Qwen4-35B-A3B (pass --mtp <repo-or-dir>)\n\
          \tsinter --bench-dense --model <repo>      Verify & benchmark a dense model (persistent B=1 + prefill + spec)\n\
          \tsinter --bench-moe --model <repo>        Verify & benchmark a standard MoE model (persistent B=1 + prefill)\n\
@@ -180,17 +182,19 @@ fn print_usage() {
          \t--no-vision              Disable Qwen4 Vision encoder auto-discovery\n\
          \t--model-id <name>        Model name returned by /v1/models\n\
          \t--max-seq <n>            Max context length (default: 8192)\n\
-         \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=8 (default: 4; 1..=4 on Qwen3.6)\n\
+         \t--max-batch <n>          Max concurrent requests for continuous batching, 1..=8 (default: auto by RAM/tier)\n\
+         \t--prefill-chunk <n>      Override adaptive GPU prefill chunk size, 128..=1024 (default: auto by GPU cores)\n\
          \t--idle-unload-secs <n>   Unload GPU weights after idle seconds; 0 disables (default: 300)\n\
          \t--prefix-cache-dir <dir> Persistent disk prefix cache dir (default: ~/.cache/sinter/prefixes; 'none' disables)\n\
-         \t--prefix-cache-max-gb <n> Max disk prefix cache size in GB (default: 8)\n\
+         \t--prefix-cache-max-gb <n> Max disk prefix cache size in GB (default: auto by RAM)\n\
          \t--no-disk-prefix-cache   Disable persistent disk prefix cache\n\
          \t--lazy                   Defer weight load until first request\n\
          \t--no-mtp                 Disable MTP neural drafter\n\
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
          \t--moe-budget <n>         Optional MoE-Spec max unique experts/layer (0 = 100% exact lossless; e.g. 16)\n\
          \t--moe-3bit               Opt-in 3-bit MoE weight compression\n\
-         \t--kv-int8                Quantize KV cache to int8 across all engines (~49% smaller KV)\n\
+         \t--kv-int8                Force symmetric Int8 KV cache (~49% smaller KV; auto-enabled when RAM tight or ctx >= 64K)\n\
+         \t--kv-fp16                Force FP16 KV cache (disables auto --kv-int8)\n\
          \t--loop-adapter <repo>    Qwen4 recurrent-depth loop adapter dir or HF repo (e.g. sliderforthewin/Looped-Qwen4-35B-A3B)\n\
          \t--loop-depth <n>         Recurrent loop depth T for --loop-adapter: 2 or 3 (default: 3)\n\
          \t--loopcd-omega <f>       Optional LoopCD-Hidden extrapolation weight (default: 0.0; e.g. 0.15)\n\
@@ -211,6 +215,79 @@ fn main() {
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("sinter {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("device")
+        || args.iter().any(|a| a == "--device")
+    {
+        let as_json = args.iter().any(|a| a == "--json");
+        match metal4::probe_device_profile() {
+            Ok(profile) => {
+                let sample_plan = profile.plan_for_model(
+                    None,
+                    8192,
+                    8,
+                    &device::AdaptiveOverrides::default(),
+                );
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "device": profile,
+                            "default_plan_8k": sample_plan,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else {
+                    println!("sinter {} device profile", env!("CARGO_PKG_VERSION"));
+                    println!("  Device:           {}", profile.name);
+                    println!(
+                        "  Chip / Tier:      {} {} (~{} GB/s unified memory)",
+                        profile.generation.as_str(),
+                        profile.tier.as_str(),
+                        profile.estimated_bandwidth_gb_s
+                    );
+                    println!("  GPU Cores:        {}", profile.gpu_cores);
+                    println!(
+                        "  Unified RAM:      {} GB (recommended GPU working set: {:.1} GB)",
+                        profile.physical_ram_gb,
+                        profile.working_set_mb as f64 / 1024.0
+                    );
+                    println!(
+                        "  Metal 4 / Apple9: {} / {} (TensorOps: {}, Persistent API: {})",
+                        profile.supports_metal4,
+                        profile.supports_apple9,
+                        profile.supports_tensor_ops,
+                        profile.persistent_api_supported
+                    );
+                    println!("  Adaptive defaults:");
+                    println!(
+                        "    persistent_tgs: {} (mtp: {})",
+                        profile.recommended_target_tgs, profile.recommended_mtp_tgs
+                    );
+                    println!("    prefill_chunk:  {}", profile.recommended_prefill_chunk);
+                    println!("    max_batch:      {}", sample_plan.max_batch);
+                    println!(
+                        "    kv_cache:       {}",
+                        if sample_plan.kv_int8 { "int8" } else { "fp16 (auto int8 on tight RAM or ctx >= 64K)" }
+                    );
+                    println!(
+                        "    prefix_cache:   {} GB",
+                        profile.recommended_prefix_cache_max_gb
+                    );
+                    println!(
+                        "    dflash_width:   <= {}",
+                        profile.recommended_dflash_max_verify_width
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("sinter --device failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
 
     if args.iter().any(|a| a == "--metal3") {
@@ -374,10 +451,10 @@ fn main() {
         let max_seq: usize = flag_val(&args, "--max-seq")
             .and_then(|s| s.parse().ok())
             .unwrap_or(8192);
-        let max_batch: usize = flag_val(&args, "--max-batch")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(4)
-            .clamp(1, 8);
+        let explicit_max_batch: Option<usize> = flag_val(&args, "--max-batch")
+            .and_then(|s| s.parse().ok());
+        let explicit_prefill_chunk: Option<usize> = flag_val(&args, "--prefill-chunk")
+            .and_then(|s| s.parse().ok());
         let idle_unload_secs: u64 = flag_val(&args, "--idle-unload-secs")
             .and_then(|s| s.parse().ok())
             .unwrap_or(300);
@@ -388,7 +465,13 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let tgs_override: Option<usize> = flag_val(&args, "--tgs").and_then(|s| s.parse().ok());
-        let kv_int8 = args.iter().any(|a| a == "--kv-int8");
+        let explicit_kv_int8: Option<bool> = if args.iter().any(|a| a == "--kv-int8") {
+            Some(true)
+        } else if args.iter().any(|a| a == "--kv-fp16") {
+            Some(false)
+        } else {
+            None
+        };
         let no_mtp = args.iter().any(|a| a == "--no-mtp");
         let is_qwen4 = matches!(
             config::detect_model_family(&model_dir),
@@ -452,9 +535,45 @@ fn main() {
                     .map(|h| PathBuf::from(h).join(".cache/sinter/prefixes")),
             }
         };
-        let prefix_cache_max_gb: u64 = flag_val(&args, "--prefix-cache-max-gb")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(8);
+        let explicit_prefix_cache_max_gb: Option<u64> = flag_val(&args, "--prefix-cache-max-gb")
+            .and_then(|s| s.parse().ok());
+
+        let max_supported_batch = server::max_supported_batch_for_dir(&model_dir);
+        let device_profile = metal4::probe_device_profile().ok();
+        let (max_batch, prefill_chunk, kv_int8, prefix_cache_max_gb) =
+            if let Some(ref profile) = device_profile {
+                let model_gpu_mb = device::estimate_model_gpu_mb(&model_dir, is_qwen4);
+                let overrides = device::AdaptiveOverrides {
+                    kv_int8: explicit_kv_int8,
+                    max_batch: explicit_max_batch,
+                    prefill_chunk: explicit_prefill_chunk,
+                    prefix_cache_max_gb: explicit_prefix_cache_max_gb,
+                    tgs: tgs_override,
+                };
+                let plan = profile.plan_for_model(
+                    model_gpu_mb,
+                    max_seq,
+                    max_supported_batch,
+                    &overrides,
+                );
+                eprintln!("[sinter] Device: {}", profile.format_startup_line(&plan));
+                if let Some(ref warn) = plan.memory_warning {
+                    eprintln!("[sinter] Warning: {warn}");
+                }
+                (
+                    plan.max_batch,
+                    plan.prefill_chunk,
+                    plan.kv_int8,
+                    plan.prefix_cache_max_gb,
+                )
+            } else {
+                (
+                    explicit_max_batch.unwrap_or(4).clamp(1, max_supported_batch),
+                    explicit_prefill_chunk.unwrap_or(1024).clamp(128, 1024),
+                    explicit_kv_int8.unwrap_or(false),
+                    explicit_prefix_cache_max_gb.unwrap_or(8),
+                )
+            };
 
         let dflash_full_head = args.iter().any(|a| a == "--dflash-full-head");
         let no_vision = args.iter().any(|a| a == "--no-vision");
@@ -486,6 +605,7 @@ fn main() {
             model_id,
             max_seq,
             max_batch,
+            prefill_chunk,
             idle_unload_secs,
             lazy_load,
             speculative,
@@ -499,6 +619,7 @@ fn main() {
             default_thinking_budget,
             prefix_cache_dir,
             prefix_cache_max_gb,
+            device_profile,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");

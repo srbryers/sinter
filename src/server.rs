@@ -413,6 +413,7 @@ pub struct ServerConfig {
     pub model_id: String,
     pub max_seq: usize,
     pub max_batch: usize,
+    pub prefill_chunk: usize,
     pub idle_unload_secs: u64,
     pub lazy_load: bool,
     pub speculative: bool,
@@ -426,6 +427,7 @@ pub struct ServerConfig {
     pub default_thinking_budget: Option<usize>,
     pub prefix_cache_dir: Option<PathBuf>,
     pub prefix_cache_max_gb: u64,
+    pub device_profile: Option<crate::device::DeviceProfile>,
 }
 
 struct StatusMetrics {
@@ -456,6 +458,9 @@ struct AppState {
     default_presence_penalty: Option<f32>,
     default_thinking_budget: Option<usize>,
     vision_capable: bool,
+    prefill_chunk: usize,
+    kv_int8: bool,
+    device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
     metrics: Arc<StatusMetrics>,
@@ -1117,22 +1122,45 @@ fn expand_prompt_with_cached_image_runs(
 /// and checkpoint already-prefilled KV pages into the prefix cache.
 const INTERRUPTIBLE_PREFILL_CHUNK: usize = 1024;
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn prefill_range_interruptible<F>(
     tokens: &[u32],
     start: usize,
     end: usize,
+    is_cancelled: &dyn Fn() -> bool,
+    run_chunk: F,
+) -> Result<Option<usize>, String>
+where
+    F: FnMut(&[u32]) -> Result<(), String>,
+{
+    prefill_range_interruptible_with_chunk(
+        tokens,
+        start,
+        end,
+        INTERRUPTIBLE_PREFILL_CHUNK,
+        is_cancelled,
+        run_chunk,
+    )
+}
+
+fn prefill_range_interruptible_with_chunk<F>(
+    tokens: &[u32],
+    start: usize,
+    end: usize,
+    chunk_size: usize,
     is_cancelled: &dyn Fn() -> bool,
     mut run_chunk: F,
 ) -> Result<Option<usize>, String>
 where
     F: FnMut(&[u32]) -> Result<(), String>,
 {
+    let step = chunk_size.clamp(64, INTERRUPTIBLE_PREFILL_CHUNK);
     let mut cur = start;
     while cur < end {
         if is_cancelled() {
             return Ok(Some(cur));
         }
-        let next = (cur + INTERRUPTIBLE_PREFILL_CHUNK).min(end);
+        let next = (cur + step).min(end);
         run_chunk(&tokens[cur..next])?;
         cur = next;
     }
@@ -1150,6 +1178,7 @@ fn admit_job_into_slot(
     session_bank: &mut SessionNgramBank,
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
+    prefill_chunk: usize,
 ) -> Option<ActiveSlot> {
     if job.event_tx.is_closed() {
         return None;
@@ -1435,10 +1464,11 @@ fn admit_job_into_slot(
         let mut cancelled_at: Option<usize> = None;
         for &bp in &job.cache_breakpoints {
             if bp > cursor && bp < prompt_len - 1 {
-                match prefill_range_interruptible(
+                match prefill_range_interruptible_with_chunk(
                     &job.prompt_tokens,
                     cursor,
                     bp,
+                    prefill_chunk,
                     &|| job.event_tx.is_closed(),
                     |chunk| eng.prefill_tokens_slot(slot_id, chunk, false).map(|_| ()),
                 ) {
@@ -1481,10 +1511,11 @@ fn admit_job_into_slot(
         } else if suffix.len() >= 2 && prompt_len >= 8 {
             let body_end = prompt_len - 1;
             let last_tok = *suffix.last().unwrap();
-            match prefill_range_interruptible(
+            match prefill_range_interruptible_with_chunk(
                 &job.prompt_tokens,
                 cursor,
                 body_end,
+                prefill_chunk,
                 &|| job.event_tx.is_closed(),
                 |chunk| eng.prefill_tokens_slot(slot_id, chunk, false).map(|_| ()),
             ) {
@@ -2323,6 +2354,8 @@ fn spawn_gpu_worker(
                                 cfg.max_seq,
                                 cfg.qwen4_loop.as_ref(),
                             )?;
+                            eng.prefill_chunk =
+                                cfg.prefill_chunk.clamp(128, crate::qwen4::QWEN4_PREFILL_CHUNK);
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !3).max(16);
@@ -2617,6 +2650,7 @@ fn spawn_gpu_worker(
                             &mut session_bank,
                             &tokenizer,
                             &metrics,
+                            cfg.prefill_chunk,
                         ) {
                             let is_mm = !slot.job.images.is_empty();
                             active.push(slot);
@@ -3055,6 +3089,7 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_models_response(
     model_id: &str,
     max_batch: usize,
@@ -3062,6 +3097,43 @@ fn build_models_response(
     vision: bool,
     metal_backend: MetalBackend,
 ) -> Value {
+    build_models_response_with_device(
+        model_id,
+        max_batch,
+        loaded,
+        vision,
+        metal_backend,
+        None,
+        INTERRUPTIBLE_PREFILL_CHUNK,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_models_response_with_device(
+    model_id: &str,
+    max_batch: usize,
+    loaded: bool,
+    vision: bool,
+    metal_backend: MetalBackend,
+    device: Option<&crate::device::DeviceProfile>,
+    prefill_chunk: usize,
+    kv_int8: bool,
+) -> Value {
+    let mut sinter_meta = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "metal_backend": metal_backend.as_str(),
+        "max_batch": max_batch,
+        "loaded": loaded,
+        "supports_vision": vision,
+        "supports_thinking_budget": true
+    });
+    if let (Some(profile), Some(obj)) = (device, sinter_meta.as_object_mut()) {
+        obj.insert(
+            "device".to_string(),
+            profile.to_models_json(prefill_chunk, kv_int8),
+        );
+    }
     json!({
         "object": "list",
         "data": [{
@@ -3069,14 +3141,7 @@ fn build_models_response(
             "object": "model",
             "created": now_unix_secs(),
             "owned_by": "sinter",
-            "sinter": {
-                "version": env!("CARGO_PKG_VERSION"),
-                "metal_backend": metal_backend.as_str(),
-                "max_batch": max_batch,
-                "loaded": loaded,
-                "supports_vision": vision,
-                "supports_thinking_budget": true
-            }
+            "sinter": sinter_meta
         }]
     })
 }
@@ -3090,7 +3155,16 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     } else {
         MetalBackend::Metal4
     };
-    Json(build_models_response(&st.model_id, max_batch, loaded, vision, metal_backend))
+    Json(build_models_response_with_device(
+        &st.model_id,
+        max_batch,
+        loaded,
+        vision,
+        metal_backend,
+        st.device_profile.as_ref(),
+        st.prefill_chunk,
+        st.kv_int8,
+    ))
 }
 
 async fn handle_warmup(State(st): State<AppState>) -> Response {
@@ -3782,7 +3856,7 @@ async fn handle_completions(
     .into_response()
 }
 
-fn max_supported_batch_for_dir(model_dir: &std::path::Path) -> usize {
+pub fn max_supported_batch_for_dir(model_dir: &std::path::Path) -> usize {
     match detect_model_family(model_dir) {
         Ok(ModelFamily::Qwen4Moe(_)) => QWEN4_MAX_BATCH_SLOTS,
         Ok(ModelFamily::StandardMoe(_)) => MOE_MAX_BATCH_SLOTS,
@@ -3830,6 +3904,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let vision_capable = !cfg.no_vision
         && (cfg.vision_dir.is_some()
             || crate::vision::discover_qwen4_vision_path(&cfg.model_dir).is_some());
+    let prefill_chunk = cfg.prefill_chunk.clamp(128, INTERRUPTIBLE_PREFILL_CHUNK);
+    let kv_int8 = cfg.kv_int8;
+    let device_profile = cfg.device_profile.clone();
     let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
 
     let state = AppState {
@@ -3842,6 +3919,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         default_presence_penalty,
         default_thinking_budget,
         vision_capable,
+        prefill_chunk,
+        kv_int8,
+        device_profile,
         tokenizer,
         worker_tx,
         metrics,
@@ -5704,5 +5784,55 @@ mod models_api_tests {
         assert!(!detect_thinking_repetition_loop(&short_ident));
         let long_ident = vec![7u32; 64];
         assert!(detect_thinking_repetition_loop(&long_ident));
+    }
+
+    #[test]
+    fn adaptive_prefill_chunk_respects_smaller_laptop_chunk_size() {
+        let tokens: Vec<u32> = (0..700).collect();
+        let mut sizes = Vec::new();
+        let res = prefill_range_interruptible_with_chunk(
+            &tokens,
+            0,
+            tokens.len(),
+            256,
+            &|| false,
+            |chunk| {
+                sizes.push(chunk.len());
+                Ok(())
+            },
+        )
+        .expect("adaptive prefill ok");
+        assert_eq!(res, None);
+        assert_eq!(sizes, vec![256, 256, 188]);
+    }
+
+    #[test]
+    fn models_response_embeds_device_profile_when_present() {
+        let prof = crate::device::DeviceProfile::from_hardware(
+            "Apple M3 Pro",
+            18,
+            36,
+            24_576,
+            true,
+            true,
+            false,
+            true,
+        );
+        let resp = build_models_response_with_device(
+            "qwen4-test",
+            1,
+            true,
+            true,
+            MetalBackend::Metal4,
+            Some(&prof),
+            512,
+            true,
+        );
+        let dev = &resp["data"][0]["sinter"]["device"];
+        assert_eq!(dev["name"], "Apple M3 Pro");
+        assert_eq!(dev["tier"], "pro");
+        assert_eq!(dev["gpu_cores"], 18);
+        assert_eq!(dev["prefill_chunk"], 512);
+        assert_eq!(dev["kv_int8"], true);
     }
 }

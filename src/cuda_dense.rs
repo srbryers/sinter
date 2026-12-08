@@ -22,6 +22,8 @@ use crate::cuda::{CudaBuffer, CudaContext, CudaFunction, CudaModule};
 use crate::gguf::{GgufFile, f16_to_f32, f32_to_f16, ggml_row_bytes, resolve_gguf_file};
 
 const DENSE_CU_SRC: &str = include_str!("../shaders/dense.cu");
+const MAX_ATTN_SPLITS: usize = 8;
+const PREFILL_CHUNK: usize = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -78,6 +80,9 @@ struct DenseScratch {
     part_max_val: u64,
     part_max_idx: u64,
     out_token: u64,
+    split_m: u64,
+    split_l: u64,
+    split_o: u64,
 }
 
 #[derive(Clone)]
@@ -365,13 +370,30 @@ pub struct DenseCudaEngine {
     pub smem_bytes: u32,
     _module: CudaModule,
     fn_forward: CudaFunction,
+    fn_prefill_embed: CudaFunction,
+    fn_prefill_rmsnorm: CudaFunction,
+    fn_prefill_q4_gemm: CudaFunction,
+    fn_prefill_qk_rope: CudaFunction,
+    fn_prefill_attn: CudaFunction,
+    fn_prefill_swiglu: CudaFunction,
+    fn_lm_head: CudaFunction,
     _weight_bufs: Vec<CudaBuffer>,
     k_caches: Vec<CudaBuffer>,
     v_caches: Vec<CudaBuffer>,
+    layer_descs: Vec<DenseLayerDesc>,
     _layers_desc_buf: CudaBuffer,
     model_desc: DenseModelDesc,
     scratch: DenseScratch,
     _scratch_bufs: Vec<CudaBuffer>,
+    // Batched prefill scratch buffers ([PREFILL_CHUNK, ...])
+    pf_x_cur: CudaBuffer,
+    pf_x_norm: CudaBuffer,
+    pf_q: CudaBuffer,
+    pf_k: CudaBuffer,
+    pf_v: CudaBuffer,
+    pf_attn_out: CudaBuffer,
+    pf_gate: CudaBuffer,
+    pf_up: CudaBuffer,
     tok_id_buf: CudaBuffer,
     logits_buf: CudaBuffer,
     out_tok_buf: CudaBuffer,
@@ -423,7 +445,8 @@ impl DenseCudaEngine {
              #define ROTARY_HALF {}U\n\
              #define VOCAB_SIZE {}U\n\
              #define RMS_EPS {:.9e}f\n\
-             #define SMEM_VEC_CAP {}U\n",
+             #define SMEM_VEC_CAP {}U\n\
+             #define MAX_ATTN_SPLITS {}U\n",
             cfg.hidden_size,
             cfg.intermediate_size,
             cfg.num_layers,
@@ -435,10 +458,18 @@ impl DenseCudaEngine {
             cfg.vocab_size,
             cfg.rms_norm_eps,
             smem_vec_cap,
+            MAX_ATTN_SPLITS,
         );
         let full_src = format!("{header}\n{DENSE_CU_SRC}");
         let module = ctx.compile_cu("dense.cu", &full_src, &[])?;
         let fn_forward = module.function("dense_forward_persistent")?;
+        let fn_prefill_embed = module.function("prefill_embed_batch")?;
+        let fn_prefill_rmsnorm = module.function("prefill_rmsnorm_batch")?;
+        let fn_prefill_q4_gemm = module.function("prefill_q4_gemm_batch")?;
+        let fn_prefill_qk_rope = module.function("prefill_qk_norm_rope_kv_batch")?;
+        let fn_prefill_attn = module.function("prefill_gqa_causal_attn_batch")?;
+        let fn_prefill_swiglu = module.function("prefill_swiglu_batch")?;
+        let fn_lm_head = module.function("dense_lm_head_cooperative")?;
 
         let max_blk_per_sm = fn_forward.max_active_blocks_per_sm(256, smem_bytes as usize)?;
         let num_coop_blocks = (ctx.summary.sm_count as u32 * max_blk_per_sm).min(216).max(1);
@@ -683,6 +714,18 @@ impl DenseCudaEngine {
         let ffn_act = alloc_sc(cfg.intermediate_size * 4)?;
         let part_max_val = alloc_sc(num_coop_blocks as usize * 4)?;
         let part_max_idx = alloc_sc(num_coop_blocks as usize * 4)?;
+        let split_m = alloc_sc(cfg.num_attention_heads * MAX_ATTN_SPLITS * 4)?;
+        let split_l = alloc_sc(cfg.num_attention_heads * MAX_ATTN_SPLITS * 4)?;
+        let split_o = alloc_sc(cfg.num_attention_heads * MAX_ATTN_SPLITS * cfg.head_dim * 4)?;
+
+        let pf_x_cur = ctx.alloc_zeros(PREFILL_CHUNK * cfg.hidden_size * 4)?;
+        let pf_x_norm = ctx.alloc_zeros(PREFILL_CHUNK * cfg.hidden_size * 4)?;
+        let pf_q = ctx.alloc_zeros(PREFILL_CHUNK * q_dim * 4)?;
+        let pf_k = ctx.alloc_zeros(PREFILL_CHUNK * kv_dim * 4)?;
+        let pf_v = ctx.alloc_zeros(PREFILL_CHUNK * kv_dim * 4)?;
+        let pf_attn_out = ctx.alloc_zeros(PREFILL_CHUNK * q_dim * 4)?;
+        let pf_gate = ctx.alloc_zeros(PREFILL_CHUNK * cfg.intermediate_size * 4)?;
+        let pf_up = ctx.alloc_zeros(PREFILL_CHUNK * cfg.intermediate_size * 4)?;
 
         let logits_buf = ctx.alloc_zeros(cfg.vocab_size * 4)?;
         let out_tok_buf = ctx.alloc_zeros(4)?;
@@ -700,6 +743,9 @@ impl DenseCudaEngine {
             part_max_val,
             part_max_idx,
             out_token: out_tok_buf.ptr,
+            split_m,
+            split_l,
+            split_o,
         };
 
         eprintln!(
@@ -727,17 +773,231 @@ impl DenseCudaEngine {
             smem_bytes,
             _module: module,
             fn_forward,
+            fn_prefill_embed,
+            fn_prefill_rmsnorm,
+            fn_prefill_q4_gemm,
+            fn_prefill_qk_rope,
+            fn_prefill_attn,
+            fn_prefill_swiglu,
+            fn_lm_head,
             _weight_bufs: weight_bufs,
             k_caches,
             v_caches,
+            layer_descs,
             _layers_desc_buf: layers_desc_buf,
             model_desc,
             scratch,
             _scratch_bufs: scratch_bufs,
+            pf_x_cur,
+            pf_x_norm,
+            pf_q,
+            pf_k,
+            pf_v,
+            pf_attn_out,
+            pf_gate,
+            pf_up,
             tok_id_buf,
             logits_buf,
             out_tok_buf,
         })
+    }
+
+    fn forward_prefill_batched(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_logits: bool,
+    ) -> Result<u32, String> {
+        self.ctx.make_current()?;
+        let q_dim = (self.cfg.num_attention_heads * self.cfg.head_dim) as u32;
+        let kv_dim = (self.cfg.num_key_value_heads * self.cfg.head_dim) as u32;
+        let h_dim = self.cfg.hidden_size as u32;
+        let inter_dim = self.cfg.intermediate_size as u32;
+        let num_heads_total = (self.cfg.num_attention_heads + self.cfg.num_key_value_heads) as u32;
+        let gqa_ratio = (self.cfg.num_attention_heads / self.cfg.num_key_value_heads) as u32;
+        let attn_smem_bytes = (2 * 32 * self.cfg.head_dim * 2) as u32;
+
+        let launch_q4 = |ctx: &CudaContext,
+                         func: CudaFunction,
+                         mat: Q4Mat,
+                         x_ptr: u64,
+                         bias_ptr: u64,
+                         y_ptr: u64,
+                         t_len: u32,
+                         m: u32,
+                         k: u32,
+                         add_res: u32|
+         -> Result<(), String> {
+            let (mut pw, mut psb, mut px, mut pb, mut py) = (mat.w_u4, mat.sb, x_ptr, bias_ptr, y_ptr);
+            let (mut nt, mut pm, mut pk, mut ar) = (t_len, m, k, add_res);
+            let mut params = [
+                &mut pw as *mut _ as *mut c_void,
+                &mut psb as *mut _ as *mut c_void,
+                &mut px as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut nt as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pk as *mut _ as *mut c_void,
+                &mut ar as *mut _ as *mut c_void,
+            ];
+            let gx = (m + 63) / 64;
+            let gy = (t_len + 63) / 64;
+            unsafe { func.launch(ctx, (gx, gy, 1), (256, 1, 1), 0, &mut params) }
+        };
+
+        let mut offset = 0usize;
+        let mut last_chunk_len = 0usize;
+        while offset < tokens.len() {
+            let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
+            let chunk_toks = &tokens[offset..offset + chunk_len];
+            let chunk_pos = (start_pos + offset) as u32;
+            let t_u32 = chunk_len as u32;
+            last_chunk_len = chunk_len;
+
+            self.tok_id_buf.copy_from_slice(chunk_toks)?;
+
+            // 0. Batched embeddings -> pf_x_cur[T, H]
+            {
+                let mut model = self.model_desc;
+                let mut pt = self.tok_id_buf.ptr;
+                let mut px = self.pf_x_cur.ptr;
+                let mut nt = t_u32;
+                let mut params = [
+                    &mut model as *mut _ as *mut c_void,
+                    &mut pt as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                ];
+                unsafe { self.fn_prefill_embed.launch(&self.ctx, (t_u32, 1, 1), (256, 1, 1), 0, &mut params)? };
+            }
+
+            // Layers 0..NUM_LAYERS
+            for l in 0..self.cfg.num_layers {
+                let ld = self.layer_descs[l];
+
+                // 1. Input RMSNorm
+                {
+                    let (mut px_in, mut pw, mut px_out, mut nt) = (self.pf_x_cur.ptr, ld.input_norm, self.pf_x_norm.ptr, t_u32);
+                    let mut params = [
+                        &mut px_in as *mut _ as *mut c_void,
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut px_out as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                    ];
+                    unsafe { self.fn_prefill_rmsnorm.launch(&self.ctx, (t_u32, 1, 1), (256, 1, 1), 0, &mut params)? };
+                }
+
+                // 2. Q, K, V batched Q4 GEMMs (8x HBM weight reuse)
+                launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.q_proj, self.pf_x_norm.ptr, ld.q_bias, self.pf_q.ptr, t_u32, q_dim, h_dim, 0)?;
+                launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.k_proj, self.pf_x_norm.ptr, ld.k_bias, self.pf_k.ptr, t_u32, kv_dim, h_dim, 0)?;
+                launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.v_proj, self.pf_x_norm.ptr, ld.v_bias, self.pf_v.ptr, t_u32, kv_dim, h_dim, 0)?;
+
+                // 3. Q/K norm + RoPE + KV cache write
+                {
+                    let mut ld_c = ld;
+                    let mut model = self.model_desc;
+                    let (mut pq, mut pk, mut pv, mut nt, mut sp) = (self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, t_u32, chunk_pos);
+                    let mut params = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut model as *mut _ as *mut c_void,
+                        &mut pq as *mut _ as *mut c_void,
+                        &mut pk as *mut _ as *mut c_void,
+                        &mut pv as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                        &mut sp as *mut _ as *mut c_void,
+                    ];
+                    unsafe { self.fn_prefill_qk_rope.launch(&self.ctx, (num_heads_total, t_u32, 1), (32, 1, 1), 0, &mut params)? };
+                }
+
+                // 4. Causal GQA attention
+                {
+                    let mut ld_c = ld;
+                    let (mut pq, mut po, mut nt, mut sp) = (self.pf_q.ptr, self.pf_attn_out.ptr, t_u32, chunk_pos);
+                    let mut params = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut pq as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                        &mut sp as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        self.fn_prefill_attn.launch(
+                            &self.ctx,
+                            (
+                                self.cfg.num_key_value_heads as u32,
+                                (t_u32 * gqa_ratio + 15) / 16,
+                                1,
+                            ),
+                            (256, 1, 1),
+                            attn_smem_bytes,
+                            &mut params,
+                        )?;
+                    }
+                }
+
+                // 5. O projection + residual add into pf_x_cur
+                launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.o_proj, self.pf_attn_out.ptr, 0, self.pf_x_cur.ptr, t_u32, h_dim, q_dim, 1)?;
+
+                // 6. Post-attention RMSNorm
+                {
+                    let (mut px_in, mut pw, mut px_out, mut nt) = (self.pf_x_cur.ptr, ld.post_norm, self.pf_x_norm.ptr, t_u32);
+                    let mut params = [
+                        &mut px_in as *mut _ as *mut c_void,
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut px_out as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                    ];
+                    unsafe { self.fn_prefill_rmsnorm.launch(&self.ctx, (t_u32, 1, 1), (256, 1, 1), 0, &mut params)? };
+                }
+
+                // 7. Gate + Up + SwiGLU
+                launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.gate_proj, self.pf_x_norm.ptr, 0, self.pf_gate.ptr, t_u32, inter_dim, h_dim, 0)?;
+                launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.up_proj, self.pf_x_norm.ptr, 0, self.pf_up.ptr, t_u32, inter_dim, h_dim, 0)?;
+                {
+                    let total_e = t_u32 * inter_dim;
+                    let (mut pg, mut pu, mut te) = (self.pf_gate.ptr, self.pf_up.ptr, total_e);
+                    let mut params = [
+                        &mut pg as *mut _ as *mut c_void,
+                        &mut pu as *mut _ as *mut c_void,
+                        &mut te as *mut _ as *mut c_void,
+                    ];
+                    unsafe { self.fn_prefill_swiglu.launch(&self.ctx, ((total_e + 255) / 256, 1, 1), (256, 1, 1), 0, &mut params)? };
+                }
+
+                // 8. Down projection + residual add into pf_x_cur
+                launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.down_proj, self.pf_gate.ptr, 0, self.pf_x_cur.ptr, t_u32, h_dim, inter_dim, 1)?;
+            }
+
+            offset += chunk_len;
+        }
+
+        if compute_logits {
+            let last_hidden_ptr = self.pf_x_cur.ptr + ((last_chunk_len - 1) * self.cfg.hidden_size * 4) as u64;
+            let mut model = self.model_desc;
+            let mut sc = self.scratch;
+            let mut px = last_hidden_ptr;
+            let mut params = [
+                &mut model as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+                &mut px as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.fn_lm_head.launch_cooperative(
+                    &self.ctx,
+                    (self.num_coop_blocks, 1, 1),
+                    (256, 1, 1),
+                    self.smem_bytes,
+                    &mut params,
+                )?;
+            }
+            self.ctx.synchronize()?;
+            let out: Vec<u32> = self.out_tok_buf.copy_to_vec(1)?;
+            Ok(out[0])
+        } else {
+            self.ctx.synchronize()?;
+            Ok(0)
+        }
     }
 
     pub fn forward_tokens(
@@ -755,6 +1015,11 @@ impl DenseCudaEngine {
                 start_pos + tokens.len(),
                 self.max_seq
             ));
+        }
+        // Use batched multi-token GEMM prefill for prompts >= 4 tokens;
+        // single-token decode (and tiny suffixes) stays on the single-launch cooperative megakernel!
+        if tokens.len() >= 4 {
+            return self.forward_prefill_batched(tokens, start_pos, compute_logits);
         }
         self.ctx.make_current()?;
         self.tok_id_buf.copy_from_slice(tokens)?;
@@ -835,7 +1100,8 @@ pub fn bench_vectorized_q4_smem() -> Result<(f64, f64), String> {
         #define ROTARY_HALF 64U\n\
         #define VOCAB_SIZE 1024U\n\
         #define RMS_EPS 1e-6f\n\
-        #define SMEM_VEC_CAP 4096U\n";
+        #define SMEM_VEC_CAP 4096U\n\
+        #define MAX_ATTN_SPLITS 8U\n";
     let full = format!("{header}\n{DENSE_CU_SRC}");
     let module = ctx.compile_cu("dense_bench_q4.cu", &full, &[])?;
     let func = module.function("bench_q4_vec_smem")?;
@@ -917,6 +1183,69 @@ pub fn bench_vectorized_q4_smem() -> Result<(f64, f64), String> {
         if max_err > 1e-3 {
             return Err(format!("q4_row_dot_smem_fp32 parity failed: max_err={max_err:.4e} (cpu[0]={} gpu[0]={})", cpu_y[0], gpu_y[0]));
         }
+
+        // Also verify Tensor Core WMMA prefill_q4_gemm_batch on non-aligned T=70, M=130, K=512
+        let fn_wmma = module.function("prefill_q4_gemm_batch")?;
+        let wt: u32 = 70;
+        let wm: u32 = 130;
+        let wk: u32 = 512;
+        let ww = (wk / 8) as usize;
+        let wg = (wk / 64) as usize;
+        let mut h_ww = vec![0u32; wm as usize * ww];
+        let mut h_wsb = vec![0u32; wm as usize * wg];
+        for v in &mut h_ww { *v = next(); }
+        for v in &mut h_wsb {
+            let s16 = f32_to_f16(0.01 + ((next() & 255) as f32 / 255.0) * 0.04);
+            let b16 = f32_to_f16(-0.15 + ((next() & 255) as f32 / 255.0) * 0.3);
+            *v = (s16 as u32) | ((b16 as u32) << 16);
+        }
+        let h_wx: Vec<f32> = (0..(wt as usize * wk as usize))
+            .map(|i| ((i as f32 * 0.07).cos()) * 1.5)
+            .collect();
+        let mut cpu_wy = vec![0.0f32; wt as usize * wm as usize];
+        for ti in 0..wt as usize {
+            for r in 0..wm as usize {
+                let mut sum = 0.0f32;
+                for g in 0..wg {
+                    let sbv = h_wsb[r * wg + g];
+                    let s = f16_to_f32((sbv & 0xffff) as u16);
+                    let b = f16_to_f32((sbv >> 16) as u16);
+                    for wi in 0..8 {
+                        let w = h_ww[r * ww + g * 8 + wi];
+                        for nib in 0..8 {
+                            let q = ((w >> (nib * 4)) & 0xf) as f32;
+                            sum += (q * s + b) * h_wx[ti * wk as usize + g * 64 + wi * 8 + nib];
+                        }
+                    }
+                }
+                cpu_wy[ti * wm as usize + r] = sum;
+            }
+        }
+        let d_ww = ctx.alloc_from_slice(&h_ww)?;
+        let d_wsb = ctx.alloc_from_slice(&h_wsb)?;
+        let d_wx = ctx.alloc_from_slice(&h_wx)?;
+        let d_wy = ctx.alloc_zeros(wt as usize * wm as usize * 4)?;
+        let (mut pw2, mut psb2, mut px2, mut pb2, mut py2) = (d_ww.ptr, d_wsb.ptr, d_wx.ptr, 0u64, d_wy.ptr);
+        let (mut lwt, mut lwm, mut lwk, mut lar) = (wt, wm, wk, 0u32);
+        let mut wparams = [
+            &mut pw2 as *mut _ as *mut c_void,
+            &mut psb2 as *mut _ as *mut c_void,
+            &mut px2 as *mut _ as *mut c_void,
+            &mut pb2 as *mut _ as *mut c_void,
+            &mut py2 as *mut _ as *mut c_void,
+            &mut lwt as *mut _ as *mut c_void,
+            &mut lwm as *mut _ as *mut c_void,
+            &mut lwk as *mut _ as *mut c_void,
+            &mut lar as *mut _ as *mut c_void,
+        ];
+        unsafe { fn_wmma.launch(&ctx, ((wm + 63) / 64, (wt + 63) / 64, 1), (256, 1, 1), 0, &mut wparams)? };
+        ctx.synchronize()?;
+        let gpu_wy: Vec<f32> = d_wy.copy_to_vec(wt as usize * wm as usize)?;
+        let wmax_err = cpu_wy.iter().zip(gpu_wy.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        if wmax_err > 5e-2 {
+            return Err(format!("WMMA prefill_q4_gemm_batch parity failed: max_err={wmax_err:.4e} (cpu[0]={} gpu[0]={})", cpu_wy[0], gpu_wy[0]));
+        }
+        eprintln!("[sinter-cuda] WMMA Tensor Core Q4 GEMM parity PASS (T={wt}, M={wm}, K={wk}, max_err={wmax_err:.4e})");
     }
 
     let grid = ((m + 7) / 8, 1, 1);

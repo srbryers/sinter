@@ -71,6 +71,7 @@ fn render_content(content: &Option<Value>) -> String {
 /// Extract and decode all images referenced in OpenAI (`image_url` / `input_image`) or
 /// Anthropic (`image` with `source.data` or `source.url`) content blocks, in exact
 /// left-to-right appearance order matching `<|image_pad|>` placeholders emitted by `render_content`.
+#[cfg(target_os = "macos")]
 pub fn extract_message_images(messages: &[ChatMessage]) -> Result<Vec<Vec<u8>>, String> {
     let mut images = Vec::new();
     for msg in messages {
@@ -900,6 +901,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn vision_blocks_render_qwen4_placeholders_and_extract_images() {
         let b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";

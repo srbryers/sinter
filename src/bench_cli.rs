@@ -707,7 +707,16 @@ async fn run_bench_async(opts: BenchCliOptions) -> Result<(), String> {
         .and_then(|d| d.get("name"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .or_else(|| crate::metal4::probe_device_profile().ok().map(|p| p.name));
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                crate::metal4::probe_device_profile().ok().map(|p| p.name)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                crate::cuda::CudaContext::new(0).ok().map(|c| c.summary.name.clone())
+            }
+        });
     let metal_backend = sinter_meta
         .and_then(|s| s.get("metal_backend"))
         .and_then(|v| v.as_str())

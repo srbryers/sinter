@@ -22,7 +22,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::config::{ModelFamily, Qwen4Config, detect_model_family};
-use crate::cuda::{CudaBuffer, CudaContext, CudaFunction, CudaModule};
+use crate::cuda::{CudaBuffer, CudaContext, CudaFunction, CudaGraphExec, CudaModule};
 use crate::gguf::{f16_to_f32, f32_to_f16};
 
 const QWEN4_CU_SRC: &str = include_str!("../shaders/qwen4.cu");
@@ -823,6 +823,7 @@ struct Qwen4PrefillKernels {
     ms_fa_qsa_topk: CudaFunction,
     ms_fa_attn: CudaFunction,
     smallb_q4_gemm: CudaFunction,
+    smallb_q4_gemm_mma: CudaFunction,
     smallb_f16_gemm: CudaFunction,
     smallb_moe_gu: CudaFunction,
     smallb_moe_down: CudaFunction,
@@ -864,6 +865,7 @@ impl Qwen4PrefillKernels {
             ms_fa_qsa_topk: module.function("q4_ms_fa_qsa_topk")?,
             ms_fa_attn: module.function("q4_ms_fa_attn")?,
             smallb_q4_gemm: module.function("q4_smallb_q4_gemm")?,
+            smallb_q4_gemm_mma: module.function("q4_smallb_q4_gemm_mma")?,
             smallb_f16_gemm: module.function("q4_smallb_f16_gemm")?,
             smallb_moe_gu: module.function("q4_smallb_moe_gu")?,
             smallb_moe_down: module.function("q4_smallb_moe_down")?,
@@ -925,6 +927,10 @@ struct Qwen4PrefillScratch {
     batch_logits: CudaBuffer,
     batch_out_tokens: CudaBuffer,
     df_taps: CudaBuffer,
+    spec_dyn_dev: CudaBuffer,
+    ms_metas_dev: CudaBuffer,
+    spec_graphs: HashMap<(usize, Option<[u32; 5]>, bool), CudaGraphExec>,
+    ms_graphs: HashMap<(usize, bool), CudaGraphExec>,
 }
 
 impl Qwen4PrefillScratch {
@@ -992,6 +998,10 @@ impl Qwen4PrefillScratch {
             batch_logits: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * cfg.vocab_size * 4)?,
             batch_out_tokens: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 4)?,
             df_taps: ctx.alloc_zeros(max_t * 5 * h * 4)?,
+            spec_dyn_dev: ctx.alloc_zeros(16)?,
+            ms_metas_dev: ctx.alloc_zeros(cfg.num_layers * std::mem::size_of::<Qwen4MultiSlotMeta>())?,
+            spec_graphs: HashMap::new(),
+            ms_graphs: HashMap::new(),
         })
     }
 }
@@ -1027,7 +1037,11 @@ fn launch_q4_gemm(
         &mut ar as *mut _ as *mut c_void,
     ];
     if t <= 8 {
-        unsafe { pf.smallb_q4_gemm.launch(ctx, ((m + 7) / 8, 1, 1), (256, 1, 1), 0, &mut params) }
+        if m >= 8192 || (t >= 6 && m >= 2048) {
+            unsafe { pf.smallb_q4_gemm_mma.launch(ctx, ((m + 31) / 32, 1, 1), (64, 1, 1), 0, &mut params) }
+        } else {
+            unsafe { pf.smallb_q4_gemm.launch(ctx, ((m + 7) / 8, 1, 1), (256, 1, 1), 0, &mut params) }
+        }
     } else {
         unsafe { pf.q4_gemm.launch(ctx, ((m + 63) / 64, (t + 63) / 64, 1), (256, 1, 1), 0, &mut params) }
     }
@@ -1169,6 +1183,9 @@ fn run_qwen4_prefill_chunk(
     let idx_qk_dim = ((cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim) as u32;
     let commit_state_u: u32 = if speculative_mode { 0 } else { 1 };
 
+    let comp_r = cfg.indexer_compress_ratio;
+    let use_qsa = start_pos + t_usize > cfg.indexer_budget;
+
     // 1. Copy chunk token IDs + batch host-mmap PLE embeddings in ONE H2D DMA!
     ps.tokens_dev.copy_from_slice(tokens)?;
     if !ple_emb_already_loaded {
@@ -1188,445 +1205,477 @@ fn run_qwen4_prefill_chunk(
         }
     }
 
-    // 2. Embed all T tokens -> hidden_hc[T, 4*H]
-    {
-        let mut md = model_desc;
-        let mut toks_p = ps.tokens_dev.ptr;
-        let mut hhc = ps.hidden_hc.ptr;
-        let mut nt = t;
-        let mut p_emb = [
-            &mut md as *mut _ as *mut c_void,
-            &mut toks_p as *mut _ as *mut c_void,
-            &mut hhc as *mut _ as *mut c_void,
-            &mut nt as *mut _ as *mut c_void,
-        ];
-        unsafe { pf.embed.launch(ctx, (t, 1, 1), (256, 1, 1), 0, &mut p_emb)?; }
-    }
+    let dyn_pos_ptr: u64 = if speculative_mode {
+        let fb_lim = (start_pos / comp_r) as u32;
+        ps.spec_dyn_dev.copy_from_slice(&[sp, fb_lim, 0u32, 0u32])?;
+        ps.spec_dyn_dev.ptr
+    } else {
+        0u64
+    };
 
-    // 3. All Qwen4 layers!
-    let mut lin_idx = 0usize;
-    for (l_idx, ld_val) in layer_descs.iter().enumerate() {
-        let ld = *ld_val;
-
-        // 3a. Optional PLE (Tensor Core ple_key/ple_val + batched gate + register-resident conv1d)
-        if ld.has_ple != 0 {
-            launch_q4_gemm(ctx, pf, ld.ple_key, ps.ple_emb.ptr, ps.ple_key_raw.ptr, t, hc, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.ple_val, ps.ple_emb.ptr, ps.ple_val.ptr, t, h, h, 0)?;
-            let mut ld_c = ld;
-            let mut pk = ps.ple_key_raw.ptr;
-            let mut pv = ps.ple_val.ptr;
-            let mut hhc = ps.hidden_hc.ptr;
-            let mut cin = ps.ple_conv_in.ptr;
+    let emit_body = |ps_ref: &Qwen4PrefillScratch| -> Result<(), String> {
+        // 2. Embed all T tokens -> hidden_hc[T, 4*H]
+        {
+            let mut md = model_desc;
+            let mut toks_p = ps_ref.tokens_dev.ptr;
+            let mut hhc = ps_ref.hidden_hc.ptr;
             let mut nt = t;
-            let mut p_pg = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut pk as *mut _ as *mut c_void,
-                &mut pv as *mut _ as *mut c_void,
-                &mut hhc as *mut _ as *mut c_void,
-                &mut cin as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.ple_gate.launch(ctx, (4, t, 1), (256, 1, 1), 0, &mut p_pg)?; }
-
-            let mut sp_u = sp;
-            let mut cs_u = commit_state_u;
-            let mut p_pc = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut cin as *mut _ as *mut c_void,
+            let mut p_emb = [
+                &mut md as *mut _ as *mut c_void,
+                &mut toks_p as *mut _ as *mut c_void,
                 &mut hhc as *mut _ as *mut c_void,
                 &mut nt as *mut _ as *mut c_void,
-                &mut sp_u as *mut _ as *mut c_void,
-                &mut cs_u as *mut _ as *mut c_void,
             ];
-            unsafe { pf.ple_conv_seq.launch(ctx, (hc / 256, 1, 1), (256, 1, 1), 0, &mut p_pc)?; }
+            unsafe { pf.embed.launch(ctx, (t, 1, 1), (256, 1, 1), 0, &mut p_emb)?; }
         }
 
-        // 3b. Attention Hyper-Connection Mixer
-        run_qwen4_hc_mixer_batch(
-            ctx, pf, ps, cfg, ps.hidden_hc.ptr,
-            ld.attn_hc_norm, ld.attn_hc_down, ld.attn_hc_up, t, false,
-        )?;
+        // 3. All Qwen4 layers!
+        let mut lin_idx = 0usize;
+        for (l_idx, ld_val) in layer_descs.iter().enumerate() {
+            let ld = *ld_val;
 
-        // Optional DFlash2 5-layer hidden tap capture right after attn_hc_mix
-        if let Some(taps) = df_tap_layers {
-            for (ti, &tl) in taps.iter().enumerate() {
-                if tl == l_idx as u32 {
-                    let mut xin = ps.x_in.ptr;
-                    let mut dft = ps.df_taps.ptr;
-                    let mut nt = t;
-                    let mut ti_u = ti as u32;
-                    let mut p_tap = [
-                        &mut xin as *mut _ as *mut c_void,
-                        &mut dft as *mut _ as *mut c_void,
-                        &mut nt as *mut _ as *mut c_void,
-                        &mut ti_u as *mut _ as *mut c_void,
-                    ];
-                    unsafe { pf.copy_tap_rows.launch(ctx, ((h + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_tap)?; }
+            // 3a. Optional PLE
+            if ld.has_ple != 0 {
+                launch_q4_gemm(ctx, pf, ld.ple_key, ps_ref.ple_emb.ptr, ps_ref.ple_key_raw.ptr, t, hc, h, 0)?;
+                launch_q4_gemm(ctx, pf, ld.ple_val, ps_ref.ple_emb.ptr, ps_ref.ple_val.ptr, t, h, h, 0)?;
+                let mut ld_c = ld;
+                let mut pk = ps_ref.ple_key_raw.ptr;
+                let mut pv = ps_ref.ple_val.ptr;
+                let mut hhc = ps_ref.hidden_hc.ptr;
+                let mut cin = ps_ref.ple_conv_in.ptr;
+                let mut nt = t;
+                let mut p_pg = [
+                    &mut ld_c as *mut _ as *mut c_void,
+                    &mut pk as *mut _ as *mut c_void,
+                    &mut pv as *mut _ as *mut c_void,
+                    &mut hhc as *mut _ as *mut c_void,
+                    &mut cin as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.ple_gate.launch(ctx, (4, t, 1), (256, 1, 1), 0, &mut p_pg)?; }
+
+                let mut sp_u = sp;
+                let mut cs_u = commit_state_u;
+                let mut dp_u = dyn_pos_ptr;
+                let mut p_pc = [
+                    &mut ld_c as *mut _ as *mut c_void,
+                    &mut cin as *mut _ as *mut c_void,
+                    &mut hhc as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                    &mut sp_u as *mut _ as *mut c_void,
+                    &mut cs_u as *mut _ as *mut c_void,
+                    &mut dp_u as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.ple_conv_seq.launch(ctx, (hc / 256, 1, 1), (256, 1, 1), 0, &mut p_pc)?; }
+            }
+
+            // 3b. Attention Hyper-Connection Mixer
+            run_qwen4_hc_mixer_batch(
+                ctx, pf, ps_ref, cfg, ps_ref.hidden_hc.ptr,
+                ld.attn_hc_norm, ld.attn_hc_down, ld.attn_hc_up, t, false,
+            )?;
+
+            // Optional DFlash2 5-layer hidden tap capture right after attn_hc_mix
+            if let Some(taps) = df_tap_layers {
+                for (ti, &tl) in taps.iter().enumerate() {
+                    if tl == l_idx as u32 {
+                        let mut xin = ps_ref.x_in.ptr;
+                        let mut dft = ps_ref.df_taps.ptr;
+                        let mut nt = t;
+                        let mut ti_u = ti as u32;
+                        let mut p_tap = [
+                            &mut xin as *mut _ as *mut c_void,
+                            &mut dft as *mut _ as *mut c_void,
+                            &mut nt as *mut _ as *mut c_void,
+                            &mut ti_u as *mut _ as *mut c_void,
+                        ];
+                        unsafe { pf.copy_tap_rows.launch(ctx, ((h + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_tap)?; }
+                    }
                 }
             }
-        }
 
-        // 3c. Attention Sublayer (Linear DeltaNet OR Full GQA + QSA)
-        if ld.is_linear != 0 {
-            let dn_qkv = cfg.dn_qkv_dim() as u32;
-            let dn_v = cfg.dn_v_dim() as u32;
-            let dn_nv = cfg.linear_num_value_heads as u32;
-            let dn_nk = cfg.linear_num_key_heads as u32;
+            // 3c. Attention Sublayer (Linear DeltaNet OR Full GQA + QSA)
+            if ld.is_linear != 0 {
+                let dn_qkv = cfg.dn_qkv_dim() as u32;
+                let dn_v = cfg.dn_v_dim() as u32;
+                let dn_nv = cfg.linear_num_value_heads as u32;
+                let dn_nk = cfg.linear_num_key_heads as u32;
 
-            let (qkv_dst, a_dst, b_dst) = if speculative_mode {
-                let qkv_off = (lin_idx * QWEN4_CUDA_MAX_SPEC_B * cfg.dn_qkv_dim() * 4) as u64;
-                let ab_off = (lin_idx * QWEN4_CUDA_MAX_SPEC_B * cfg.linear_num_value_heads * 4) as u64;
-                (ps.replay_qkv.ptr + qkv_off, ps.replay_a.ptr + ab_off, ps.replay_b.ptr + ab_off)
-            } else {
-                (ps.qkv.ptr, ps.a_in.ptr, ps.b_in.ptr)
-            };
-            lin_idx += 1;
+                let (qkv_dst, a_dst, b_dst) = if speculative_mode {
+                    let qkv_off = (lin_idx * QWEN4_CUDA_MAX_SPEC_B * cfg.dn_qkv_dim() * 4) as u64;
+                    let ab_off = (lin_idx * QWEN4_CUDA_MAX_SPEC_B * cfg.linear_num_value_heads * 4) as u64;
+                    (ps_ref.replay_qkv.ptr + qkv_off, ps_ref.replay_a.ptr + ab_off, ps_ref.replay_b.ptr + ab_off)
+                } else {
+                    (ps_ref.qkv.ptr, ps_ref.a_in.ptr, ps_ref.b_in.ptr)
+                };
+                lin_idx += 1;
 
-            launch_q4_gemm(ctx, pf, ld.in0, ps.x_in.ptr, qkv_dst, t, dn_qkv, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in1, ps.x_in.ptr, ps.z.ptr, t, dn_v, h, 0)?;
-            launch_f16_gemm(ctx, pf, ld.in2_f16, ps.x_in.ptr, a_dst, t, dn_nv, h)?;
-            launch_f16_gemm(ctx, pf, ld.in3_f16, ps.x_in.ptr, b_dst, t, dn_nv, h)?;
+                launch_q4_gemm(ctx, pf, ld.in0, ps_ref.x_in.ptr, qkv_dst, t, dn_qkv, h, 0)?;
+                launch_q4_gemm(ctx, pf, ld.in1, ps_ref.x_in.ptr, ps_ref.z.ptr, t, dn_v, h, 0)?;
+                launch_f16_gemm(ctx, pf, ld.in2_f16, ps_ref.x_in.ptr, a_dst, t, dn_nv, h)?;
+                launch_f16_gemm(ctx, pf, ld.in3_f16, ps_ref.x_in.ptr, b_dst, t, dn_nv, h)?;
 
-            let mut ld_c = ld;
-            let mut qkv_p = qkv_dst;
-            let mut z_p = ps.z.ptr;
-            let mut a_p = a_dst;
-            let mut b_p = b_dst;
-            let mut ho_p = ps.head_out.ptr;
-            let mut sq_p = ps.head_sq4.ptr;
-            let mut nt = t;
-            let mut sp_u = sp;
-            let mut cs_u = commit_state_u;
-            let mut p_dn = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut z_p as *mut _ as *mut c_void,
-                &mut a_p as *mut _ as *mut c_void,
-                &mut b_p as *mut _ as *mut c_void,
-                &mut ho_p as *mut _ as *mut c_void,
-                &mut sq_p as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-                &mut sp_u as *mut _ as *mut c_void,
-                &mut cs_u as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.deltanet_seq.launch(ctx, (dn_nv * 2, 1, 1), (256, 1, 1), 0, &mut p_dn)?; }
-
-            if !speculative_mode {
-                let mut p_qk = [
+                let mut ld_c = ld;
+                let mut qkv_p = qkv_dst;
+                let mut z_p = ps_ref.z.ptr;
+                let mut a_p = a_dst;
+                let mut b_p = b_dst;
+                let mut ho_p = ps_ref.head_out.ptr;
+                let mut sq_p = ps_ref.head_sq4.ptr;
+                let mut nt = t;
+                let mut sp_u = sp;
+                let mut cs_u = commit_state_u;
+                let mut dp_u = dyn_pos_ptr;
+                let mut p_dn = [
                     &mut ld_c as *mut _ as *mut c_void,
                     &mut qkv_p as *mut _ as *mut c_void,
+                    &mut z_p as *mut _ as *mut c_void,
+                    &mut a_p as *mut _ as *mut c_void,
+                    &mut b_p as *mut _ as *mut c_void,
+                    &mut ho_p as *mut _ as *mut c_void,
+                    &mut sq_p as *mut _ as *mut c_void,
                     &mut nt as *mut _ as *mut c_void,
                     &mut sp_u as *mut _ as *mut c_void,
+                    &mut cs_u as *mut _ as *mut c_void,
+                    &mut dp_u as *mut _ as *mut c_void,
                 ];
-                unsafe { pf.dn_conv_qk_commit.launch(ctx, (dn_nk, 1, 1), (128, 1, 1), 0, &mut p_qk)?; }
+                unsafe { pf.deltanet_seq.launch(ctx, (dn_nv * 2, 1, 1), (256, 1, 1), 0, &mut p_dn)?; }
+
+                if !speculative_mode {
+                    let mut p_qk = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                        &mut sp_u as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.dn_conv_qk_commit.launch(ctx, (dn_nk, 1, 1), (128, 1, 1), 0, &mut p_qk)?; }
+                }
+
+                let mut ao_p = ps_ref.attn_out.ptr;
+                let mut p_norm = [
+                    &mut ho_p as *mut _ as *mut c_void,
+                    &mut sq_p as *mut _ as *mut c_void,
+                    &mut ao_p as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.dn_norm_out.launch(ctx, ((dn_v + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_norm)?; }
+
+                launch_q4_gemm(ctx, pf, ld.out_proj, ps_ref.attn_out.ptr, ps_ref.sub_out.ptr, t, h, dn_v, 0)?;
+            } else {
+                let fa_qraw = cfg.fa_qraw_dim() as u32;
+                let fa_q = cfg.fa_q_dim() as u32;
+                let fa_nh = cfg.num_attention_heads as u32;
+                let fa_nkv = cfg.num_key_value_heads as u32;
+
+                launch_q4_gemm(ctx, pf, ld.in0, ps_ref.x_in.ptr, ps_ref.qkv.ptr, t, fa_qraw, h, 0)?;
+                launch_q4_gemm(ctx, pf, ld.in1, ps_ref.x_in.ptr, ps_ref.k_tmp.ptr, t, fa_kvdim, h, 0)?;
+                launch_q4_gemm(ctx, pf, ld.in2, ps_ref.x_in.ptr, ps_ref.v_tmp.ptr, t, fa_kvdim, h, 0)?;
+                launch_q4_gemm(ctx, pf, ld.in3, ps_ref.x_in.ptr, ps_ref.idx_qk.ptr, t, idx_qk_dim, h, 0)?;
+
+                let mut ld_c = ld;
+                let mut md = model_desc;
+                let mut qkv_p = ps_ref.qkv.ptr;
+                let mut kt_p = ps_ref.k_tmp.ptr;
+                let mut vt_p = ps_ref.v_tmp.ptr;
+                let mut iqk_p = ps_ref.idx_qk.ptr;
+                let mut qr_p = ps_ref.q_rope.ptr;
+                let mut iqr_p = ps_ref.idx_q_rope.ptr;
+                let mut nt = t;
+                let mut sp_u = sp;
+                let mut dp_u = dyn_pos_ptr;
+                let mut p_prep = [
+                    &mut ld_c as *mut _ as *mut c_void,
+                    &mut md as *mut _ as *mut c_void,
+                    &mut qkv_p as *mut _ as *mut c_void,
+                    &mut kt_p as *mut _ as *mut c_void,
+                    &mut vt_p as *mut _ as *mut c_void,
+                    &mut iqk_p as *mut _ as *mut c_void,
+                    &mut qr_p as *mut _ as *mut c_void,
+                    &mut iqr_p as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                    &mut sp_u as *mut _ as *mut c_void,
+                    &mut dp_u as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.fa_prep.launch(ctx, (fa_nh + fa_nkv + 1, t, 1), (256, 1, 1), 0, &mut p_prep)?; }
+
+                // Finalize completed 4-token QSA blocks during normal prefill (deferred to commit in spec mode!)
+                if !speculative_mode {
+                    let first_blk = (start_pos / comp_r) as u32;
+                    let last_blk_excl = ((start_pos + t_usize) / comp_r) as u32;
+                    if last_blk_excl > first_blk {
+                        let mut fb = first_blk;
+                        let mut nb = last_blk_excl - first_blk;
+                        let mut p_ib = [
+                            &mut ld_c as *mut _ as *mut c_void,
+                            &mut md as *mut _ as *mut c_void,
+                            &mut fb as *mut _ as *mut c_void,
+                            &mut nb as *mut _ as *mut c_void,
+                        ];
+                        unsafe { pf.fa_idx_blocks.launch(ctx, (nb, 1, 1), (128, 1, 1), 0, &mut p_ib)?; }
+                    }
+                }
+
+                // If any token exceeds QSA budget, score and select top-K blocks
+                if use_qsa {
+                    let score_grid_x = if speculative_mode {
+                        ((ps_ref.max_blocks as u32) + 7) / 8
+                    } else {
+                        let max_nblk = ((start_pos + t_usize) / comp_r) as u32;
+                        (max_nblk + 7) / 8
+                    };
+                    let mut qs_p = ps_ref.qsa_scores.ptr;
+                    let mut mb = ps_ref.max_blocks as u32;
+                    let mut fb_lim: u32 = if speculative_mode { (start_pos / comp_r) as u32 } else { 0 };
+                    let mut p_sc = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut iqr_p as *mut _ as *mut c_void,
+                        &mut qs_p as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                        &mut sp_u as *mut _ as *mut c_void,
+                        &mut mb as *mut _ as *mut c_void,
+                        &mut fb_lim as *mut _ as *mut c_void,
+                        &mut dp_u as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.fa_qsa_score.launch(ctx, (score_grid_x, t, 1), (256, 1, 1), 0, &mut p_sc)?; }
+
+                    let mut qb_p = ps_ref.qsa_blocks.ptr;
+                    let mut p_tk = [
+                        &mut qs_p as *mut _ as *mut c_void,
+                        &mut qb_p as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                        &mut sp_u as *mut _ as *mut c_void,
+                        &mut mb as *mut _ as *mut c_void,
+                        &mut dp_u as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.fa_qsa_topk.launch(ctx, (t, 1, 1), (256, 1, 1), 0, &mut p_tk)?; }
+                }
+
+                let mut qb_p = ps_ref.qsa_blocks.ptr;
+                let mut ao_p = ps_ref.attn_out.ptr;
+                let mut p_fa = [
+                    &mut ld_c as *mut _ as *mut c_void,
+                    &mut qr_p as *mut _ as *mut c_void,
+                    &mut qkv_p as *mut _ as *mut c_void,
+                    &mut qb_p as *mut _ as *mut c_void,
+                    &mut ao_p as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                    &mut sp_u as *mut _ as *mut c_void,
+                    &mut dp_u as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.fa_attn.launch(ctx, (fa_nh, t, 1), (256, 1, 1), 0, &mut p_fa)?; }
+
+                launch_q4_gemm(ctx, pf, ld.out_proj, ps_ref.attn_out.ptr, ps_ref.sub_out.ptr, t, h, fa_q, 0)?;
             }
 
-            let mut ao_p = ps.attn_out.ptr;
-            let mut p_norm = [
-                &mut ho_p as *mut _ as *mut c_void,
-                &mut sq_p as *mut _ as *mut c_void,
-                &mut ao_p as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.dn_norm_out.launch(ctx, ((dn_v + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_norm)?; }
+            // 3d. Attention HC residual inject
+            {
+                let mut so = ps_ref.sub_out.ptr;
+                let mut inj = ps_ref.hc_inject.ptr;
+                let mut hhc = ps_ref.hidden_hc.ptr;
+                let mut nt = t;
+                let mut p_inj = [
+                    &mut so as *mut _ as *mut c_void,
+                    &mut inj as *mut _ as *mut c_void,
+                    &mut hhc as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_inj)?; }
+            }
 
-            launch_q4_gemm(ctx, pf, ld.out_proj, ps.attn_out.ptr, ps.sub_out.ptr, t, h, dn_v, 0)?;
-        } else {
-            let fa_qraw = cfg.fa_qraw_dim() as u32;
-            let fa_q = cfg.fa_q_dim() as u32;
-            let fa_nh = cfg.num_attention_heads as u32;
-            let fa_nkv = cfg.num_key_value_heads as u32;
+            // 3e. MLP Hyper-Connection Mixer
+            run_qwen4_hc_mixer_batch(
+                ctx, pf, ps_ref, cfg, ps_ref.hidden_hc.ptr,
+                ld.mlp_hc_norm, ld.mlp_hc_down, ld.mlp_hc_up, t, false,
+            )?;
 
-            launch_q4_gemm(ctx, pf, ld.in0, ps.x_in.ptr, ps.qkv.ptr, t, fa_qraw, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in1, ps.x_in.ptr, ps.k_tmp.ptr, t, fa_kvdim, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in2, ps.x_in.ptr, ps.v_tmp.ptr, t, fa_kvdim, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in3, ps.x_in.ptr, ps.idx_qk.ptr, t, idx_qk_dim, h, 0)?;
+            // 3f. MoE Sublayer
+            let moe_i = cfg.moe_intermediate_size as u32;
+            launch_f16_gemm(
+                ctx, pf, ld.router_f16, ps_ref.x_in.ptr, ps_ref.router_all.ptr,
+                t, (cfg.num_experts + 1) as u32, h,
+            )?;
+            {
+                let mut ra = ps_ref.router_all.ptr;
+                let mut ti = ps_ref.top_ids.ptr;
+                let mut tw = ps_ref.top_w.ptr;
+                let mut sw = ps_ref.shared_w.ptr;
+                let mut ec = ps_ref.exp_counts.ptr;
+                let mut eo = ps_ref.exp_offsets.ptr;
+                let mut st = ps_ref.sorted_toks.ptr;
+                let mut srw = ps_ref.sorted_w.ptr;
+                let mut te = ps_ref.tile_exp.ptr;
+                let mut to = ps_ref.tile_off.ptr;
+                let mut tc = ps_ref.tile_cnt.ptr;
+                let mut nt_out = ps_ref.num_tiles.ptr;
+                let mut nt = t;
+                let mut p_rg = [
+                    &mut ra as *mut _ as *mut c_void,
+                    &mut ti as *mut _ as *mut c_void,
+                    &mut tw as *mut _ as *mut c_void,
+                    &mut sw as *mut _ as *mut c_void,
+                    &mut ec as *mut _ as *mut c_void,
+                    &mut eo as *mut _ as *mut c_void,
+                    &mut st as *mut _ as *mut c_void,
+                    &mut srw as *mut _ as *mut c_void,
+                    &mut te as *mut _ as *mut c_void,
+                    &mut to as *mut _ as *mut c_void,
+                    &mut tc as *mut _ as *mut c_void,
+                    &mut nt_out as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.moe_route_group.launch(ctx, (1, 1, 1), (256, 1, 1), 0, &mut p_rg)?; }
+            }
 
-            let mut ld_c = ld;
-            let mut md = model_desc;
-            let mut qkv_p = ps.qkv.ptr;
-            let mut kt_p = ps.k_tmp.ptr;
-            let mut vt_p = ps.v_tmp.ptr;
-            let mut iqk_p = ps.idx_qk.ptr;
-            let mut qr_p = ps.q_rope.ptr;
-            let mut iqr_p = ps.idx_q_rope.ptr;
-            let mut nt = t;
-            let mut sp_u = sp;
-            let mut p_prep = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut md as *mut _ as *mut c_void,
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut kt_p as *mut _ as *mut c_void,
-                &mut vt_p as *mut _ as *mut c_void,
-                &mut iqk_p as *mut _ as *mut c_void,
-                &mut qr_p as *mut _ as *mut c_void,
-                &mut iqr_p as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-                &mut sp_u as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.fa_prep.launch(ctx, (fa_nh + fa_nkv + 1, t, 1), (256, 1, 1), 0, &mut p_prep)?; }
+            launch_q4_gemm(ctx, pf, ld.sh_gate, ps_ref.x_in.ptr, ps_ref.sh_gate_out.ptr, t, moe_i, h, 0)?;
+            launch_q4_gemm(ctx, pf, ld.sh_up, ps_ref.x_in.ptr, ps_ref.sh_up_out.ptr, t, moe_i, h, 0)?;
+            {
+                let mut sg = ps_ref.sh_gate_out.ptr;
+                let mut su = ps_ref.sh_up_out.ptr;
+                let mut sw = ps_ref.shared_w.ptr;
+                let mut si = ps_ref.sh_inter.ptr;
+                let mut nt = t;
+                let mut p_sw = [
+                    &mut sg as *mut _ as *mut c_void,
+                    &mut su as *mut _ as *mut c_void,
+                    &mut sw as *mut _ as *mut c_void,
+                    &mut si as *mut _ as *mut c_void,
+                    &mut nt as *mut _ as *mut c_void,
+                ];
+                unsafe { pf.swiglu_scaled.launch(ctx, ((moe_i + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_sw)?; }
+            }
+            launch_q4_gemm(ctx, pf, ld.sh_down, ps_ref.sh_inter.ptr, ps_ref.sub_out.ptr, t, h, moe_i, 0)?;
 
-            // Finalize completed 4-token QSA blocks during normal prefill (deferred to commit in spec mode!)
-            let comp_r = cfg.indexer_compress_ratio;
-            if !speculative_mode {
-                let first_blk = (start_pos / comp_r) as u32;
-                let last_blk_excl = ((start_pos + t_usize) / comp_r) as u32;
-                if last_blk_excl > first_blk {
-                    let mut fb = first_blk;
-                    let mut nb = last_blk_excl - first_blk;
-                    let mut p_ib = [
-                        &mut ld_c as *mut _ as *mut c_void,
-                        &mut md as *mut _ as *mut c_void,
-                        &mut fb as *mut _ as *mut c_void,
-                        &mut nb as *mut _ as *mut c_void,
-                    ];
-                    unsafe { pf.fa_idx_blocks.launch(ctx, (nb, 1, 1), (128, 1, 1), 0, &mut p_ib)?; }
+            let max_tiles_u = (cfg.num_experts.min(t_usize * cfg.top_k) + (t_usize * cfg.top_k) / 16 + 1)
+                .min(ps_ref.max_tiles) as u32;
+            {
+                let mut sw_g = ld.sw_gate;
+                let mut sw_u = ld.sw_up;
+                let mut xin = ps_ref.x_in.ptr;
+                let mut st = ps_ref.sorted_toks.ptr;
+                let mut te = ps_ref.tile_exp.ptr;
+                let mut to = ps_ref.tile_off.ptr;
+                let mut tc = ps_ref.tile_cnt.ptr;
+                let mut ntp = ps_ref.num_tiles.ptr;
+                let mut ir = ps_ref.inter_routed.ptr;
+                let mut p_gu = [
+                    &mut sw_g as *mut _ as *mut c_void,
+                    &mut sw_u as *mut _ as *mut c_void,
+                    &mut xin as *mut _ as *mut c_void,
+                    &mut st as *mut _ as *mut c_void,
+                    &mut te as *mut _ as *mut c_void,
+                    &mut to as *mut _ as *mut c_void,
+                    &mut tc as *mut _ as *mut c_void,
+                    &mut ntp as *mut _ as *mut c_void,
+                    &mut ir as *mut _ as *mut c_void,
+                ];
+                if t <= 8 {
+                    unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_gu)?; }
+                } else {
+                    unsafe { pf.moe_grouped_gu.launch(ctx, ((moe_i + 63) / 64, max_tiles_u, 1), (128, 1, 1), 0, &mut p_gu)?; }
+                }
+
+                let mut sw_d = ld.sw_down;
+                let mut srw = ps_ref.sorted_w.ptr;
+                let mut so = ps_ref.sub_out.ptr;
+                let mut p_dn = [
+                    &mut sw_d as *mut _ as *mut c_void,
+                    &mut ir as *mut _ as *mut c_void,
+                    &mut st as *mut _ as *mut c_void,
+                    &mut srw as *mut _ as *mut c_void,
+                    &mut te as *mut _ as *mut c_void,
+                    &mut to as *mut _ as *mut c_void,
+                    &mut tc as *mut _ as *mut c_void,
+                    &mut ntp as *mut _ as *mut c_void,
+                    &mut so as *mut _ as *mut c_void,
+                ];
+                if t <= 8 {
+                    unsafe { pf.smallb_moe_down.launch(ctx, ((h + 31) / 32, max_tiles_u, 1), (64, 1, 1), 0, &mut p_dn)?; }
+                } else {
+                    unsafe { pf.moe_grouped_down.launch(ctx, ((h + 63) / 64, max_tiles_u, 1), (128, 1, 1), 0, &mut p_dn)?; }
                 }
             }
 
-            // If any token exceeds QSA budget (2048), score and select top-512 blocks
-            if start_pos + t_usize > cfg.indexer_budget {
-                let max_nblk = ((start_pos + t_usize) / comp_r) as u32;
-                let mut qs_p = ps.qsa_scores.ptr;
-                let mut mb = ps.max_blocks as u32;
-                let mut fb_lim: u32 = if speculative_mode { (start_pos / comp_r) as u32 } else { 0 };
-                let mut p_sc = [
-                    &mut ld_c as *mut _ as *mut c_void,
-                    &mut iqr_p as *mut _ as *mut c_void,
-                    &mut qs_p as *mut _ as *mut c_void,
+            // 3g. MLP HC residual inject
+            {
+                let mut so = ps_ref.sub_out.ptr;
+                let mut inj = ps_ref.hc_inject.ptr;
+                let mut hhc = ps_ref.hidden_hc.ptr;
+                let mut nt = t;
+                let mut p_inj = [
+                    &mut so as *mut _ as *mut c_void,
+                    &mut inj as *mut _ as *mut c_void,
+                    &mut hhc as *mut _ as *mut c_void,
                     &mut nt as *mut _ as *mut c_void,
-                    &mut sp_u as *mut _ as *mut c_void,
-                    &mut mb as *mut _ as *mut c_void,
-                    &mut fb_lim as *mut _ as *mut c_void,
                 ];
-                unsafe { pf.fa_qsa_score.launch(ctx, ((max_nblk + 7) / 8, t, 1), (256, 1, 1), 0, &mut p_sc)?; }
-
-                let mut qb_p = ps.qsa_blocks.ptr;
-                let mut p_tk = [
-                    &mut qs_p as *mut _ as *mut c_void,
-                    &mut qb_p as *mut _ as *mut c_void,
-                    &mut nt as *mut _ as *mut c_void,
-                    &mut sp_u as *mut _ as *mut c_void,
-                    &mut mb as *mut _ as *mut c_void,
-                ];
-                unsafe { pf.fa_qsa_topk.launch(ctx, (t, 1, 1), (256, 1, 1), 0, &mut p_tk)?; }
-            }
-
-            let mut qb_p = ps.qsa_blocks.ptr;
-            let mut ao_p = ps.attn_out.ptr;
-            let mut p_fa = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut qr_p as *mut _ as *mut c_void,
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut qb_p as *mut _ as *mut c_void,
-                &mut ao_p as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-                &mut sp_u as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.fa_attn.launch(ctx, (fa_nh, t, 1), (256, 1, 1), 0, &mut p_fa)?; }
-
-            launch_q4_gemm(ctx, pf, ld.out_proj, ps.attn_out.ptr, ps.sub_out.ptr, t, h, fa_q, 0)?;
-        }
-
-        // 3d. Attention HC residual inject
-        {
-            let mut so = ps.sub_out.ptr;
-            let mut inj = ps.hc_inject.ptr;
-            let mut hhc = ps.hidden_hc.ptr;
-            let mut nt = t;
-            let mut p_inj = [
-                &mut so as *mut _ as *mut c_void,
-                &mut inj as *mut _ as *mut c_void,
-                &mut hhc as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_inj)?; }
-        }
-
-        // 3e. MLP Hyper-Connection Mixer
-        run_qwen4_hc_mixer_batch(
-            ctx, pf, ps, cfg, ps.hidden_hc.ptr,
-            ld.mlp_hc_norm, ld.mlp_hc_down, ld.mlp_hc_up, t, false,
-        )?;
-
-        // 3f. MoE Sublayer: FP16 Router -> GPU Grouping -> Shared Expert (inits sub_out) -> Grouped Routed WMMA!
-        let moe_i = cfg.moe_intermediate_size as u32;
-        launch_f16_gemm(
-            ctx, pf, ld.router_f16, ps.x_in.ptr, ps.router_all.ptr,
-            t, (cfg.num_experts + 1) as u32, h,
-        )?;
-        {
-            let mut ra = ps.router_all.ptr;
-            let mut ti = ps.top_ids.ptr;
-            let mut tw = ps.top_w.ptr;
-            let mut sw = ps.shared_w.ptr;
-            let mut ec = ps.exp_counts.ptr;
-            let mut eo = ps.exp_offsets.ptr;
-            let mut st = ps.sorted_toks.ptr;
-            let mut srw = ps.sorted_w.ptr;
-            let mut te = ps.tile_exp.ptr;
-            let mut to = ps.tile_off.ptr;
-            let mut tc = ps.tile_cnt.ptr;
-            let mut nt_out = ps.num_tiles.ptr;
-            let mut nt = t;
-            let mut p_rg = [
-                &mut ra as *mut _ as *mut c_void,
-                &mut ti as *mut _ as *mut c_void,
-                &mut tw as *mut _ as *mut c_void,
-                &mut sw as *mut _ as *mut c_void,
-                &mut ec as *mut _ as *mut c_void,
-                &mut eo as *mut _ as *mut c_void,
-                &mut st as *mut _ as *mut c_void,
-                &mut srw as *mut _ as *mut c_void,
-                &mut te as *mut _ as *mut c_void,
-                &mut to as *mut _ as *mut c_void,
-                &mut tc as *mut _ as *mut c_void,
-                &mut nt_out as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.moe_route_group.launch(ctx, (1, 1, 1), (256, 1, 1), 0, &mut p_rg)?; }
-        }
-
-        // Shared Expert FIRST (add_residual = 0 -> initializes sub_out[T, H] without memset!)
-        launch_q4_gemm(ctx, pf, ld.sh_gate, ps.x_in.ptr, ps.sh_gate_out.ptr, t, moe_i, h, 0)?;
-        launch_q4_gemm(ctx, pf, ld.sh_up, ps.x_in.ptr, ps.sh_up_out.ptr, t, moe_i, h, 0)?;
-        {
-            let mut sg = ps.sh_gate_out.ptr;
-            let mut su = ps.sh_up_out.ptr;
-            let mut sw = ps.shared_w.ptr;
-            let mut si = ps.sh_inter.ptr;
-            let mut nt = t;
-            let mut p_sw = [
-                &mut sg as *mut _ as *mut c_void,
-                &mut su as *mut _ as *mut c_void,
-                &mut sw as *mut _ as *mut c_void,
-                &mut si as *mut _ as *mut c_void,
-                &mut nt as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.swiglu_scaled.launch(ctx, ((moe_i + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_sw)?; }
-        }
-        launch_q4_gemm(ctx, pf, ld.sh_down, ps.sh_inter.ptr, ps.sub_out.ptr, t, h, moe_i, 0)?;
-
-        // Grouped Routed MoE Gate+Up+SwiGLU & Down (16x64x64 Tensor Core WMMA, zero host sync!)
-        let max_tiles_u = (cfg.num_experts.min(t_usize * cfg.top_k) + (t_usize * cfg.top_k) / 16 + 1)
-            .min(ps.max_tiles) as u32;
-        {
-            let mut sw_g = ld.sw_gate;
-            let mut sw_u = ld.sw_up;
-            let mut xin = ps.x_in.ptr;
-            let mut st = ps.sorted_toks.ptr;
-            let mut te = ps.tile_exp.ptr;
-            let mut to = ps.tile_off.ptr;
-            let mut tc = ps.tile_cnt.ptr;
-            let mut ntp = ps.num_tiles.ptr;
-            let mut ir = ps.inter_routed.ptr;
-            let mut p_gu = [
-                &mut sw_g as *mut _ as *mut c_void,
-                &mut sw_u as *mut _ as *mut c_void,
-                &mut xin as *mut _ as *mut c_void,
-                &mut st as *mut _ as *mut c_void,
-                &mut te as *mut _ as *mut c_void,
-                &mut to as *mut _ as *mut c_void,
-                &mut tc as *mut _ as *mut c_void,
-                &mut ntp as *mut _ as *mut c_void,
-                &mut ir as *mut _ as *mut c_void,
-            ];
-            if t <= 8 {
-                unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_gu)?; }
-            } else {
-                unsafe { pf.moe_grouped_gu.launch(ctx, ((moe_i + 63) / 64, max_tiles_u, 1), (128, 1, 1), 0, &mut p_gu)?; }
-            }
-
-            let mut sw_d = ld.sw_down;
-            let mut srw = ps.sorted_w.ptr;
-            let mut so = ps.sub_out.ptr;
-            let mut p_dn = [
-                &mut sw_d as *mut _ as *mut c_void,
-                &mut ir as *mut _ as *mut c_void,
-                &mut st as *mut _ as *mut c_void,
-                &mut srw as *mut _ as *mut c_void,
-                &mut te as *mut _ as *mut c_void,
-                &mut to as *mut _ as *mut c_void,
-                &mut tc as *mut _ as *mut c_void,
-                &mut ntp as *mut _ as *mut c_void,
-                &mut so as *mut _ as *mut c_void,
-            ];
-            if t <= 8 {
-                unsafe { pf.smallb_moe_down.launch(ctx, ((h + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_dn)?; }
-            } else {
-                unsafe { pf.moe_grouped_down.launch(ctx, ((h + 63) / 64, max_tiles_u, 1), (128, 1, 1), 0, &mut p_dn)?; }
+                unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_inj)?; }
             }
         }
 
-        // 3g. MLP HC residual inject
-        {
-            let mut so = ps.sub_out.ptr;
-            let mut inj = ps.hc_inject.ptr;
-            let mut hhc = ps.hidden_hc.ptr;
+        if speculative_mode {
+            run_qwen4_hc_mixer_batch(
+                ctx, pf, ps_ref, cfg, ps_ref.hidden_hc.ptr,
+                model_desc.final_hc_norm, model_desc.final_hc_down, model_desc.final_hc_up,
+                t, true,
+            )?;
+            launch_q4_gemm(
+                ctx, pf, model_desc.lm_head_q4, ps_ref.x_in.ptr, ps_ref.batch_logits.ptr,
+                t, cfg.vocab_size as u32, h, 0,
+            )?;
+            let mut bl = ps_ref.batch_logits.ptr;
+            let mut bo = ps_ref.batch_out_tokens.ptr;
             let mut nt = t;
-            let mut p_inj = [
-                &mut so as *mut _ as *mut c_void,
-                &mut inj as *mut _ as *mut c_void,
-                &mut hhc as *mut _ as *mut c_void,
+            let mut p_am = [
+                &mut bl as *mut _ as *mut c_void,
+                &mut bo as *mut _ as *mut c_void,
                 &mut nt as *mut _ as *mut c_void,
             ];
-            unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, t, 1), (256, 1, 1), 0, &mut p_inj)?; }
+            unsafe { pf.batch_argmax.launch(ctx, (t, 1, 1), (256, 1, 1), 0, &mut p_am)?; }
         }
-    }
+        Ok(())
+    };
 
-    // 4. LM Head:
-    //    - In speculative mode: compute ALL `t` rows of `batch_logits[t, VOCAB]` + `batch_out_tokens[t]` in ONE pass!
-    //    - In prefill mode: compute ONLY the final token `t - 1` via cooperative LM head into `scratch.logits`!
+    // 4. Execute: CUDA-Graph-captured single launch for speculative verify, direct stream for prefill!
     if speculative_mode {
-        run_qwen4_hc_mixer_batch(
-            ctx, pf, ps, cfg, ps.hidden_hc.ptr,
-            model_desc.final_hc_norm, model_desc.final_hc_down, model_desc.final_hc_up,
-            t, true,
-        )?;
-        launch_q4_gemm(
-            ctx, pf, model_desc.lm_head_q4, ps.x_in.ptr, ps.batch_logits.ptr,
-            t, cfg.vocab_size as u32, h, 0,
-        )?;
-        let mut bl = ps.batch_logits.ptr;
-        let mut bo = ps.batch_out_tokens.ptr;
-        let mut nt = t;
-        let mut p_am = [
-            &mut bl as *mut _ as *mut c_void,
-            &mut bo as *mut _ as *mut c_void,
-            &mut nt as *mut _ as *mut c_void,
-        ];
-        unsafe { pf.batch_argmax.launch(ctx, (t, 1, 1), (256, 1, 1), 0, &mut p_am)?; }
+        let gkey = (t_usize, df_tap_layers, use_qsa);
+        if !ps.spec_graphs.contains_key(&gkey) {
+            let graph = ctx.capture_graph(|| emit_body(&*ps))?;
+            ps.spec_graphs.insert(gkey, graph);
+        }
+        ctx.launch_graph(&ps.spec_graphs[&gkey])?;
         ctx.synchronize()?;
         ps.batch_out_tokens.copy_to_vec(t_usize)
-    } else if compute_logits {
-        let last_hc_ptr = ps.hidden_hc.ptr + ((t_usize - 1) * cfg.hc_dim() * 4) as u64;
-        run_qwen4_hc_mixer_batch(
-            ctx, pf, ps, cfg, last_hc_ptr,
-            model_desc.final_hc_norm, model_desc.final_hc_down, model_desc.final_hc_up,
-            1, true,
-        )?;
-        let mut md = model_desc;
-        let mut sc = scratch;
-        let mut xf = ps.x_in.ptr;
-        let mut p_lm = [
-            &mut md as *mut _ as *mut c_void,
-            &mut sc as *mut _ as *mut c_void,
-            &mut xf as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            pf.lm_head_coop.launch_cooperative(
-                ctx,
-                (num_coop_blocks, 1, 1),
-                (256, 1, 1),
-                smem_bytes,
-                &mut p_lm,
-            )?;
-        }
-        ctx.synchronize()?;
-        out_tok_buf.copy_to_vec(1)
     } else {
-        ctx.synchronize()?;
-        Ok(vec![0])
+        emit_body(&*ps)?;
+        if compute_logits {
+            let last_hc_ptr = ps.hidden_hc.ptr + ((t_usize - 1) * cfg.hc_dim() * 4) as u64;
+            run_qwen4_hc_mixer_batch(
+                ctx, pf, ps, cfg, last_hc_ptr,
+                model_desc.final_hc_norm, model_desc.final_hc_down, model_desc.final_hc_up,
+                1, true,
+            )?;
+            let mut md = model_desc;
+            let mut sc = scratch;
+            let mut xf = ps.x_in.ptr;
+            let mut p_lm = [
+                &mut md as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+                &mut xf as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                pf.lm_head_coop.launch_cooperative(
+                    ctx,
+                    (num_coop_blocks, 1, 1),
+                    (256, 1, 1),
+                    smem_bytes,
+                    &mut p_lm,
+                )?;
+            }
+            ctx.synchronize()?;
+            out_tok_buf.copy_to_vec(1)
+        } else {
+            ctx.synchronize()?;
+            Ok(vec![0])
+        }
     }
 }
 
@@ -1686,6 +1735,7 @@ fn run_qwen4_spec_commit(
             let mut na = nt;
             let mut sp_u = sp;
             let mut cs_u = 1u32;
+            let mut dp_u = 0u64;
             let mut p_dn = [
                 &mut ld as *mut _ as *mut c_void,
                 &mut qkv_p as *mut _ as *mut c_void,
@@ -1697,6 +1747,7 @@ fn run_qwen4_spec_commit(
                 &mut na as *mut _ as *mut c_void,
                 &mut sp_u as *mut _ as *mut c_void,
                 &mut cs_u as *mut _ as *mut c_void,
+                &mut dp_u as *mut _ as *mut c_void,
             ];
             unsafe { pf.deltanet_seq.launch(ctx, (dn_nv * 2, 1, 1), (256, 1, 1), 0, &mut p_dn)?; }
 
@@ -1751,339 +1802,349 @@ fn run_qwen4_multi_slot_step(
     let fa_kvdim = (cfg.num_key_value_heads * cfg.head_dim) as u32;
     let idx_qk_dim = ((cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim) as u32;
 
+    let use_qsa = max_slot_pos + 1 > cfg.indexer_budget;
     ps.tokens_dev.copy_from_slice(tokens)?;
+    ps.ms_metas_dev.copy_from_slice(metas)?;
 
-    // 1. Embed all B tokens -> hidden_hc[B, 4*H]
-    {
-        let mut md = model_desc;
-        let mut toks_p = ps.tokens_dev.ptr;
-        let mut hhc = ps.hidden_hc.ptr;
-        let mut nb = b;
-        let mut p_emb = [
-            &mut md as *mut _ as *mut c_void,
-            &mut toks_p as *mut _ as *mut c_void,
-            &mut hhc as *mut _ as *mut c_void,
-            &mut nb as *mut _ as *mut c_void,
-        ];
-        unsafe { pf.embed.launch(ctx, (b, 1, 1), (256, 1, 1), 0, &mut p_emb)?; }
-    }
-
-    // 2. All Qwen4 layers sharing every GEMM across all B concurrent slots!
-    for (l_idx, ld_val) in layer_descs.iter().enumerate() {
-        let ld = *ld_val;
-        let meta = metas[l_idx];
-
-        if ld.has_ple != 0 {
-            launch_q4_gemm(ctx, pf, ld.ple_key, ps.ple_emb.ptr, ps.ple_key_raw.ptr, b, hc, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.ple_val, ps.ple_emb.ptr, ps.ple_val.ptr, b, h, h, 0)?;
-            let mut ld_c = ld;
-            let mut pk = ps.ple_key_raw.ptr;
-            let mut pv = ps.ple_val.ptr;
-            let mut hhc = ps.hidden_hc.ptr;
-            let mut cin = ps.ple_conv_in.ptr;
-            let mut nb = b;
-            let mut p_pg = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut pk as *mut _ as *mut c_void,
-                &mut pv as *mut _ as *mut c_void,
-                &mut hhc as *mut _ as *mut c_void,
-                &mut cin as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.ple_gate.launch(ctx, (4, b, 1), (256, 1, 1), 0, &mut p_pg)?; }
-
-            let mut m_c = meta;
-            let mut p_pc = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut m_c as *mut _ as *mut c_void,
-                &mut cin as *mut _ as *mut c_void,
-                &mut hhc as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.ms_ple_conv.launch(ctx, (hc / 256, b, 1), (256, 1, 1), 0, &mut p_pc)?; }
-        }
-
-        run_qwen4_hc_mixer_batch(
-            ctx, pf, ps, cfg, ps.hidden_hc.ptr,
-            ld.attn_hc_norm, ld.attn_hc_down, ld.attn_hc_up, b, false,
-        )?;
-
-        if ld.is_linear != 0 {
-            let dn_qkv = cfg.dn_qkv_dim() as u32;
-            let dn_v = cfg.dn_v_dim() as u32;
-            let dn_nv = cfg.linear_num_value_heads as u32;
-            let dn_nk = cfg.linear_num_key_heads as u32;
-
-            launch_q4_gemm(ctx, pf, ld.in0, ps.x_in.ptr, ps.qkv.ptr, b, dn_qkv, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in1, ps.x_in.ptr, ps.z.ptr, b, dn_v, h, 0)?;
-            launch_f16_gemm(ctx, pf, ld.in2_f16, ps.x_in.ptr, ps.a_in.ptr, b, dn_nv, h)?;
-            launch_f16_gemm(ctx, pf, ld.in3_f16, ps.x_in.ptr, ps.b_in.ptr, b, dn_nv, h)?;
-
-            let mut ld_c = ld;
-            let mut m_c = meta;
-            let mut qkv_p = ps.qkv.ptr;
-            let mut z_p = ps.z.ptr;
-            let mut a_p = ps.a_in.ptr;
-            let mut b_p = ps.b_in.ptr;
-            let mut ho_p = ps.head_out.ptr;
-            let mut sq_p = ps.head_sq4.ptr;
-            let mut nb = b;
-            let mut p_dn = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut m_c as *mut _ as *mut c_void,
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut z_p as *mut _ as *mut c_void,
-                &mut a_p as *mut _ as *mut c_void,
-                &mut b_p as *mut _ as *mut c_void,
-                &mut ho_p as *mut _ as *mut c_void,
-                &mut sq_p as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.ms_deltanet.launch(ctx, (dn_nv * 2, b, 1), (256, 1, 1), 0, &mut p_dn)?; }
-
-            let mut p_qk = [
-                &mut m_c as *mut _ as *mut c_void,
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.ms_dn_conv_qk.launch(ctx, (dn_nk, b, 1), (128, 1, 1), 0, &mut p_qk)?; }
-
-            let mut ao_p = ps.attn_out.ptr;
-            let mut p_norm = [
-                &mut ho_p as *mut _ as *mut c_void,
-                &mut sq_p as *mut _ as *mut c_void,
-                &mut ao_p as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.dn_norm_out.launch(ctx, ((dn_v + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_norm)?; }
-
-            launch_q4_gemm(ctx, pf, ld.out_proj, ps.attn_out.ptr, ps.sub_out.ptr, b, h, dn_v, 0)?;
-        } else {
-            let fa_qraw = cfg.fa_qraw_dim() as u32;
-            let fa_q = cfg.fa_q_dim() as u32;
-            let fa_nh = cfg.num_attention_heads as u32;
-            let fa_nkv = cfg.num_key_value_heads as u32;
-
-            launch_q4_gemm(ctx, pf, ld.in0, ps.x_in.ptr, ps.qkv.ptr, b, fa_qraw, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in1, ps.x_in.ptr, ps.k_tmp.ptr, b, fa_kvdim, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in2, ps.x_in.ptr, ps.v_tmp.ptr, b, fa_kvdim, h, 0)?;
-            launch_q4_gemm(ctx, pf, ld.in3, ps.x_in.ptr, ps.idx_qk.ptr, b, idx_qk_dim, h, 0)?;
-
-            let mut ld_c = ld;
-            let mut md = model_desc;
-            let mut m_c = meta;
-            let mut qkv_p = ps.qkv.ptr;
-            let mut kt_p = ps.k_tmp.ptr;
-            let mut vt_p = ps.v_tmp.ptr;
-            let mut iqk_p = ps.idx_qk.ptr;
-            let mut qr_p = ps.q_rope.ptr;
-            let mut iqr_p = ps.idx_q_rope.ptr;
-            let mut nb = b;
-            let mut p_prep = [
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut md as *mut _ as *mut c_void,
-                &mut m_c as *mut _ as *mut c_void,
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut kt_p as *mut _ as *mut c_void,
-                &mut vt_p as *mut _ as *mut c_void,
-                &mut iqk_p as *mut _ as *mut c_void,
-                &mut qr_p as *mut _ as *mut c_void,
-                &mut iqr_p as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.ms_fa_prep.launch(ctx, (fa_nh + fa_nkv + 1, b, 1), (256, 1, 1), 0, &mut p_prep)?; }
-
-            if max_slot_pos + 1 > cfg.indexer_budget {
-                let max_nblk = ((max_slot_pos + 1) / cfg.indexer_compress_ratio) as u32;
-                let mut qs_p = ps.qsa_scores.ptr;
-                let mut mb = ps.max_blocks as u32;
-                let mut p_sc = [
-                    &mut m_c as *mut _ as *mut c_void,
-                    &mut iqr_p as *mut _ as *mut c_void,
-                    &mut qs_p as *mut _ as *mut c_void,
+    let meta_stride = std::mem::size_of::<Qwen4MultiSlotMeta>() as u64;
+    let gkey = (b_usize, use_qsa);
+    if !ps.ms_graphs.contains_key(&gkey) {
+        let ps_ref: &Qwen4PrefillScratch = &*ps;
+        let graph = ctx.capture_graph(|| {
+            // 1. Embed all B tokens -> hidden_hc[B, 4*H]
+            {
+                let mut md = model_desc;
+                let mut toks_p = ps_ref.tokens_dev.ptr;
+                let mut hhc = ps_ref.hidden_hc.ptr;
+                let mut nb = b;
+                let mut p_emb = [
+                    &mut md as *mut _ as *mut c_void,
+                    &mut toks_p as *mut _ as *mut c_void,
+                    &mut hhc as *mut _ as *mut c_void,
                     &mut nb as *mut _ as *mut c_void,
-                    &mut mb as *mut _ as *mut c_void,
                 ];
-                unsafe { pf.ms_fa_qsa_score.launch(ctx, ((max_nblk + 7) / 8, b, 1), (256, 1, 1), 0, &mut p_sc)?; }
-
-                let mut qb_p = ps.qsa_blocks.ptr;
-                let mut p_tk = [
-                    &mut m_c as *mut _ as *mut c_void,
-                    &mut qs_p as *mut _ as *mut c_void,
-                    &mut qb_p as *mut _ as *mut c_void,
-                    &mut nb as *mut _ as *mut c_void,
-                    &mut mb as *mut _ as *mut c_void,
-                ];
-                unsafe { pf.ms_fa_qsa_topk.launch(ctx, (b, 1, 1), (256, 1, 1), 0, &mut p_tk)?; }
+                unsafe { pf.embed.launch(ctx, (b, 1, 1), (256, 1, 1), 0, &mut p_emb)?; }
             }
 
-            let mut qb_p = ps.qsa_blocks.ptr;
-            let mut ao_p = ps.attn_out.ptr;
-            let mut p_fa = [
-                &mut m_c as *mut _ as *mut c_void,
-                &mut qr_p as *mut _ as *mut c_void,
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut qb_p as *mut _ as *mut c_void,
-                &mut ao_p as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.ms_fa_attn.launch(ctx, (fa_nh, b, 1), (256, 1, 1), 0, &mut p_fa)?; }
+            // 2. All Qwen4 layers sharing every GEMM across all B concurrent slots!
+            for (l_idx, ld_val) in layer_descs.iter().enumerate() {
+                let ld = *ld_val;
+                let mut m_ptr = ps_ref.ms_metas_dev.ptr + (l_idx as u64) * meta_stride;
 
-            launch_q4_gemm(ctx, pf, ld.out_proj, ps.attn_out.ptr, ps.sub_out.ptr, b, h, fa_q, 0)?;
-        }
+                if ld.has_ple != 0 {
+                    launch_q4_gemm(ctx, pf, ld.ple_key, ps_ref.ple_emb.ptr, ps_ref.ple_key_raw.ptr, b, hc, h, 0)?;
+                    launch_q4_gemm(ctx, pf, ld.ple_val, ps_ref.ple_emb.ptr, ps_ref.ple_val.ptr, b, h, h, 0)?;
+                    let mut ld_c = ld;
+                    let mut pk = ps_ref.ple_key_raw.ptr;
+                    let mut pv = ps_ref.ple_val.ptr;
+                    let mut hhc = ps_ref.hidden_hc.ptr;
+                    let mut cin = ps_ref.ple_conv_in.ptr;
+                    let mut nb = b;
+                    let mut p_pg = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut pk as *mut _ as *mut c_void,
+                        &mut pv as *mut _ as *mut c_void,
+                        &mut hhc as *mut _ as *mut c_void,
+                        &mut cin as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.ple_gate.launch(ctx, (4, b, 1), (256, 1, 1), 0, &mut p_pg)?; }
 
-        // Attention HC residual inject
-        {
-            let mut so = ps.sub_out.ptr;
-            let mut inj = ps.hc_inject.ptr;
-            let mut hhc = ps.hidden_hc.ptr;
+                    let mut p_pc = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut m_ptr as *mut _ as *mut c_void,
+                        &mut cin as *mut _ as *mut c_void,
+                        &mut hhc as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.ms_ple_conv.launch(ctx, (hc / 256, b, 1), (256, 1, 1), 0, &mut p_pc)?; }
+                }
+
+                run_qwen4_hc_mixer_batch(
+                    ctx, pf, ps_ref, cfg, ps_ref.hidden_hc.ptr,
+                    ld.attn_hc_norm, ld.attn_hc_down, ld.attn_hc_up, b, false,
+                )?;
+
+                if ld.is_linear != 0 {
+                    let dn_qkv = cfg.dn_qkv_dim() as u32;
+                    let dn_v = cfg.dn_v_dim() as u32;
+                    let dn_nv = cfg.linear_num_value_heads as u32;
+                    let dn_nk = cfg.linear_num_key_heads as u32;
+
+                    launch_q4_gemm(ctx, pf, ld.in0, ps_ref.x_in.ptr, ps_ref.qkv.ptr, b, dn_qkv, h, 0)?;
+                    launch_q4_gemm(ctx, pf, ld.in1, ps_ref.x_in.ptr, ps_ref.z.ptr, b, dn_v, h, 0)?;
+                    launch_f16_gemm(ctx, pf, ld.in2_f16, ps_ref.x_in.ptr, ps_ref.a_in.ptr, b, dn_nv, h)?;
+                    launch_f16_gemm(ctx, pf, ld.in3_f16, ps_ref.x_in.ptr, ps_ref.b_in.ptr, b, dn_nv, h)?;
+
+                    let mut ld_c = ld;
+                    let mut qkv_p = ps_ref.qkv.ptr;
+                    let mut z_p = ps_ref.z.ptr;
+                    let mut a_p = ps_ref.a_in.ptr;
+                    let mut b_p = ps_ref.b_in.ptr;
+                    let mut ho_p = ps_ref.head_out.ptr;
+                    let mut sq_p = ps_ref.head_sq4.ptr;
+                    let mut nb = b;
+                    let mut p_dn = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut m_ptr as *mut _ as *mut c_void,
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut z_p as *mut _ as *mut c_void,
+                        &mut a_p as *mut _ as *mut c_void,
+                        &mut b_p as *mut _ as *mut c_void,
+                        &mut ho_p as *mut _ as *mut c_void,
+                        &mut sq_p as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.ms_deltanet.launch(ctx, (dn_nv * 2, b, 1), (256, 1, 1), 0, &mut p_dn)?; }
+
+                    let mut p_qk = [
+                        &mut m_ptr as *mut _ as *mut c_void,
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.ms_dn_conv_qk.launch(ctx, (dn_nk, b, 1), (128, 1, 1), 0, &mut p_qk)?; }
+
+                    let mut ao_p = ps_ref.attn_out.ptr;
+                    let mut p_norm = [
+                        &mut ho_p as *mut _ as *mut c_void,
+                        &mut sq_p as *mut _ as *mut c_void,
+                        &mut ao_p as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.dn_norm_out.launch(ctx, ((dn_v + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_norm)?; }
+
+                    launch_q4_gemm(ctx, pf, ld.out_proj, ps_ref.attn_out.ptr, ps_ref.sub_out.ptr, b, h, dn_v, 0)?;
+                } else {
+                    let fa_qraw = cfg.fa_qraw_dim() as u32;
+                    let fa_q = cfg.fa_q_dim() as u32;
+                    let fa_nh = cfg.num_attention_heads as u32;
+                    let fa_nkv = cfg.num_key_value_heads as u32;
+
+                    launch_q4_gemm(ctx, pf, ld.in0, ps_ref.x_in.ptr, ps_ref.qkv.ptr, b, fa_qraw, h, 0)?;
+                    launch_q4_gemm(ctx, pf, ld.in1, ps_ref.x_in.ptr, ps_ref.k_tmp.ptr, b, fa_kvdim, h, 0)?;
+                    launch_q4_gemm(ctx, pf, ld.in2, ps_ref.x_in.ptr, ps_ref.v_tmp.ptr, b, fa_kvdim, h, 0)?;
+                    launch_q4_gemm(ctx, pf, ld.in3, ps_ref.x_in.ptr, ps_ref.idx_qk.ptr, b, idx_qk_dim, h, 0)?;
+
+                    let mut ld_c = ld;
+                    let mut md = model_desc;
+                    let mut qkv_p = ps_ref.qkv.ptr;
+                    let mut kt_p = ps_ref.k_tmp.ptr;
+                    let mut vt_p = ps_ref.v_tmp.ptr;
+                    let mut iqk_p = ps_ref.idx_qk.ptr;
+                    let mut qr_p = ps_ref.q_rope.ptr;
+                    let mut iqr_p = ps_ref.idx_q_rope.ptr;
+                    let mut nb = b;
+                    let mut p_prep = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut md as *mut _ as *mut c_void,
+                        &mut m_ptr as *mut _ as *mut c_void,
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut kt_p as *mut _ as *mut c_void,
+                        &mut vt_p as *mut _ as *mut c_void,
+                        &mut iqk_p as *mut _ as *mut c_void,
+                        &mut qr_p as *mut _ as *mut c_void,
+                        &mut iqr_p as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.ms_fa_prep.launch(ctx, (fa_nh + fa_nkv + 1, b, 1), (256, 1, 1), 0, &mut p_prep)?; }
+
+                    if use_qsa {
+                        let score_grid_x = ((ps_ref.max_blocks as u32) + 7) / 8;
+                        let mut qs_p = ps_ref.qsa_scores.ptr;
+                        let mut mb = ps_ref.max_blocks as u32;
+                        let mut p_sc = [
+                            &mut m_ptr as *mut _ as *mut c_void,
+                            &mut iqr_p as *mut _ as *mut c_void,
+                            &mut qs_p as *mut _ as *mut c_void,
+                            &mut nb as *mut _ as *mut c_void,
+                            &mut mb as *mut _ as *mut c_void,
+                        ];
+                        unsafe { pf.ms_fa_qsa_score.launch(ctx, (score_grid_x, b, 1), (256, 1, 1), 0, &mut p_sc)?; }
+
+                        let mut qb_p = ps_ref.qsa_blocks.ptr;
+                        let mut p_tk = [
+                            &mut m_ptr as *mut _ as *mut c_void,
+                            &mut qs_p as *mut _ as *mut c_void,
+                            &mut qb_p as *mut _ as *mut c_void,
+                            &mut nb as *mut _ as *mut c_void,
+                            &mut mb as *mut _ as *mut c_void,
+                        ];
+                        unsafe { pf.ms_fa_qsa_topk.launch(ctx, (b, 1, 1), (256, 1, 1), 0, &mut p_tk)?; }
+                    }
+
+                    let mut qb_p = ps_ref.qsa_blocks.ptr;
+                    let mut ao_p = ps_ref.attn_out.ptr;
+                    let mut p_fa = [
+                        &mut m_ptr as *mut _ as *mut c_void,
+                        &mut qr_p as *mut _ as *mut c_void,
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut qb_p as *mut _ as *mut c_void,
+                        &mut ao_p as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.ms_fa_attn.launch(ctx, (fa_nh, b, 1), (256, 1, 1), 0, &mut p_fa)?; }
+
+                    launch_q4_gemm(ctx, pf, ld.out_proj, ps_ref.attn_out.ptr, ps_ref.sub_out.ptr, b, h, fa_q, 0)?;
+                }
+
+                // Attention HC residual inject
+                {
+                    let mut so = ps_ref.sub_out.ptr;
+                    let mut inj = ps_ref.hc_inject.ptr;
+                    let mut hhc = ps_ref.hidden_hc.ptr;
+                    let mut nb = b;
+                    let mut p_inj = [
+                        &mut so as *mut _ as *mut c_void,
+                        &mut inj as *mut _ as *mut c_void,
+                        &mut hhc as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_inj)?; }
+                }
+
+                // MLP HC Mixer + Grouped MoE
+                run_qwen4_hc_mixer_batch(
+                    ctx, pf, ps_ref, cfg, ps_ref.hidden_hc.ptr,
+                    ld.mlp_hc_norm, ld.mlp_hc_down, ld.mlp_hc_up, b, false,
+                )?;
+                let moe_i = cfg.moe_intermediate_size as u32;
+                launch_f16_gemm(
+                    ctx, pf, ld.router_f16, ps_ref.x_in.ptr, ps_ref.router_all.ptr,
+                    b, (cfg.num_experts + 1) as u32, h,
+                )?;
+                {
+                    let mut ra = ps_ref.router_all.ptr;
+                    let mut ti = ps_ref.top_ids.ptr;
+                    let mut tw = ps_ref.top_w.ptr;
+                    let mut sw = ps_ref.shared_w.ptr;
+                    let mut ec = ps_ref.exp_counts.ptr;
+                    let mut eo = ps_ref.exp_offsets.ptr;
+                    let mut st = ps_ref.sorted_toks.ptr;
+                    let mut srw = ps_ref.sorted_w.ptr;
+                    let mut te = ps_ref.tile_exp.ptr;
+                    let mut to = ps_ref.tile_off.ptr;
+                    let mut tc = ps_ref.tile_cnt.ptr;
+                    let mut nt_out = ps_ref.num_tiles.ptr;
+                    let mut nb = b;
+                    let mut p_rg = [
+                        &mut ra as *mut _ as *mut c_void,
+                        &mut ti as *mut _ as *mut c_void,
+                        &mut tw as *mut _ as *mut c_void,
+                        &mut sw as *mut _ as *mut c_void,
+                        &mut ec as *mut _ as *mut c_void,
+                        &mut eo as *mut _ as *mut c_void,
+                        &mut st as *mut _ as *mut c_void,
+                        &mut srw as *mut _ as *mut c_void,
+                        &mut te as *mut _ as *mut c_void,
+                        &mut to as *mut _ as *mut c_void,
+                        &mut tc as *mut _ as *mut c_void,
+                        &mut nt_out as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.moe_route_group.launch(ctx, (1, 1, 1), (256, 1, 1), 0, &mut p_rg)?; }
+                }
+                launch_q4_gemm(ctx, pf, ld.sh_gate, ps_ref.x_in.ptr, ps_ref.sh_gate_out.ptr, b, moe_i, h, 0)?;
+                launch_q4_gemm(ctx, pf, ld.sh_up, ps_ref.x_in.ptr, ps_ref.sh_up_out.ptr, b, moe_i, h, 0)?;
+                {
+                    let mut sg = ps_ref.sh_gate_out.ptr;
+                    let mut su = ps_ref.sh_up_out.ptr;
+                    let mut sw = ps_ref.shared_w.ptr;
+                    let mut si = ps_ref.sh_inter.ptr;
+                    let mut nb = b;
+                    let mut p_sw = [
+                        &mut sg as *mut _ as *mut c_void,
+                        &mut su as *mut _ as *mut c_void,
+                        &mut sw as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.swiglu_scaled.launch(ctx, ((moe_i + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_sw)?; }
+                }
+                launch_q4_gemm(ctx, pf, ld.sh_down, ps_ref.sh_inter.ptr, ps_ref.sub_out.ptr, b, h, moe_i, 0)?;
+
+                let max_tiles_u = (cfg.num_experts.min(b_usize * cfg.top_k) + (b_usize * cfg.top_k) / 16 + 1)
+                    .min(ps_ref.max_tiles) as u32;
+                {
+                    let mut sw_g = ld.sw_gate;
+                    let mut sw_u = ld.sw_up;
+                    let mut xin = ps_ref.x_in.ptr;
+                    let mut st = ps_ref.sorted_toks.ptr;
+                    let mut te = ps_ref.tile_exp.ptr;
+                    let mut to = ps_ref.tile_off.ptr;
+                    let mut tc = ps_ref.tile_cnt.ptr;
+                    let mut ntp = ps_ref.num_tiles.ptr;
+                    let mut ir = ps_ref.inter_routed.ptr;
+                    let mut p_gu = [
+                        &mut sw_g as *mut _ as *mut c_void,
+                        &mut sw_u as *mut _ as *mut c_void,
+                        &mut xin as *mut _ as *mut c_void,
+                        &mut st as *mut _ as *mut c_void,
+                        &mut te as *mut _ as *mut c_void,
+                        &mut to as *mut _ as *mut c_void,
+                        &mut tc as *mut _ as *mut c_void,
+                        &mut ntp as *mut _ as *mut c_void,
+                        &mut ir as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_gu)?; }
+
+                    let mut sw_d = ld.sw_down;
+                    let mut srw = ps_ref.sorted_w.ptr;
+                    let mut so = ps_ref.sub_out.ptr;
+                    let mut p_dn = [
+                        &mut sw_d as *mut _ as *mut c_void,
+                        &mut ir as *mut _ as *mut c_void,
+                        &mut st as *mut _ as *mut c_void,
+                        &mut srw as *mut _ as *mut c_void,
+                        &mut te as *mut _ as *mut c_void,
+                        &mut to as *mut _ as *mut c_void,
+                        &mut tc as *mut _ as *mut c_void,
+                        &mut ntp as *mut _ as *mut c_void,
+                        &mut so as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.smallb_moe_down.launch(ctx, ((h + 31) / 32, max_tiles_u, 1), (64, 1, 1), 0, &mut p_dn)?; }
+                }
+
+                // MLP HC residual inject
+                {
+                    let mut so = ps_ref.sub_out.ptr;
+                    let mut inj = ps_ref.hc_inject.ptr;
+                    let mut hhc = ps_ref.hidden_hc.ptr;
+                    let mut nb = b;
+                    let mut p_inj = [
+                        &mut so as *mut _ as *mut c_void,
+                        &mut inj as *mut _ as *mut c_void,
+                        &mut hhc as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_inj)?; }
+                }
+            }
+
+            // 3. Final HC + Single-Pass Batched LM Head + Batched Argmax!
+            run_qwen4_hc_mixer_batch(
+                ctx, pf, ps_ref, cfg, ps_ref.hidden_hc.ptr,
+                model_desc.final_hc_norm, model_desc.final_hc_down, model_desc.final_hc_up,
+                b, true,
+            )?;
+            launch_q4_gemm(
+                ctx, pf, model_desc.lm_head_q4, ps_ref.x_in.ptr, ps_ref.batch_logits.ptr,
+                b, cfg.vocab_size as u32, h, 0,
+            )?;
+            let mut bl = ps_ref.batch_logits.ptr;
+            let mut bo = ps_ref.batch_out_tokens.ptr;
             let mut nb = b;
-            let mut p_inj = [
-                &mut so as *mut _ as *mut c_void,
-                &mut inj as *mut _ as *mut c_void,
-                &mut hhc as *mut _ as *mut c_void,
+            let mut p_am = [
+                &mut bl as *mut _ as *mut c_void,
+                &mut bo as *mut _ as *mut c_void,
                 &mut nb as *mut _ as *mut c_void,
             ];
-            unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_inj)?; }
-        }
-
-        // MLP HC Mixer + Grouped MoE
-        run_qwen4_hc_mixer_batch(
-            ctx, pf, ps, cfg, ps.hidden_hc.ptr,
-            ld.mlp_hc_norm, ld.mlp_hc_down, ld.mlp_hc_up, b, false,
-        )?;
-        let moe_i = cfg.moe_intermediate_size as u32;
-        launch_f16_gemm(
-            ctx, pf, ld.router_f16, ps.x_in.ptr, ps.router_all.ptr,
-            b, (cfg.num_experts + 1) as u32, h,
-        )?;
-        {
-            let mut ra = ps.router_all.ptr;
-            let mut ti = ps.top_ids.ptr;
-            let mut tw = ps.top_w.ptr;
-            let mut sw = ps.shared_w.ptr;
-            let mut ec = ps.exp_counts.ptr;
-            let mut eo = ps.exp_offsets.ptr;
-            let mut st = ps.sorted_toks.ptr;
-            let mut srw = ps.sorted_w.ptr;
-            let mut te = ps.tile_exp.ptr;
-            let mut to = ps.tile_off.ptr;
-            let mut tc = ps.tile_cnt.ptr;
-            let mut nt_out = ps.num_tiles.ptr;
-            let mut nb = b;
-            let mut p_rg = [
-                &mut ra as *mut _ as *mut c_void,
-                &mut ti as *mut _ as *mut c_void,
-                &mut tw as *mut _ as *mut c_void,
-                &mut sw as *mut _ as *mut c_void,
-                &mut ec as *mut _ as *mut c_void,
-                &mut eo as *mut _ as *mut c_void,
-                &mut st as *mut _ as *mut c_void,
-                &mut srw as *mut _ as *mut c_void,
-                &mut te as *mut _ as *mut c_void,
-                &mut to as *mut _ as *mut c_void,
-                &mut tc as *mut _ as *mut c_void,
-                &mut nt_out as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.moe_route_group.launch(ctx, (1, 1, 1), (256, 1, 1), 0, &mut p_rg)?; }
-        }
-        launch_q4_gemm(ctx, pf, ld.sh_gate, ps.x_in.ptr, ps.sh_gate_out.ptr, b, moe_i, h, 0)?;
-        launch_q4_gemm(ctx, pf, ld.sh_up, ps.x_in.ptr, ps.sh_up_out.ptr, b, moe_i, h, 0)?;
-        {
-            let mut sg = ps.sh_gate_out.ptr;
-            let mut su = ps.sh_up_out.ptr;
-            let mut sw = ps.shared_w.ptr;
-            let mut si = ps.sh_inter.ptr;
-            let mut nb = b;
-            let mut p_sw = [
-                &mut sg as *mut _ as *mut c_void,
-                &mut su as *mut _ as *mut c_void,
-                &mut sw as *mut _ as *mut c_void,
-                &mut si as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.swiglu_scaled.launch(ctx, ((moe_i + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_sw)?; }
-        }
-        launch_q4_gemm(ctx, pf, ld.sh_down, ps.sh_inter.ptr, ps.sub_out.ptr, b, h, moe_i, 0)?;
-
-        let max_tiles_u = (cfg.num_experts.min(b_usize * cfg.top_k) + (b_usize * cfg.top_k) / 16 + 1)
-            .min(ps.max_tiles) as u32;
-        {
-            let mut sw_g = ld.sw_gate;
-            let mut sw_u = ld.sw_up;
-            let mut xin = ps.x_in.ptr;
-            let mut st = ps.sorted_toks.ptr;
-            let mut te = ps.tile_exp.ptr;
-            let mut to = ps.tile_off.ptr;
-            let mut tc = ps.tile_cnt.ptr;
-            let mut ntp = ps.num_tiles.ptr;
-            let mut ir = ps.inter_routed.ptr;
-            let mut p_gu = [
-                &mut sw_g as *mut _ as *mut c_void,
-                &mut sw_u as *mut _ as *mut c_void,
-                &mut xin as *mut _ as *mut c_void,
-                &mut st as *mut _ as *mut c_void,
-                &mut te as *mut _ as *mut c_void,
-                &mut to as *mut _ as *mut c_void,
-                &mut tc as *mut _ as *mut c_void,
-                &mut ntp as *mut _ as *mut c_void,
-                &mut ir as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_gu)?; }
-
-            let mut sw_d = ld.sw_down;
-            let mut srw = ps.sorted_w.ptr;
-            let mut so = ps.sub_out.ptr;
-            let mut p_dn = [
-                &mut sw_d as *mut _ as *mut c_void,
-                &mut ir as *mut _ as *mut c_void,
-                &mut st as *mut _ as *mut c_void,
-                &mut srw as *mut _ as *mut c_void,
-                &mut te as *mut _ as *mut c_void,
-                &mut to as *mut _ as *mut c_void,
-                &mut tc as *mut _ as *mut c_void,
-                &mut ntp as *mut _ as *mut c_void,
-                &mut so as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.smallb_moe_down.launch(ctx, ((h + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_dn)?; }
-        }
-
-        // MLP HC residual inject
-        {
-            let mut so = ps.sub_out.ptr;
-            let mut inj = ps.hc_inject.ptr;
-            let mut hhc = ps.hidden_hc.ptr;
-            let mut nb = b;
-            let mut p_inj = [
-                &mut so as *mut _ as *mut c_void,
-                &mut inj as *mut _ as *mut c_void,
-                &mut hhc as *mut _ as *mut c_void,
-                &mut nb as *mut _ as *mut c_void,
-            ];
-            unsafe { pf.hc_inject_add.launch(ctx, ((h + 255) / 256, b, 1), (256, 1, 1), 0, &mut p_inj)?; }
-        }
+            unsafe { pf.batch_argmax.launch(ctx, (b, 1, 1), (256, 1, 1), 0, &mut p_am)?; }
+            Ok(())
+        })?;
+        ps.ms_graphs.insert(gkey, graph);
     }
 
-    // 3. Final HC + Single-Pass Batched LM Head + Batched Argmax!
-    run_qwen4_hc_mixer_batch(
-        ctx, pf, ps, cfg, ps.hidden_hc.ptr,
-        model_desc.final_hc_norm, model_desc.final_hc_down, model_desc.final_hc_up,
-        b, true,
-    )?;
-    launch_q4_gemm(
-        ctx, pf, model_desc.lm_head_q4, ps.x_in.ptr, ps.batch_logits.ptr,
-        b, cfg.vocab_size as u32, h, 0,
-    )?;
-    let mut bl = ps.batch_logits.ptr;
-    let mut bo = ps.batch_out_tokens.ptr;
-    let mut nb = b;
-    let mut p_am = [
-        &mut bl as *mut _ as *mut c_void,
-        &mut bo as *mut _ as *mut c_void,
-        &mut nb as *mut _ as *mut c_void,
-    ];
-    unsafe { pf.batch_argmax.launch(ctx, (b, 1, 1), (256, 1, 1), 0, &mut p_am)?; }
+    ctx.launch_graph(&ps.ms_graphs[&gkey])?;
     ctx.synchronize()?;
     ps.batch_out_tokens.copy_to_vec(b_usize)
 }

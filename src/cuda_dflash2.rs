@@ -13,7 +13,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::config::Qwen4Config;
-use crate::cuda::{CudaBuffer, CudaContext, CudaFunction, CudaModule};
+use crate::cuda::{CudaBuffer, CudaContext, CudaFunction, CudaGraphExec, CudaModule};
 
 const DFLASH2_CU_SRC: &str = include_str!("../shaders/dflash2.cu");
 const MAX_COMMIT_CHUNK: usize = 128;
@@ -128,9 +128,13 @@ impl Dflash2CudaConfig {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct DfEmbedTokens {
-    tokens: [u32; 8],
+#[derive(Clone, Copy, Default)]
+struct DfDraftDynArgs {
+    anchor_tok: u32,
+    mask_tok: u32,
+    pos0: u32,
+    base_vocab: u32,
+    supp_count: u32,
 }
 
 struct TensorEntry {
@@ -433,6 +437,9 @@ pub struct Dflash2CudaState {
     top16_idx: CudaBuffer,
     draft_out: CudaBuffer,
     draft_conf: CudaBuffer,
+    dyn_args_dev: CudaBuffer,
+    draft_graph: Option<CudaGraphExec>,
+    supp_dirty: bool,
 
     // Compiled CUDA module & kernels
     _module: CudaModule,
@@ -684,6 +691,9 @@ impl Dflash2CudaState {
             top16_idx: ctx.alloc_zeros(7 * 16 * 4)?,
             draft_out: ctx.alloc_zeros(64)?,
             draft_conf: ctx.alloc_zeros(64)?,
+            dyn_args_dev: ctx.alloc_zeros(std::mem::size_of::<DfDraftDynArgs>())?,
+            draft_graph: None,
+            supp_dirty: true,
             _module: module,
             f_embed_gather,
             f_rmsnorm_batch,
@@ -773,6 +783,7 @@ impl Dflash2CudaState {
         let n_supp = supp.len();
         self.slot_vocab_limit = base_limit;
         self.slot_supp_ids = supp;
+        self.supp_dirty = true;
         (base_limit, n_supp)
     }
 
@@ -788,6 +799,7 @@ impl Dflash2CudaState {
             if t >= self.slot_vocab_limit && t < full && self.slot_supp_ids.len() < MAX_DFLASH2_SUPP {
                 if let Err(pos) = self.slot_supp_ids.binary_search(&t) {
                     self.slot_supp_ids.insert(pos, t);
+                    self.supp_dirty = true;
                 }
             }
         }
@@ -925,17 +937,7 @@ impl Dflash2CudaState {
         Ok(())
     }
 
-    /// Draft `block_size - 1` (7) tokens + Top-16 bilinear softmax confidences `[7]`.
-    pub fn draft_with_conf(
-        &mut self,
-        ctx: &CudaContext,
-        anchor_tok: u32,
-        pos: u32,
-        vocab_limit: Option<u32>,
-    ) -> Result<(Vec<u32>, Vec<f32>), String> {
-        ctx.make_current()?;
-        let t0 = Instant::now();
-
+    fn encode_draft_kernels(&self, ctx: &CudaContext) -> Result<(), String> {
         let b = self.cfg.block_size as u32;
         let d1 = (self.cfg.block_size - 1) as u32;
         let n = self.cfg.hidden_size as u32;
@@ -950,18 +952,17 @@ impl Dflash2CudaState {
 
         // 0. Embed [anchor, MASK, ..., MASK] from target Qwen4 Q4 embed_tokens
         {
-            let mut toks = DfEmbedTokens { tokens: [self.cfg.mask_token_id; 8] };
-            toks.tokens[0] = anchor_tok;
             let mut ew = self.target_embed_w;
             let mut esb = self.target_embed_sb;
             let mut xf = self.x_f32.ptr;
+            let mut dyn_p = self.dyn_args_dev.ptr;
             let mut bb = b;
             let mut hh = n;
             let mut p_e = [
                 &mut ew as *mut _ as *mut c_void,
                 &mut esb as *mut _ as *mut c_void,
                 &mut xf as *mut _ as *mut c_void,
-                &mut toks as *mut _ as *mut c_void,
+                &mut dyn_p as *mut _ as *mut c_void,
                 &mut bb as *mut _ as *mut c_void,
                 &mut hh as *mut _ as *mut c_void,
             ];
@@ -1030,8 +1031,8 @@ impl Dflash2CudaState {
                 let mut qr = self.q_rope.ptr;
                 let mut kb = self.k_blk.ptr;
                 let mut vb = self.v_blk.ptr;
+                let mut dyn_p = self.dyn_args_dev.ptr;
                 let mut bb = b;
-                let mut p0 = pos;
                 let mut hq = self.cfg.num_attention_heads as u32;
                 let mut hkv = self.cfg.num_key_value_heads as u32;
                 let mut hd = self.cfg.head_dim as u32;
@@ -1046,8 +1047,8 @@ impl Dflash2CudaState {
                     &mut qr as *mut _ as *mut c_void,
                     &mut kb as *mut _ as *mut c_void,
                     &mut vb as *mut _ as *mut c_void,
+                    &mut dyn_p as *mut _ as *mut c_void,
                     &mut bb as *mut _ as *mut c_void,
-                    &mut p0 as *mut _ as *mut c_void,
                     &mut hq as *mut _ as *mut c_void,
                     &mut hkv as *mut _ as *mut c_void,
                     &mut hd as *mut _ as *mut c_void,
@@ -1064,8 +1065,8 @@ impl Dflash2CudaState {
                 let mut kb = self.k_blk.ptr;
                 let mut vb = self.v_blk.ptr;
                 let mut ao = self.attn_half.ptr;
+                let mut dyn_p = self.dyn_args_dev.ptr;
                 let mut bb = b;
-                let mut p0 = pos;
                 let mut win = self.cfg.sliding_window as u32;
                 let mut hq = self.cfg.num_attention_heads as u32;
                 let mut hkv = self.cfg.num_key_value_heads as u32;
@@ -1077,8 +1078,8 @@ impl Dflash2CudaState {
                     &mut kb as *mut _ as *mut c_void,
                     &mut vb as *mut _ as *mut c_void,
                     &mut ao as *mut _ as *mut c_void,
+                    &mut dyn_p as *mut _ as *mut c_void,
                     &mut bb as *mut _ as *mut c_void,
-                    &mut p0 as *mut _ as *mut c_void,
                     &mut win as *mut _ as *mut c_void,
                     &mut hq as *mut _ as *mut c_void,
                     &mut hkv as *mut _ as *mut c_void,
@@ -1241,21 +1242,6 @@ impl Dflash2CudaState {
         }
 
         // 7b. Target Q4 LM head -> per-block Top-16
-        let (lm_vocab, supp_count) = if self.full_head {
-            (self.cfg.vocab_size, 0usize)
-        } else if self.slot_vocab_limit > 0 {
-            let base = (self.slot_vocab_limit as usize).min(self.cfg.vocab_size).max(16);
-            let sc = if base < self.cfg.vocab_size { self.slot_supp_ids.len().min(MAX_DFLASH2_SUPP) } else { 0 };
-            if sc > 0 {
-                self.supp_ids_buf.copy_from_slice(&self.slot_supp_ids[..sc])?;
-            }
-            (base, sc)
-        } else {
-            let base = vocab_limit
-                .map(|v| (v as usize).min(self.cfg.vocab_size).max(16))
-                .unwrap_or(self.cfg.vocab_size);
-            (base, 0)
-        };
         {
             let mut lw = self.target_lm_w;
             let mut lsb = self.target_lm_sb;
@@ -1263,9 +1249,8 @@ impl Dflash2CudaState {
             let mut sp = self.supp_ids_buf.ptr;
             let mut pv = self.part_val.ptr;
             let mut pi = self.part_idx.ptr;
-            let mut bv = lm_vocab as u32;
+            let mut dyn_p = self.dyn_args_dev.ptr;
             let mut d1_u = d1;
-            let mut sc_u = supp_count as u32;
             let mut k_u = n;
             let mut p_lm = [
                 &mut lw as *mut _ as *mut c_void,
@@ -1274,9 +1259,8 @@ impl Dflash2CudaState {
                 &mut sp as *mut _ as *mut c_void,
                 &mut pv as *mut _ as *mut c_void,
                 &mut pi as *mut _ as *mut c_void,
-                &mut bv as *mut _ as *mut c_void,
+                &mut dyn_p as *mut _ as *mut c_void,
                 &mut d1_u as *mut _ as *mut c_void,
-                &mut sc_u as *mut _ as *mut c_void,
                 &mut k_u as *mut _ as *mut c_void,
             ];
             unsafe { self.f_lm_head_top16.launch(ctx, (256, 1, 1), (256, 1, 1), 0, &mut p_lm)?; }
@@ -1306,7 +1290,7 @@ impl Dflash2CudaState {
             let mut ti = self.top16_idx.ptr;
             let mut do_p = self.draft_out.ptr;
             let mut dc_p = self.draft_conf.ptr;
-            let mut anc = anchor_tok;
+            let mut dyn_p = self.dyn_args_dev.ptr;
             let mut d1_u = d1;
             let mut r_u = self.cfg.selector_rank as u32;
             let mut tk_u = self.cfg.selector_top_k as u32;
@@ -1318,18 +1302,64 @@ impl Dflash2CudaState {
                 &mut ti as *mut _ as *mut c_void,
                 &mut do_p as *mut _ as *mut c_void,
                 &mut dc_p as *mut _ as *mut c_void,
-                &mut anc as *mut _ as *mut c_void,
+                &mut dyn_p as *mut _ as *mut c_void,
                 &mut d1_u as *mut _ as *mut c_void,
                 &mut r_u as *mut _ as *mut c_void,
                 &mut tk_u as *mut _ as *mut c_void,
             ];
             unsafe { self.f_bilinear_select.launch(ctx, (1, 1, 1), (256, 1, 1), 0, &mut p_sel)?; }
         }
+        Ok(())
+    }
 
+    /// Draft `block_size - 1` (7) tokens + Top-16 bilinear softmax confidences `[7]`
+    /// using a single replayed CUDA Graph across all 5 DFlash2 layers + Top-16 LM head + selector!
+    pub fn draft_with_conf(
+        &mut self,
+        ctx: &CudaContext,
+        anchor_tok: u32,
+        pos: u32,
+        vocab_limit: Option<u32>,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        ctx.make_current()?;
+        let t0 = Instant::now();
+        let d1 = self.cfg.block_size - 1;
+
+        let (lm_vocab, supp_count) = if self.full_head {
+            (self.cfg.vocab_size, 0usize)
+        } else if self.slot_vocab_limit > 0 {
+            let base = (self.slot_vocab_limit as usize).min(self.cfg.vocab_size).max(16);
+            let sc = if base < self.cfg.vocab_size { self.slot_supp_ids.len().min(MAX_DFLASH2_SUPP) } else { 0 };
+            if sc > 0 && self.supp_dirty {
+                self.supp_ids_buf.copy_from_slice(&self.slot_supp_ids[..sc])?;
+                self.supp_dirty = false;
+            }
+            (base, sc)
+        } else {
+            let base = vocab_limit
+                .map(|v| (v as usize).min(self.cfg.vocab_size).max(16))
+                .unwrap_or(self.cfg.vocab_size);
+            (base, 0)
+        };
+
+        let dyn_args = DfDraftDynArgs {
+            anchor_tok,
+            mask_tok: self.cfg.mask_token_id,
+            pos0: pos,
+            base_vocab: lm_vocab as u32,
+            supp_count: supp_count as u32,
+        };
+        self.dyn_args_dev.copy_from_slice(&[dyn_args])?;
+
+        if self.draft_graph.is_none() {
+            let g = ctx.capture_graph(|| self.encode_draft_kernels(ctx))?;
+            self.draft_graph = Some(g);
+        }
+        ctx.launch_graph(self.draft_graph.as_ref().unwrap())?;
         ctx.synchronize()?;
         self.last_draft_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let toks = self.draft_out.copy_to_vec::<u32>(d1 as usize)?;
-        let confs = self.draft_conf.copy_to_vec::<f32>(d1 as usize)?;
+        let toks = self.draft_out.copy_to_vec::<u32>(d1)?;
+        let confs = self.draft_conf.copy_to_vec::<f32>(d1)?;
         Ok((toks, confs))
     }
 }
@@ -1526,6 +1556,13 @@ pub fn verify_dflash2_cuda_parity() -> Result<(), String> {
     let b_ti = ctx.alloc_from_slice(&top16_idx)?;
     let b_do = ctx.alloc_zeros(64)?;
     let b_dc = ctx.alloc_zeros(64)?;
+    let b_dyn = ctx.alloc_from_slice(&[DfDraftDynArgs {
+        anchor_tok: anchor,
+        mask_tok: 0,
+        pos0: 0,
+        base_vocab: v_sz as u32,
+        supp_count: 0,
+    }])?;
     {
         let mut pcb = b_pcb.ptr;
         let mut scb = b_scb.ptr;
@@ -1534,7 +1571,7 @@ pub fn verify_dflash2_cuda_parity() -> Result<(), String> {
         let mut ti = b_ti.ptr;
         let mut do_p = b_do.ptr;
         let mut dc_p = b_dc.ptr;
-        let mut anc = anchor;
+        let mut dyn_p = b_dyn.ptr;
         let mut d1_u = d1 as u32;
         let mut r_u = rank as u32;
         let mut tk_u = top_k as u32;
@@ -1546,7 +1583,7 @@ pub fn verify_dflash2_cuda_parity() -> Result<(), String> {
             &mut ti as *mut _ as *mut c_void,
             &mut do_p as *mut _ as *mut c_void,
             &mut dc_p as *mut _ as *mut c_void,
-            &mut anc as *mut _ as *mut c_void,
+            &mut dyn_p as *mut _ as *mut c_void,
             &mut d1_u as *mut _ as *mut c_void,
             &mut r_u as *mut _ as *mut c_void,
             &mut tk_u as *mut _ as *mut c_void,

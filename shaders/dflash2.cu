@@ -25,8 +25,12 @@ __device__ __forceinline__ float df_warp_sum(float v) {
     return v;
 }
 
-struct DfEmbedTokens {
-    unsigned int tokens[8];
+struct DfDraftDynArgs {
+    unsigned int anchor_tok;
+    unsigned int mask_tok;
+    unsigned int pos0;
+    unsigned int base_vocab;
+    unsigned int supp_count;
 };
 
 extern "C" {
@@ -39,7 +43,7 @@ __global__ void df2_embed_gather(
     const unsigned int* __restrict__ w_u4,
     const unsigned int* __restrict__ sb_bf16,
     float* __restrict__ out_x, // [B, H]
-    DfEmbedTokens toks,
+    const DfDraftDynArgs* __restrict__ dyn,
     unsigned int b_count,
     unsigned int hidden_size
 ) {
@@ -47,7 +51,7 @@ __global__ void df2_embed_gather(
     const unsigned int tid = threadIdx.x;
     if (b >= b_count) return;
 
-    const unsigned long long tok = (unsigned long long)toks.tokens[b];
+    const unsigned long long tok = (unsigned long long)((b == 0U) ? dyn->anchor_tok : dyn->mask_tok);
     const unsigned int words_per_row = hidden_size >> 3; // H / 8
     const unsigned int groups_per_row = hidden_size >> 6; // H / 64
     const unsigned long long obase = (unsigned long long)b * hidden_size;
@@ -155,20 +159,26 @@ __global__ void df2_q8_gemm(
     const unsigned long long sb_bytes = (unsigned long long)n_groups * 4ULL;
     const unsigned long long row_bytes = (unsigned long long)n_groups * 68ULL;
 
-    __shared__ float s_x[8][256];
+    __shared__ float s_x[8][8][32];
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     const unsigned char* row_p = (gn < m_dim) ? (w_packed + (unsigned long long)gn * row_bytes) : nullptr;
     const unsigned int gl = lane >> 3; // 0..3 group within 256-K tile
 
     for (unsigned int k0 = 0; k0 < k_dim; k0 += 256U) {
-        // Load X tile [nb, 256] into shared memory (warp b loads row b0+b, 8 elems/lane)
+        // Load X tile [nb, 256] into shared memory (128-bit uint4 coalesced + 0-way bank conflict!)
         if (warp < nb) {
-            const half* xp = x_half + (unsigned long long)(b0 + warp) * k_dim + k0 + lane * 8U;
-            #pragma unroll
-            for (unsigned int i = 0; i < 8U; ++i) {
-                s_x[warp][lane * 8U + i] = __half2float(xp[i]);
-            }
+            const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
+                x_half + (unsigned long long)(b0 + warp) * k_dim + k0 + lane * 8U
+            ));
+            float2 h0 = __half22float2(*reinterpret_cast<const half2*>(&hv.x));
+            float2 h1 = __half22float2(*reinterpret_cast<const half2*>(&hv.y));
+            float2 h2 = __half22float2(*reinterpret_cast<const half2*>(&hv.z));
+            float2 h3 = __half22float2(*reinterpret_cast<const half2*>(&hv.w));
+            s_x[warp][0][lane] = h0.x; s_x[warp][1][lane] = h0.y;
+            s_x[warp][2][lane] = h1.x; s_x[warp][3][lane] = h1.y;
+            s_x[warp][4][lane] = h2.x; s_x[warp][5][lane] = h2.y;
+            s_x[warp][6][lane] = h3.x; s_x[warp][7][lane] = h3.y;
         }
         __syncthreads();
 
@@ -185,29 +195,28 @@ __global__ void df2_q8_gemm(
             const unsigned int* qp32 = reinterpret_cast<const unsigned int*>(row_p + sb_bytes + k0 + lane * 8U);
             unsigned int q0 = qp32[0];
             unsigned int q1 = qp32[1];
-            float wv[8];
-            wv[0] = fmaf((float)(q0 & 0xffU), sc, bi);
-            wv[1] = fmaf((float)((q0 >> 8) & 0xffU), sc, bi);
-            wv[2] = fmaf((float)((q0 >> 16) & 0xffU), sc, bi);
-            wv[3] = fmaf((float)((q0 >> 24) & 0xffU), sc, bi);
-            wv[4] = fmaf((float)(q1 & 0xffU), sc, bi);
-            wv[5] = fmaf((float)((q1 >> 8) & 0xffU), sc, bi);
-            wv[6] = fmaf((float)((q1 >> 16) & 0xffU), sc, bi);
-            wv[7] = fmaf((float)((q1 >> 24) & 0xffU), sc, bi);
+            float w0 = fmaf((float)(q0 & 0xffU), sc, bi);
+            float w1 = fmaf((float)((q0 >> 8) & 0xffU), sc, bi);
+            float w2 = fmaf((float)((q0 >> 16) & 0xffU), sc, bi);
+            float w3 = fmaf((float)((q0 >> 24) & 0xffU), sc, bi);
+            float w4 = fmaf((float)(q1 & 0xffU), sc, bi);
+            float w5 = fmaf((float)((q1 >> 8) & 0xffU), sc, bi);
+            float w6 = fmaf((float)((q1 >> 16) & 0xffU), sc, bi);
+            float w7 = fmaf((float)((q1 >> 24) & 0xffU), sc, bi);
 
-            const unsigned int lbase = lane * 8U;
             #pragma unroll
             for (unsigned int bi_idx = 0; bi_idx < 8U; ++bi_idx) {
                 if (bi_idx < nb) {
-                    const float* sx = &s_x[bi_idx][lbase];
-                    acc[bi_idx] = fmaf(wv[0], sx[0], acc[bi_idx]);
-                    acc[bi_idx] = fmaf(wv[1], sx[1], acc[bi_idx]);
-                    acc[bi_idx] = fmaf(wv[2], sx[2], acc[bi_idx]);
-                    acc[bi_idx] = fmaf(wv[3], sx[3], acc[bi_idx]);
-                    acc[bi_idx] = fmaf(wv[4], sx[4], acc[bi_idx]);
-                    acc[bi_idx] = fmaf(wv[5], sx[5], acc[bi_idx]);
-                    acc[bi_idx] = fmaf(wv[6], sx[6], acc[bi_idx]);
-                    acc[bi_idx] = fmaf(wv[7], sx[7], acc[bi_idx]);
+                    float a = acc[bi_idx];
+                    a = fmaf(w0, s_x[bi_idx][0][lane], a);
+                    a = fmaf(w1, s_x[bi_idx][1][lane], a);
+                    a = fmaf(w2, s_x[bi_idx][2][lane], a);
+                    a = fmaf(w3, s_x[bi_idx][3][lane], a);
+                    a = fmaf(w4, s_x[bi_idx][4][lane], a);
+                    a = fmaf(w5, s_x[bi_idx][5][lane], a);
+                    a = fmaf(w6, s_x[bi_idx][6][lane], a);
+                    a = fmaf(w7, s_x[bi_idx][7][lane], a);
+                    acc[bi_idx] = a;
                 }
             }
         }
@@ -254,7 +263,7 @@ __global__ void df2_q8_swiglu(
     const unsigned long long sb_bytes = (unsigned long long)n_groups * 4ULL;
     const unsigned long long row_bytes = (unsigned long long)n_groups * 68ULL;
 
-    __shared__ float s_x[8][256];
+    __shared__ float s_x[8][8][32];
 
     float acc_g[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float acc_u[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -264,11 +273,17 @@ __global__ void df2_q8_swiglu(
 
     for (unsigned int k0 = 0; k0 < k_dim; k0 += 256U) {
         if (warp < nb) {
-            const half* xp = x_half + (unsigned long long)warp * k_dim + k0 + lane * 8U;
-            #pragma unroll
-            for (unsigned int i = 0; i < 8U; ++i) {
-                s_x[warp][lane * 8U + i] = __half2float(xp[i]);
-            }
+            const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
+                x_half + (unsigned long long)warp * k_dim + k0 + lane * 8U
+            ));
+            float2 h0 = __half22float2(*reinterpret_cast<const half2*>(&hv.x));
+            float2 h1 = __half22float2(*reinterpret_cast<const half2*>(&hv.y));
+            float2 h2 = __half22float2(*reinterpret_cast<const half2*>(&hv.z));
+            float2 h3 = __half22float2(*reinterpret_cast<const half2*>(&hv.w));
+            s_x[warp][0][lane] = h0.x; s_x[warp][1][lane] = h0.y;
+            s_x[warp][2][lane] = h1.x; s_x[warp][3][lane] = h1.y;
+            s_x[warp][4][lane] = h2.x; s_x[warp][5][lane] = h2.y;
+            s_x[warp][6][lane] = h3.x; s_x[warp][7][lane] = h3.y;
         }
         __syncthreads();
 
@@ -292,35 +307,39 @@ __global__ void df2_q8_swiglu(
             unsigned int g0 = qg32[0], g1 = qg32[1];
             unsigned int u0 = qu32[0], u1 = qu32[1];
 
-            float wg[8], wu[8];
-            wg[0] = fmaf((float)(g0 & 0xffU), gsc, gbi);
-            wg[1] = fmaf((float)((g0 >> 8) & 0xffU), gsc, gbi);
-            wg[2] = fmaf((float)((g0 >> 16) & 0xffU), gsc, gbi);
-            wg[3] = fmaf((float)((g0 >> 24) & 0xffU), gsc, gbi);
-            wg[4] = fmaf((float)(g1 & 0xffU), gsc, gbi);
-            wg[5] = fmaf((float)((g1 >> 8) & 0xffU), gsc, gbi);
-            wg[6] = fmaf((float)((g1 >> 16) & 0xffU), gsc, gbi);
-            wg[7] = fmaf((float)((g1 >> 24) & 0xffU), gsc, gbi);
+            float wg0 = fmaf((float)(g0 & 0xffU), gsc, gbi);
+            float wg1 = fmaf((float)((g0 >> 8) & 0xffU), gsc, gbi);
+            float wg2 = fmaf((float)((g0 >> 16) & 0xffU), gsc, gbi);
+            float wg3 = fmaf((float)((g0 >> 24) & 0xffU), gsc, gbi);
+            float wg4 = fmaf((float)(g1 & 0xffU), gsc, gbi);
+            float wg5 = fmaf((float)((g1 >> 8) & 0xffU), gsc, gbi);
+            float wg6 = fmaf((float)((g1 >> 16) & 0xffU), gsc, gbi);
+            float wg7 = fmaf((float)((g1 >> 24) & 0xffU), gsc, gbi);
 
-            wu[0] = fmaf((float)(u0 & 0xffU), usc, ubi);
-            wu[1] = fmaf((float)((u0 >> 8) & 0xffU), usc, ubi);
-            wu[2] = fmaf((float)((u0 >> 16) & 0xffU), usc, ubi);
-            wu[3] = fmaf((float)((u0 >> 24) & 0xffU), usc, ubi);
-            wu[4] = fmaf((float)(u1 & 0xffU), usc, ubi);
-            wu[5] = fmaf((float)((u1 >> 8) & 0xffU), usc, ubi);
-            wu[6] = fmaf((float)((u1 >> 16) & 0xffU), usc, ubi);
-            wu[7] = fmaf((float)((u1 >> 24) & 0xffU), usc, ubi);
+            float wu0 = fmaf((float)(u0 & 0xffU), usc, ubi);
+            float wu1 = fmaf((float)((u0 >> 8) & 0xffU), usc, ubi);
+            float wu2 = fmaf((float)((u0 >> 16) & 0xffU), usc, ubi);
+            float wu3 = fmaf((float)((u0 >> 24) & 0xffU), usc, ubi);
+            float wu4 = fmaf((float)(u1 & 0xffU), usc, ubi);
+            float wu5 = fmaf((float)((u1 >> 8) & 0xffU), usc, ubi);
+            float wu6 = fmaf((float)((u1 >> 16) & 0xffU), usc, ubi);
+            float wu7 = fmaf((float)((u1 >> 24) & 0xffU), usc, ubi);
 
-            const unsigned int lbase = lane * 8U;
             #pragma unroll
             for (unsigned int bi_idx = 0; bi_idx < 8U; ++bi_idx) {
                 if (bi_idx < nb) {
-                    const float* sx = &s_x[bi_idx][lbase];
-                    #pragma unroll
-                    for (unsigned int i = 0; i < 8U; ++i) {
-                        acc_g[bi_idx] = fmaf(wg[i], sx[i], acc_g[bi_idx]);
-                        acc_u[bi_idx] = fmaf(wu[i], sx[i], acc_u[bi_idx]);
-                    }
+                    float ag = acc_g[bi_idx], au = acc_u[bi_idx];
+                    float x0 = s_x[bi_idx][0][lane], x1 = s_x[bi_idx][1][lane], x2 = s_x[bi_idx][2][lane], x3 = s_x[bi_idx][3][lane];
+                    float x4 = s_x[bi_idx][4][lane], x5 = s_x[bi_idx][5][lane], x6 = s_x[bi_idx][6][lane], x7 = s_x[bi_idx][7][lane];
+                    ag = fmaf(wg0, x0, ag); au = fmaf(wu0, x0, au);
+                    ag = fmaf(wg1, x1, ag); au = fmaf(wu1, x1, au);
+                    ag = fmaf(wg2, x2, ag); au = fmaf(wu2, x2, au);
+                    ag = fmaf(wg3, x3, ag); au = fmaf(wu3, x3, au);
+                    ag = fmaf(wg4, x4, ag); au = fmaf(wu4, x4, au);
+                    ag = fmaf(wg5, x5, ag); au = fmaf(wu5, x5, au);
+                    ag = fmaf(wg6, x6, ag); au = fmaf(wu6, x6, au);
+                    ag = fmaf(wg7, x7, ag); au = fmaf(wu7, x7, au);
+                    acc_g[bi_idx] = ag; acc_u[bi_idx] = au;
                 }
             }
         }
@@ -468,8 +487,8 @@ __global__ void df2_draft_qk_rope(
     float* __restrict__ q_out,
     half* __restrict__ k_blk,
     half* __restrict__ v_blk,
+    const DfDraftDynArgs* __restrict__ dyn,
     unsigned int b_count,
-    unsigned int pos0,
     unsigned int hq,
     unsigned int hkv,
     unsigned int hd,
@@ -501,7 +520,7 @@ __global__ void df2_draft_qk_rope(
     sf[tid] = val * s_red[0] * (is_q ? q_norm[tid] : k_norm[tid]);
     __syncthreads();
 
-    const unsigned int pos = pos0 + b;
+    const unsigned int pos = dyn->pos0 + b;
     const unsigned int half_d = hd >> 1;
     float ov;
     if (tid < half_d) {
@@ -534,8 +553,8 @@ __global__ void df2_causal_sw_gqa(
     const half* __restrict__ k_blk,   // [HKV, B, HD]
     const half* __restrict__ v_blk,   // [HKV, B, HD]
     half* __restrict__ attn_out,      // [B, HQ * HD]
+    const DfDraftDynArgs* __restrict__ dyn,
     unsigned int b_count,
-    unsigned int pos0,
     unsigned int window,
     unsigned int hq_n,
     unsigned int hkv_n,
@@ -551,6 +570,8 @@ __global__ void df2_causal_sw_gqa(
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31;
     if (hq >= hq_n || b >= b_count) return;
+
+    const unsigned int pos0 = dyn->pos0;
 
     const unsigned int hkv = hq / (hq_n / hkv_n);
     const float scale = rsqrtf((float)hd);
@@ -698,12 +719,11 @@ __global__ void df2_lm_head_top16(
     const unsigned int* __restrict__ supp_ids,// [supp_count]
     float* __restrict__ part_val,             // [D1, 256, 16]
     unsigned int* __restrict__ part_idx,      // [D1, 256, 16]
-    unsigned int base_vocab,
+    const DfDraftDynArgs* __restrict__ dyn,
     unsigned int d1,
-    unsigned int supp_count,
     unsigned int k_dim
 ) {
-    __shared__ float s_x[7][256];
+    __shared__ float s_x[7][8][32];
     __shared__ float s_sc[7][8];
     __shared__ unsigned int s_ids[8];
     __shared__ float s_tv[7 * 16];
@@ -712,6 +732,8 @@ __global__ void df2_lm_head_top16(
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31;
+    const unsigned int base_vocab = dyn->base_vocab;
+    const unsigned int supp_count = dyn->supp_count;
     const unsigned int total_n = base_vocab + supp_count;
     const unsigned int words_per_row = k_dim >> 3;
     const unsigned int groups_per_row = k_dim >> 6;
@@ -725,6 +747,7 @@ __global__ void df2_lm_head_top16(
 
     float min_v = -1e30f;
     unsigned int min_p = 0U;
+    const half2 magic = __floats2half2_rn(1024.0f, 1024.0f);
 
     for (unsigned int n_base = blockIdx.x * 8U; n_base < total_n; n_base += gridDim.x * 8U) {
         const unsigned int gn = n_base + warp;
@@ -742,11 +765,17 @@ __global__ void df2_lm_head_top16(
 
         for (unsigned int k0 = 0; k0 < k_dim; k0 += 256U) {
             if (warp < d1) {
-                const half* xp = x_half + (unsigned long long)warp * k_dim + k0 + lane * 8U;
-                #pragma unroll
-                for (unsigned int i = 0; i < 8U; ++i) {
-                    s_x[warp][lane * 8U + i] = __half2float(xp[i]);
-                }
+                const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
+                    x_half + (unsigned long long)warp * k_dim + k0 + lane * 8U
+                ));
+                float2 h0 = __half22float2(*reinterpret_cast<const half2*>(&hv.x));
+                float2 h1 = __half22float2(*reinterpret_cast<const half2*>(&hv.y));
+                float2 h2 = __half22float2(*reinterpret_cast<const half2*>(&hv.z));
+                float2 h3 = __half22float2(*reinterpret_cast<const half2*>(&hv.w));
+                s_x[warp][0][lane] = h0.x; s_x[warp][1][lane] = h0.y;
+                s_x[warp][2][lane] = h1.x; s_x[warp][3][lane] = h1.y;
+                s_x[warp][4][lane] = h2.x; s_x[warp][5][lane] = h2.y;
+                s_x[warp][6][lane] = h3.x; s_x[warp][7][lane] = h3.y;
             }
             __syncthreads();
 
@@ -760,20 +789,25 @@ __global__ void df2_lm_head_top16(
                 sc = __shfl_sync(0xffffffffU, sc, gl);
                 bi = __shfl_sync(0xffffffffU, bi, gl);
                 unsigned int word = __ldg(&w_row[(k0 >> 3) + lane]);
-                float wv[8];
-                #pragma unroll
-                for (unsigned int i = 0; i < 8U; ++i) {
-                    wv[i] = fmaf((float)((word >> (i * 4U)) & 0xFU), sc, bi);
-                }
-                const unsigned int lbase = lane * 8U;
+                unsigned int q0b = (word & 0x000F000FU) | 0x64006400U;
+                unsigned int q1b = ((word >> 4) & 0x000F000FU) | 0x64006400U;
+                unsigned int q2b = ((word >> 8) & 0x000F000FU) | 0x64006400U;
+                unsigned int q3b = ((word >> 12) & 0x000F000FU) | 0x64006400U;
+                float2 d0 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&q0b), magic));
+                float2 d1v = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&q1b), magic));
+                float2 d2 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&q2b), magic));
+                float2 d3 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&q3b), magic));
+                float w0 = fmaf(d0.x, sc, bi), w1 = fmaf(d1v.x, sc, bi), w2 = fmaf(d2.x, sc, bi), w3 = fmaf(d3.x, sc, bi);
+                float w4 = fmaf(d0.y, sc, bi), w5 = fmaf(d1v.y, sc, bi), w6 = fmaf(d2.y, sc, bi), w7 = fmaf(d3.y, sc, bi);
                 #pragma unroll
                 for (unsigned int d = 0; d < 7U; ++d) {
                     if (d < d1) {
-                        const float* sx = &s_x[d][lbase];
-                        #pragma unroll
-                        for (unsigned int i = 0; i < 8U; ++i) {
-                            acc[d] = fmaf(wv[i], sx[i], acc[d]);
-                        }
+                        float a = acc[d];
+                        a = fmaf(w0, s_x[d][0][lane], a); a = fmaf(w1, s_x[d][1][lane], a);
+                        a = fmaf(w2, s_x[d][2][lane], a); a = fmaf(w3, s_x[d][3][lane], a);
+                        a = fmaf(w4, s_x[d][4][lane], a); a = fmaf(w5, s_x[d][5][lane], a);
+                        a = fmaf(w6, s_x[d][6][lane], a); a = fmaf(w7, s_x[d][7][lane], a);
+                        acc[d] = a;
                     }
                 }
             }
@@ -884,7 +918,7 @@ __global__ void df2_bilinear_select(
     const unsigned int* __restrict__ top16_idx, // [D1, 16]
     unsigned int* __restrict__ draft_out,       // [D1]
     float* __restrict__ draft_conf,             // [D1]
-    unsigned int anchor_tok,
+    const DfDraftDynArgs* __restrict__ dyn,
     unsigned int d1,
     unsigned int rank,
     unsigned int top_k
@@ -896,7 +930,7 @@ __global__ void df2_bilinear_select(
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31;
-    if (tid == 0) s_prev = anchor_tok;
+    if (tid == 0) s_prev = dyn->anchor_tok;
     __syncthreads();
 
     for (unsigned int d = 0; d < d1; ++d) {

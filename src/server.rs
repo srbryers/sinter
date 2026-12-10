@@ -633,7 +633,7 @@ const QWEN_DEFAULT_PRESENCE_PENALTY: f32 = 1.5;
 ///   digit-normalized line repeats (stops `"第1条：见官网 ... 第24000条：见官网"` on line 16),
 ///   2-template line alternation (`>= 24/28` non-empty lines), or low-entropy trigram collapse
 ///   (`<= 14` unique 3-grams over the trailing 192 content tokens, catching non-periodic
-///   `"……再见……再见！……"` soup). Cleanly stops generation with `finish_reason: "stop"`.
+///   `"……再见……再见！……"` soup). Cleanly stops generation with `finish_reason: "length"`.
 const SHORT_LOOP_P1_REPEATS: usize = 16;
 const SHORT_LOOP_P2_3_REPEATS: usize = 12;
 const SHORT_LOOP_P4_11_REPEATS: usize = 8;
@@ -1223,11 +1223,11 @@ impl ActiveSlot {
             }
         }
         if let Some(ref tg) = self.tool_guard {
-            if tg.is_inside_tool_call() && limit > 0 {
+            if limit > 0 {
                 let mut sim = tg.clone();
                 for (idx, &dt) in drafts[..limit].iter().enumerate() {
-                    if let Ok(piece) = tokenizer.decode(&[dt], true) {
-                        if !sim.can_accept_inside(&piece) {
+                    if let Some(piece) = ToolCallGuard::decode_token_piece(tokenizer, dt) {
+                        if sim.is_inside_tool_call() && !sim.can_accept_inside(&piece) {
                             limit = idx;
                             break;
                         }
@@ -1256,6 +1256,7 @@ impl ActiveSlot {
         }
         let (r_delta, mut c_delta) = self.splitter.push(tokenizer, tok);
         let mut hit_stop = false;
+        let mut hit_loop_stop = false;
         let now_in_thinking = self.splitter.in_thinking();
         if !was_in_thinking && now_in_thinking {
             self.thinking_tokens_start = self.generated_ids.len();
@@ -1278,21 +1279,21 @@ impl ActiveSlot {
         {
             let content_len = self.generated_ids.len().saturating_sub(self.content_tokens_start);
             eprintln!(
-                "[sinter] Detected degenerate output repetition loop after {content_len} content tokens; stopping cleanly."
+                "[sinter] Detected degenerate output repetition loop after {content_len} content tokens; stopping with finish_reason=length."
             );
-            hit_stop = true;
+            hit_loop_stop = true;
         }
 
         if !c_delta.is_empty() {
             if !c_delta.trim().is_empty() {
                 self.has_non_empty_content = true;
             }
-            if !hit_stop && !now_in_thinking && self.content_line_tracker.feed(&c_delta) {
+            if !hit_stop && !hit_loop_stop && !now_in_thinking && self.content_line_tracker.feed(&c_delta) {
                 let content_len = self.generated_ids.len().saturating_sub(self.content_tokens_start);
                 eprintln!(
-                    "[sinter] Detected templated output line repetition loop after {content_len} content tokens; stopping cleanly."
+                    "[sinter] Detected templated output line repetition loop after {content_len} content tokens; stopping with finish_reason=length."
                 );
-                hit_stop = true;
+                hit_loop_stop = true;
             }
             if let Some(ref mut g) = self.schema_guard {
                 g.feed(&c_delta);
@@ -1335,6 +1336,11 @@ impl ActiveSlot {
 
         if hit_stop {
             self.finish_reason = "stop".to_string();
+            self.done = true;
+            return true;
+        }
+        if hit_loop_stop {
+            self.finish_reason = "length".to_string();
             self.done = true;
             return true;
         }
@@ -3152,7 +3158,13 @@ fn spawn_gpu_worker(
                                 let (lk_k, lk_p, lk_c) =
                                     slot.prompt_lookup.propose(want_draft, &eos_ids, &mut lkp_tmp);
                                 if let Some(ku) = slot.df_ctrl.choose_lookup_k(lk_p, lk_k, lk_c) {
-                                    toks.extend_from_slice(&lkp_tmp[..ku.min(want_draft)]);
+                                    let k_raw = ku.min(want_draft);
+                                    let k_safe = slot.accepted_draft_prefix_len(
+                                        &lkp_tmp[..k_raw],
+                                        &tokenizer,
+                                        &eos_ids,
+                                    );
+                                    toks.extend_from_slice(&lkp_tmp[..k_safe]);
                                 } else {
                                     match q4.dflash2_draft_slot(
                                         slot.slot_id,
@@ -3166,7 +3178,12 @@ fn spawn_gpu_worker(
                                                 .df_ctrl
                                                 .choose_k(&confs[..k_lim], k_lim)
                                                 .clamp(1, k_lim);
-                                            toks.extend_from_slice(&drafts[..k_use]);
+                                            let k_safe = slot.accepted_draft_prefix_len(
+                                                &drafts[..k_use],
+                                                &tokenizer,
+                                                &eos_ids,
+                                            );
+                                            toks.extend_from_slice(&drafts[..k_safe]);
                                         }
                                         Ok(_) => {}
                                         Err(e) => {
@@ -3986,9 +4003,7 @@ async fn handle_chat_completions(
                                 });
                                 let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
                             }
-                            if parser.emitted_tool_calls() > 0 && finish_reason == "stop" {
-                                finish_reason = "tool_calls".to_string();
-                            }
+                            finish_reason = resolve_tool_finish_reason(&finish_reason, parser);
                         }
                         let final_chunk = json!({
                             "id": req_id,
@@ -4118,12 +4133,10 @@ async fn handle_chat_completions(
                 })
                 .collect();
             msg_obj.insert("tool_calls".into(), Value::Array(tc_json));
-            if finish_reason == "stop" {
-                finish_reason = "tool_calls".to_string();
-            }
         } else {
             msg_obj.insert("content".into(), json!(clean));
         }
+        finish_reason = resolve_tool_finish_reason(&finish_reason, &parser);
     } else {
         msg_obj.insert("content".into(), json!(full_content));
     }
@@ -4642,6 +4655,7 @@ struct ToolCallStreamParser {
     pending: String,
     in_call: Option<OpenCallKind>,
     emitted_non_ws_content: bool,
+    had_unclosed_tool_call: bool,
     next_index: usize,
     call_prefix: String,
     param_types: ToolParamTypes,
@@ -4659,6 +4673,7 @@ impl ToolCallStreamParser {
             pending: String::new(),
             in_call: None,
             emitted_non_ws_content: false,
+            had_unclosed_tool_call: false,
             next_index: 0,
             call_prefix: short.chars().take(12).collect(),
             param_types,
@@ -4667,6 +4682,10 @@ impl ToolCallStreamParser {
 
     fn emitted_tool_calls(&self) -> usize {
         self.next_index
+    }
+
+    fn had_unclosed_tool_call(&self) -> bool {
+        self.had_unclosed_tool_call
     }
 
     fn find_next_open(s: &str) -> Option<(usize, OpenCallKind)> {
@@ -4790,7 +4809,14 @@ impl ToolCallStreamParser {
         let mut emit_calls = Vec::new();
         if let Some(kind) = self.in_call.take() {
             let body = std::mem::take(&mut self.pending);
-            if body.contains(Self::FN_CLOSE_TAG) || body.contains("</parameter>") {
+            // Recover an EOS-truncated tool call ONLY if `</function>` closed or all `<parameter=...>`
+            // tags closed (no unclosed `<parameter=` after the final `</parameter>`). Never silently
+            // execute a half-written parameter value truncated mid-stream!
+            let all_params_closed = match body.rfind("</parameter>") {
+                Some(last_close) => !body[last_close + "</parameter>".len()..].contains("<parameter="),
+                None => false,
+            };
+            if body.contains(Self::FN_CLOSE_TAG) || all_params_closed {
                 if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
                     let idx = self.next_index;
                     self.next_index += 1;
@@ -4803,6 +4829,7 @@ impl ToolCallStreamParser {
                     return (emit_content, emit_calls);
                 }
             }
+            self.had_unclosed_tool_call = true;
             if kind == OpenCallKind::ToolCall {
                 emit_content.push_str(Self::OPEN_TAG);
             }
@@ -4814,6 +4841,16 @@ impl ToolCallStreamParser {
             }
         }
         (emit_content, emit_calls)
+    }
+}
+
+fn resolve_tool_finish_reason(finish_reason: &str, parser: &ToolCallStreamParser) -> String {
+    if parser.had_unclosed_tool_call() {
+        "length".to_string()
+    } else if parser.emitted_tool_calls() > 0 && finish_reason == "stop" {
+        "tool_calls".to_string()
+    } else {
+        finish_reason.to_string()
     }
 }
 
@@ -4974,6 +5011,26 @@ mod tool_call_tests {
         let a: Value = serde_json::from_str(&calls[0].arguments).unwrap();
         assert_eq!(a["command"], json!("git status"));
         assert_eq!(a["description"], json!("Check repo status"));
+        assert!(!parser.had_unclosed_tool_call());
+        assert_eq!(resolve_tool_finish_reason("stop", &parser), "tool_calls");
+    }
+
+    #[test]
+    fn marks_unclosed_mid_parameter_tool_call_as_length_instead_of_executing_partial_write() {
+        // Reproduces Issue #4 Case B: Write call truncated inside `<parameter=content>` after
+        // `<parameter=file_path>` already closed. Must NOT execute a half-written file, and must
+        // report `finish_reason: "length"` (Anthropic `"max_tokens"`) so agent clients retry.
+        let input = "<tool_call>\n<function=Write>\n<parameter=file_path>\nindex.html\n</parameter>\n<parameter=content>\n<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<body>half written";
+        let mut parser = ToolCallStreamParser::new("chatcmpl-mid", ToolParamTypes::new());
+        let (c1, mut calls) = parser.push(input);
+        let (c2, more) = parser.finish();
+        calls.extend(more);
+        assert!(calls.is_empty(), "must not execute truncated mid-parameter tool call");
+        assert!(parser.had_unclosed_tool_call());
+        assert!(format!("{c1}{c2}").contains("<tool_call>"));
+        let fr = resolve_tool_finish_reason("stop", &parser);
+        assert_eq!(fr, "length");
+        assert_eq!(anthropic_stop_reason(&fr, false), "max_tokens");
     }
 }
 
@@ -5856,7 +5913,7 @@ async fn handle_anthropic_messages(
                         }
                     }
                     GenEvent::Done {
-                        finish_reason,
+                        mut finish_reason,
                         cached_tokens,
                         cache_creation_tokens,
                         completion_tokens,
@@ -5896,6 +5953,9 @@ async fn handle_anthropic_messages(
                                 let _ = emit_tool_block(&sse_tx, &mut active_block, &mut next_block_idx, tc);
                             }
                             had_tools = parser.emitted_tool_calls() > 0;
+                            if parser.had_unclosed_tool_call() {
+                                finish_reason = "length".to_string();
+                            }
                         }
                         close_block(&sse_tx, &mut active_block);
                         let stop_reason = anthropic_stop_reason(&finish_reason, had_tools);
@@ -5990,6 +6050,9 @@ async fn handle_anthropic_messages(
             content_blocks.push(json!({"type": "text", "text": clean.trim()}));
         }
         had_tools = !calls.is_empty();
+        if parser.had_unclosed_tool_call() {
+            finish_reason = "length".to_string();
+        }
         for tc in calls {
             let input_val = serde_json::from_str::<Value>(&tc.arguments).unwrap_or_else(|_| json!({}));
             content_blocks.push(json!({
@@ -6717,7 +6780,7 @@ async fn handle_openai_responses(
                         }
                     }
                     GenEvent::Done {
-                        finish_reason,
+                        mut finish_reason,
                         prompt_tokens,
                         cached_tokens,
                         completion_tokens,
@@ -6725,6 +6788,9 @@ async fn handle_openai_responses(
                     } => {
                         if let Some(mut parser) = tc_parser.take() {
                             let (tail_text, tail_calls) = parser.finish();
+                            if parser.had_unclosed_tool_call() {
+                                finish_reason = "length".to_string();
+                            }
                             if !tail_text.is_empty() {
                                 let idx = match msg_output_index {
                                     Some(i) => i,
@@ -6932,6 +6998,9 @@ async fn handle_openai_responses(
         let mut parser = ToolCallStreamParser::new(&resp_id, tool_param_types);
         let (mut txt, mut calls) = parser.push(&full_content);
         let (tail_txt, tail_calls) = parser.finish();
+        if parser.had_unclosed_tool_call() {
+            finish_reason = "length".to_string();
+        }
         txt.push_str(&tail_txt);
         calls.extend(tail_calls);
         (txt, calls)

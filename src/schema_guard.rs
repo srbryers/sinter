@@ -1063,6 +1063,18 @@ impl ToolCallGuard {
         true
     }
 
+    /// Decode a token into the exact text slice that `StreamTextSplitter` feeds to `ToolCallGuard`,
+    /// preserving special `<tool_call>` / `</tool_call>` tokens that `decode(..., true)` strips.
+    pub fn decode_token_piece(tokenizer: &QwenTokenizer, tok: u32) -> Option<String> {
+        if tokenizer.tool_call_start_id() == Some(tok) {
+            return Some("<tool_call>".to_string());
+        }
+        if tokenizer.tool_call_end_id() == Some(tok) {
+            return Some("</tool_call>".to_string());
+        }
+        tokenizer.decode(&[tok], true).ok()
+    }
+
     pub fn constrain_token(
         &self,
         tok: u32,
@@ -1074,7 +1086,7 @@ impl ToolCallGuard {
             return tok;
         }
         if !eos_ids.contains(&tok) {
-            if let Ok(piece) = tokenizer.decode(&[tok], true) {
+            if let Some(piece) = Self::decode_token_piece(tokenizer, tok) {
                 if self.can_accept_inside(&piece) {
                     return tok;
                 }
@@ -1102,7 +1114,7 @@ impl ToolCallGuard {
             if eos_ids.contains(&cand_id) {
                 continue;
             }
-            if let Ok(piece) = tokenizer.decode(&[cand_id], true) {
+            if let Some(piece) = Self::decode_token_piece(tokenizer, cand_id) {
                 if !piece.is_empty() && self.can_accept_inside(&piece) {
                     return cand_id;
                 }
@@ -1115,6 +1127,12 @@ impl ToolCallGuard {
 /// Streaming prefix check for typed XML tool-call parameter values (`boolean`, `integer`, `number`)
 /// before `</parameter>` arrives, rejecting malformed tokens (e.g. `False`, `</parameter<arg_name>`) immediately.
 fn is_valid_typed_param_prefix(schema: &SchemaNode, val_rest: &str) -> bool {
+    if !matches!(
+        schema,
+        SchemaNode::Boolean | SchemaNode::Integer | SchemaNode::Number
+    ) {
+        return true;
+    }
     let trimmed = val_rest.trim_start();
     if trimmed.is_empty() {
         return true;
@@ -1311,5 +1329,119 @@ mod tests {
         assert!(tg.can_accept_inside(">\n"));
         tg.feed(">\n");
         assert!(!tg.in_free_string_param);
+    }
+
+    #[test]
+    fn tool_call_guard_allows_html_and_angle_brackets_inside_string_params() {
+        // Reproduces GitHub Issue #4 Case A (Rust test containing `">Model<"` followed by split
+        // `</` + `parameter>`) and Case B (HTML `<!DOCTYPE html>` / `<html lang="zh-CN">` inside
+        // a Write tool's `content` parameter).
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "old_string": {"type": "string"},
+                            "new_string": {"type": "string"}
+                        },
+                        "required": ["file_path", "old_string", "new_string"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "Write",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "content": {"type": "string"}
+                        },
+                        "required": ["file_path", "content"]
+                    }
+                }
+            }),
+        ];
+
+        // Case A: `edit` with `">Model<"` in `old_string`, then split closing `</` + `parameter>`
+        let mut tg = ToolCallGuard::from_tools(&tools).unwrap();
+        let case_a_tokens = [
+            "<tool_call>\n",
+            "<function=edit>\n",
+            "<parameter=file_path>\nsrc/web.rs\n</parameter>\n",
+            "<parameter=old_string>\n",
+            "#[test]\nfn renders_model() {\n",
+            "    assert!(html.contains(\"",
+            ">Model<",
+            "\"));\n",
+            "}\n",
+            "</",
+            "parameter>\n",
+            "<parameter=new_string>\n",
+            "#[test]\nfn renders_model() {\n    assert!(html.contains(\">Provider<\"));\n}\n",
+            "</",
+            "parameter>\n",
+            "</function>\n",
+            "</tool_call>",
+        ];
+        tg.feed(case_a_tokens[0]);
+        for tok in &case_a_tokens[1..] {
+            assert!(
+                tg.can_accept_inside(tok),
+                "Case A rejected valid token {:?} after buf {:?}",
+                tok,
+                tg.active_buf
+            );
+            tg.feed(tok);
+        }
+        assert!(!tg.is_inside_tool_call());
+
+        // Case B: `Write` with full HTML document (`<!DOCTYPE html>`, `<html lang="zh-CN">`, tags)
+        let mut tg_html = ToolCallGuard::from_tools(&tools).unwrap();
+        let case_b_tokens = [
+            "<tool_call>\n",
+            "<function=Write>\n",
+            "<parameter=file_path>\nindex.html\n</parameter>\n",
+            "<parameter=content>\n",
+            "<!DOCTYPE",
+            " html>\n",
+            "<html",
+            " lang=\"zh-CN\">\n",
+            "<head><meta charset=\"utf-8\"><title>Demo</title></head>\n",
+            "<body>\n<div class=\"card\">1 < 2 && 3 > 1</div>\n</body>\n",
+            "</html>\n",
+            "</",
+            "parameter>\n",
+            "</function>\n",
+            "</tool_call>",
+        ];
+        tg_html.feed(case_b_tokens[0]);
+        for tok in &case_b_tokens[1..] {
+            assert!(
+                tg_html.can_accept_inside(tok),
+                "Case B rejected valid HTML token {:?} after buf {:?}",
+                tok,
+                tg_html.active_buf
+            );
+            tg_html.feed(tok);
+        }
+        assert!(!tg_html.is_inside_tool_call());
+
+        // Premature closing tags inside string param are still blocked
+        let mut tg_prem = ToolCallGuard::from_tools(&tools).unwrap();
+        tg_prem.feed("<tool_call>\n<function=Write>\n<parameter=file_path>\na.html\n</parameter>\n<parameter=content>\n<div>hi</div>\n");
+        assert!(!tg_prem.can_accept_inside("</function>"));
+        assert!(!tg_prem.can_accept_inside("</tool_call>"));
+        assert!(tg_prem.can_accept_inside("</parameter>\n"));
+        tg_prem.feed("</parameter>\n");
+        assert!(!tg_prem.can_accept_inside("</tool_call>"));
+        assert!(tg_prem.can_accept_inside("</function>\n"));
+        tg_prem.feed("</function>\n");
+        assert!(tg_prem.can_accept_inside("</tool_call>"));
     }
 }

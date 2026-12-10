@@ -12148,4 +12148,208 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn qwen4_ms_qsa_spec_keeps_unfinalized_mid_draft_blocks_selected() {
+        // Regression test for multi-slot DFlash2 speculative verification (`tree_mode == 3`) at
+        // context > 2048 (QSA active). When a draft crosses a 4-token QSA block boundary
+        // (e.g. base_pos = 2050 -> pos = 2050, 2051, 2052, 2053), `q4s_ms_stage_b_fa_prep` defers
+        // finalizing block 512 (`[2048..2051]`) until `commit_multi_slot_spec`.
+        // `q4s_ms_stage_b_fa_qsa_score` MUST score every block `>= group_pos0 / 4` as `1e30f`
+        // (guaranteed selected) rather than reading unfinalized/zeroed `blk_pages` and evicting
+        // the immediately preceding 4 tokens from Full Attention.
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let cfg = Qwen4Config {
+            model_type: "qwen4_moe".into(),
+            vocab_size: 248_320,
+            hidden_size: 2048,
+            num_layers: 4,
+            num_linear_layers: 3,
+            num_full_layers: 1,
+            layer_is_linear: vec![true, true, true, false],
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            rope_theta: 10_000_000.0,
+            partial_rotary_factor: 0.25,
+            rms_norm_eps: 1e-6,
+            eos_token_ids: vec![248_044],
+            ple_eos_token_id: 248_044,
+            num_experts: 256,
+            top_k: 8,
+            moe_intermediate_size: 512,
+            shared_expert_intermediate_size: 512,
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 32,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            output_gate_sigmoid: true,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            ngram_vocab_size_base: 10_000_000,
+            ple_embed_dim: 2048,
+            ple_layer_indices: vec![1],
+            ple_conv_kernel_size: 4,
+            ple_seed: 1234,
+            quant_bits: 4,
+            quant_group_size: 64,
+            non_expert_bits: 8,
+            expert_gu_bits: 4,
+            expert_down_bits: 5,
+            kv_int8: false,
+            kv_q4: false,
+        };
+        let lib = ctx
+            .compile_library(&format!("{}{QWEN4_SPEC_SHADER}", cfg.shader_header()))
+            .expect("compile qwen4_spec.metal");
+        let p_score = ctx
+            .make_pipeline(&lib, "q4s_ms_stage_b_fa_qsa_score", false, None)
+            .expect("q4s_ms_stage_b_fa_qsa_score");
+        let p_topk = ctx
+            .make_pipeline(&lib, "q4s_ms_stage_b_fa_qsa_topk", false, None)
+            .expect("q4s_ms_stage_b_fa_qsa_topk");
+
+        // 2 concurrent slots, 4 tokens each (B = 8):
+        //   Slot 0: base_pos = 2050 -> [2050, 2051, 2052, 2053] (crosses block 512 boundary!)
+        //   Slot 1: base_pos = 2058 -> [2058, 2059, 2060, 2061] (crosses block 514 boundary!)
+        let b = 8usize;
+        let max_blocks = 600usize;
+        let num_blk_pages = 10usize; // 10 * 64 = 640 blocks
+
+        let mut slot0_pages = Vec::new();
+        let mut slot1_pages = Vec::new();
+        for p in 0..num_blk_pages {
+            let p0 = ctx.alloc_shared_zeroed(64 * 128 * 2).unwrap();
+            let p1 = ctx.alloc_shared_zeroed(64 * 128 * 2).unwrap();
+            // Fill finalized blocks (< 512 for slot 0, < 514 for slot 1) with positive keys
+            // so their QSA score is ~1.0 (> 0.0), while leaving unfinalized blocks 512+ zeroed.
+            let h0 = buf_slice_mut::<u16>(&p0, 64 * 128);
+            let h1 = buf_slice_mut::<u16>(&p1, 64 * 128);
+            let one_f16: u16 = 0x3400; // 0.25 in IEEE-754 binary16
+            for lb in 0..64 {
+                let blk = p * 64 + lb;
+                if blk < 512 {
+                    for d in 0..128 {
+                        h0[lb * 128 + d] = one_f16;
+                    }
+                }
+                if blk < 514 {
+                    for d in 0..128 {
+                        h1[lb * 128 + d] = one_f16;
+                    }
+                }
+            }
+            slot0_pages.push(p0);
+            slot1_pages.push(p1);
+        }
+
+        let b_s0_ptrs = ctx.alloc_shared_zeroed(num_blk_pages * 8).unwrap();
+        let b_s1_ptrs = ctx.alloc_shared_zeroed(num_blk_pages * 8).unwrap();
+        for p in 0..num_blk_pages {
+            buf_slice_mut::<u64>(&b_s0_ptrs, num_blk_pages)[p] = slot0_pages[p].gpuAddress();
+            buf_slice_mut::<u64>(&b_s1_ptrs, num_blk_pages)[p] = slot1_pages[p].gpuAddress();
+        }
+
+        let b_idx_q = ctx.alloc_shared_zeroed(b * 512 * 4).unwrap();
+        for v in buf_slice_mut::<f32>(&b_idx_q, b * 512) {
+            *v = 0.25;
+        }
+        let b_scores = ctx.alloc_shared_zeroed(b * max_blocks * 4).unwrap();
+        let b_blocks = ctx.alloc_shared_zeroed(b * 512 * 4).unwrap();
+        let b_layers = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4LayerDesc>()).unwrap();
+        let b_sc = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4SpecScratchDesc>()).unwrap();
+        let b_args = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4SpecRunArgs>()).unwrap();
+        let b_step = ctx.alloc_shared_zeroed(64).unwrap();
+        let b_meta = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4MultiSlotMeta>()).unwrap();
+        ctx.commit_residency();
+
+        let slot_positions: [u32; 8] = [2050, 2051, 2052, 2053, 2058, 2059, 2060, 2061];
+        let packed_groups: u32 = ((0u32 << 4) | 4u32) | (((4u32 << 4) | 4u32) << 8);
+        unsafe {
+            let sc_ptr = b_sc.contents().as_ptr() as *mut Qwen4SpecScratchDesc;
+            (*sc_ptr).idx_q_rope = b_idx_q.gpuAddress();
+            (*sc_ptr).qsa_scores = b_scores.gpuAddress();
+            (*sc_ptr).qsa_blocks = b_blocks.gpuAddress();
+
+            *(b_args.contents().as_ptr() as *mut Qwen4SpecRunArgs) = Qwen4SpecRunArgs {
+                tokens: [0; QWEN4_MAX_SPEC_B],
+                b: b as u32,
+                pos0: 0,
+                max_seq: 4096,
+                num_layers: 1,
+                eps: 1e-6,
+                max_blocks: max_blocks as u32,
+                stage_mask: 0x1FF,
+                cd_mask: 0,
+                tree_mode: 3,
+                df_tap_layers: [u32::MAX; 5],
+                multi_groups_packed: packed_groups,
+                num_multi_groups: 2,
+                rope_delta: 0,
+            };
+
+            let mut meta = Qwen4MultiSlotMeta::default();
+            for bi in 0..4 {
+                meta.state3[bi] = b_s0_ptrs.gpuAddress();
+                meta.slot_pos[bi] = slot_positions[bi];
+            }
+            for bi in 4..8 {
+                meta.state3[bi] = b_s1_ptrs.gpuAddress();
+                meta.slot_pos[bi] = slot_positions[bi];
+            }
+            *(b_meta.contents().as_ptr() as *mut Qwen4MultiSlotMeta) = meta;
+        }
+
+        let max_nblk = (2062usize + 3) / 4;
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        ctx.bind_buf(&b_layers, 0, 0);
+        ctx.bind_buf(&b_sc, 0, 1);
+        ctx.bind_buf(&b_args, 0, 2);
+        ctx.bind_buf(&b_step, 0, 3);
+        ctx.bind_buf(&b_meta, 0, 4);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+
+        enc.setComputePipelineState(&p_score);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size((max_nblk + 7) / 8, b, 1),
+            mtl_size(256, 1, 1),
+        );
+        ctx.barrier_dispatch(&enc);
+
+        enc.setComputePipelineState(&p_topk);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+
+        let scores = buf_slice::<f32>(&b_scores, b * max_blocks);
+        let blocks = buf_slice::<u32>(&b_blocks, b * 512);
+
+        for bi in 0..b {
+            let group_base_blk = if bi < 4 { 2050 / 4 } else { 2058 / 4 };
+            let cur_blk = (slot_positions[bi] / 4) as usize;
+            for req_blk in group_base_blk..=cur_blk {
+                let s = scores[bi * max_blocks + req_blk];
+                assert!(
+                    s > 1e20,
+                    "token {bi} (pos={}): unfinalized block {req_blk} scored {s}, expected 1e30f",
+                    slot_positions[bi]
+                );
+                let sel = &blocks[bi * 512..(bi + 1) * 512];
+                assert!(
+                    sel.contains(&(req_blk as u32)),
+                    "token {bi} (pos={}): unfinalized block {req_blk} was EVICTED from QSA top-512!",
+                    slot_positions[bi]
+                );
+            }
+        }
+    }
 }

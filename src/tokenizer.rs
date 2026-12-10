@@ -612,6 +612,10 @@ impl QwenTokenizer {
         self.tool_call_start_id
     }
 
+    pub fn tool_call_end_id(&self) -> Option<u32> {
+        self.tool_call_end_id
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         let enc = self
             .inner

@@ -6,7 +6,7 @@
 
 #![cfg(not(target_os = "macos"))]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,7 @@ use crate::cuda::CudaDeviceSummary;
 use crate::cuda_dense::{CudaKvSnapshot, DenseCudaEngine};
 use crate::cuda_qwen4::{Qwen4CudaEngine, Qwen4CudaSnapshot};
 use crate::sampler::{Sampler, SamplingParams};
+use crate::schema_guard::ToolCallGuard;
 use crate::tokenizer::{
     ChatFormat, ChatMessage, ChatTemplateOptions, QwenTokenizer, StreamTextSplitter,
     apply_chat_template, detect_chat_format, detect_thinking_default,
@@ -69,6 +70,17 @@ impl CudaEngine {
             Self::Dense(e) => e.max_seq,
             Self::Qwen4(e) => e.max_seq,
         }
+    }
+
+    fn eos_ids(&self) -> &[u32] {
+        match self {
+            Self::Dense(e) => &e.cfg.eos_token_ids,
+            Self::Qwen4(e) => &e.cfg.eos_token_ids,
+        }
+    }
+
+    fn is_qwen4(&self) -> bool {
+        matches!(self, Self::Qwen4(_))
     }
 
     fn is_eos(&self, tok: u32) -> bool {
@@ -170,6 +182,8 @@ struct ChatCompletionReq {
     #[serde(default)]
     presence_penalty: Option<f32>,
     #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
@@ -269,26 +283,34 @@ async fn handle_chat_completions(
     let temp = req.temperature.unwrap_or(0.0);
     let top_p = req.top_p.unwrap_or(0.95);
     let top_k = req.top_k.unwrap_or(40);
-    let pres_pen = req.presence_penalty.unwrap_or(0.0);
+    let is_qwen4 = st.engine.lock().unwrap().is_qwen4();
+    let pres_pen = req.presence_penalty.unwrap_or_else(|| {
+        if is_qwen4 && temp > 0.0 { 1.5 } else { 0.0 }
+    });
+    let freq_pen = req.frequency_penalty.unwrap_or(0.0);
     let is_stream = req.stream.unwrap_or(false);
     let model_name = req.model.clone().unwrap_or_else(|| st.model_id.clone());
     let req_id = format!("chatcmpl-cuda-{}", unix_secs());
+    let tools_vec = req.tools.clone();
+    let tool_param_types = tools_vec.as_deref().map(extract_cuda_tool_param_types).unwrap_or_default();
 
     if !is_stream {
         let st_bg = st.clone();
+        let tools_for_guard = tools_vec.clone();
         let res = tokio::task::spawn_blocking(move || {
             run_generation_sync(
                 &st_bg,
                 &prompt_tokens,
                 max_tokens,
                 enable_thinking,
-                req.tools.is_some(),
+                tools_for_guard.as_deref(),
                 SamplingParams {
                     temperature: temp,
                     top_p,
                     top_k,
                     min_p: 0.0,
                     presence_penalty: pres_pen,
+                    frequency_penalty: freq_pen,
                     repetition_penalty: 1.0,
                     seed: None,
                 },
@@ -298,13 +320,44 @@ async fn handle_chat_completions(
         .await;
 
         return match res {
-            Ok(Ok((content, reasoning, prompt_toks, cached_toks, comp_toks))) => {
-                let mut msg = json!({
-                    "role": "assistant",
-                    "content": content,
-                });
-                if !reasoning.is_empty() {
-                    msg["reasoning_content"] = json!(reasoning);
+            Ok(Ok(gen_out)) => {
+                let mut finish_reason = gen_out.finish_reason;
+                let mut msg = serde_json::Map::new();
+                msg.insert("role".into(), json!("assistant"));
+                if tools_vec.is_some() {
+                    let (clean, calls, had_unclosed) =
+                        parse_cuda_tool_calls(&req_id, &gen_out.content, &tool_param_types);
+                    if had_unclosed {
+                        finish_reason = "length".to_string();
+                    }
+                    if !calls.is_empty() {
+                        if clean.trim().is_empty() {
+                            msg.insert("content".into(), Value::Null);
+                        } else {
+                            msg.insert("content".into(), json!(clean.trim()));
+                        }
+                        let tc_json: Vec<Value> = calls
+                            .into_iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": { "name": tc.name, "arguments": tc.arguments }
+                                })
+                            })
+                            .collect();
+                        msg.insert("tool_calls".into(), Value::Array(tc_json));
+                        if finish_reason == "stop" {
+                            finish_reason = "tool_calls".to_string();
+                        }
+                    } else {
+                        msg.insert("content".into(), json!(clean));
+                    }
+                } else {
+                    msg.insert("content".into(), json!(gen_out.content));
+                }
+                if !gen_out.reasoning.is_empty() {
+                    msg.insert("reasoning_content".into(), json!(gen_out.reasoning));
                 }
                 Json(json!({
                     "id": req_id,
@@ -313,14 +366,14 @@ async fn handle_chat_completions(
                     "model": model_name,
                     "choices": [{
                         "index": 0,
-                        "message": msg,
-                        "finish_reason": "stop"
+                        "message": Value::Object(msg),
+                        "finish_reason": finish_reason
                     }],
                     "usage": {
-                        "prompt_tokens": prompt_toks,
-                        "completion_tokens": comp_toks,
-                        "total_tokens": prompt_toks + comp_toks,
-                        "prompt_tokens_details": { "cached_tokens": cached_toks }
+                        "prompt_tokens": gen_out.prompt_tokens,
+                        "completion_tokens": gen_out.completion_tokens,
+                        "total_tokens": gen_out.prompt_tokens + gen_out.completion_tokens,
+                        "prompt_tokens_details": { "cached_tokens": gen_out.cached_tokens }
                     }
                 }))
                 .into_response()
@@ -332,13 +385,19 @@ async fn handle_chat_completions(
 
     let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let st_bg = st.clone();
-    let has_tools = req.tools.is_some();
+    let tools_for_guard = tools_vec.clone();
+    let has_tools = tools_vec.is_some();
     let model_clone = model_name.clone();
     let req_id_clone = req_id.clone();
 
     tokio::task::spawn_blocking(move || {
         let created = unix_secs();
-        let mut emit = |content: &str, reasoning: &str| {
+        let mut tc_parser = if has_tools {
+            Some(CudaToolCallStreamParser::new(&req_id_clone, tool_param_types))
+        } else {
+            None
+        };
+        let send_content_delta = |tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, content: &str, reasoning: &str| {
             let mut delta = serde_json::Map::new();
             if !content.is_empty() {
                 delta.insert("content".to_string(), json!(content));
@@ -362,25 +421,81 @@ async fn handle_chat_completions(
             });
             let _ = tx.send(Ok(Event::default().data(chunk.to_string())));
         };
+        let send_tool_delta = |tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, tc: &CudaParsedToolCall| {
+            let tc_chunk = json!({
+                "id": req_id_clone,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_clone,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": tc.index,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": { "name": tc.name, "arguments": tc.arguments }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            });
+            let _ = tx.send(Ok(Event::default().data(tc_chunk.to_string())));
+        };
+        let mut emit = |content: &str, reasoning: &str| {
+            if let Some(ref mut parser) = tc_parser {
+                if !reasoning.is_empty() {
+                    send_content_delta(&tx, "", reasoning);
+                }
+                if !content.is_empty() {
+                    let (c_out, tcs) = parser.push(content);
+                    if !c_out.is_empty() {
+                        send_content_delta(&tx, &c_out, "");
+                    }
+                    for tc in &tcs {
+                        send_tool_delta(&tx, tc);
+                    }
+                }
+            } else {
+                send_content_delta(&tx, content, reasoning);
+            }
+        };
 
         match run_generation_sync(
             &st_bg,
             &prompt_tokens,
             max_tokens,
             enable_thinking,
-            has_tools,
+            tools_for_guard.as_deref(),
             SamplingParams {
                 temperature: temp,
                 top_p,
                 top_k,
                 min_p: 0.0,
                 presence_penalty: pres_pen,
+                frequency_penalty: freq_pen,
                 repetition_penalty: 1.0,
                 seed: None,
             },
             Some(&mut emit),
         ) {
-            Ok((_, _, prompt_toks, cached_toks, comp_toks)) => {
+            Ok(gen_out) => {
+                let mut finish_reason = gen_out.finish_reason;
+                if let Some(ref mut parser) = tc_parser {
+                    let (tail_c, tail_tcs) = parser.finish();
+                    if !tail_c.is_empty() {
+                        send_content_delta(&tx, &tail_c, "");
+                    }
+                    for tc in &tail_tcs {
+                        send_tool_delta(&tx, tc);
+                    }
+                    if parser.had_unclosed {
+                        finish_reason = "length".to_string();
+                    } else if parser.emitted_calls > 0 && finish_reason == "stop" {
+                        finish_reason = "tool_calls".to_string();
+                    }
+                }
                 let done_chunk = json!({
                     "id": req_id_clone,
                     "object": "chat.completion.chunk",
@@ -389,13 +504,13 @@ async fn handle_chat_completions(
                     "choices": [{
                         "index": 0,
                         "delta": {},
-                        "finish_reason": "stop"
+                        "finish_reason": finish_reason
                     }],
                     "usage": {
-                        "prompt_tokens": prompt_toks,
-                        "completion_tokens": comp_toks,
-                        "total_tokens": prompt_toks + comp_toks,
-                        "prompt_tokens_details": { "cached_tokens": cached_toks }
+                        "prompt_tokens": gen_out.prompt_tokens,
+                        "completion_tokens": gen_out.completion_tokens,
+                        "total_tokens": gen_out.prompt_tokens + gen_out.completion_tokens,
+                        "prompt_tokens_details": { "cached_tokens": gen_out.cached_tokens }
                     }
                 });
                 let _ = tx.send(Ok(Event::default().data(done_chunk.to_string())));
@@ -414,17 +529,277 @@ async fn handle_chat_completions(
         .into_response()
 }
 
+struct CudaGenOutput {
+    content: String,
+    reasoning: String,
+    finish_reason: String,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+}
+
+struct CudaParsedToolCall {
+    index: usize,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+type CudaToolParamTypes = HashMap<String, HashMap<String, String>>;
+
+fn extract_cuda_tool_param_types(tools: &[Value]) -> CudaToolParamTypes {
+    let mut map = HashMap::new();
+    for t in tools {
+        let f = t.get("function").unwrap_or(t);
+        let Some(name) = f.get("name").and_then(|v| v.as_str()) else { continue };
+        let mut pmap = HashMap::new();
+        if let Some(props) = f.pointer("/parameters/properties").and_then(|v| v.as_object()) {
+            for (k, v) in props {
+                if let Some(ty) = v.get("type").and_then(|t| t.as_str()) {
+                    pmap.insert(k.clone(), ty.to_string());
+                }
+            }
+        }
+        map.insert(name.to_string(), pmap);
+    }
+    map
+}
+
+fn parse_cuda_tool_body(body: &str, ptypes: &CudaToolParamTypes) -> Option<(String, String)> {
+    let trimmed = body.trim();
+    if let Some(after_fn) = trimmed.strip_prefix("<function=") {
+        let gt = after_fn.find('>')?;
+        let name = after_fn[..gt].trim().to_string();
+        if name.is_empty() { return None; }
+        let mut cursor = &after_fn[gt + 1..];
+        let mut args = serde_json::Map::new();
+        let schema_map = ptypes.get(&name);
+        while let Some(ps) = cursor.find("<parameter=") {
+            if cursor[..ps].contains("</function>") { break; }
+            let ap = &cursor[ps + "<parameter=".len()..];
+            let pgt = ap.find('>')?;
+            let pname = ap[..pgt].trim().to_string();
+            let vrest = &ap[pgt + 1..];
+            let (raw_v, next_c) = if let Some(pe) = vrest.find("</parameter>") {
+                (&vrest[..pe], &vrest[pe + "</parameter>".len()..])
+            } else {
+                (vrest, "")
+            };
+            let v_clean = raw_v.strip_prefix('\n').unwrap_or(raw_v);
+            let v_clean = v_clean.strip_suffix('\n').unwrap_or(v_clean);
+            let stype = schema_map.and_then(|m| m.get(&pname)).map(|s| s.as_str());
+            let jv = match stype {
+                Some("integer") => v_clean.trim().parse::<i64>().map(Value::from).unwrap_or_else(|_| json!(v_clean)),
+                Some("number") => v_clean.trim().parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number).unwrap_or_else(|| json!(v_clean)),
+                Some("boolean") => match v_clean.trim() {
+                    "true" => json!(true),
+                    "false" => json!(false),
+                    _ => json!(v_clean),
+                },
+                Some("object") | Some("array") => serde_json::from_str::<Value>(v_clean.trim()).unwrap_or_else(|_| json!(v_clean)),
+                _ => json!(v_clean),
+            };
+            if !pname.is_empty() { args.insert(pname, jv); }
+            cursor = next_c;
+        }
+        let args_json = serde_json::to_string(&Value::Object(args)).ok()?;
+        return Some((name, args_json));
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            let name = obj.get("name").and_then(|v| v.as_str())?.trim().to_string();
+            let args_json = match obj.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => serde_json::to_string(v).ok()?,
+                None => "{}".to_string(),
+            };
+            return Some((name, args_json));
+        }
+    }
+    None
+}
+
+struct CudaToolCallStreamParser {
+    pending: String,
+    in_call: bool,
+    emitted_calls: usize,
+    had_unclosed: bool,
+    prefix: String,
+    ptypes: CudaToolParamTypes,
+}
+
+impl CudaToolCallStreamParser {
+    const OPEN: &'static str = "<tool_call>";
+    const CLOSE: &'static str = "</tool_call>";
+
+    fn new(req_id: &str, ptypes: CudaToolParamTypes) -> Self {
+        Self {
+            pending: String::new(),
+            in_call: false,
+            emitted_calls: 0,
+            had_unclosed: false,
+            prefix: req_id.trim_start_matches("chatcmpl-").chars().take(12).collect(),
+            ptypes,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> (String, Vec<CudaParsedToolCall>) {
+        self.pending.push_str(chunk);
+        let mut out_c = String::new();
+        let mut out_tc = Vec::new();
+        loop {
+            if !self.in_call {
+                if let Some(pos) = self.pending.find(Self::OPEN) {
+                    out_c.push_str(&self.pending[..pos]);
+                    self.pending.drain(..pos + Self::OPEN.len());
+                    self.in_call = true;
+                } else {
+                    let max_hold = self.pending.len().min(Self::OPEN.len() - 1);
+                    let mut hold = 0usize;
+                    for l in (1..=max_hold).rev() {
+                        if self.pending.is_char_boundary(self.pending.len() - l)
+                            && self.pending.ends_with(&Self::OPEN[..l])
+                        {
+                            hold = l;
+                            break;
+                        }
+                    }
+                    let safe = self.pending.len() - hold;
+                    if safe > 0 {
+                        out_c.push_str(&self.pending[..safe]);
+                        self.pending.drain(..safe);
+                    }
+                    break;
+                }
+            } else if let Some(end) = self.pending.find(Self::CLOSE) {
+                let body = self.pending[..end].to_string();
+                self.pending.drain(..end + Self::CLOSE.len());
+                self.in_call = false;
+                if let Some((name, arguments)) = parse_cuda_tool_body(&body, &self.ptypes) {
+                    let idx = self.emitted_calls;
+                    self.emitted_calls += 1;
+                    out_tc.push(CudaParsedToolCall {
+                        index: idx,
+                        id: format!("call_{}_{}", self.prefix, idx),
+                        name,
+                        arguments,
+                    });
+                } else {
+                    out_c.push_str(Self::OPEN);
+                    out_c.push_str(&body);
+                    out_c.push_str(Self::CLOSE);
+                }
+            } else {
+                break;
+            }
+        }
+        (out_c, out_tc)
+    }
+
+    fn finish(&mut self) -> (String, Vec<CudaParsedToolCall>) {
+        let mut out_c = String::new();
+        let mut out_tc = Vec::new();
+        if self.in_call {
+            self.in_call = false;
+            let body = std::mem::take(&mut self.pending);
+            let all_params_closed = match body.rfind("</parameter>") {
+                Some(lc) => !body[lc + "</parameter>".len()..].contains("<parameter="),
+                None => false,
+            };
+            if body.contains("</function>") || all_params_closed {
+                if let Some((name, arguments)) = parse_cuda_tool_body(&body, &self.ptypes) {
+                    let idx = self.emitted_calls;
+                    self.emitted_calls += 1;
+                    out_tc.push(CudaParsedToolCall {
+                        index: idx,
+                        id: format!("call_{}_{}", self.prefix, idx),
+                        name,
+                        arguments,
+                    });
+                    return (out_c, out_tc);
+                }
+            }
+            self.had_unclosed = true;
+            out_c.push_str(Self::OPEN);
+            out_c.push_str(&body);
+        } else if !self.pending.is_empty() {
+            out_c.push_str(&std::mem::take(&mut self.pending));
+        }
+        (out_c, out_tc)
+    }
+}
+
+fn parse_cuda_tool_calls(
+    req_id: &str,
+    raw: &str,
+    ptypes: &CudaToolParamTypes,
+) -> (String, Vec<CudaParsedToolCall>, bool) {
+    let prefix: String = req_id.trim_start_matches("chatcmpl-").chars().take(12).collect();
+    let mut clean = String::new();
+    let mut calls = Vec::new();
+    let mut had_unclosed = false;
+    let mut rest = raw;
+    while let Some(start) = rest.find("<tool_call>") {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        if let Some(end) = after.find("</tool_call>") {
+            let body = &after[..end];
+            if let Some((name, arguments)) = parse_cuda_tool_body(body, ptypes) {
+                let idx = calls.len();
+                calls.push(CudaParsedToolCall {
+                    index: idx,
+                    id: format!("call_{prefix}_{idx}"),
+                    name,
+                    arguments,
+                });
+            } else {
+                clean.push_str("<tool_call>");
+                clean.push_str(body);
+                clean.push_str("</tool_call>");
+            }
+            rest = &after[end + "</tool_call>".len()..];
+        } else {
+            let all_params_closed = match after.rfind("</parameter>") {
+                Some(lc) => !after[lc + "</parameter>".len()..].contains("<parameter="),
+                None => false,
+            };
+            if after.contains("</function>") || all_params_closed {
+                if let Some((name, arguments)) = parse_cuda_tool_body(after, ptypes) {
+                    let idx = calls.len();
+                    calls.push(CudaParsedToolCall {
+                        index: idx,
+                        id: format!("call_{prefix}_{idx}"),
+                        name,
+                        arguments,
+                    });
+                    rest = "";
+                    break;
+                }
+            }
+            had_unclosed = true;
+            clean.push_str("<tool_call>");
+            clean.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    clean.push_str(rest);
+    (clean, calls, had_unclosed)
+}
+
 fn run_generation_sync(
     st: &CudaServerState,
     prompt_tokens: &[u32],
     max_tokens: usize,
     enable_thinking: bool,
-    has_tools: bool,
+    tools: Option<&[Value]>,
     sampling: SamplingParams,
     mut on_delta: Option<&mut dyn FnMut(&str, &str)>,
-) -> Result<(String, String, usize, usize, usize), String> {
+) -> Result<CudaGenOutput, String> {
     let mut eng = st.engine.lock().unwrap();
     let prompt_len = prompt_tokens.len();
+    let eos_ids = eng.eos_ids().to_vec();
+    let mut tool_guard = tools.and_then(ToolCallGuard::from_tools);
 
     // Match longest cached prefix in RAM (arbitrary prefix for Dense; exact boundary for hybrid Qwen4)
     let cached_len = {
@@ -472,25 +847,33 @@ fn run_generation_sync(
         }
     }
 
-    let mut splitter = StreamTextSplitter::new_with_tools(enable_thinking, has_tools);
+    let mut splitter = StreamTextSplitter::new_with_tools(enable_thinking, tools.is_some());
     let mut full_content = String::new();
     let mut full_reasoning = String::new();
     let mut sampler = Sampler::new(sampling);
     let mut generated_ids: Vec<u32> = Vec::with_capacity(max_tokens);
 
-    let mut next_tok = if sampler.is_greedy() {
+    let mut next_tok = if sampler.is_greedy() && !tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call()) {
         first_argmax
     } else {
         let logits = eng.read_logits()?;
-        sampler.sample(&logits, first_argmax, &generated_ids)
+        let mut tok = sampler.sample(&logits, first_argmax, &generated_ids);
+        if let Some(ref tg) = tool_guard {
+            if tg.is_inside_tool_call() {
+                tok = tg.constrain_token(tok, &logits, &st.tokenizer, &eos_ids);
+            }
+        }
+        tok
     };
 
     let mut generated = 0usize;
     let mut pos = prompt_len;
     let mut all_tokens = prompt_tokens.to_vec();
+    let mut finish_reason = "length".to_string();
 
     while generated < max_tokens {
         if eng.is_eos(next_tok) {
+            finish_reason = "stop".to_string();
             break;
         }
         generated += 1;
@@ -498,6 +881,9 @@ fn run_generation_sync(
         all_tokens.push(next_tok);
         let (rc, cc) = splitter.push(&st.tokenizer, next_tok);
         if !cc.is_empty() {
+            if let Some(ref mut tg) = tool_guard {
+                tg.feed(&cc);
+            }
             full_content.push_str(&cc);
         }
         if !rc.is_empty() {
@@ -509,15 +895,23 @@ fn run_generation_sync(
             }
         }
         if generated >= max_tokens || pos + 1 >= eng.max_seq() {
+            finish_reason = "length".to_string();
             break;
         }
         let argmax = eng.forward_tokens(&[next_tok], pos, true)?;
         pos += 1;
-        next_tok = if sampler.is_greedy() {
+        let need_guard = tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
+        next_tok = if sampler.is_greedy() && !need_guard {
             argmax
         } else {
             let logits = eng.read_logits()?;
-            sampler.sample(&logits, argmax, &generated_ids)
+            let mut tok = sampler.sample(&logits, argmax, &generated_ids);
+            if let Some(ref tg) = tool_guard {
+                if tg.is_inside_tool_call() {
+                    tok = tg.constrain_token(tok, &logits, &st.tokenizer, &eos_ids);
+                }
+            }
+            tok
         };
     }
 
@@ -545,7 +939,14 @@ fn run_generation_sync(
         }
     }
 
-    Ok((full_content, full_reasoning, prompt_len, cached_len, generated))
+    Ok(CudaGenOutput {
+        content: full_content,
+        reasoning: full_reasoning,
+        finish_reason,
+        prompt_tokens: prompt_len,
+        cached_tokens: cached_len,
+        completion_tokens: generated,
+    })
 }
 
 pub fn run_cuda_server(
@@ -717,6 +1118,27 @@ pub fn run_cuda_bench_qwen4(model_path: Option<PathBuf>, max_seq: usize) -> Resu
     println!("  Weights VRAM: {:.2} GB (PLE mmap on host = 0 GB VRAM)", eng.weight_bytes as f64 / 1e9);
     println!("  Prefill:      {} tok in {:.1} ms ({:.1} tok/s)", prompt_ids.len(), prefill_ms, prefill_tok_s);
     println!("  Decode:       {} tok in {:.1} ms ({:.1} tok/s, {:.2} ms/tok)", out_ids.len(), decode_ms, decode_tok_s, decode_ms / out_ids.len().max(1) as f64);
+
+    // Long-prompt Tensor Core WMMA prefill benchmark (2,560 tokens -> also exercises QSA > 2048!)
+    let long_len = 2560usize.min(max_seq.saturating_sub(16));
+    if long_len >= 512 {
+        let mut long_ids = Vec::with_capacity(long_len);
+        while long_ids.len() < long_len {
+            long_ids.extend_from_slice(&prompt_ids);
+        }
+        long_ids.truncate(long_len);
+        let t_long = Instant::now();
+        let _ = eng.forward_tokens(&long_ids, 0, true)?;
+        let long_ms = t_long.elapsed().as_secs_f64() * 1000.0;
+        let long_tok_s = long_len as f64 / (long_ms / 1000.0);
+        println!(
+            "  Long Prefill: {} tok in {:.1} ms ({:.1} tok/s, QSA={})",
+            long_len,
+            long_ms,
+            long_tok_s,
+            long_len > eng.cfg.indexer_budget
+        );
+    }
     println!("  Sample out:\n{}", text.trim());
     Ok(())
 }

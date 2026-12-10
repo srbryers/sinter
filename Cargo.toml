@@ -1,12 +1,12 @@
 [package]
 name = "sinter"
-version = "0.30.2"
+version = "0.31.0"
 edition = "2024"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/srbryers/sinter"
-description = "Pure Rust and hand-fused Metal 4 persistent LLM inference engine for Apple Silicon"
-keywords = ["metal", "llm", "inference", "apple-silicon", "speculative-decoding"]
+description = "Pure Rust persistent GPU megakernel LLM inference engine for Apple Silicon (Metal 4) and NVIDIA GPUs (CUDA)"
+keywords = ["metal", "cuda", "llm", "inference", "speculative-decoding"]
 categories = ["science", "command-line-utilities"]
 
 [dependencies]

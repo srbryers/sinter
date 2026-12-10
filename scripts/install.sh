@@ -2,32 +2,51 @@
 set -eu
 
 REPO="srbryers/sinter"
-VERSION="${SINTER_VERSION:-v0.30.0}"
+VERSION="${SINTER_VERSION:-v0.31.0}"
 INSTALL_DIR="${SINTER_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
-if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
-  echo "error: sinter prebuilt binaries require Apple Silicon macOS (Darwin arm64); detected $OS $ARCH." >&2
-  exit 1
-fi
+case "${OS}:${ARCH}" in
+  Darwin:arm64)
+    TARGET="aarch64-apple-darwin"
+    LABEL="Apple Silicon arm64 (Metal)"
+    ;;
+  Linux:x86_64)
+    TARGET="x86_64-unknown-linux-gnu"
+    LABEL="Linux x86_64 (NVIDIA CUDA)"
+    ;;
+  *)
+    echo "error: prebuilt sinter binaries support macOS Apple Silicon (Darwin arm64) and Linux x86_64 (CUDA); detected $OS $ARCH." >&2
+    exit 1
+    ;;
+esac
 
-ARCHIVE="sinter-${VERSION}-aarch64-apple-darwin.tar.gz"
+ARCHIVE="sinter-${VERSION}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Downloading sinter ${VERSION} (Apple Silicon arm64)..."
+verify_checksum() {
+  MANIFEST="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$TMP_DIR" && sha256sum -c "$MANIFEST" --ignore-missing)
+  else
+    (cd "$TMP_DIR" && shasum -a 256 -c "$MANIFEST" --ignore-missing)
+  fi
+}
+
+echo "Downloading sinter ${VERSION} (${LABEL})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 if curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
   echo "Verifying SHA-256 checksum against SHA256SUMS..."
-  (cd "$TMP_DIR" && shasum -a 256 -c SHA256SUMS --ignore-missing)
+  verify_checksum "SHA256SUMS"
 else
   curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
   echo "Verifying SHA-256 checksum..."
-  (cd "$TMP_DIR" && shasum -a 256 -c "${ARCHIVE}.sha256")
+  verify_checksum "${ARCHIVE}.sha256"
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
@@ -35,7 +54,7 @@ mkdir -p "$INSTALL_DIR"
 install -m 755 "${TMP_DIR}/sinter" "${INSTALL_DIR}/sinter"
 
 # Ensure local ad-hoc signature is valid on Apple Silicon
-if command -v codesign >/dev/null 2>&1; then
+if [ "$OS" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "${INSTALL_DIR}/sinter" >/dev/null 2>&1 || true
 fi
 
@@ -52,5 +71,5 @@ case ":${PATH}:" in
 esac
 
 echo ""
-echo "Quick start (Qwen4-35B-A3B with 484 MB auto-extracted MTP head):"
-echo "  sinter serve mlx-community/Qwen4-35B-A3B-4bit-text --mtp mlx-community/Qwen4-35B-A3B-oQ4e-mtp --port 8089"
+echo "Quick start (Qwen4-35B-A3B with Adaptive DFlash2 speculative decoding):"
+echo "  sinter serve mlx-community/Qwen4-35B-A3B-4bit-text --dflash RadixArk/Qwen4-35B-A3B-Dflash2 --port 8089"

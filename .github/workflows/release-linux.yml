@@ -1,0 +1,98 @@
+name: Release Linux x86_64 (CUDA)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.31.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x86_64:
+    name: Build & attach Linux x86_64 CUDA binary
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ -n "${{ github.event.inputs.tag }}" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.event.release.tag_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test -- --test-threads=1
+
+      - name: Build release binary & verify version
+        shell: bash
+        run: |
+          cargo build --release
+          BUILT_VER="$(./target/release/sinter --version | awk '{print $2}')"
+          if [[ "$BUILT_VER" != "${{ steps.tag.outputs.ver }}" ]]; then
+            echo "error: built binary reports version '$BUILT_VER' (expected '${{ steps.tag.outputs.ver }}')" >&2
+            exit 1
+          fi
+
+      - name: Package tarball & SHA-256
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          ARCHIVE="sinter-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          STAGE_DIR="/tmp/sinter-linux-release-${TAG}"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp ./target/release/sinter "$STAGE_DIR/sinter"
+          chmod 755 "$STAGE_DIR/sinter"
+          (
+            cd "$STAGE_DIR"
+            tar -czf "$ARCHIVE" sinter
+            sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          )
+          echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_ENV"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - name: Merge SHA256SUMS and upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          cd "$stage_dir"
+          if gh release download "$TAG" -p "SHA256SUMS" -O existing.SHA256SUMS 2>/dev/null; then
+            grep -v " ${archive}$" existing.SHA256SUMS > merged.SHA256SUMS || true
+            cat "${archive}.sha256" >> merged.SHA256SUMS
+            LC_ALL=C sort -k2 merged.SHA256SUMS > SHA256SUMS
+          else
+            cp "${archive}.sha256" SHA256SUMS
+          fi
+          cat SHA256SUMS
+          gh release upload "$TAG" \
+            "$archive" \
+            "${archive}.sha256" \
+            "SHA256SUMS" \
+            --clobber

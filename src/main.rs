@@ -61,6 +61,20 @@ fn main() {
         println!("sinter {} (CUDA)", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if args.get(1).map(|s| s.as_str()) == Some("update") {
+        let check_only = args.iter().any(|a| a == "--check");
+        let requested = flag_val(&args, "--version");
+        match download::self_update(requested.as_deref(), check_only) {
+            Ok(msg) => {
+                println!("{msg}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("sinter update failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.get(1).map(|s| s.as_str()) == Some("pull") {
         let repo = args.get(2).cloned().unwrap_or_else(|| {
             eprintln!("Usage: sinter pull <org/repo>");
@@ -239,7 +253,7 @@ fn main() {
         }
         return;
     }
-    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192] [--max-batch 4] [--dflash <repo-or-dir>]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>] [--dflash <repo-or-dir>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]", env!("CARGO_PKG_VERSION"));
+    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192] [--max-batch 4] [--dflash <repo-or-dir>]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>] [--dflash <repo-or-dir>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]\n  sinter update [--check] [--version vX.Y.Z]", env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(target_os = "macos")]

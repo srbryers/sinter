@@ -1008,14 +1008,14 @@ fn fetch_latest_release_tag() -> Result<String, String> {
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let out = Command::new("shasum")
-        .args(["-a", "256"])
+    let out = Command::new("sha256sum")
         .arg(path)
         .output()
-        .map_err(|e| format!("failed to run shasum: {e}"))?;
+        .or_else(|_| Command::new("shasum").args(["-a", "256"]).arg(path).output())
+        .map_err(|e| format!("failed to run sha256sum/shasum: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "shasum failed: {}",
+            "sha256 checksum failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
@@ -1023,8 +1023,22 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let hash = stdout
         .split_whitespace()
         .next()
-        .ok_or_else(|| "unexpected empty shasum output".to_string())?;
+        .ok_or_else(|| "unexpected empty sha256 output".to_string())?;
     Ok(hash.to_ascii_lowercase())
+}
+
+pub fn release_archive_name(tag: &str) -> Result<String, String> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Ok(format!("sinter-{tag}-aarch64-apple-darwin.tar.gz"))
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok(format!("sinter-{tag}-x86_64-unknown-linux-gnu.tar.gz"))
+    } else {
+        Err(format!(
+            "prebuilt sinter binaries are published for macOS arm64 and Linux x86_64 (current target: {}-{})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    }
 }
 
 /// Check for and optionally install a newer signed Sinter binary from GitHub Releases,
@@ -1051,7 +1065,7 @@ pub fn self_update(requested_tag: Option<&str>, check_only: bool) -> Result<Stri
         ));
     }
 
-    let archive = format!("sinter-{tag}-aarch64-apple-darwin.tar.gz");
+    let archive = release_archive_name(&tag)?;
     let base_url = format!("https://github.com/{GITHUB_RELEASE_REPO}/releases/download/{tag}");
     let tmp_dir = std::env::temp_dir().join(format!("sinter-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);

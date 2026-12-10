@@ -69,3 +69,29 @@ jobs:
           cargo build --release
           ./target/release/sinter --version
           ./target/release/sinter --help >/dev/null
+
+  build-and-test-linux:
+    name: Linux x86_64 CUDA (build + unit tests)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets
+        run: cargo check --all-targets
+
+      - name: Run Linux unit tests
+        run: cargo test -- --test-threads=1
+
+      - name: Build release binary & verify CLI
+        run: |
+          cargo build --release
+          ./target/release/sinter --version
+          ./target/release/sinter --help >/dev/null

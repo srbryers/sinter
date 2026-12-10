@@ -1,24 +1,25 @@
 # sinter
 
-**Pure Rust + hand-fused Metal 4 persistent LLM inference engine for Apple Silicon.**
+**Pure Rust + hand-fused persistent GPU megakernel LLM inference engine for Apple Silicon (Metal 4) and NVIDIA GPUs (CUDA).**
 
-[![Release](https://img.shields.io/badge/release-v0.30.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.31.0-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
+[![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA-CUDA%20sm__75%2B-76B900)](https://developer.nvidia.com/cuda-zone)
 [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
 
 [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Supported Models](#supported-models) · [Clients](#clients) · [Architecture](#architecture) · [CLI](#cli-reference)
 
 ---
 
-`sinter` reads `config.json` at load time, compiles model-specific constants into hand-tuned Metal 4 shaders, fuses transformer layers into a persistent GPU megakernel, and serves both **OpenAI** and **Anthropic Messages** APIs from a single zero-dependency Rust binary.
+`sinter` reads `config.json` at load time, compiles model-specific constants into hand-tuned **Metal 4** or **CUDA (NVRTC)** shaders, fuses transformer layers into a persistent GPU megakernel, and serves **OpenAI Chat**, **OpenAI Responses**, and **Anthropic Messages** APIs from a single zero-dependency Rust binary.
 
 ### Highlights
 
-- **162.3 tok/s avg (271.4 tok/s JSON, 362.1 tok/s code edits)** on Qwen4-35B-A3B (`M3 Ultra`) with lossless Adaptive DFlash2 + Prompt Lookup speculative decoding.
-- **35% less GPU RAM** than `mlx-lm` (**20.2 GB** vs 31.5 GB on Qwen4-35B-A3B) via unified 4-bit private packing, zero-copy mmap PLE tables, and per-group `--kv-int8`.
-- **100% lossless greedy parity** by default across base decode, MTP, DFlash2, Prompt Lookup, and continuous batching (`B = 1..8`).
-- **Ready for coding agents:** direct **Claude Code** support (`/v1/messages`), streaming `<tool_call>` grammar validation, `json_schema` enforcement, `thinking_budget` caps, multi-breakpoint `cache_control` disk prefix caching, and instant SSE disconnect abort.
+- **Apple Silicon (`M3 Ultra`, Metal 4):** **162.3 tok/s avg (271.4 tok/s JSON, 362.1 tok/s code edits)** on Qwen4-35B-A3B with lossless Adaptive DFlash2 + Prompt Lookup speculative decoding — **35% less GPU RAM** than `mlx-lm` (**20.2 GB** vs 31.5 GB).
+- **NVIDIA GPUs (`L4 24 GB`, CUDA):** Native zero-dependency CUDA backend (`libcuda.so` + `libnvrtc.so` loaded dynamically at runtime) running Qwen4-35B-A3B 4-bit in **19.75 GB VRAM** at **87.3–90.8 tok/s** baseline (`B=1`), **91.5–95.1 tok/s** prose & **140.2 tok/s** code with Adaptive DFlash2, **197.2 tok/s** multi-slot (`B=4`), and **919 tok/s** Tensor Core WMMA prefill.
+- **100% lossless greedy parity** by default across base decode, MTP, DFlash2, Prompt Lookup, and continuous batching (`B = 1..8` on Metal, `B = 1..4` on CUDA).
+- **Ready for coding agents:** direct **Claude Code** (`/v1/messages`) and **Codex / OpenCode** (`/v1/responses`) support, streaming `<tool_call>` grammar validation, `json_schema` enforcement, `thinking_budget` caps, automatic prefix caching, and instant SSE disconnect abort.
 - **Native Metal 4 Qwen4 Vision** (`257 ms` multimodal TTFT, `0 ms` ViT re-encode on turn 2+) and **1M-token context** (`--max-seq 1048576` in `29.45 GB` RAM).
 
 > **Live side-by-side streaming (`stream_generate`, 367-token JSON, `temp=0`):** `sinter serve` finishes in **4.40s (96.8 tok/s decode, 20.2 GB GPU RAM)** vs Apple `mlx-lm 0.32.3.dev26` at **12.28s (31.2 tok/s decode, 31.3 GB active / 31.6 GB peak)** — **3.1x faster decode, 2.8x faster wall-clock, 35% less RAM**. [Watch 1x real-time 60 FPS video](https://x.com/srbryers/status/2128926575663972442)
@@ -30,10 +31,10 @@
 ### 1. Install
 
 ```bash
-# Homebrew (recommended, zero dependencies)
+# macOS Apple Silicon (Homebrew, recommended)
 brew install srbryers/tap/sinter
 
-# Or one-line shell installer
+# macOS Apple Silicon OR Linux x86_64 (NVIDIA CUDA) — one-line prebuilt installer
 curl -fsSL https://raw.githubusercontent.com/srbryers/sinter/main/scripts/install.sh | sh
 ```
 
@@ -48,10 +49,16 @@ cargo build --release
 `sinter serve` downloads Hugging Face checkpoints automatically into `$HF_HOME/hub` (or `~/.cache/huggingface/hub`).
 
 ```bash
-# Recommended: Qwen4-35B-A3B with Adaptive DFlash2 speculative decoding + Int8 KV cache
+# Apple Silicon (Metal 4): Qwen4-35B-A3B with Adaptive DFlash2 + Int8 KV cache
 sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
   --dflash RadixArk/Qwen4-35B-A3B-Dflash2 \
   --kv-int8 \
+  --port 8089
+
+# Linux NVIDIA GPU (CUDA, fits on a single 24 GB GPU like L4 / RTX 3090 / RTX 4090):
+sinter serve mlx-community/Qwen4-35B-A3B-4bit-text \
+  --dflash RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --max-batch 4 \
   --port 8089
 ```
 
@@ -150,6 +157,20 @@ Measured live over HTTP SSE (`sinter bench --concurrency 1,4,8 --prompt-tokens 4
 | **`B = 1`** | **1/1** | 108.4 | 131.9 | **218.0** | 218.0 | **98.8%** |
 | **`B = 4`** | **4/4** | **134.2** | 39.1 | **444.8** | 717.9 | **99.1%** |
 | **`B = 8`** | **8/8** | **196.8** | 28.4 | **730.2** | 1,106.7 | **99.4%** |
+
+### NVIDIA CUDA Benchmarks (`NVIDIA L4 24 GB`, `sm_89`)
+
+Measured on a single **NVIDIA L4 (24 GB VRAM, 300 GB/s)** running `mlx-community/Qwen4-35B-A3B-4bit-text` (19.75 GB VRAM, host-mmapped PLE tables = 0 GB VRAM) + `RadixArk/Qwen4-35B-A3B-Dflash2` (514.8 MB VRAM):
+
+| Workload | Measured Throughput (L4) | Speedup / Details |
+|---|---:|---|
+| **Baseline Decode (`B = 1` persistent cooperative megakernel)** | **87.3–90.8 tok/s** | 11.0–11.45 ms/tok |
+| **Adaptive DFlash2 Prose (`B = 2..8` + cooldown)** | **91.5–95.1 tok/s** | **1.05x–1.11x** vs `B=1` (`draft = 2.64 ms`, `avgB = 4.3`) |
+| **Adaptive DFlash2 + N-gram Code** | **140.2 tok/s** | **1.61x** vs `B=1` (`AL = 3.62–4.00`) |
+| **Multi-Slot Continuous Batching (`B = 2`)** | **112.6–116.9 tok/s** | 56.3–58.4 tok/s/user (`17.1–17.8 ms/step`) |
+| **Multi-Slot Continuous Batching (`B = 4`)** | **192.3–197.2 tok/s** | 48.1–49.3 tok/s/user (`20.3–20.8 ms/step`) |
+| **Long Prefill (`2,560 tokens`, `QSA=true`)** | **899–919 tok/s** | Tensor Core WMMA prefill + grouped MoE |
+| **Live Multi-Turn Prefix Cache (`sinter serve`)** | **89.6% cache hit** | **11.9x** TTFT speedup across turns |
 
 <details>
 <summary><strong>Long-Context Prefill, 1M Context, Prefix Cache & Vision</strong></summary>
@@ -261,7 +282,7 @@ for chunk in stream:
 
 ## Architecture
 
-- **Persistent Metal 4 Megakernels:** Uses `MTL4CommandQueue`, residency sets, argument tables, and 128-byte cache-line-padded grid barriers to run all layers inside one persistent GPU dispatch. Dense greedy decoding streams up to 32 tokens per launch via a unified-memory atomic counter.
+- **Persistent Metal 4 & CUDA Megakernels:** On Apple Silicon, uses `MTL4CommandQueue`, residency sets, argument tables, and 128-byte cache-line-padded grid barriers to run all layers inside one persistent GPU dispatch (dense greedy decoding streams up to 32 tokens per launch). On NVIDIA GPUs, loads `libcuda.so.1` and `libnvrtc.so` dynamically at runtime (zero C/C++ build dependencies), launching cooperative persistent megakernels for `B = 1` decode, Tensor Core WMMA prefill, and pre-captured CUDA Graphs (`1 cuGraphLaunch/step`) with 2-warp Tensor Core `mma.sync.aligned.m16n8k16` kernels for speculative verification (`B = 2..8`), DFlash2 drafting, and continuous multi-slot batching (`B = 1..4`).
 - **Apple Silicon Device-Adaptive Tuning:** Probes GPU core count (`AGXAccelerator`), unified RAM, GPU working set (`recommendedMaxWorkingSetSize`), and GPU family (`Apple8` / `Apple9` / `Apple10+` TensorOps) at startup to auto-scale persistent threadgroups, prefill chunk size (`256` / `512` / `1024`), continuous batching slots (`1..=8`), disk prefix cache size, and `--kv-int8` (auto-enabled when GPU headroom is tight or context `>= 64K`), while keeping every CLI flag as a strict override. Inspect your Mac anytime with `sinter --device`.
 - **Apple9 Memory & SRAM Layout:** Packs 4-bit MLX weights into contiguous `StorageModePrivate` blocks (and native 8-bit blocks for `Q8_0`), pads 64-element activation groups to 68 elements to eliminate 32-way threadgroup SRAM bank conflicts, and leaves WindowServer headroom across 7-core laptops through 80-core Ultra workstations.
 - **Adaptive Speculative Decoding:** Combines zero-cost prompt-lookup n-gram drafting, single-command-buffer fused commit+draft **DFlash2** block diffusion (`B = 2..8`), official **MTP** 2-branch trees (`RootSplit` / `Depth1Split`) with hardware indirect-dispatch early stop, and EcoSpec online expert-overlap feedback.
@@ -342,9 +363,9 @@ Qwen4 / Qwen3.5 / Qwen3.6 thinking models can enter self-reinforcing `<think>` r
 
 ## Requirements
 
-- **Apple Silicon Mac** with **Metal 4** (macOS 26+) or automatic **Metal 3 fallback** (macOS 14/15). Pass `--metal3` (or `SINTER_METAL3=1`) to force Metal 3 mode explicitly.
-- **Memory:** 32 GB+ unified memory for 35B MoE models (48 GB+ recommended); 8 GB+ for 0.6B–4B dense models.
-- **Dependencies:** None for prebuilt binaries; Rust 2024 toolchain only when building from source.
+- **Apple Silicon Mac:** **Metal 4** (macOS 26+) or automatic **Metal 3 fallback** (macOS 14/15; pass `--metal3` or `SINTER_METAL3=1` to force). 32 GB+ unified memory for 35B MoE models (48 GB+ recommended); 8 GB+ for 0.6B–4B dense models.
+- **Linux + NVIDIA GPU (CUDA):** `x86_64` Linux (glibc 2.35+, e.g. Ubuntu 22.04+, Debian 12+, Colab/RunPod/Lambda) with an NVIDIA GPU (`sm_75+` Turing/Ampere/Ada/Hopper/Blackwell; Tensor Core MMA paths active on `sm_80+`) and runtime NVIDIA driver + NVRTC (`libcuda.so.1` + `libnvrtc.so`). 24 GB+ VRAM fits Qwen4-35B-A3B 4-bit + DFlash2 (`19.75 GB` base + `0.5 GB` drafter, PLE mmapped on host RAM).
+- **Build Dependencies:** None for prebuilt binaries; Rust 2024 toolchain only when building from source (no CUDA toolkit or `nvcc` required to compile).
 
 ## Reproducing Benchmarks
 

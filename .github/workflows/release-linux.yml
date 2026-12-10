@@ -82,8 +82,9 @@ jobs:
         shell: bash
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
+          REPO="${{ github.repository }}"
           cd "$stage_dir"
-          if gh release download "$TAG" -p "SHA256SUMS" -O existing.SHA256SUMS 2>/dev/null; then
+          if gh release download "$TAG" -R "$REPO" -p "SHA256SUMS" -O existing.SHA256SUMS 2>/dev/null; then
             grep -v " ${archive}$" existing.SHA256SUMS > merged.SHA256SUMS || true
             cat "${archive}.sha256" >> merged.SHA256SUMS
             LC_ALL=C sort -k2 merged.SHA256SUMS > SHA256SUMS
@@ -91,7 +92,7 @@ jobs:
             cp "${archive}.sha256" SHA256SUMS
           fi
           cat SHA256SUMS
-          gh release upload "$TAG" \
+          gh release upload "$TAG" -R "$REPO" \
             "$archive" \
             "${archive}.sha256" \
             "SHA256SUMS" \

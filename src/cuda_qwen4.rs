@@ -1037,7 +1037,7 @@ fn launch_q4_gemm(
         &mut ar as *mut _ as *mut c_void,
     ];
     if t <= 8 {
-        if m >= 8192 || (t >= 6 && m >= 2048) {
+        if m >= 8192 || (t >= 4 && m >= 2048) {
             unsafe { pf.smallb_q4_gemm_mma.launch(ctx, ((m + 31) / 32, 1, 1), (64, 1, 1), 0, &mut params) }
         } else {
             unsafe { pf.smallb_q4_gemm.launch(ctx, ((m + 7) / 8, 1, 1), (256, 1, 1), 0, &mut params) }
@@ -1170,6 +1170,34 @@ fn run_qwen4_prefill_chunk(
     speculative_mode: bool,
     df_tap_layers: Option<[u32; 5]>,
 ) -> Result<Vec<u32>, String> {
+    run_qwen4_prefill_chunk_inner(
+        ctx, cfg, pf, ps, model_desc, layer_descs, scratch, num_coop_blocks, smem_bytes,
+        ple_reader, out_tok_buf, tokens, start_pos, compute_logits, ple_emb_already_loaded,
+        speculative_mode, df_tap_layers, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_prefill_chunk_inner(
+    ctx: &CudaContext,
+    cfg: &Qwen4Config,
+    pf: &Qwen4PrefillKernels,
+    ps: &mut Qwen4PrefillScratch,
+    model_desc: Qwen4ModelDesc,
+    layer_descs: &[Qwen4LayerDesc],
+    scratch: Qwen4Scratch,
+    num_coop_blocks: u32,
+    smem_bytes: u32,
+    ple_reader: Option<&mut PleNgramReader>,
+    out_tok_buf: &CudaBuffer,
+    tokens: &[u32],
+    start_pos: usize,
+    compute_logits: bool,
+    ple_emb_already_loaded: bool,
+    speculative_mode: bool,
+    df_tap_layers: Option<[u32; 5]>,
+    capture_only: bool,
+) -> Result<Vec<u32>, String> {
     let t_usize = tokens.len();
     let max_allowed = if speculative_mode { QWEN4_CUDA_MAX_SPEC_B.min(ps.max_t) } else { ps.max_t };
     if t_usize == 0 || t_usize > max_allowed {
@@ -1187,27 +1215,31 @@ fn run_qwen4_prefill_chunk(
     let use_qsa = start_pos + t_usize > cfg.indexer_budget;
 
     // 1. Copy chunk token IDs + batch host-mmap PLE embeddings in ONE H2D DMA!
-    ps.tokens_dev.copy_from_slice(tokens)?;
-    if !ple_emb_already_loaded {
-        if let Some(pr) = ple_reader {
-            let h_usize = cfg.hidden_size;
-            if speculative_mode {
-                let mut tmp_hist = pr.history.clone();
-                for (i, &tok) in tokens.iter().enumerate() {
-                    pr.lookup_with_history(&mut tmp_hist, tok, &mut ps.ple_emb_host[i * h_usize..(i + 1) * h_usize]);
+    if !capture_only {
+        ps.tokens_dev.copy_from_slice(tokens)?;
+        if !ple_emb_already_loaded {
+            if let Some(pr) = ple_reader {
+                let h_usize = cfg.hidden_size;
+                if speculative_mode {
+                    let mut tmp_hist = pr.history.clone();
+                    for (i, &tok) in tokens.iter().enumerate() {
+                        pr.lookup_with_history(&mut tmp_hist, tok, &mut ps.ple_emb_host[i * h_usize..(i + 1) * h_usize]);
+                    }
+                } else {
+                    for (i, &tok) in tokens.iter().enumerate() {
+                        pr.step_lookup(tok, &mut ps.ple_emb_host[i * h_usize..(i + 1) * h_usize]);
+                    }
                 }
-            } else {
-                for (i, &tok) in tokens.iter().enumerate() {
-                    pr.step_lookup(tok, &mut ps.ple_emb_host[i * h_usize..(i + 1) * h_usize]);
-                }
+                ps.ple_emb.copy_from_slice(&ps.ple_emb_host[..t_usize * h_usize])?;
             }
-            ps.ple_emb.copy_from_slice(&ps.ple_emb_host[..t_usize * h_usize])?;
         }
     }
 
     let dyn_pos_ptr: u64 = if speculative_mode {
-        let fb_lim = (start_pos / comp_r) as u32;
-        ps.spec_dyn_dev.copy_from_slice(&[sp, fb_lim, 0u32, 0u32])?;
+        if !capture_only {
+            let fb_lim = (start_pos / comp_r) as u32;
+            ps.spec_dyn_dev.copy_from_slice(&[sp, fb_lim, 0u32, 0u32])?;
+        }
         ps.spec_dyn_dev.ptr
     } else {
         0u64
@@ -1569,7 +1601,7 @@ fn run_qwen4_prefill_chunk(
                     &mut ir as *mut _ as *mut c_void,
                 ];
                 if t <= 8 {
-                    unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_gu)?; }
+                    unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 31) / 32, max_tiles_u, 1), (64, 1, 1), 0, &mut p_gu)?; }
                 } else {
                     unsafe { pf.moe_grouped_gu.launch(ctx, ((moe_i + 63) / 64, max_tiles_u, 1), (128, 1, 1), 0, &mut p_gu)?; }
                 }
@@ -1640,6 +1672,9 @@ fn run_qwen4_prefill_chunk(
         if !ps.spec_graphs.contains_key(&gkey) {
             let graph = ctx.capture_graph(|| emit_body(&*ps))?;
             ps.spec_graphs.insert(gkey, graph);
+        }
+        if capture_only {
+            return Ok(Vec::new());
         }
         ctx.launch_graph(&ps.spec_graphs[&gkey])?;
         ctx.synchronize()?;
@@ -2085,7 +2120,7 @@ fn run_qwen4_multi_slot_step(
                         &mut ntp as *mut _ as *mut c_void,
                         &mut ir as *mut _ as *mut c_void,
                     ];
-                    unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 7) / 8, max_tiles_u, 1), (256, 1, 1), 0, &mut p_gu)?; }
+                    unsafe { pf.smallb_moe_gu.launch(ctx, ((moe_i + 31) / 32, max_tiles_u, 1), (64, 1, 1), 0, &mut p_gu)?; }
 
                     let mut sw_d = ld.sw_down;
                     let mut srw = ps_ref.sorted_w.ptr;
@@ -2862,6 +2897,37 @@ impl Qwen4CudaEngine {
             true,
             self.df_tap_layers,
         )
+    }
+
+    /// Pre-capture CUDA Graphs for speculative verification widths `B = 2..=QWEN4_CUDA_MAX_SPEC_B`
+    /// without executing any GPU kernels or modifying KV/DeltaNet state. Eliminates first-use
+    /// `cuGraphInstantiate` stalls (~30 ms each) on the opening speculative tokens of a session.
+    pub fn warmup_spec_graphs(&mut self, df_tap_layers: Option<[u32; 5]>) -> Result<(), String> {
+        self.ctx.make_current()?;
+        let dummy = [0u32; QWEN4_CUDA_MAX_SPEC_B];
+        for b in 2..=QWEN4_CUDA_MAX_SPEC_B {
+            let _ = run_qwen4_prefill_chunk_inner(
+                &self.ctx,
+                &self.cfg,
+                &self.prefill_kernels,
+                &mut self.prefill_scratch,
+                self.model_desc,
+                &self.layer_descs_host,
+                self.scratch,
+                self.num_coop_blocks,
+                self.smem_bytes,
+                None,
+                &self.out_tok_buf,
+                &dummy[..b],
+                0,
+                true,
+                true,
+                true,
+                df_tap_layers,
+                true,
+            )?;
+        }
+        Ok(())
     }
 
     /// Exact replay-commit of `1..=QWEN4_CUDA_MAX_SPEC_B` accepted tokens after `verify_spec_linear`.

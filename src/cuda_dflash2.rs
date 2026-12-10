@@ -455,8 +455,10 @@ pub struct Dflash2CudaState {
     f_causal_sw_gqa: CudaFunction,
     f_hidden_proj_fp16: CudaFunction,
     f_lm_head_top16: CudaFunction,
+    f_lm_head_top16_mma: CudaFunction,
     f_top16_final: CudaFunction,
     f_bilinear_select: CudaFunction,
+    use_lm_mma: bool,
 }
 
 impl Dflash2CudaState {
@@ -613,8 +615,10 @@ impl Dflash2CudaState {
         let f_causal_sw_gqa = module.function("df2_causal_sw_gqa")?;
         let f_hidden_proj_fp16 = module.function("df2_hidden_proj_fp16")?;
         let f_lm_head_top16 = module.function("df2_lm_head_top16")?;
+        let f_lm_head_top16_mma = module.function("df2_lm_head_top16_mma")?;
         let f_top16_final = module.function("df2_top16_final")?;
         let f_bilinear_select = module.function("df2_bilinear_select")?;
+        let use_lm_mma = ctx.summary.compute_major >= 8;
 
         let ring_bytes = cfg.num_key_value_heads * cfg.sliding_window * cfg.head_dim * 2;
         let mut k_rings = Vec::with_capacity(cfg.num_hidden_layers);
@@ -707,8 +711,10 @@ impl Dflash2CudaState {
             f_causal_sw_gqa,
             f_hidden_proj_fp16,
             f_lm_head_top16,
+            f_lm_head_top16_mma,
             f_top16_final,
             f_bilinear_select,
+            use_lm_mma,
         })
     }
 
@@ -1263,7 +1269,11 @@ impl Dflash2CudaState {
                 &mut d1_u as *mut _ as *mut c_void,
                 &mut k_u as *mut _ as *mut c_void,
             ];
-            unsafe { self.f_lm_head_top16.launch(ctx, (256, 1, 1), (256, 1, 1), 0, &mut p_lm)?; }
+            if self.use_lm_mma {
+                unsafe { self.f_lm_head_top16_mma.launch(ctx, (256, 1, 1), (64, 1, 1), 0, &mut p_lm)?; }
+            } else {
+                unsafe { self.f_lm_head_top16.launch(ctx, (256, 1, 1), (256, 1, 1), 0, &mut p_lm)?; }
+            }
         }
 
         // 8. Global Top-16 merge
@@ -1596,8 +1606,141 @@ pub fn verify_dflash2_cuda_parity() -> Result<(), String> {
         return Err(format!("DFlash2 CUDA bilinear_select mismatch: gpu={gpu_draft:?} ref={ref_draft:?}"));
     }
 
+    // 4. Target Q4 LM head Top-16 parity (base_vocab + supplemental vocab IDs, MMA on sm_80+)
+    let f_lm_mma = module.function("df2_lm_head_top16_mma")?;
+    let f_lm_fp32 = module.function("df2_lm_head_top16")?;
+    let f_top16 = module.function("df2_top16_final")?;
+    let (v_full, base_v, supp_v, k_lm, d1_lm) = (96usize, 80usize, 8usize, 256usize, 7usize);
+    let supp_ids_host: Vec<u32> = (0..supp_v).map(|i| (base_v + i * 2) as u32).collect();
+    let w_words = v_full * (k_lm / 8);
+    let sb_words = v_full * (k_lm / 64);
+    let mut lm_w = vec![0u32; w_words];
+    for r in 0..v_full {
+        for w in 0..(k_lm / 8) {
+            let mut pk = 0u32;
+            for j in 0..8 {
+                let nib = ((r * 13 + w * 7 + j * 5 + 1) % 16) as u32;
+                pk |= nib << (j * 4);
+            }
+            lm_w[r * (k_lm / 8) + w] = pk;
+        }
+    }
+    let mut lm_sb = vec![0u32; sb_words];
+    for r in 0..v_full {
+        for g in 0..(k_lm / 64) {
+            let sc = f32_to_bf16(0.05 + ((r + g) % 5) as f32 * 0.015) as u32;
+            let bi = f32_to_bf16(-0.35 + ((r * 3 + g) % 7) as f32 * 0.04) as u32;
+            lm_sb[r * (k_lm / 64) + g] = sc | (bi << 16);
+        }
+    }
+    let x_lm_f32: Vec<f32> = (0..d1_lm * k_lm).map(|i| ((i as f32 * 0.07).sin()) * 0.6).collect();
+    let x_lm_h: Vec<u16> = x_lm_f32.iter().map(|&v| f32_to_f16(v)).collect();
+
+    // CPU reference Top-16 for each draft row across base_v + supp_ids_host
+    let mut eval_ids: Vec<u32> = (0..base_v as u32).collect();
+    eval_ids.extend_from_slice(&supp_ids_host);
+    let mut ref_top1_id = vec![0u32; d1_lm];
+    let mut ref_top1_val = vec![0.0f32; d1_lm];
+    for d in 0..d1_lm {
+        let mut best_v = f32::NEG_INFINITY;
+        let mut best_id = 0u32;
+        for &rid in &eval_ids {
+            let r = rid as usize;
+            let mut acc = 0.0f32;
+            for g in 0..(k_lm / 64) {
+                let sb = lm_sb[r * (k_lm / 64) + g];
+                let sc = bf16_to_f32((sb & 0xffff) as u16);
+                let bi = bf16_to_f32((sb >> 16) as u16);
+                for j in 0..64 {
+                    let k = g * 64 + j;
+                    let word = lm_w[r * (k_lm / 8) + (k / 8)];
+                    let nib = ((word >> ((k % 8) * 4)) & 0xF) as f32;
+                    acc += (nib * sc + bi) * x_lm_f32[d * k_lm + k];
+                }
+            }
+            if acc > best_v {
+                best_v = acc;
+                best_id = rid;
+            }
+        }
+        ref_top1_id[d] = best_id;
+        ref_top1_val[d] = best_v;
+    }
+
+    let b_lmw = ctx.alloc_from_slice(&lm_w)?;
+    let b_lmsb = ctx.alloc_from_slice(&lm_sb)?;
+    let b_lmx = ctx.alloc_from_slice(&x_lm_h)?;
+    let b_supp = ctx.alloc_from_slice(&supp_ids_host)?;
+    let b_pv = ctx.alloc_zeros(7 * 256 * 16 * 4)?;
+    let b_pi = ctx.alloc_zeros(7 * 256 * 16 * 4)?;
+    let b_tv2 = ctx.alloc_zeros(7 * 16 * 4)?;
+    let b_ti2 = ctx.alloc_zeros(7 * 16 * 4)?;
+    let b_dyn2 = ctx.alloc_from_slice(&[DfDraftDynArgs {
+        anchor_tok: 0,
+        mask_tok: 0,
+        pos0: 0,
+        base_vocab: base_v as u32,
+        supp_count: supp_v as u32,
+    }])?;
+    {
+        let mut lw = b_lmw.ptr;
+        let mut lsb = b_lmsb.ptr;
+        let mut lx = b_lmx.ptr;
+        let mut sp = b_supp.ptr;
+        let mut pv = b_pv.ptr;
+        let mut pi = b_pi.ptr;
+        let mut dy = b_dyn2.ptr;
+        let mut d1_u = d1_lm as u32;
+        let mut k_u = k_lm as u32;
+        let mut p_lm = [
+            &mut lw as *mut _ as *mut c_void,
+            &mut lsb as *mut _ as *mut c_void,
+            &mut lx as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut pv as *mut _ as *mut c_void,
+            &mut pi as *mut _ as *mut c_void,
+            &mut dy as *mut _ as *mut c_void,
+            &mut d1_u as *mut _ as *mut c_void,
+            &mut k_u as *mut _ as *mut c_void,
+        ];
+        if ctx.summary.compute_major >= 8 {
+            unsafe { f_lm_mma.launch(&ctx, (256, 1, 1), (64, 1, 1), 0, &mut p_lm)?; }
+        } else {
+            unsafe { f_lm_fp32.launch(&ctx, (256, 1, 1), (256, 1, 1), 0, &mut p_lm)?; }
+        }
+    }
+    {
+        let mut pv = b_pv.ptr;
+        let mut pi = b_pi.ptr;
+        let mut tv = b_tv2.ptr;
+        let mut ti = b_ti2.ptr;
+        let mut p_f = [
+            &mut pv as *mut _ as *mut c_void,
+            &mut pi as *mut _ as *mut c_void,
+            &mut tv as *mut _ as *mut c_void,
+            &mut ti as *mut _ as *mut c_void,
+        ];
+        unsafe { f_top16.launch(&ctx, (d1_lm as u32, 1, 1), (256, 1, 1), 0, &mut p_f)?; }
+    }
+    ctx.synchronize()?;
+    let gpu_tval: Vec<f32> = b_tv2.copy_to_vec(d1_lm * 16)?;
+    let gpu_tidx: Vec<u32> = b_ti2.copy_to_vec(d1_lm * 16)?;
+    let mut max_lm_err = 0.0f32;
+    for d in 0..d1_lm {
+        let g_id = gpu_tidx[d * 16];
+        let g_val = gpu_tval[d * 16];
+        let err = (g_val - ref_top1_val[d]).abs();
+        max_lm_err = max_lm_err.max(err);
+        if g_id != ref_top1_id[d] || err > 2e-2 {
+            return Err(format!(
+                "DFlash2 CUDA lm_head_top16_mma mismatch at row {d}: gpu=({g_id}, {g_val:.4}) ref=({}, {:.4})",
+                ref_top1_id[d], ref_top1_val[d]
+            ));
+        }
+    }
+
     eprintln!(
-        "[sinter-cuda] DFlash2 CUDA parity PASSED (conv2 max_err={max_conv_err:.2e}, q8_gemm cos={cos:.6}, bilinear_select exact 7/7)"
+        "[sinter-cuda] DFlash2 CUDA parity PASSED (conv2 max_err={max_conv_err:.2e}, q8_gemm cos={cos:.6}, bilinear_select exact 7/7, lm_head_top16_mma max_err={max_lm_err:.2e} exact 7/7)"
     );
     Ok(())
 }

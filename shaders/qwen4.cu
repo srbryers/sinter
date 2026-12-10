@@ -3757,8 +3757,9 @@ __global__ void q4_smallb_f16_gemm(
     }
 }
 
-// Coalesced 0-Bank-Conflict Small-Batch Grouped MoE Gate + Up + SwiGLU (T <= 8 -> avg t_cnt ~1.2..1.8!)
-// Grid: ((Q4_MOE_I + 7) / 8, max_tiles, 1), Block: (256, 1, 1)
+// Tensor Core m16n8k16 2-Warp (32 rows/block) Coalesced-128B Grouped MoE Gate + Up + SwiGLU!
+// Grid: ((Q4_MOE_I + 31) / 32, max_tiles, 1), Block: (64, 1, 1) — 8.7 KB smem, 0 spills!
+// Shares s_x2[8][128] across sw_gate and sw_up and reuses warp-private s_w/s_sb buffers.
 __global__ void q4_smallb_moe_gu(
     Q4Mat sw_gate,
     Q4Mat sw_up,
@@ -3772,111 +3773,138 @@ __global__ void q4_smallb_moe_gu(
 ) {
     const unsigned int tile_idx = blockIdx.y;
     if (tile_idx >= *num_tiles_ptr) return;
-    const unsigned int warp = threadIdx.x >> 5;
-    const unsigned int lane = threadIdx.x & 31;
-    const unsigned int gn = blockIdx.x * 8U + warp;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;   // 0..1
+    const unsigned int lane = tid & 31;
+    const unsigned int gid = lane >> 2;   // 0..7
+    const unsigned int tid4 = lane & 3;   // 0..3
+    const unsigned int qw = lane >> 3;    // 0..3
+    const unsigned int ql = lane & 7;     // 0..7
+
     const unsigned int eid = tile_exp[tile_idx];
     const unsigned int t_off = tile_off[tile_idx];
     const unsigned int t_cnt = tile_cnt[tile_idx]; // 1..8 when T <= 8
-    const unsigned int words_per_row = Q4_H >> 3;
-    const unsigned int groups_per_row = Q4_H >> 6;
-    const unsigned int gl = lane >> 3;
+    const unsigned int m_base = blockIdx.x * 32U + warp * 16U;
+    const unsigned int u4_per_row = Q4_H >> 5;
+    const unsigned int grp_per_row = Q4_H >> 6;
 
-    __shared__ float s_x[8][8][32];
-    const unsigned int tok_id = (warp < t_cnt) ? sorted_toks[t_off + warp] : 0U;
+    __shared__ unsigned int s_x2[8][128];   // 4,096 B (shared by gate & up)
+    __shared__ uint4 s_w[2][16][8];         // 4,096 B (warp-private, reused for up)
+    __shared__ unsigned int s_sb[2][16][4]; //   512 B (warp-private, reused for up)
 
-    const bool valid_row = (gn < Q4_MOE_I);
-    const size_t erow = (size_t)eid * Q4_MOE_I + gn;
-    const unsigned int* gw_row = valid_row ? (reinterpret_cast<const unsigned int*>(sw_gate.w_u4) + erow * words_per_row) : nullptr;
-    const unsigned int* gsb_row = valid_row ? (sw_gate.sb_bf16 + erow * groups_per_row) : nullptr;
-    const unsigned int* uw_row = valid_row ? (reinterpret_cast<const unsigned int*>(sw_up.w_u4) + erow * words_per_row) : nullptr;
-    const unsigned int* usb_row = valid_row ? (sw_up.sb_bf16 + erow * groups_per_row) : nullptr;
-
-    float acc_g[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float acc_u[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const half2 magic = __floats2half2_rn(1024.0f, 1024.0f);
+    float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+    float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
 
     for (unsigned int k0 = 0; k0 < Q4_H; k0 += 256U) {
         const unsigned int k_step = (Q4_H - k0 < 256U) ? (Q4_H - k0) : 256U;
-        if (warp < t_cnt && lane * 8U < k_step) {
-            const float* xp = x_in + (size_t)tok_id * Q4_H + k0 + lane * 8U;
-            float4 f0 = __ldg(reinterpret_cast<const float4*>(xp));
-            float4 f1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
-            s_x[warp][0][lane] = f0.x; s_x[warp][1][lane] = f0.y;
-            s_x[warp][2][lane] = f0.z; s_x[warp][3][lane] = f0.w;
-            s_x[warp][4][lane] = f1.x; s_x[warp][5][lane] = f1.y;
-            s_x[warp][6][lane] = f1.z; s_x[warp][7][lane] = f1.w;
+        const unsigned int n_grp = k_step >> 6;
+
+        for (unsigned int r = warp; r < 8U; r += 2U) {
+            if (r < t_cnt && lane * 8U < k_step) {
+                const unsigned int tok_id = sorted_toks[t_off + r];
+                const float* xp = x_in + (size_t)tok_id * Q4_H + k0 + lane * 8U;
+                float4 f0 = __ldg(reinterpret_cast<const float4*>(xp));
+                float4 f1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+                half2 h0 = __floats2half2_rn(q4_clamp_f16(f0.x), q4_clamp_f16(f0.y));
+                half2 h1 = __floats2half2_rn(q4_clamp_f16(f0.z), q4_clamp_f16(f0.w));
+                half2 h2 = __floats2half2_rn(q4_clamp_f16(f1.x), q4_clamp_f16(f1.y));
+                half2 h3 = __floats2half2_rn(q4_clamp_f16(f1.z), q4_clamp_f16(f1.w));
+                s_x2[r][lane * 4U + 0] = *reinterpret_cast<const unsigned int*>(&h0);
+                s_x2[r][lane * 4U + 1] = *reinterpret_cast<const unsigned int*>(&h1);
+                s_x2[r][lane * 4U + 2] = *reinterpret_cast<const unsigned int*>(&h2);
+                s_x2[r][lane * 4U + 3] = *reinterpret_cast<const unsigned int*>(&h3);
+            } else if (lane * 8U < k_step) {
+                s_x2[r][lane * 4U + 0] = 0U; s_x2[r][lane * 4U + 1] = 0U;
+                s_x2[r][lane * 4U + 2] = 0U; s_x2[r][lane * 4U + 3] = 0U;
+            }
+        }
+
+        // 1. Load sw_gate weights (128B coalesced) and run MMA -> (g0..g3)
+        #pragma unroll
+        for (unsigned int rs = 0; rs < 16U; rs += 4U) {
+            unsigned int row = m_base + rs + qw;
+            if (row < Q4_MOE_I && ((k0 >> 5) + ql) < u4_per_row) {
+                size_t erow = (size_t)eid * Q4_MOE_I + row;
+                s_w[warp][rs + qw][ql] = __ldg(sw_gate.w_u4 + erow * u4_per_row + (k0 >> 5) + ql);
+                if (ql < n_grp) s_sb[warp][rs + qw][ql] = __ldg(sw_gate.sb_bf16 + erow * grp_per_row + (k0 >> 6) + ql);
+            } else {
+                s_w[warp][rs + qw][ql] = make_uint4(0, 0, 0, 0);
+                if (ql < 4U) s_sb[warp][rs + qw][ql] = 0U;
+            }
         }
         __syncthreads();
 
-        if (valid_row) {
-            float gsc = 0.f, gbi = 0.f, usc = 0.f, ubi = 0.f;
-            if (lane < (k_step >> 6)) {
-                float2 gsb = unpack_bf16_sb(__ldg(gsb_row + (k0 >> 6) + lane));
-                float2 usb = unpack_bf16_sb(__ldg(usb_row + (k0 >> 6) + lane));
-                gsc = gsb.x; gbi = gsb.y;
-                usc = usb.x; ubi = usb.y;
+        const unsigned int sh = tid4 * 8U;
+        const unsigned int* rw0 = reinterpret_cast<const unsigned int*>(&s_w[warp][gid][0]);
+        const unsigned int* rw1 = reinterpret_cast<const unsigned int*>(&s_w[warp][gid + 8U][0]);
+
+        for (unsigned int g = 0; g < n_grp; ++g) {
+            float2 s0 = unpack_bf16_sb(s_sb[warp][gid][g]);
+            float2 s1 = unpack_bf16_sb(s_sb[warp][gid + 8U][g]);
+            half2 sc0 = __floats2half2_rn(s0.x, s0.x), bi0 = __floats2half2_rn(s0.y, s0.y);
+            half2 sc1 = __floats2half2_rn(s1.x, s1.x), bi1 = __floats2half2_rn(s1.y, s1.y);
+            #pragma unroll
+            for (unsigned int s = 0; s < 4U; ++s) {
+                unsigned int a0 = q4_nib2_to_h2(rw0[g * 8U + s * 2U], sh, magic, sc0, bi0);
+                unsigned int a1 = q4_nib2_to_h2(rw1[g * 8U + s * 2U], sh, magic, sc1, bi1);
+                unsigned int a2 = q4_nib2_to_h2(rw0[g * 8U + s * 2U + 1U], sh, magic, sc0, bi0);
+                unsigned int a3 = q4_nib2_to_h2(rw1[g * 8U + s * 2U + 1U], sh, magic, sc1, bi1);
+                unsigned int k2_off = g * 32U + s * 8U;
+                unsigned int b0 = s_x2[gid][k2_off + tid4];
+                unsigned int b1 = s_x2[gid][k2_off + 4U + tid4];
+                q4_mma_m16n8k16_f32_f16(g0, g1, g2, g3, a0, a1, a2, a3, b0, b1);
             }
-            gsc = __shfl_sync(0xffffffffU, gsc, gl);
-            gbi = __shfl_sync(0xffffffffU, gbi, gl);
-            usc = __shfl_sync(0xffffffffU, usc, gl);
-            ubi = __shfl_sync(0xffffffffU, ubi, gl);
-            if (lane < (k_step >> 3)) {
-                unsigned int gw = __ldg(gw_row + (k0 >> 3) + lane);
-                unsigned int uw = __ldg(uw_row + (k0 >> 3) + lane);
-                const half2 magic = __floats2half2_rn(1024.0f, 1024.0f);
-                unsigned int g0b = (gw & 0x000F000FU) | 0x64006400U;
-                unsigned int g1b = ((gw >> 4) & 0x000F000FU) | 0x64006400U;
-                unsigned int g2b = ((gw >> 8) & 0x000F000FU) | 0x64006400U;
-                unsigned int g3b = ((gw >> 12) & 0x000F000FU) | 0x64006400U;
-                float2 dg0 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&g0b), magic));
-                float2 dg1 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&g1b), magic));
-                float2 dg2 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&g2b), magic));
-                float2 dg3 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&g3b), magic));
-                float wg0 = fmaf(dg0.x, gsc, gbi), wg1 = fmaf(dg1.x, gsc, gbi), wg2 = fmaf(dg2.x, gsc, gbi), wg3 = fmaf(dg3.x, gsc, gbi);
-                float wg4 = fmaf(dg0.y, gsc, gbi), wg5 = fmaf(dg1.y, gsc, gbi), wg6 = fmaf(dg2.y, gsc, gbi), wg7 = fmaf(dg3.y, gsc, gbi);
-                unsigned int u0b = (uw & 0x000F000FU) | 0x64006400U;
-                unsigned int u1b = ((uw >> 4) & 0x000F000FU) | 0x64006400U;
-                unsigned int u2b = ((uw >> 8) & 0x000F000FU) | 0x64006400U;
-                unsigned int u3b = ((uw >> 12) & 0x000F000FU) | 0x64006400U;
-                float2 du0 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&u0b), magic));
-                float2 du1 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&u1b), magic));
-                float2 du2 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&u2b), magic));
-                float2 du3 = __half22float2(__hsub2(*reinterpret_cast<const half2*>(&u3b), magic));
-                float wu0 = fmaf(du0.x, usc, ubi), wu1 = fmaf(du1.x, usc, ubi), wu2 = fmaf(du2.x, usc, ubi), wu3 = fmaf(du3.x, usc, ubi);
-                float wu4 = fmaf(du0.y, usc, ubi), wu5 = fmaf(du1.y, usc, ubi), wu6 = fmaf(du2.y, usc, ubi), wu7 = fmaf(du3.y, usc, ubi);
-                #pragma unroll
-                for (unsigned int r = 0; r < 8U; ++r) {
-                    if (r < t_cnt) {
-                        float ag = acc_g[r], au = acc_u[r];
-                        float x0 = s_x[r][0][lane], x1 = s_x[r][1][lane], x2 = s_x[r][2][lane], x3 = s_x[r][3][lane];
-                        float x4 = s_x[r][4][lane], x5 = s_x[r][5][lane], x6 = s_x[r][6][lane], x7 = s_x[r][7][lane];
-                        ag = fmaf(wg0, x0, ag); au = fmaf(wu0, x0, au);
-                        ag = fmaf(wg1, x1, ag); au = fmaf(wu1, x1, au);
-                        ag = fmaf(wg2, x2, ag); au = fmaf(wu2, x2, au);
-                        ag = fmaf(wg3, x3, ag); au = fmaf(wu3, x3, au);
-                        ag = fmaf(wg4, x4, ag); au = fmaf(wu4, x4, au);
-                        ag = fmaf(wg5, x5, ag); au = fmaf(wu5, x5, au);
-                        ag = fmaf(wg6, x6, ag); au = fmaf(wu6, x6, au);
-                        ag = fmaf(wg7, x7, ag); au = fmaf(wu7, x7, au);
-                        acc_g[r] = ag; acc_u[r] = au;
-                    }
-                }
+        }
+        __syncwarp();
+
+        // 2. Load sw_up weights into warp-private s_w/s_sb and run MMA -> (u0..u3)
+        #pragma unroll
+        for (unsigned int rs = 0; rs < 16U; rs += 4U) {
+            unsigned int row = m_base + rs + qw;
+            if (row < Q4_MOE_I && ((k0 >> 5) + ql) < u4_per_row) {
+                size_t erow = (size_t)eid * Q4_MOE_I + row;
+                s_w[warp][rs + qw][ql] = __ldg(sw_up.w_u4 + erow * u4_per_row + (k0 >> 5) + ql);
+                if (ql < n_grp) s_sb[warp][rs + qw][ql] = __ldg(sw_up.sb_bf16 + erow * grp_per_row + (k0 >> 6) + ql);
+            } else {
+                s_w[warp][rs + qw][ql] = make_uint4(0, 0, 0, 0);
+                if (ql < 4U) s_sb[warp][rs + qw][ql] = 0U;
+            }
+        }
+        __syncwarp();
+
+        for (unsigned int g = 0; g < n_grp; ++g) {
+            float2 s0 = unpack_bf16_sb(s_sb[warp][gid][g]);
+            float2 s1 = unpack_bf16_sb(s_sb[warp][gid + 8U][g]);
+            half2 sc0 = __floats2half2_rn(s0.x, s0.x), bi0 = __floats2half2_rn(s0.y, s0.y);
+            half2 sc1 = __floats2half2_rn(s1.x, s1.x), bi1 = __floats2half2_rn(s1.y, s1.y);
+            #pragma unroll
+            for (unsigned int s = 0; s < 4U; ++s) {
+                unsigned int a0 = q4_nib2_to_h2(rw0[g * 8U + s * 2U], sh, magic, sc0, bi0);
+                unsigned int a1 = q4_nib2_to_h2(rw1[g * 8U + s * 2U], sh, magic, sc1, bi1);
+                unsigned int a2 = q4_nib2_to_h2(rw0[g * 8U + s * 2U + 1U], sh, magic, sc0, bi0);
+                unsigned int a3 = q4_nib2_to_h2(rw1[g * 8U + s * 2U + 1U], sh, magic, sc1, bi1);
+                unsigned int k2_off = g * 32U + s * 8U;
+                unsigned int b0 = s_x2[gid][k2_off + tid4];
+                unsigned int b1 = s_x2[gid][k2_off + 4U + tid4];
+                q4_mma_m16n8k16_f32_f16(u0, u1, u2, u3, a0, a1, a2, a3, b0, b1);
             }
         }
         __syncthreads();
     }
 
-    if (valid_row) {
-        #pragma unroll
-        for (unsigned int r = 0; r < 8U; ++r) {
-            if (r < t_cnt) {
-                float gv = warp_sum_f32(acc_g[r]);
-                float uv = warp_sum_f32(acc_u[r]);
-                if (lane == 0) {
-                    inter_routed[(size_t)(t_off + r) * Q4_MOE_I + gn] = silu_f32(gv) * uv;
-                }
-            }
-        }
+    const unsigned int r0 = m_base + gid;
+    const unsigned int r1 = m_base + gid + 8U;
+    const unsigned int t0 = tid4 * 2U;
+    const unsigned int t1 = t0 + 1U;
+    if (r0 < Q4_MOE_I) {
+        if (t0 < t_cnt) inter_routed[(size_t)(t_off + t0) * Q4_MOE_I + r0] = silu_f32(g0) * u0;
+        if (t1 < t_cnt) inter_routed[(size_t)(t_off + t1) * Q4_MOE_I + r0] = silu_f32(g1) * u1;
+    }
+    if (r1 < Q4_MOE_I) {
+        if (t0 < t_cnt) inter_routed[(size_t)(t_off + t0) * Q4_MOE_I + r1] = silu_f32(g2) * u2;
+        if (t1 < t_cnt) inter_routed[(size_t)(t_off + t1) * Q4_MOE_I + r1] = silu_f32(g3) * u3;
     }
 }
 

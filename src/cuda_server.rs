@@ -38,7 +38,7 @@ use crate::cuda_dflash2::{Dflash2CudaSnapshot, Dflash2CudaState};
 use crate::cuda_qwen4::{QWEN4_CUDA_MAX_SLOTS, QWEN4_CUDA_MAX_SPEC_B, Qwen4CudaEngine, Qwen4CudaSnapshot};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::schema_guard::ToolCallGuard;
-use crate::speculate::{RequestDrafter, SessionNgramBank};
+use crate::speculate::{CudaDflashController, RequestDrafter, SessionNgramBank};
 use crate::tokenizer::{
     ChatFormat, ChatMessage, ChatTemplateOptions, QwenTokenizer, StreamTextSplitter,
     apply_chat_template, detect_chat_format, detect_thinking_default,
@@ -508,7 +508,18 @@ fn run_cuda_gpu_worker(
     let mut session_ngrams = SessionNgramBank::new();
     let mut active: Vec<ActiveCudaSlot> = Vec::with_capacity(max_batch);
     let mut df_valid_slot0 = false;
+    let mut df_ctrl = match &mut eng {
+        CudaEngine::Qwen4(q4) => {
+            let taps = dflash.as_ref().map(|d| d.cfg.tap_layers_u32());
+            if let Err(e) = q4.warmup_spec_graphs(taps) {
+                eprintln!("[sinter-cuda] warning: spec graph warmup skipped: {e}");
+            }
+            CudaDflashController::for_cuda_device(&q4.ctx.summary.name, q4.ctx.summary.sm_count)
+        }
+        CudaEngine::Dense(_) => CudaDflashController::new(),
+    };
     let mut draft_buf: Vec<u32> = Vec::with_capacity(QWEN4_CUDA_MAX_SPEC_B);
+    let mut df_confs_buf: Vec<f32> = Vec::with_capacity(QWEN4_CUDA_MAX_SPEC_B);
     let eos_ids = eng.eos_ids().to_vec();
     let max_seq = eng.max_seq();
 
@@ -519,6 +530,7 @@ fn run_cuda_gpu_worker(
             if let Some(slot) = prefill_job_into_slot(
                 &mut eng, &mut dflash, &mut df_valid_slot0, &mut prefix_cache, &tokenizer, 0, job,
             ) {
+                df_ctrl.reset_for_request();
                 active.push(slot);
             }
         }
@@ -533,6 +545,9 @@ fn run_cuda_gpu_worker(
                     if let Some(slot) = prefill_job_into_slot(
                         &mut eng, &mut dflash, &mut df_valid_slot0, &mut prefix_cache, &tokenizer, free_slot, job,
                     ) {
+                        if free_slot == 0 {
+                            df_ctrl.reset_for_request();
+                        }
                         active.push(slot);
                     }
                 }
@@ -631,45 +646,42 @@ fn run_cuda_gpu_worker(
                 let need_guard = slot.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
 
                 let mut used_ngram = false;
+                let mut used_dflash = false;
+                let mut step_draft_ms = 0.0f64;
                 draft_buf.clear();
+                df_confs_buf.clear();
                 if max_draft > 0 && !need_guard {
                     let use_df = dflash.is_some() && df_valid_slot0;
                     let n_ng = slot.drafter.propose(&session_ngrams, max_draft, use_df, &eos_ids, &mut draft_buf);
                     if n_ng > 0 {
                         used_ngram = true;
-                    } else if use_df {
+                    } else if use_df && df_ctrl.should_draft() {
                         let df = dflash.as_mut().unwrap();
                         if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, cur_tok, slot.pos as u32, None) {
-                            let mut cum_p = 1.0f32;
-                            let mut exp_toks = 1.0f32;
-                            let mut cand_k = Vec::with_capacity(max_draft);
-                            for (i, &dt) in df_toks.iter().take(max_draft).enumerate() {
-                                if eos_ids.contains(&dt) {
-                                    break;
-                                }
-                                let p = confs.get(i).copied().unwrap_or(0.5);
-                                cum_p *= p;
-                                if i >= 3 && cum_p < 0.12 {
-                                    break;
-                                }
-                                exp_toks += cum_p;
-                                cand_k.push(dt);
+                            used_dflash = true;
+                            step_draft_ms = df.last_draft_ms;
+                            let mut eff_k = 0usize;
+                            while eff_k < max_draft.min(df_toks.len()) && !eos_ids.contains(&df_toks[eff_k]) {
+                                eff_k += 1;
                             }
-                            // Only dispatch batched MoE verify when expected gain beats B=1 cooperative megakernel
-                            if exp_toks >= 2.6 && !cand_k.is_empty() {
-                                draft_buf.extend_from_slice(&cand_k);
+                            let k_use = df_ctrl.choose_k(&confs[..eff_k], eff_k);
+                            if k_use > 0 {
+                                draft_buf.extend_from_slice(&df_toks[..k_use]);
+                                df_confs_buf.extend_from_slice(&confs[..k_use]);
                             }
                         }
                     }
                 }
 
                 if !draft_buf.is_empty() {
-                    let mut cand = Vec::with_capacity(1 + draft_buf.len());
+                    let k_use = draft_buf.len();
+                    let mut cand = Vec::with_capacity(1 + k_use);
                     cand.push(cur_tok);
                     cand.extend_from_slice(&draft_buf);
                     let use_df = dflash.is_some() && df_valid_slot0;
                     q4.set_df_tap_layers(if use_df { dflash.as_ref().map(|d| d.cfg.tap_layers_u32()) } else { None });
 
+                    let t_ver = Instant::now();
                     let argmaxes = match q4.verify_spec_linear(&cand, slot.pos) {
                         Ok(v) => v,
                         Err(e) => {
@@ -678,6 +690,7 @@ fn run_cuda_gpu_worker(
                             continue;
                         }
                     };
+                    let step_verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
 
                     // Lossless verification across draft_buf[0..draft_buf.len()]
                     let mut accepted_extra: Vec<u32> = Vec::with_capacity(draft_buf.len());
@@ -748,6 +761,7 @@ fn run_cuda_gpu_worker(
                     };
 
                     // Commit `1 + n_acc_draft` tokens (cur_tok + accepted_extra) cleanly into DeltaNet/PLE/QSA + DFlash2!
+                    let t_com = Instant::now();
                     let n_commit = 1 + n_acc_draft;
                     if let Err(e) = q4.commit_spec_linear(&cand[..n_commit], slot.pos) {
                         let done = active.remove(0);
@@ -762,6 +776,12 @@ fn run_cuda_gpu_worker(
                             continue;
                         }
                         df.observe_tokens(&cand[..n_commit]);
+                    }
+                    let step_commit_ms = t_com.elapsed().as_secs_f64() * 1000.0;
+                    if used_dflash {
+                        df_ctrl.observe_verify(k_use, n_acc_draft, &df_confs_buf, step_draft_ms, step_verify_ms, step_commit_ms);
+                    } else if used_ngram {
+                        df_ctrl.observe_lookup_verify(k_use, n_acc_draft, step_verify_ms, step_commit_ms);
                     }
                     slot.pos += n_commit;
 
@@ -783,6 +803,7 @@ fn run_cuda_gpu_worker(
                     // Fast B=1 persistent cooperative megakernel!
                     let use_df = dflash.is_some() && df_valid_slot0;
                     q4.set_df_tap_layers(if use_df { dflash.as_ref().map(|d| d.cfg.tap_layers_u32()) } else { None });
+                    let t_b1 = Instant::now();
                     match q4.forward_token(cur_tok, slot.pos, true) {
                         Ok(argmax) => {
                             if use_df {
@@ -793,6 +814,10 @@ fn run_cuda_gpu_worker(
                                     continue;
                                 }
                                 df.observe_tokens(&[cur_tok]);
+                            }
+                            let step_b1_ms = t_b1.elapsed().as_secs_f64() * 1000.0;
+                            if use_df {
+                                df_ctrl.observe_b1(step_b1_ms, step_draft_ms, used_dflash);
                             }
                             slot.pos += 1;
                             let need_g = slot.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
@@ -2759,10 +2784,12 @@ pub fn run_cuda_bench_qwen4(
             eng.lm_head_q4_ptrs(),
         )?;
         eng.set_df_tap_layers(Some(df.cfg.tap_layers_u32()));
+        eng.warmup_spec_graphs(Some(df.cfg.tap_layers_u32()))?;
         df.reset()?;
         df.prepare_vocab(&prompt_ids, &eng.cfg.eos_token_ids);
 
-        // 2a. Prose prompt (adaptive expected-acceptance gated DFlash2 + greedy exact match!)
+        // 2a. Prose prompt (adaptive Bellman verify-width + cooldown DFlash2 + greedy exact match!)
+        let mut df_ctrl = CudaDflashController::for_cuda_device(&eng.ctx.summary.name, eng.ctx.summary.sm_count);
         let mut cur_tok = eng.forward_tokens_with_taps(
             &prompt_ids,
             0,
@@ -2772,7 +2799,10 @@ pub fn run_cuda_bench_qwen4(
         let mut spec_ids = Vec::with_capacity(128);
         let mut sp_pos = prompt_ids.len();
         let mut verify_rounds = 0usize;
-        let mut b1_rounds = 0usize;
+        let mut verify_b_sum = 0usize;
+        let mut probe_b1_rounds = 0usize;
+        let mut skip_b1_rounds = 0usize;
+        let mut draft_calls = 0usize;
         let mut total_draft_ms = 0.0f64;
         let mut total_verify_ms = 0.0f64;
         let mut total_commit_ms = 0.0f64;
@@ -2784,33 +2814,46 @@ pub fn run_cuda_bench_qwen4(
             let rem = 128usize.saturating_sub(spec_ids.len());
             if rem == 0 { break; }
             let max_d = (QWEN4_CUDA_MAX_SPEC_B - 1).min(rem);
-            let (drafts, confs) = df.draft_with_conf(&eng.ctx, cur_tok, sp_pos as u32, None)?;
-            total_draft_ms += df.last_draft_ms;
-            let mut cand = Vec::with_capacity(1 + max_d);
-            cand.push(cur_tok);
-            let mut cum_p = 1.0f32;
-            let mut exp_toks = 1.0f32;
-            for (i, &dt) in drafts.iter().take(max_d).enumerate() {
-                if eng.cfg.is_eos(dt) { break; }
-                let p = confs.get(i).copied().unwrap_or(0.5);
-                cum_p *= p;
-                if i >= 3 && cum_p < 0.12 { break; }
-                exp_toks += cum_p;
-                cand.push(dt);
-            }
-            if exp_toks < 2.6 || cand.len() < 2 {
+            if !df_ctrl.should_draft() {
+                let tb1 = Instant::now();
                 let next_b1 = eng.forward_token(cur_tok, sp_pos, true)?;
                 df.commit_taps(&eng.ctx, eng.df_taps_buf(), 0, 1, sp_pos as u32)?;
                 df.observe_tokens(&[cur_tok]);
+                df_ctrl.observe_b1(tb1.elapsed().as_secs_f64() * 1000.0, 0.0, false);
                 sp_pos += 1;
-                b1_rounds += 1;
+                skip_b1_rounds += 1;
                 cur_tok = next_b1;
                 continue;
             }
+            let (drafts, confs) = df.draft_with_conf(&eng.ctx, cur_tok, sp_pos as u32, None)?;
+            let step_draft_ms = df.last_draft_ms;
+            total_draft_ms += step_draft_ms;
+            draft_calls += 1;
+            let mut eff_k = 0usize;
+            while eff_k < max_d.min(drafts.len()) && !eng.cfg.is_eos(drafts[eff_k]) {
+                eff_k += 1;
+            }
+            let k_use = df_ctrl.choose_k(&confs[..eff_k], eff_k);
+            if k_use == 0 {
+                let tb1 = Instant::now();
+                let next_b1 = eng.forward_token(cur_tok, sp_pos, true)?;
+                df.commit_taps(&eng.ctx, eng.df_taps_buf(), 0, 1, sp_pos as u32)?;
+                df.observe_tokens(&[cur_tok]);
+                df_ctrl.observe_b1(tb1.elapsed().as_secs_f64() * 1000.0, step_draft_ms, true);
+                sp_pos += 1;
+                probe_b1_rounds += 1;
+                cur_tok = next_b1;
+                continue;
+            }
+            let mut cand = Vec::with_capacity(1 + k_use);
+            cand.push(cur_tok);
+            cand.extend_from_slice(&drafts[..k_use]);
             let tv = Instant::now();
             let argm = eng.verify_spec_linear(&cand, sp_pos)?;
-            total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+            let step_verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
+            total_verify_ms += step_verify_ms;
             verify_rounds += 1;
+            verify_b_sum += cand.len();
 
             let mut n_acc = 0usize;
             let mut next_after = None;
@@ -2828,7 +2871,9 @@ pub fn run_cuda_bench_qwen4(
             eng.commit_spec_linear(&cand[..n_commit], sp_pos)?;
             df.commit_taps(&eng.ctx, eng.df_taps_buf(), 0, n_commit, sp_pos as u32)?;
             df.observe_tokens(&cand[..n_commit]);
-            total_commit_ms += tc.elapsed().as_secs_f64() * 1000.0;
+            let step_commit_ms = tc.elapsed().as_secs_f64() * 1000.0;
+            total_commit_ms += step_commit_ms;
+            df_ctrl.observe_verify(k_use, n_acc, &confs[..k_use], step_draft_ms, step_verify_ms, step_commit_ms);
             sp_pos += n_commit;
 
             for &atok in &cand[1..n_commit] {
@@ -2839,19 +2884,23 @@ pub fn run_cuda_bench_qwen4(
         }
         let spec_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
         let spec_tok_s = spec_ids.len() as f64 / (spec_ms / 1000.0);
+        let b1_rounds = probe_b1_rounds + skip_b1_rounds;
         let al = spec_ids.len() as f64 / (verify_rounds + b1_rounds).max(1) as f64;
+        let avg_b = verify_b_sum as f64 / verify_rounds.max(1) as f64;
         let exact_match = spec_ids == base_ids;
         let first_diff = spec_ids.iter().zip(base_ids.iter()).position(|(a, b)| a != b);
         println!(
-            "  DFlash2 Prose: {} tok in {:.1} ms ({:.1} tok/s, {:.2}x vs B=1) | AL={:.2} (verify={verify_rounds} b1={b1_rounds}) | draft={:.2}ms verify={:.2}ms commit={:.2}ms | greedy_exact={exact_match} (first_diff={first_diff:?})",
+            "  DFlash2 Prose: {} tok in {:.1} ms ({:.1} tok/s, {:.2}x vs B=1) | AL={:.2} (verify={verify_rounds} avgB={avg_b:.2} probe_b1={probe_b1_rounds} skip_b1={skip_b1_rounds}) | draft={:.2}ms verify={:.2}ms commit={:.2}ms cal={:.2} | greedy_exact={exact_match} (first_diff={first_diff:?})",
             spec_ids.len(), spec_ms, spec_tok_s, spec_tok_s / decode_tok_s.max(1e-6),
             al,
-            total_draft_ms / (verify_rounds + b1_rounds).max(1) as f64,
+            total_draft_ms / draft_calls.max(1) as f64,
             total_verify_ms / verify_rounds.max(1) as f64,
             total_commit_ms / verify_rounds.max(1) as f64,
+            df_ctrl.conf_cal(),
         );
 
         // 2b. Coding/Refactoring prompt (DFlash2 + PromptLookup hybrid!)
+        df_ctrl.reset_for_request();
         let code_msgs = vec![ChatMessage {
             role: "user".into(),
             content: Some(json!("Refactor this Rust function to add `max_retries: usize` and return `Result<String, String>` while keeping the exact struct and field names:\n```rust\npub struct HttpConfig {\n    pub endpoint_url: String,\n    pub timeout_ms: u64,\n    pub auth_bearer_token: Option<String>,\n    pub user_agent: String,\n}\n\npub fn build_request_headers(cfg: &HttpConfig) -> Vec<(String, String)> {\n    let mut headers = Vec::new();\n    headers.push((\"User-Agent\".to_string(), cfg.user_agent.clone()));\n    headers.push((\"Accept\".to_string(), \"application/json\".to_string()));\n    if let Some(ref token) = cfg.auth_bearer_token {\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {token}\")));\n    }\n    headers\n}\n```")),
@@ -2884,7 +2933,14 @@ pub fn run_cuda_bench_qwen4(
         let mut c_drafter = RequestDrafter::new(&code_ids);
         let c_sess = SessionNgramBank::new();
         let mut c_dbuf = Vec::with_capacity(8);
+        let mut c_confs = Vec::with_capacity(8);
         let mut c_rounds = 0usize;
+        let mut c_ng_rounds = 0usize;
+        let mut c_df_rounds = 0usize;
+        let mut c_probe_b1 = 0usize;
+        let mut c_skip_b1 = 0usize;
+        let mut c_ver_b_sum = 0usize;
+        let mut c_ver_ms = 0.0f64;
         let t_code = Instant::now();
         while c_out.len() < 192 {
             if eng.cfg.is_eos(c_tok) { break; }
@@ -2894,48 +2950,67 @@ pub fn run_cuda_bench_qwen4(
             if rem == 0 { break; }
             let max_d = (QWEN4_CUDA_MAX_SPEC_B - 1).min(rem);
             c_dbuf.clear();
+            c_confs.clear();
+            let mut used_df = false;
+            let mut step_df_ms = 0.0f64;
             let n_ng = c_drafter.propose(&c_sess, max_d, true, &eng.cfg.eos_token_ids, &mut c_dbuf);
-            if n_ng == 0 {
+            if n_ng == 0 && df_ctrl.should_draft() {
                 let (drafts, confs) = df.draft_with_conf(&eng.ctx, c_tok, c_pos as u32, None)?;
-                let mut cum_p = 1.0f32;
-                let mut exp_toks = 1.0f32;
-                let mut tmp = Vec::with_capacity(max_d);
-                for (i, &dt) in drafts.iter().take(max_d).enumerate() {
-                    if eng.cfg.is_eos(dt) { break; }
-                    let p = confs.get(i).copied().unwrap_or(0.5);
-                    cum_p *= p;
-                    if i >= 3 && cum_p < 0.12 { break; }
-                    exp_toks += cum_p;
-                    tmp.push(dt);
+                used_df = true;
+                step_df_ms = df.last_draft_ms;
+                let mut eff_k = 0usize;
+                while eff_k < max_d.min(drafts.len()) && !eng.cfg.is_eos(drafts[eff_k]) {
+                    eff_k += 1;
                 }
-                if exp_toks >= 2.6 {
-                    c_dbuf.extend_from_slice(&tmp);
+                let k_use = df_ctrl.choose_k(&confs[..eff_k], eff_k);
+                if k_use > 0 {
+                    c_dbuf.extend_from_slice(&drafts[..k_use]);
+                    c_confs.extend_from_slice(&confs[..k_use]);
                 }
             }
             if c_dbuf.is_empty() {
+                let tb1 = Instant::now();
                 let nxt = eng.forward_token(c_tok, c_pos, true)?;
                 df.commit_taps(&eng.ctx, eng.df_taps_buf(), 0, 1, c_pos as u32)?;
                 df.observe_tokens(&[c_tok]);
+                df_ctrl.observe_b1(tb1.elapsed().as_secs_f64() * 1000.0, step_df_ms, used_df);
+                if used_df { c_probe_b1 += 1; } else { c_skip_b1 += 1; }
                 c_pos += 1;
                 c_rounds += 1;
                 c_tok = nxt;
                 continue;
             }
-            let mut cand = Vec::with_capacity(1 + c_dbuf.len());
+            let k_use = c_dbuf.len();
+            let mut cand = Vec::with_capacity(1 + k_use);
             cand.push(c_tok);
             cand.extend_from_slice(&c_dbuf);
+            let tv = Instant::now();
             let argm = eng.verify_spec_linear(&cand, c_pos)?;
+            let step_ver_ms = tv.elapsed().as_secs_f64() * 1000.0;
+            c_ver_ms += step_ver_ms;
+            c_ver_b_sum += cand.len();
+            if used_df { c_df_rounds += 1; } else { c_ng_rounds += 1; }
             c_rounds += 1;
             let mut n_acc = 0usize;
             let mut next_after = None;
             for (di, &dt) in cand[1..].iter().enumerate() {
                 if argm[di] == dt { n_acc += 1; } else { next_after = Some(argm[di]); break; }
             }
+            if n_ng > 0 {
+                c_drafter.record_outcome(k_use, n_acc);
+            }
             let final_next = next_after.unwrap_or(argm[n_acc]);
+            let tc = Instant::now();
             let n_commit = 1 + n_acc;
             eng.commit_spec_linear(&cand[..n_commit], c_pos)?;
             df.commit_taps(&eng.ctx, eng.df_taps_buf(), 0, n_commit, c_pos as u32)?;
             df.observe_tokens(&cand[..n_commit]);
+            let step_com_ms = tc.elapsed().as_secs_f64() * 1000.0;
+            if used_df {
+                df_ctrl.observe_verify(k_use, n_acc, &c_confs, step_df_ms, step_ver_ms, step_com_ms);
+            } else {
+                df_ctrl.observe_lookup_verify(k_use, n_acc, step_ver_ms, step_com_ms);
+            }
             c_pos += n_commit;
             for &atok in &cand[1..n_commit] {
                 if eng.cfg.is_eos(atok) || c_out.len() >= 192 { break; }
@@ -2946,10 +3021,14 @@ pub fn run_cuda_bench_qwen4(
         }
         let code_ms = t_code.elapsed().as_secs_f64() * 1000.0;
         let code_tok_s = c_out.len() as f64 / (code_ms / 1000.0);
+        let c_ver_tot = (c_ng_rounds + c_df_rounds).max(1);
         println!(
-            "  DFlash2+Ngram Code: {} tok in {:.1} ms ({:.1} tok/s, {:.2}x vs B=1) | AL={:.2} tok/step ({c_rounds} rounds)",
+            "  DFlash2+Ngram Code: {} tok in {:.1} ms ({:.1} tok/s, {:.2}x vs B=1) | AL={:.2} (ng={c_ng_rounds} df={c_df_rounds} avgB={:.2} probe_b1={c_probe_b1} skip_b1={c_skip_b1}) | verify={:.2}ms cal={:.2}",
             c_out.len(), code_ms, code_tok_s, code_tok_s / decode_tok_s.max(1e-6),
             c_out.len() as f64 / c_rounds.max(1) as f64,
+            c_ver_b_sum as f64 / c_ver_tot as f64,
+            c_ver_ms / c_ver_tot as f64,
+            df_ctrl.conf_cal(),
         );
         eng.set_df_tap_layers(None);
     }

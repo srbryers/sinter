@@ -438,6 +438,269 @@ impl PromptLookup {
     }
 }
 
+/// Online-calibrated Bellman expected-throughput + backoff controller for CUDA DFlash2
+/// speculative decoding.
+///
+/// On discrete NVIDIA GPUs, `B=1` runs a specialized cooperative megakernel while `B=2..=8`
+/// runs CUDA-Graph batched verification (`T(B) / T(1) ~= 1.55x..2.52x` on L4). Verifying
+/// low-confidence drafts at wide `B` or repeatedly paying `draft_ms` on low-confidence prose
+/// streaks slows decoding below `B=1`. This controller:
+/// 1. Tracks live EMA latencies for `verify_ms[1..=8]`, `draft_ms`, `commit_ms`, and `conf_cal`.
+/// 2. Chooses optimal verify width `k in 0..=max_k` (`0` = fall back to `B=1`) using the exact
+///    post-draft Bellman surplus `V(k) = E[tok(k)] - R_target * T_rem(k)`.
+/// 3. Applies an exponential-capped draft cooldown (`skip_draft_rem <= 4`) after consecutive
+///    low-confidence skips or zero-accept rounds, running pure `B=1` with zero draft overhead
+///    (while still committing DFlash2 taps so the drafter KV cache stays lossless).
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct CudaDflashController {
+    verify_ms: [f64; 9],
+    seen_b: [u16; 9],
+    draft_ms: f64,
+    commit_ms: f64,
+    conf_cal: f64,
+    spec_tok_per_ms: f64,
+    consec_low: usize,
+    skip_draft_rem: usize,
+    max_draft_k: usize,
+}
+
+impl Default for CudaDflashController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CudaDflashController {
+    /// Seeded from measured NVIDIA L4 Qwen4-35B-A3B-4bit timings; live EMA adapts automatically
+    /// to any GPU, model precision, or context length.
+    pub fn new() -> Self {
+        let verify_ms = [0.0, 11.0, 17.1, 18.7, 20.3, 22.2, 24.2, 26.0, 27.7];
+        Self {
+            verify_ms,
+            seen_b: [0; 9],
+            draft_ms: 2.6,
+            commit_ms: 1.1,
+            conf_cal: 0.92,
+            spec_tok_per_ms: 1.0 / verify_ms[1],
+            consec_low: 0,
+            skip_draft_rem: 0,
+            max_draft_k: 7,
+        }
+    }
+
+    /// Seed initial latency curve from CUDA device name / SM count so the first few steps start
+    /// near the hardware's actual curve before EMA locks in.
+    pub fn for_cuda_device(name: &str, sm_count: i32) -> Self {
+        let mut ctrl = Self::new();
+        let upper = name.to_ascii_uppercase();
+        let scale = if upper.contains("H200") || upper.contains("B200") || upper.contains("B100") {
+            0.18
+        } else if upper.contains("H100") || upper.contains("5090") {
+            0.22
+        } else if upper.contains("A100") || upper.contains("4090") || upper.contains("L40") {
+            0.35
+        } else if upper.contains("3090") || upper.contains("A10") || upper.contains("4080") {
+            0.55
+        } else if upper.contains("T4") {
+            1.15
+        } else if sm_count >= 120 {
+            0.35
+        } else if sm_count >= 80 {
+            0.60
+        } else {
+            1.0
+        };
+        for v in &mut ctrl.verify_ms[1..] {
+            *v *= scale;
+        }
+        ctrl.draft_ms *= scale;
+        ctrl.commit_ms *= scale.sqrt();
+        ctrl.spec_tok_per_ms = 1.0 / ctrl.verify_ms[1].max(0.5);
+        ctrl
+    }
+
+    /// Reset per-request streak/cooldown and domain calibration while preserving learned GPU timing curves.
+    pub fn reset_for_request(&mut self) {
+        self.consec_low = 0;
+        self.skip_draft_rem = 0;
+        self.conf_cal = 0.94;
+        self.spec_tok_per_ms = 1.0 / self.verify_ms[1].max(0.5);
+    }
+
+    /// Returns `true` if DFlash2 should run `draft_with_conf` on this step, or `false` if in
+    /// low-confidence cooldown (caller runs pure `B=1` and still commits taps).
+    pub fn should_draft(&mut self) -> bool {
+        if self.skip_draft_rem > 0 {
+            self.skip_draft_rem -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Post-draft optimal verify width `k in 0..=max_k` (`0` = skip verify and run `B=1`).
+    /// `confs` must already be truncated before any EOS token.
+    ///
+    /// Uses the exact post-draft Bellman surplus relative to `B=1` (`r_b1 = 1 / verify_ms[1]`):
+    /// `V(k) = E[tok(k)] - r_b1 * T_rem(k)` vs `V(0) = 0`.
+    /// Never uses N-gram/speculative `spec_tok_per_ms` as the hurdle, because falling back to `B=1`
+    /// only earns `r_b1` on this step.
+    pub fn choose_k(&self, confs: &[f32], max_k: usize) -> usize {
+        let lim = max_k.min(confs.len()).min(self.max_draft_k);
+        if lim == 0 {
+            return 0;
+        }
+        let r_b1 = 1.0 / self.verify_ms[1].max(0.5);
+        // Require a small +0.04 token (~0.45ms) margin over B=1 to avoid borderline thrashing.
+        let mut best_k = 0usize;
+        let mut best_v = 0.04f64;
+        let mut p_cum = 1.0f64;
+        let mut e_tok = 1.0f64;
+        for k in 1..=lim {
+            let p_i = (self.conf_cal * (confs[k - 1] as f64)).clamp(0.02, 0.995);
+            p_cum *= p_i;
+            e_tok += p_cum;
+            let t_rem = (self.verify_ms[k + 1] + self.commit_ms).max(0.5);
+            let v = e_tok - r_b1 * t_rem;
+            if v > best_v {
+                best_v = v;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+
+    /// Record a `B=1` step. Set `drafted_and_skipped = true` when `draft_with_conf` ran and
+    /// `choose_k` returned `0` (so consecutive low-confidence probes trigger a short cooldown).
+    pub fn observe_b1(&mut self, step_b1_ms: f64, step_draft_ms: f64, drafted_and_skipped: bool) {
+        if step_b1_ms > 0.3 && step_b1_ms < 500.0 {
+            let alpha = if self.seen_b[1] == 0 && step_b1_ms > self.verify_ms[1] * 1.5 {
+                0.08
+            } else {
+                0.20
+            };
+            self.verify_ms[1] = (1.0 - alpha) * self.verify_ms[1] + alpha * step_b1_ms;
+            self.seen_b[1] = self.seen_b[1].saturating_add(1);
+            // Keep verify_ms[2..=8] strictly above verify_ms[1]
+            if self.verify_ms[2] < self.verify_ms[1] + 1.0 {
+                self.verify_ms[2] = self.verify_ms[1] + 1.5;
+            }
+        }
+        if drafted_and_skipped {
+            if step_draft_ms > 0.05 && step_draft_ms < 200.0 {
+                self.draft_ms = 0.85 * self.draft_ms + 0.15 * step_draft_ms;
+            }
+            let total = (step_b1_ms + step_draft_ms).max(0.5);
+            self.spec_tok_per_ms = 0.90 * self.spec_tok_per_ms + 0.10 * (1.0 / total);
+            self.consec_low = (self.consec_low + 1).min(3);
+            if self.consec_low >= 2 {
+                // Skip at most 2 tokens before re-probing so predictable phrases/code are caught quickly.
+                self.skip_draft_rem = (self.consec_low - 1).min(2);
+            }
+        } else {
+            let total = step_b1_ms.max(0.5);
+            self.spec_tok_per_ms = 0.90 * self.spec_tok_per_ms + 0.10 * (1.0 / total);
+        }
+    }
+
+    /// Record a completed DFlash2 speculative verify + commit round.
+    pub fn observe_verify(
+        &mut self,
+        k_use: usize,
+        n_acc: usize,
+        confs: &[f32],
+        step_draft_ms: f64,
+        step_verify_ms: f64,
+        step_commit_ms: f64,
+    ) {
+        self.update_verify_timing(k_use, step_verify_ms, step_commit_ms);
+        if step_draft_ms > 0.05 && step_draft_ms < 200.0 {
+            self.draft_ms = 0.80 * self.draft_ms + 0.20 * step_draft_ms;
+        }
+        let step_total = (step_draft_ms + step_verify_ms + step_commit_ms).max(0.5);
+        let step_tps = (1.0 + n_acc as f64) / step_total;
+        self.spec_tok_per_ms = 0.85 * self.spec_tok_per_ms + 0.15 * step_tps;
+
+        // Online confidence calibration (same stable damped-ratio rule as Metal DFlash2)
+        if k_use > 0 && confs.len() >= k_use {
+            let mut p_cum = 1.0f64;
+            let mut pred_acc = 0.0f64;
+            for &c in &confs[..k_use] {
+                p_cum *= (self.conf_cal * (c as f64)).clamp(0.02, 0.995);
+                pred_acc += p_cum;
+            }
+            let ratio = ((n_acc as f64) + 0.25) / (pred_acc + 0.25);
+            let target = (self.conf_cal * ratio.powf(0.25)).clamp(0.65, 1.15);
+            self.conf_cal = 0.85 * self.conf_cal + 0.15 * target;
+        }
+
+        if n_acc == 0 {
+            self.consec_low = (self.consec_low + 1).min(3);
+            if self.consec_low >= 2 {
+                self.skip_draft_rem = (self.consec_low - 1).min(2);
+            }
+        } else {
+            self.consec_low = 0;
+            self.skip_draft_rem = 0;
+        }
+    }
+
+    /// Record an N-gram / PromptLookup speculative verify + commit round (0 draft cost).
+    pub fn observe_lookup_verify(
+        &mut self,
+        k_use: usize,
+        n_acc: usize,
+        step_verify_ms: f64,
+        step_commit_ms: f64,
+    ) {
+        self.update_verify_timing(k_use, step_verify_ms, step_commit_ms);
+        let step_total = (step_verify_ms + step_commit_ms).max(0.5);
+        let step_tps = (1.0 + n_acc as f64) / step_total;
+        self.spec_tok_per_ms = 0.85 * self.spec_tok_per_ms + 0.15 * step_tps;
+        if n_acc >= 1 {
+            self.consec_low = 0;
+            self.skip_draft_rem = 0;
+        }
+    }
+
+    fn update_verify_timing(&mut self, k_use: usize, step_verify_ms: f64, step_commit_ms: f64) {
+        let b = (k_use + 1).clamp(2, 8);
+        if step_verify_ms > 0.5 && step_verify_ms < 500.0 {
+            // Skip one-time CUDA Graph capture outlier spikes so they never distort the steady curve.
+            if self.seen_b[b] == 0 && step_verify_ms > self.verify_ms[b] * 1.25 {
+                self.seen_b[b] = 1;
+            } else {
+                self.verify_ms[b] = 0.75 * self.verify_ms[b] + 0.25 * step_verify_ms;
+                self.seen_b[b] = self.seen_b[b].saturating_add(1);
+
+                let min_gap = (self.verify_ms[1] * 0.06).clamp(0.25, 0.8);
+                let fill_gap = (self.verify_ms[1] * 0.11).clamp(0.4, 1.3);
+                for j in (b + 1)..=8 {
+                    if self.verify_ms[j] < self.verify_ms[j - 1] + min_gap {
+                        self.verify_ms[j] = self.verify_ms[j - 1] + fill_gap;
+                    }
+                }
+                for j in (2..b).rev() {
+                    if self.verify_ms[j] > self.verify_ms[j + 1] - min_gap {
+                        self.verify_ms[j] = (self.verify_ms[j + 1] - fill_gap).max(self.verify_ms[1] + 1.0);
+                    }
+                }
+            }
+        }
+        if step_commit_ms > 0.05 && step_commit_ms < 100.0 {
+            self.commit_ms = 0.80 * self.commit_ms + 0.20 * step_commit_ms;
+        }
+    }
+
+    pub fn conf_cal(&self) -> f64 {
+        self.conf_cal
+    }
+
+    pub fn verify_ms_for(&self, b: usize) -> f64 {
+        self.verify_ms[b.min(8)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +744,78 @@ mod tests {
         let (k_eos, _, _) = lkp_eos.propose(7, &[999], &mut out);
         assert_eq!(k_eos, 1);
         assert_eq!(out, vec![3]);
+    }
+
+    #[test]
+    fn cuda_dflash_controller_selects_narrow_wide_and_b1_fallback() {
+        let ctrl = CudaDflashController::new();
+
+        // Medium-confidence prose: should pick narrow verify width (k=2..4, B=3..5), not B=8 and not B=1!
+        let prose_med = [0.85f32, 0.72, 0.45, 0.25, 0.20, 0.18, 0.15];
+        let k_med = ctrl.choose_k(&prose_med, 7);
+        assert!(
+            (2..=4).contains(&k_med),
+            "expected narrow verify k in 2..=4 for medium-confidence prose, got {k_med}"
+        );
+
+        // High-confidence code: should pick full width k=6..7 (B=7..8)
+        let code_hi = [0.97f32, 0.95, 0.93, 0.90, 0.88, 0.85, 0.82];
+        let k_hi = ctrl.choose_k(&code_hi, 7);
+        assert!(k_hi >= 6, "expected wide verify k>=6 for high-confidence code, got {k_hi}");
+
+        // Low-confidence prose: should fall back to B=1 (k=0)
+        let prose_lo = [0.52f32, 0.40, 0.30, 0.20, 0.15, 0.10, 0.10];
+        let k_lo = ctrl.choose_k(&prose_lo, 7);
+        assert_eq!(k_lo, 0, "expected B=1 fallback k=0 for low-confidence prose, got {k_lo}");
+    }
+
+    #[test]
+    fn cuda_dflash_controller_cooldown_and_calibration() {
+        let mut ctrl = CudaDflashController::new();
+        assert!(ctrl.should_draft());
+        // 1st low-confidence probe -> still probes next step
+        ctrl.observe_b1(11.0, 2.6, true);
+        assert!(ctrl.should_draft());
+        // 2nd consecutive low-confidence probe -> skips 1 step
+        ctrl.observe_b1(11.0, 2.6, true);
+        assert!(!ctrl.should_draft());
+        assert!(ctrl.should_draft());
+        // 3rd consecutive miss -> skips 2 steps
+        ctrl.observe_b1(11.0, 2.6, true);
+        assert!(!ctrl.should_draft());
+        assert!(!ctrl.should_draft());
+        assert!(ctrl.should_draft());
+
+        // Strong verify round immediately clears cooldown and raises calibration if over-delivering
+        let c0 = ctrl.conf_cal();
+        let confs = [0.80f32, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50];
+        ctrl.observe_verify(4, 4, &confs, 2.5, 22.0, 1.1);
+        assert!(ctrl.should_draft());
+        assert!(ctrl.conf_cal() > c0, "expected conf_cal to rise after 4/4 accept: {c0} -> {}", ctrl.conf_cal());
+
+        // First-time graph capture spike should be dampened rather than jumping verify_ms wildly
+        let v4_before = ctrl.verify_ms_for(4);
+        ctrl.observe_verify(3, 2, &confs, 2.5, 45.0, 1.1);
+        let v4_after = ctrl.verify_ms_for(4);
+        assert!(v4_after < v4_before + 3.0, "graph capture spike was not dampened: {v4_before} -> {v4_after}");
+
+        // Device scaling + reset + lookup observation
+        let mut h100 = CudaDflashController::for_cuda_device("NVIDIA H100 80GB HBM3", 132);
+        assert!(h100.verify_ms_for(1) < 4.0);
+        h100.observe_lookup_verify(4, 3, 5.5, 0.4);
+        h100.reset_for_request();
+        assert!(h100.should_draft());
+
+        // Fast N-gram lookup rounds must NOT inflate choose_k's hurdle and reject profitable DFlash2 drafts
+        let mut code_ctrl = CudaDflashController::new();
+        for _ in 0..8 {
+            code_ctrl.observe_lookup_verify(5, 5, 22.0, 1.1);
+        }
+        let code_med = [0.85f32, 0.78, 0.70, 0.50, 0.35, 0.25, 0.20];
+        let k_after_ng = code_ctrl.choose_k(&code_med, 7);
+        assert!(
+            k_after_ng >= 3,
+            "fast N-gram streak must not make choose_k reject profitable DFlash2 drafts, got k={k_after_ng}"
+        );
     }
 }

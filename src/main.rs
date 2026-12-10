@@ -1,33 +1,248 @@
+#[cfg(target_os = "macos")]
 mod abliterate;
+#[cfg(target_os = "macos")]
 mod bench;
 mod bench_cli;
 mod config;
+#[cfg(not(target_os = "macos"))]
+mod cuda;
+#[cfg(not(target_os = "macos"))]
+mod cuda_dense;
+#[cfg(not(target_os = "macos"))]
+mod cuda_dflash2;
+#[cfg(not(target_os = "macos"))]
+mod cuda_qwen4;
+#[cfg(not(target_os = "macos"))]
+mod cuda_server;
+#[cfg(target_os = "macos")]
 mod dense;
+#[cfg(target_os = "macos")]
 mod device;
+#[cfg(target_os = "macos")]
 mod dflash2;
 mod download;
 mod gguf;
+#[cfg(target_os = "macos")]
 mod lora;
+#[cfg(target_os = "macos")]
 mod metal4;
+#[cfg(target_os = "macos")]
 mod model;
+#[cfg(target_os = "macos")]
 mod moe;
+#[cfg(target_os = "macos")]
 mod mtp;
+#[cfg(target_os = "macos")]
 mod qwen4;
+#[cfg(target_os = "macos")]
 mod qwen4_mtp;
 mod sampler;
 mod schema_guard;
+#[cfg(target_os = "macos")]
 mod server;
 mod speculate;
 mod tokenizer;
+#[cfg(target_os = "macos")]
 mod vision;
+#[cfg(target_os = "macos")]
 mod weights;
 
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 fn flag_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("sinter {} (CUDA)", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("pull") {
+        let repo = args.get(2).cloned().unwrap_or_else(|| {
+            eprintln!("Usage: sinter pull <org/repo>");
+            std::process::exit(1);
+        });
+        match download::resolve_or_download_model(&repo) {
+            Ok(path) => {
+                println!("Downloaded `{repo}` -> {}", path.display());
+                return;
+            }
+            Err(e) => {
+                eprintln!("sinter pull failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("bench") {
+        let mut opts = bench_cli::BenchCliOptions::default();
+        if let Some(u) = flag_val(&args, "--url") { opts.base_url = u; }
+        if let Some(m) = flag_val(&args, "--model") { opts.model = Some(m); }
+        if let Some(k) = flag_val(&args, "--api-key") { opts.api_key = Some(k); }
+        if let Some(v) = flag_val(&args, "--max-tokens").and_then(|s| s.parse::<usize>().ok()) {
+            opts.max_tokens = v.clamp(16, 4096);
+        }
+        if let Some(v) = flag_val(&args, "--prompt-tokens").and_then(|s| s.parse::<usize>().ok()) {
+            opts.prompt_tokens = v.clamp(256, 65_536);
+        }
+        if let Some(csv) = flag_val(&args, "--concurrency") {
+            let parsed: Vec<usize> = csv.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).filter(|&n| n >= 1 && n <= 32).collect();
+            if !parsed.is_empty() { opts.concurrencies = parsed; }
+        }
+        opts.enable_thinking = args.iter().any(|a| a == "--thinking");
+        opts.output_json = args.iter().any(|a| a == "--json");
+        opts.output_markdown = args.iter().any(|a| a == "--markdown");
+        opts.out_path = flag_val(&args, "--out");
+        if let Err(e) = bench_cli::run_bench_cli(opts) {
+            eprintln!("sinter bench failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("device") || args.iter().any(|a| a == "--device") {
+        match cuda::CudaContext::new(0) {
+            Ok(ctx) => {
+                if args.iter().any(|a| a == "--json") {
+                    println!("{}", serde_json::to_string_pretty(&ctx.summary).unwrap_or_default());
+                } else {
+                    println!("sinter {} CUDA device profile", env!("CARGO_PKG_VERSION"));
+                    println!("  Device:            {}", ctx.summary.name);
+                    println!("  Compute Cap:       sm_{}{}", ctx.summary.compute_major, ctx.summary.compute_minor);
+                    println!("  SMs:               {}", ctx.summary.sm_count);
+                    println!("  VRAM:              {} MB", ctx.summary.total_vram_mb);
+                    println!("  Cooperative Launch:{}", ctx.summary.supports_cooperative_launch);
+                }
+            }
+            Err(e) => {
+                eprintln!("sinter --device failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("serve") {
+        let spec = flag_val(&args, "--model")
+            .or_else(|| args.get(2).filter(|s| !s.starts_with('-')).cloned())
+            .unwrap_or_else(|| "mlx-community/Qwen3-0.6B-4bit".to_string());
+        let model_path = match download::resolve_or_download_model(&spec) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error resolving model `{spec}`: {e}");
+                std::process::exit(1);
+            }
+        };
+        let model_id = flag_val(&args, "--model-id").unwrap_or(spec);
+        let host = flag_val(&args, "--host").unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = flag_val(&args, "--port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(8089);
+        let max_seq = flag_val(&args, "--max-seq")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(8192);
+        let max_batch = flag_val(&args, "--max-batch")
+            .and_then(|s| s.parse::<usize>().ok());
+        let dflash_path = flag_val(&args, "--dflash").map(|df_spec| {
+            match download::resolve_or_download_model(&df_spec) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error resolving DFlash2 model `{df_spec}`: {e}");
+                    std::process::exit(1);
+                }
+            }
+        });
+        if let Err(e) = cuda_server::run_cuda_server(model_path, model_id, host, port, max_seq, dflash_path, max_batch) {
+            eprintln!("sinter serve (CUDA) failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--bench-dense") {
+        let spec = flag_val(&args, "--model")
+            .unwrap_or_else(|| "mlx-community/Qwen3-0.6B-4bit".to_string());
+        let model_path = match download::resolve_or_download_model(&spec) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error resolving model `{spec}`: {e}");
+                std::process::exit(1);
+            }
+        };
+        let max_seq = flag_val(&args, "--max-seq")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4096);
+        if let Err(e) = cuda_server::run_cuda_bench_dense(model_path, max_seq) {
+            eprintln!("sinter --bench-dense (CUDA) failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--bench-qwen4") {
+        let model_path = flag_val(&args, "--model").map(|spec| {
+            match download::resolve_or_download_model(&spec) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error resolving model `{spec}`: {e}");
+                    std::process::exit(1);
+                }
+            }
+        });
+        let dflash_path = flag_val(&args, "--dflash").map(|df_spec| {
+            match download::resolve_or_download_model(&df_spec) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error resolving DFlash2 model `{df_spec}`: {e}");
+                    std::process::exit(1);
+                }
+            }
+        });
+        let max_seq = flag_val(&args, "--max-seq")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4096);
+        if let Err(e) = cuda_server::run_cuda_bench_qwen4(model_path, dflash_path, max_seq) {
+            eprintln!("sinter --bench-qwen4 (CUDA) failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--phase0") {
+        match cuda::run_cuda_phase0() {
+            Ok(report) => {
+                println!("=== sinter CUDA Phase 0 ({}, sm_{}{}, {} SMs, {} MB VRAM) ===",
+                    report.device.name, report.device.compute_major, report.device.compute_minor,
+                    report.device.sm_count, report.device.total_vram_mb);
+                for c in &report.checks {
+                    println!("  [{}] {:44} max_err={:.3e} cos={:.7}",
+                        if c.passed { "PASS" } else { "FAIL" }, c.name, c.max_abs_err, c.cosine_sim);
+                }
+                println!("  Raw HBM Read Bandwidth:            {:.1} GB/s", report.raw_hbm_read_gbps);
+                println!("  MLX Q4 Matvec (14336x4096):        {:.3} ms ({:.1} GB/s)", report.q4_matvec_4096x14336_ms, report.q4_matvec_achieved_gbps);
+                println!("  120-Barrier Dispatch Tax:");
+                println!("    Normal launches:                 {:.3} ms", report.dispatch_120_normal_ms);
+                println!("    CUDA Graph:                      {:.3} ms", report.dispatch_120_graph_ms);
+                println!("    Persistent Cooperative Megakern: {:.3} ms ({:.2}x vs normal, {:.2}x vs graph)",
+                    report.dispatch_120_persistent_coop_ms, report.persistent_vs_normal_speedup, report.persistent_vs_graph_speedup);
+                println!("  DeltaNet 30-Layer Recurrence:      {:.3} ms ({:.1} GB/s)", report.deltanet_30layers_ms, report.deltanet_achieved_gbps);
+                if let Some(out_path) = flag_val(&args, "--out") {
+                    let _ = std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap_or_default());
+                    println!("Saved JSON: {out_path}");
+                }
+                if !report.checks.iter().all(|c| c.passed) {
+                    std::process::exit(2);
+                }
+            }
+            Err(e) => {
+                eprintln!("CUDA Phase 0 failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192] [--max-batch 4] [--dflash <repo-or-dir>]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>] [--dflash <repo-or-dir>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]", env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(target_os = "macos")]
 fn serve_positional_model(args: &[String]) -> Option<String> {
     let start = if args.get(1).map(|s| s.as_str()) == Some("serve") {
         2
@@ -42,6 +257,7 @@ fn serve_positional_model(args: &[String]) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn apply_lora_if_requested(args: &[String], mut base_dir: PathBuf, default_id: String) -> (PathBuf, String) {
     if let Some(lora_spec) = flag_val(args, "--lora") {
         match lora::resolve_or_cache_merged_lora(&base_dir, &lora_spec) {
@@ -75,6 +291,7 @@ fn apply_lora_if_requested(args: &[String], mut base_dir: PathBuf, default_id: S
     (base_dir, default_id)
 }
 
+#[cfg(target_os = "macos")]
 fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, String) {
     let explicit_spec = flag_val(args, "--model").or_else(|| serve_positional_model(args));
     if let Some(spec) = explicit_spec {
@@ -117,6 +334,7 @@ fn resolve_model_dir(args: &[String], allow_auto_download: bool) -> (PathBuf, St
     std::process::exit(1);
 }
 
+#[cfg(target_os = "macos")]
 fn resolve_mtp_dir(args: &[String], is_qwen4: bool) -> (Option<PathBuf>, bool) {
     if let Some(spec) = flag_val(args, "--mtp") {
         let res = if is_qwen4 {
@@ -143,6 +361,7 @@ fn resolve_mtp_dir(args: &[String], is_qwen4: bool) -> (Option<PathBuf>, bool) {
     (auto, false)
 }
 
+#[cfg(target_os = "macos")]
 fn print_usage() {
     println!(
         "sinter — Metal 4 persistent LLM inference engine for Apple Silicon\n\
@@ -213,6 +432,7 @@ fn print_usage() {
     );
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -1100,6 +1320,7 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run_phase0_cli(out_path: PathBuf) {
     match bench::run_phase0() {
         Ok(report) => {

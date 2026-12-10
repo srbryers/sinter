@@ -1971,6 +1971,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn loads_and_runs_qwen3_moe_gguf_on_metal4_gpu() {
         let path = std::env::temp_dir().join(format!("sinter_test_qwen3moe_{}.gguf", std::process::id()));
@@ -2022,6 +2023,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn loads_and_runs_qwen35_hybrid_moe_gguf_on_metal4_gpu() {
         let path = std::env::temp_dir().join(format!("sinter_test_qwen35moe_{}.gguf", std::process::id()));
@@ -2171,6 +2173,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn dense_multi_slot_decode_matches_sequential_b1() {
         let path = std::env::temp_dir().join(format!("sinter_test_dense_multislot_{}.gguf", std::process::id()));
@@ -2342,6 +2345,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn loads_and_runs_q8_standard_moe_gguf_and_multi_slot_on_metal4_gpu() {
         let path = std::env::temp_dir().join(format!("sinter_test_q8_moe_ms_{}.gguf", std::process::id()));
@@ -2599,10 +2603,13 @@ mod tests {
         assert_eq!(cfg.expert_down_bits, 5);
         assert!(gf.detect_thinking_default(ChatFormat::QwenChatMl));
 
-        let ctx = crate::metal4::Metal4Context::new().expect("Metal4Context");
-        let full_src = format!("{}{}", cfg.shader_header(), include_str!("../shaders/qwen4.metal"));
-        ctx.compile_library(&full_src)
-            .expect("compile qwen4.metal for 8/4/5 mixed qwen4exp GGUF");
+        #[cfg(target_os = "macos")]
+        {
+            let ctx = crate::metal4::Metal4Context::new().expect("Metal4Context");
+            let full_src = format!("{}{}", cfg.shader_header(), include_str!("../shaders/qwen4.metal"));
+            ctx.compile_library(&full_src)
+                .expect("compile qwen4.metal for 8/4/5 mixed qwen4exp GGUF");
+        }
 
         let _ = std::fs::remove_file(&path);
     }

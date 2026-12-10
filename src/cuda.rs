@@ -533,20 +533,40 @@ impl CudaBuffer {
     }
 
     pub fn copy_to_vec<T: Copy + Default>(&self, count: usize) -> Result<Vec<T>, String> {
+        self.copy_range_to_vec(0, count)
+    }
+
+    pub fn copy_range_to_vec<T: Copy + Default>(&self, byte_offset: usize, count: usize) -> Result<Vec<T>, String> {
         let bytes = count * std::mem::size_of::<T>();
-        if bytes > self.len_bytes {
-            return Err(format!("copy_to_vec overflow: {bytes} > {}", self.len_bytes));
+        if byte_offset.saturating_add(bytes) > self.len_bytes {
+            return Err(format!("copy_range_to_vec overflow: {} + {} > {}", byte_offset, bytes, self.len_bytes));
         }
         let mut out = vec![T::default(); count];
         if bytes > 0 {
             let api = cuda_api()?;
             cu_check(
                 api,
-                unsafe { (api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, self.ptr, bytes) },
+                unsafe { (api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, self.ptr + byte_offset as u64, bytes) },
                 "cuMemcpyDtoH",
             )?;
         }
         Ok(out)
+    }
+
+    pub fn copy_from_slice_at<T: Copy>(&self, byte_offset: usize, data: &[T]) -> Result<(), String> {
+        let bytes = std::mem::size_of_val(data);
+        if byte_offset.saturating_add(bytes) > self.len_bytes {
+            return Err(format!("copy_from_slice_at overflow: {} + {} > {}", byte_offset, bytes, self.len_bytes));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let api = cuda_api()?;
+        cu_check(
+            api,
+            unsafe { (api.cuMemcpyHtoD_v2)(self.ptr + byte_offset as u64, data.as_ptr() as *const c_void, bytes) },
+            "cuMemcpyHtoD",
+        )
     }
 }
 

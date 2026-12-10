@@ -9,6 +9,8 @@ mod cuda;
 #[cfg(not(target_os = "macos"))]
 mod cuda_dense;
 #[cfg(not(target_os = "macos"))]
+mod cuda_dflash2;
+#[cfg(not(target_os = "macos"))]
 mod cuda_qwen4;
 #[cfg(not(target_os = "macos"))]
 mod cuda_server;
@@ -140,7 +142,18 @@ fn main() {
         let max_seq = flag_val(&args, "--max-seq")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(8192);
-        if let Err(e) = cuda_server::run_cuda_server(model_path, model_id, host, port, max_seq) {
+        let max_batch = flag_val(&args, "--max-batch")
+            .and_then(|s| s.parse::<usize>().ok());
+        let dflash_path = flag_val(&args, "--dflash").map(|df_spec| {
+            match download::resolve_or_download_model(&df_spec) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error resolving DFlash2 model `{df_spec}`: {e}");
+                    std::process::exit(1);
+                }
+            }
+        });
+        if let Err(e) = cuda_server::run_cuda_server(model_path, model_id, host, port, max_seq, dflash_path, max_batch) {
             eprintln!("sinter serve (CUDA) failed: {e}");
             std::process::exit(1);
         }
@@ -175,10 +188,19 @@ fn main() {
                 }
             }
         });
+        let dflash_path = flag_val(&args, "--dflash").map(|df_spec| {
+            match download::resolve_or_download_model(&df_spec) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error resolving DFlash2 model `{df_spec}`: {e}");
+                    std::process::exit(1);
+                }
+            }
+        });
         let max_seq = flag_val(&args, "--max-seq")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(4096);
-        if let Err(e) = cuda_server::run_cuda_bench_qwen4(model_path, max_seq) {
+        if let Err(e) = cuda_server::run_cuda_bench_qwen4(model_path, dflash_path, max_seq) {
             eprintln!("sinter --bench-qwen4 (CUDA) failed: {e}");
             std::process::exit(1);
         }
@@ -217,7 +239,7 @@ fn main() {
         }
         return;
     }
-    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]", env!("CARGO_PKG_VERSION"));
+    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192] [--max-batch 4] [--dflash <repo-or-dir>]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>] [--dflash <repo-or-dir>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]", env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(target_os = "macos")]

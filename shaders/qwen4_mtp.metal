@@ -701,7 +701,8 @@ kernel void q4_mtp_step_persistent(
             const uint num_blocks = (seq_len + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
             const bool use_qsa = (seq_len > Q4_IDX_TOPK * Q4_IDX_COMPRESS);
             if (use_qsa) {
-                const uint full_blocks = seq_len / Q4_IDX_COMPRESS;
+                // Block holding the current token (pos = seq_len - 1) is always forced, like the target model.
+                const uint full_blocks = (seq_len - 1u) / Q4_IDX_COMPRESS;
                 const float idx_scale = rsqrt(128.0f);
                 for (uint b = global_sg; b < num_blocks; b += total_sgs) {
                     if (b < full_blocks) {

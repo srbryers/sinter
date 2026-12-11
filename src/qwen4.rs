@@ -30,6 +30,11 @@ const QWEN4_IDX_BLK_PAGE_BYTES: usize = (QWEN4_KV_PAGE_TOKENS / 4) * 128 * 2; //
 const QWEN4_IDX_PAGE_BYTES: usize = QWEN4_IDX_RAW_PAGE_BYTES + QWEN4_IDX_BLK_PAGE_BYTES; // 81,920 B
 
 pub const QWEN4_PREFILL_CHUNK: usize = 1024;
+/// 64-block indexer pages scored per threadgroup by `q4_fa_qsa_batch_score` (matches `Q4_QSA_SCORE_PAGES`).
+const QWEN4_QSA_SCORE_PAGES: usize = 4;
+/// Cap on the lazily allocated QSA prefill block-score buffer (fp32 elements, 128 MB). One score+top-k
+/// pass covers all 256 groups of a 1024-token chunk up to 512K context and two passes at 1M.
+const QWEN4_QSA_SCORE_CAP_ELEMS: usize = 33_554_432;
 
 // ============================================================================
 // POSIX Zero-Copy mmap for 12 GB PLE N-Gram Embedding Tables (Saves ~12 GB RAM!)
@@ -3243,6 +3248,8 @@ struct PrefillBufs {
     qsa_blocks: Retained<ProtocolObject<dyn MTLBuffer>>,
     qsa_scores: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     qsa_scores_cap_elems: usize,
+    /// QSA prefill indexer queries (normalized + RoPE'd, scaled by 1/sqrt(128), half) `[bmax + 16, 4, 128]`.
+    idx_iq: Retained<ProtocolObject<dyn MTLBuffer>>,
     args_ring: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
@@ -3588,7 +3595,9 @@ pub struct Qwen4Engine {
     p_fa_qk_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fa_idx_raw_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fa_idx_blk_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    p_fa_qsa_select_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_fa_qsa_iq_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_fa_qsa_score_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_fa_qsa_topk_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fa_attn_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_fa_attn_batch_qsa: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_moe_route_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -3729,7 +3738,9 @@ impl Qwen4Engine {
         let p_fa_qk_batch = ctx.make_pipeline(&lib, "q4_fa_qk_rope_batch", false, None)?;
         let p_fa_idx_raw_batch = ctx.make_pipeline(&lib, "q4_fa_idx_raw_batch", false, None)?;
         let p_fa_idx_blk_batch = ctx.make_pipeline(&lib, "q4_fa_idx_blk_batch", false, None)?;
-        let p_fa_qsa_select_batch = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_select", false, None)?;
+        let p_fa_qsa_iq_batch = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_iq", false, None)?;
+        let p_fa_qsa_score_batch = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_score", false, None)?;
+        let p_fa_qsa_topk_batch = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_topk", false, None)?;
         let p_fa_attn_batch = ctx.make_pipeline(&lib, "q4_fa_attn_batch", false, None)?;
         let p_fa_attn_batch_qsa = ctx.make_pipeline(&lib, "q4_fa_attn_batch_qsa", false, None)?;
         let p_moe_route_batch = ctx.make_pipeline(&lib, "q4_moe_route_batch", false, None)?;
@@ -3898,6 +3909,7 @@ impl Qwen4Engine {
             qsa_blocks: ctx.alloc_shared(((bmax + 3) / 4) * 512 * 4)?,
             qsa_scores: None,
             qsa_scores_cap_elems: 0,
+            idx_iq: ctx.alloc_shared_zeroed((bmax + 16) * 4 * 128 * 2)?,
             args_ring: ctx.alloc_shared(4096 * 64)?,
         };
 
@@ -4302,7 +4314,9 @@ impl Qwen4Engine {
             p_fa_qk_batch,
             p_fa_idx_raw_batch,
             p_fa_idx_blk_batch,
-            p_fa_qsa_select_batch,
+            p_fa_qsa_iq_batch,
+            p_fa_qsa_score_batch,
+            p_fa_qsa_topk_batch,
             p_fa_attn_batch,
             p_fa_attn_batch_qsa,
             p_moe_route_batch,
@@ -5620,14 +5634,14 @@ impl Qwen4Engine {
         let qsa_num_groups = (b + 3) / 4;
         let qsa_score_stride = ((((pos0 as usize) + b) / 4) + 63) & !63;
         let qsa_sub_groups = if use_qsa_prefill {
-            (16_777_216 / qsa_score_stride.max(1)).clamp(1, qsa_num_groups)
+            (QWEN4_QSA_SCORE_CAP_ELEMS / qsa_score_stride.max(1)).clamp(1, qsa_num_groups)
         } else {
             0
         };
         if use_qsa_prefill {
             let need_elems = qsa_sub_groups * qsa_score_stride;
             if self.pf.qsa_scores_cap_elems < need_elems {
-                let alloc_elems = need_elems.next_power_of_two().min(16_777_216).max(need_elems);
+                let alloc_elems = need_elems.next_power_of_two().min(QWEN4_QSA_SCORE_CAP_ELEMS).max(need_elems);
                 self.pf.qsa_scores = Some(self.ctx.alloc_shared(alloc_elems * 4)?);
                 self.pf.qsa_scores_cap_elems = alloc_elems;
                 self.ctx.commit_residency();
@@ -6088,6 +6102,18 @@ impl Qwen4Engine {
                     ctx.bind_buf(&self.pf.args_ring, aic, 4);
                     enc.setArgumentTable(Some(&ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(128, 1, 1));
+
+                    if use_qsa_prefill {
+                        // QSA indexer queries (RMSNorm + RoPE) once per token, concurrent with the raw_k store
+                        let aiq = push_args(0, 0, pos0);
+                        enc.setComputePipelineState(&self.p_fa_qsa_iq_batch);
+                        ctx.bind_buf(&self.pf.idx_qk, 0, 0);
+                        ctx.bind_addr(idx_q_norm, 1);
+                        ctx.bind_buf(&self.pf.idx_iq, 0, 2);
+                        ctx.bind_buf(&self.pf.args_ring, aiq, 3);
+                        enc.setArgumentTable(Some(&ctx.arg_table));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(128, 1, 1));
+                    }
                     ctx.barrier_dispatch(&enc);
 
                     // Pass 2: pool + RMSNorm + RoPE + write blk_k for completed blocks
@@ -6109,22 +6135,33 @@ impl Qwen4Engine {
 
                     if use_qsa_prefill {
                         // Sparse QSA Prefill (O(1) KV visits per token = top-512 blocks + local tail!)
+                        // Block scores for each 4-token group: tiled hardware-MMA scoring, then radix top-512.
                         let qsa_scores_buf = self
                             .pf
                             .qsa_scores
                             .as_ref()
                             .expect("qsa_scores allocated for pos0 >= 3072");
+                        let blk_tiles = (qsa_score_stride / 64 + QWEN4_QSA_SCORE_PAGES - 1) / QWEN4_QSA_SCORE_PAGES;
                         let mut g0 = 0usize;
                         while g0 < qsa_num_groups {
                             let cnt = (qsa_num_groups - g0).min(qsa_sub_groups);
                             let asel = push_args(qsa_score_stride as u32, g0 as u32, pos0);
-                            enc.setComputePipelineState(&self.p_fa_qsa_select_batch);
-                            ctx.bind_buf(&self.pf.idx_qk, 0, 0);
-                            ctx.bind_addr(idx_q_norm, 1);
-                            ctx.bind_buf(&self.idx_blk_k_caches[fi], 0, 2);
-                            ctx.bind_buf(qsa_scores_buf, 0, 3);
-                            ctx.bind_buf(&self.pf.qsa_blocks, 0, 4);
-                            ctx.bind_buf(&self.pf.args_ring, asel, 5);
+                            enc.setComputePipelineState(&self.p_fa_qsa_score_batch);
+                            ctx.bind_buf(&self.pf.idx_iq, 0, 0);
+                            ctx.bind_buf(&self.idx_blk_k_caches[fi], 0, 1);
+                            ctx.bind_buf(qsa_scores_buf, 0, 2);
+                            ctx.bind_buf(&self.pf.args_ring, asel, 3);
+                            enc.setArgumentTable(Some(&ctx.arg_table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size(blk_tiles, (cnt + 7) / 8, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                            ctx.barrier_dispatch(&enc);
+
+                            enc.setComputePipelineState(&self.p_fa_qsa_topk_batch);
+                            ctx.bind_buf(qsa_scores_buf, 0, 0);
+                            ctx.bind_buf(&self.pf.qsa_blocks, 0, 1);
+                            ctx.bind_buf(&self.pf.args_ring, asel, 2);
                             enc.setArgumentTable(Some(&ctx.arg_table));
                             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(cnt, 1, 1), mtl_size(256, 1, 1));
                             ctx.barrier_dispatch(&enc);
@@ -10418,7 +10455,7 @@ mod tests {
              constant float Q4_ROPE_INV_FREQ[32] = {{ {freqs} }};\n"
         );
         let lib = ctx.compile_library(&format!("{hdr}{QWEN4_SHADER}")).expect("compile qwen4.metal");
-        let p_sel = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_select", false, None).expect("p_sel");
+        let sel = QsaPrefillSelect::new(&ctx, &lib);
         let p_qsa = ctx.make_pipeline(&lib, "q4_fa_attn_batch_qsa", false, None).expect("p_qsa");
         assert_eq!(
             p_qsa.maxTotalThreadsPerThreadgroup(),
@@ -10453,7 +10490,8 @@ mod tests {
             v_pages.push(ctx.alloc_shared(kv_page_bytes).unwrap());
             blk_pages.push(ctx.alloc_shared(blk_page_bytes).unwrap());
         }
-        let b_args_sel = ctx.alloc_shared(64).unwrap();
+        let b_args_sel = ctx.alloc_shared(64 * 64).unwrap();
+        let b_idx_iq = ctx.alloc_shared_zeroed((b + 16) * 4 * 128 * 2).unwrap();
         let b_args_attn = ctx.alloc_shared(64).unwrap();
         ctx.commit_residency();
 
@@ -10507,9 +10545,6 @@ mod tests {
             }
         }
 
-        buf_slice_mut::<BatchArgs>(&b_args_sel, 1)[0] = BatchArgs {
-            b: b as u32, m: stride as u32, k: 0, pos0: pos0 as u32, max_seq: 4096, eps: 1e-6, add_residual: 0, _pad: 0,
-        };
         buf_slice_mut::<BatchArgs>(&b_args_attn, 1)[0] = BatchArgs {
             b: b as u32, m: 4096, k: 256, pos0: pos0 as u32, max_seq: 4096, eps: 1e-6, add_residual: 0, _pad: 0,
         };
@@ -10518,16 +10553,10 @@ mod tests {
         ctx.commit_residency();
         let cb = ctx.new_command_buffer4().unwrap();
         let enc = cb.computeCommandEncoder().unwrap();
-        enc.setComputePipelineState(&p_sel);
-        ctx.bind_buf(&b_idx_qk, 0, 0);
-        ctx.bind_buf(&b_idx_qnorm, 0, 1);
-        ctx.bind_buf(&b_blktbl, 0, 2);
-        ctx.bind_buf(&b_scores, 0, 3);
-        ctx.bind_buf(&b_blks, 0, 4);
-        ctx.bind_buf(&b_args_sel, 0, 5);
-        enc.setArgumentTable(Some(&ctx.arg_table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(num_groups, 1, 1), mtl_size(256, 1, 1));
-        ctx.barrier_dispatch(&enc);
+        sel.encode(
+            &ctx, &enc, &b_idx_qk, &b_idx_qnorm, &b_idx_iq, &b_blktbl, &b_scores, &b_blks, &b_args_sel,
+            b, pos0, num_groups * stride,
+        );
 
         enc.setComputePipelineState(&p_qsa);
         ctx.bind_buf(&b_q, 0, 0);
@@ -11090,7 +11119,7 @@ mod tests {
         let p_dn_conv = ctx.make_pipeline(&lib, "q4_deltanet_conv_batch", false, None).unwrap();
         let p_dn = ctx.make_pipeline(&lib, "q4_deltanet_batch", false, None).unwrap();
         let p_dn_norm = ctx.make_pipeline(&lib, "q4_deltanet_norm_batch", false, None).unwrap();
-        let p_qsa_sel = ctx.make_pipeline(&lib, "q4_fa_qsa_batch_select", false, None).unwrap();
+        let qsa_sel = QsaPrefillSelect::new(&ctx, &lib);
         let p_qsa_attn = ctx.make_pipeline(&lib, "q4_fa_attn_batch_qsa", false, None).unwrap();
         let p_moe_gu = ctx.make_pipeline(&lib, "q4_moe_gate_up_bucket_mma", false, None).unwrap();
         let p_moe_dn = ctx.make_pipeline(&lib, "q4_moe_down_bucket_mma", false, None).unwrap();
@@ -11136,6 +11165,8 @@ mod tests {
         let blk_tbl = ctx.alloc_shared(512 * 8).unwrap();
         let qsa_scores = ctx.alloc_shared(256 * 16640 * 4).unwrap();
         let qsa_blocks = ctx.alloc_shared(256 * 512 * 4).unwrap();
+        let qsa_iq = ctx.alloc_shared_zeroed((b + 16) * 4 * 128 * 2).unwrap();
+        let qsa_args = ctx.alloc_shared(64 * 64).unwrap();
         let kv_page = ctx.alloc_shared(256 * 2 * (256 + 16)).unwrap();
         let kv_tbl = ctx.alloc_shared(512 * 8).unwrap();
         ctx.commit_residency();
@@ -11269,14 +11300,11 @@ mod tests {
         });
         // 6. QSA select + QSA attn at pos0=16384 (10x) and pos0=65536 (10x)
         for pos0 in [16384u32, 65536u32] {
-            let stride = ((((pos0 as usize) + b) / 4) + 63) & !63;
-            buf_slice_mut::<BatchArgs>(&args, 1)[0] = BatchArgs { b: b as u32, m: stride as u32, k: 0, pos0, max_seq: 131072, eps: 1e-6, add_residual: 0, _pad: 0 };
             let sel_ms = time_op(&format!("q4_fa_qsa_select pos0={pos0}"), 10, &mut |ctx, enc| {
-                enc.setComputePipelineState(&p_qsa_sel);
-                ctx.bind_buf(&idx_qk, 0, 0); ctx.bind_buf(&idx_qn, 0, 1); ctx.bind_buf(&blk_tbl, 0, 2);
-                ctx.bind_buf(&qsa_scores, 0, 3); ctx.bind_buf(&qsa_blocks, 0, 4); ctx.bind_buf(&args, 0, 5);
-                enc.setArgumentTable(Some(&ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(256, 1, 1), mtl_size(256, 1, 1));
+                qsa_sel.encode(
+                    ctx, enc, &idx_qk, &idx_qn, &qsa_iq, &blk_tbl, &qsa_scores, &qsa_blocks, &qsa_args,
+                    b, pos0 as usize, 256 * 16640,
+                );
             });
             buf_slice_mut::<BatchArgs>(&args, 1)[0] = BatchArgs { b: b as u32, m: 4096, k: 256, pos0, max_seq: 131072, eps: 1e-6, add_residual: 0, _pad: 0 };
             let attn_ms = time_op(&format!("q4_fa_attn_qsa   pos0={pos0}"), 10, &mut |ctx, enc| {
@@ -12350,6 +12378,476 @@ mod tests {
                     slot_positions[bi]
                 );
             }
+        }
+    }
+
+    /// Runs the staged single-sequence QSA decode/verify selector (`q4s_stage_b_fa_qsa_score` +
+    /// `q4s_stage_b_fa_qsa_topk`, tree_mode 0, B = 1) for the token at `pos`. Every complete history
+    /// block gets a positive indexer score EXCEPT the block holding `pos`, whose keys oppose the query
+    /// (score 0). Returns (selected blocks, own block index).
+    fn run_spec_qsa_own_block_case(
+        ctx: &mut Metal4Context,
+        p_score: &ProtocolObject<dyn MTLComputePipelineState>,
+        p_topk: &ProtocolObject<dyn MTLComputePipelineState>,
+        pos: usize,
+    ) -> (Vec<u32>, usize) {
+        let sl = pos + 1;
+        let max_blocks = (sl + 3) / 4 + 64;
+        let n_pages = (max_blocks + 63) / 64;
+        let own = pos / 4;
+        let pos_key: u16 = 0x3400; // +0.25
+        let neg_key: u16 = 0xB400; // -0.25
+        let mut pages = Vec::new();
+        for p in 0..n_pages {
+            let pg = ctx.alloc_shared_zeroed(64 * 128 * 2).unwrap();
+            let h = buf_slice_mut::<u16>(&pg, 64 * 128);
+            for lb in 0..64 {
+                let blk = p * 64 + lb;
+                let v = if blk == own { neg_key } else { pos_key };
+                h[lb * 128..(lb + 1) * 128].fill(v);
+            }
+            pages.push(pg);
+        }
+        let b_tbl = ctx.alloc_shared_zeroed(n_pages * 8).unwrap();
+        for (p, pg) in pages.iter().enumerate() {
+            buf_slice_mut::<u64>(&b_tbl, n_pages)[p] = pg.gpuAddress();
+        }
+        let b_idx_q = ctx.alloc_shared_zeroed(512 * 4).unwrap();
+        buf_slice_mut::<f32>(&b_idx_q, 512).fill(0.25);
+        let b_scores = ctx.alloc_shared_zeroed(max_blocks * 4).unwrap();
+        let b_blocks = ctx.alloc_shared_zeroed(512 * 4).unwrap();
+        let b_layers = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4LayerDesc>()).unwrap();
+        let b_sc = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4SpecScratchDesc>()).unwrap();
+        let b_args = ctx.alloc_shared_zeroed(std::mem::size_of::<Qwen4SpecRunArgs>()).unwrap();
+        let b_step = ctx.alloc_shared_zeroed(64).unwrap();
+        ctx.commit_residency();
+        unsafe {
+            (*(b_layers.contents().as_ptr() as *mut Qwen4LayerDesc)).state3 = b_tbl.gpuAddress();
+            let sc_ptr = b_sc.contents().as_ptr() as *mut Qwen4SpecScratchDesc;
+            (*sc_ptr).idx_q_rope = b_idx_q.gpuAddress();
+            (*sc_ptr).qsa_scores = b_scores.gpuAddress();
+            (*sc_ptr).qsa_blocks = b_blocks.gpuAddress();
+            *(b_args.contents().as_ptr() as *mut Qwen4SpecRunArgs) = Qwen4SpecRunArgs {
+                tokens: [0; QWEN4_MAX_SPEC_B],
+                b: 1,
+                pos0: pos as u32,
+                max_seq: (max_blocks * 4) as u32,
+                num_layers: 1,
+                eps: 1e-6,
+                max_blocks: max_blocks as u32,
+                stage_mask: 0x1FF,
+                cd_mask: 0,
+                tree_mode: 0,
+                df_tap_layers: [u32::MAX; 5],
+                multi_groups_packed: 0,
+                num_multi_groups: 0,
+                rope_delta: 0,
+            };
+        }
+        let max_nblk = (sl + 3) / 4;
+        let cb = ctx.new_command_buffer4().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        ctx.bind_buf(&b_layers, 0, 0);
+        ctx.bind_buf(&b_sc, 0, 1);
+        ctx.bind_buf(&b_args, 0, 2);
+        ctx.bind_buf(&b_step, 0, 3);
+        enc.setArgumentTable(Some(&ctx.arg_table));
+        enc.setComputePipelineState(p_score);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((max_nblk + 7) / 8, 1, 1), mtl_size(256, 1, 1));
+        ctx.barrier_dispatch(&enc);
+        enc.setComputePipelineState(p_topk);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb).unwrap();
+        (buf_slice::<u32>(&b_blocks, 512).to_vec(), own)
+    }
+
+    #[test]
+    fn qwen4_qsa_decode_always_keeps_current_token_block() {
+        // Regression (Issue #4 long-context follow-up): decode / speculative verify used
+        // `candidates = seq_len / 4` with only the *partial* trailing block forced local. On every
+        // 4th position (seq_len % 4 == 0) the block holding the current token is complete, so it
+        // became an ordinary top-512 candidate and could be evicted -> the token lost attention to
+        // itself and its 3 predecessors in that Full-Attention layer. Prefill always keeps it.
+        // Cover every 4-token phase, both sides of the 32,768 / 65,536-block (131K / 262K token) marks.
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let (hdr, _) = qsa_test_header();
+        let lib = ctx
+            .compile_library(&format!("{hdr}{QWEN4_SPEC_SHADER}"))
+            .expect("compile qwen4_spec.metal");
+        let p_score = ctx.make_pipeline(&lib, "q4s_stage_b_fa_qsa_score", false, None).expect("score");
+        let p_topk = ctx.make_pipeline(&lib, "q4s_stage_b_fa_qsa_topk", false, None).expect("topk");
+        for &pos in &[4095usize, 4096, 4097, 4098, 131_071, 131_072, 262_143, 262_147] {
+            let (sel, own) = run_spec_qsa_own_block_case(&mut ctx, &p_score, &p_topk, pos);
+            assert!(
+                sel.contains(&(own as u32)),
+                "pos={pos} (seq_len % 4 = {}): block {own} holding the current token was evicted from QSA top-512",
+                (pos + 1) % 4
+            );
+            let mut uniq = std::collections::BTreeSet::new();
+            for &blk in &sel {
+                assert!((blk as usize) <= own, "pos={pos}: selected future block {blk}");
+                assert!(uniq.insert(blk), "pos={pos}: duplicate block {blk}");
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_qsa_candidate_ranges_exclude_current_token_block_in_all_kernels() {
+        // Drift guard for the own-block rule across every QSA decode/verify kernel (Metal decode,
+        // Metal spec persistent / staged / multi-slot, MTP head, CUDA decode / prefill / multi-slot).
+        let cuda_src = include_str!("../shaders/qwen4.cu");
+        let mtp_src = include_str!("../shaders/qwen4_mtp.metal");
+        for (name, src) in [
+            ("qwen4.metal", QWEN4_SHADER),
+            ("qwen4_spec.metal", QWEN4_SPEC_SHADER),
+            ("qwen4_mtp.metal", mtp_src),
+            ("qwen4.cu", cuda_src),
+        ] {
+            for bad in [
+                "n_blocks = seq_len / Q4_IDX_COMPRESS",
+                "full_blocks = seq_len / Q4_IDX_COMPRESS",
+                "(sl / Q4_IDX_COMPRESS)",
+                "fb = sl / Q4_IDX_COMPRESS",
+            ] {
+                assert!(!src.contains(bad), "{name} still uses own-block-evicting QSA candidate range `{bad}`");
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_qsa_prefill_select_exact_at_long_context() {
+        // GPU parity for the tiled-MMA prefill selector at 32,768 / 65,536 / 131,072-block marks
+        // (131K / 262K / 524K tokens): every group's GPU top-512 must equal the exact CPU top-512 up
+        // to fp16/fp32 rounding ties, and a planted needle block at 75% depth must be selected.
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let (hdr, inv_freqs) = qsa_test_header();
+        let lib = ctx.compile_library(&format!("{hdr}{QWEN4_SHADER}")).expect("compile qwen4.metal");
+        let sel = QsaPrefillSelect::new(&ctx, &lib);
+        let f16_to_f32 = |h: u16| -> f32 {
+            let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+            let e = ((h >> 10) & 0x1F) as i32;
+            let m = (h & 0x3FF) as f32;
+            if e == 0 { sign * m * 2f32.powi(-24) } else { sign * (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+        };
+        let mut rng: u64 = 0x5eed_1234_abcd_0001;
+        let mut next_f = move || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 2.0
+        };
+        // (pos0, B): groups straddle the block-count marks; last group partial where B % 4 != 0.
+        for &(pos0, b) in &[(131_064usize, 9usize), (262_136, 6), (524_280, 1)] {
+            let tot = pos0 + b;
+            let n_blk = (tot + 3) / 4;
+            let n_pages = (n_blk + 63) / 64;
+            let num_groups = (b + 3) / 4;
+            let stride = ((tot / 4) + 63) & !63;
+
+            let idx_qk: Vec<f32> = (0..b * 640).map(|_| next_f()).collect();
+            let qnorm: Vec<f32> = (0..128).map(|_| 0.9 + 0.1 * next_f()).collect();
+            // CPU indexer queries exactly as the GPU stores them (fp16 of RMSNorm+RoPE * 1/sqrt(128)).
+            let inv_sq = 1.0f32 / 128.0f32.sqrt();
+            let mut q_h = vec![0.0f32; b * 512];
+            for t in 0..b {
+                let pos_f = (pos0 + t) as f32;
+                for h in 0..4 {
+                    let src = &idx_qk[t * 640 + h * 128..t * 640 + (h + 1) * 128];
+                    let sq: f32 = src.iter().map(|x| x * x).sum();
+                    let inv_rms = 1.0 / (sq / 128.0 + 1e-6).sqrt();
+                    let tmp: Vec<f32> = (0..128).map(|d| src[d] * inv_rms * qnorm[d]).collect();
+                    for d in 0..128 {
+                        let v = if d < 32 {
+                            let a = pos_f * inv_freqs[d];
+                            tmp[d] * a.cos() - tmp[d + 32] * a.sin()
+                        } else if d < 64 {
+                            let a = pos_f * inv_freqs[d - 32];
+                            tmp[d] * a.cos() + tmp[d - 32] * a.sin()
+                        } else {
+                            tmp[d]
+                        };
+                        q_h[t * 512 + h * 128 + d] = f16_to_f32(f32_to_f16(v * inv_sq));
+                    }
+                }
+            }
+            // Random keys + one needle block aligned with token 0's head-summed query.
+            let needle = (pos0 / 4) * 3 / 4;
+            let mut k_bits = vec![0u16; n_blk * 128];
+            for v in k_bits.iter_mut() {
+                *v = f32_to_f16(next_f());
+            }
+            for d in 0..128 {
+                let qs: f32 = (0..4).map(|h| q_h[h * 128 + d]).sum();
+                k_bits[needle * 128 + d] = f32_to_f16(if qs >= 0.0 { 2.0 } else { -2.0 });
+            }
+            let mut pages = Vec::with_capacity(n_pages);
+            for p in 0..n_pages {
+                let pg = ctx.alloc_shared(64 * 128 * 2).unwrap();
+                let dst = buf_slice_mut::<u16>(&pg, 64 * 128);
+                for lb in 0..64 {
+                    let blk = p * 64 + lb;
+                    if blk < n_blk {
+                        dst[lb * 128..(lb + 1) * 128].copy_from_slice(&k_bits[blk * 128..(blk + 1) * 128]);
+                    } else {
+                        dst[lb * 128..(lb + 1) * 128].fill(0x7E00); // NaN: unwritten tail must never be read
+                    }
+                }
+                pages.push(pg);
+            }
+            let b_tbl = ctx.alloc_shared(n_pages * 8).unwrap();
+            for (p, pg) in pages.iter().enumerate() {
+                buf_slice_mut::<u64>(&b_tbl, n_pages)[p] = pg.gpuAddress();
+            }
+            let b_qk = ctx.alloc_shared(b * 640 * 4).unwrap();
+            buf_slice_mut::<f32>(&b_qk, b * 640).copy_from_slice(&idx_qk);
+            let b_qn = ctx.alloc_shared(128 * 4).unwrap();
+            buf_slice_mut::<f32>(&b_qn, 128).copy_from_slice(&qnorm);
+            let b_iq = ctx.alloc_shared_zeroed((b + 16) * 512 * 2).unwrap();
+            let b_scores = ctx.alloc_shared(num_groups * stride * 4).unwrap();
+            let b_blks = ctx.alloc_shared(num_groups * 512 * 4).unwrap();
+            let b_args = ctx.alloc_shared(64 * 64).unwrap();
+            ctx.commit_residency();
+            let cb = ctx.new_command_buffer4().unwrap();
+            let enc = cb.computeCommandEncoder().unwrap();
+            sel.encode(&ctx, &enc, &b_qk, &b_qn, &b_iq, &b_tbl, &b_scores, &b_blks, &b_args, b, pos0, num_groups * stride);
+            enc.endEncoding();
+            ctx.submit_and_wait4(&cb).unwrap();
+            let gpu = buf_slice::<u32>(&b_blks, num_groups * 512).to_vec();
+            let k_f: Vec<f32> = k_bits.iter().map(|&h| f16_to_f32(h)).collect();
+
+            for g in 0..num_groups {
+                let b0 = g * 4;
+                let tok_cnt = (b - b0).min(4);
+                let n_hist = (pos0 + b0) / 4;
+                let mut cpu: Vec<(f32, usize)> = (0..n_hist)
+                    .map(|blk| {
+                        let kb = &k_f[blk * 128..(blk + 1) * 128];
+                        let mut best = 0.0f32;
+                        for t in b0..b0 + tok_cnt {
+                            let mut s_tok = 0.0f32;
+                            for h in 0..4 {
+                                let q = &q_h[t * 512 + h * 128..t * 512 + (h + 1) * 128];
+                                let dp: f32 = q.iter().zip(kb).map(|(a, c)| a * c).sum();
+                                s_tok += dp.max(0.0);
+                            }
+                            best = best.max(s_tok);
+                        }
+                        (best, blk)
+                    })
+                    .collect();
+                cpu.sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&c.1)));
+                let thresh = cpu[511].0;
+                let tol = 1e-3f32 * thresh.abs().max(1.0);
+                let score_of: std::collections::HashMap<usize, f32> = cpu.iter().map(|&(sc, i)| (i, sc)).collect();
+                let sel_g = &gpu[g * 512..(g + 1) * 512];
+                let mut uniq = std::collections::BTreeSet::new();
+                for &blk in sel_g {
+                    let blk = blk as usize;
+                    assert!(blk < n_hist, "pos0={pos0} g={g}: block {blk} >= n_hist {n_hist}");
+                    assert!(uniq.insert(blk), "pos0={pos0} g={g}: duplicate block {blk}");
+                    assert!(
+                        score_of[&blk] >= thresh - tol,
+                        "pos0={pos0} g={g}: GPU picked block {blk} (score {}) below CPU 512th score {thresh}",
+                        score_of[&blk]
+                    );
+                }
+                for &(sc, blk) in cpu.iter().take(512) {
+                    if sc > thresh + tol {
+                        assert!(uniq.contains(&blk), "pos0={pos0} g={g}: CPU top block {blk} (score {sc}) missing on GPU");
+                    }
+                }
+                if g == 0 {
+                    assert!(uniq.contains(&needle), "pos0={pos0}: needle block {needle} not selected");
+                }
+            }
+        }
+    }
+
+    fn qsa_test_header() -> (String, Vec<f32>) {
+        let inv_freqs: Vec<f32> = (0..32)
+            .map(|i| 1.0f32 / 10_000_000.0f32.powf((2 * i) as f32 / 64.0))
+            .collect();
+        let freqs = inv_freqs.iter().map(|v| format!("{v:.9e}f")).collect::<Vec<_>>().join(", ");
+        let hdr = format!(
+            "#define Q4_NUM_LAYERS 40u\n\
+             #define Q4_HIDDEN_SIZE 2048u\n\
+             #define Q4_HC_DIM 8192u\n\
+             #define Q4_NUM_EXPERTS 256u\n\
+             #define Q4_EXPERT_INTER 512u\n\
+             #define Q4_VOCAB_SIZE 248320u\n\
+             #define Q4_KV_INT8 0\n\
+             #define Q4_ROPE_THETA 10000000.0f\n\
+             #define Q4_ROTARY_DIM 64u\n\
+             #define Q4_ROPE_HALF 32u\n\
+             #define Q4_IDX_BUDGET 2048u\n\
+             #define Q4_IDX_COMPRESS 4u\n\
+             #define Q4_IDX_TOPK 512u\n\
+             constant float Q4_ROPE_INV_FREQ[32] = {{ {freqs} }};\n"
+        );
+        (hdr, inv_freqs)
+    }
+
+    struct QsaPrefillSelect {
+        p_iq: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        p_score: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        p_topk: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    }
+
+    impl QsaPrefillSelect {
+        fn new(ctx: &Metal4Context, lib: &ProtocolObject<dyn objc2_metal::MTLLibrary>) -> Self {
+            Self {
+                p_iq: ctx.make_pipeline(lib, "q4_fa_qsa_batch_iq", false, None).expect("p_iq"),
+                p_score: ctx.make_pipeline(lib, "q4_fa_qsa_batch_score", false, None).expect("p_score"),
+                p_topk: ctx.make_pipeline(lib, "q4_fa_qsa_batch_topk", false, None).expect("p_topk"),
+            }
+        }
+
+        /// Encode the production prefill selection sequence (iq -> [score -> topk] per sub-group batch).
+        /// `args` must hold >= 1 + ceil(groups / sub) BatchArgs slots of 64 B each.
+        #[allow(clippy::too_many_arguments)]
+        fn encode(
+            &self,
+            ctx: &Metal4Context,
+            enc: &ComputeEncoder,
+            idx_qk: &ProtocolObject<dyn MTLBuffer>,
+            idx_qnorm: &ProtocolObject<dyn MTLBuffer>,
+            idx_iq: &ProtocolObject<dyn MTLBuffer>,
+            blk_tbl: &ProtocolObject<dyn MTLBuffer>,
+            scores: &ProtocolObject<dyn MTLBuffer>,
+            blocks: &ProtocolObject<dyn MTLBuffer>,
+            args: &ProtocolObject<dyn MTLBuffer>,
+            b: usize,
+            pos0: usize,
+            score_cap_elems: usize,
+        ) {
+            let num_groups = (b + 3) / 4;
+            let stride = ((((pos0) + b) / 4) + 63) & !63;
+            let sub = (score_cap_elems / stride.max(1)).clamp(1, num_groups);
+            let mk = |m: usize, k: usize| BatchArgs {
+                b: b as u32, m: m as u32, k: k as u32, pos0: pos0 as u32,
+                max_seq: (pos0 + b) as u32, eps: 1e-6, add_residual: 0, _pad: 0,
+            };
+            let n_slots = 1 + (num_groups + sub - 1) / sub;
+            let slots = buf_slice_mut::<BatchArgs>(args, n_slots * 2);
+            slots[0] = mk(0, 0);
+            enc.setComputePipelineState(&self.p_iq);
+            ctx.bind_buf(idx_qk, 0, 0);
+            ctx.bind_buf(idx_qnorm, 0, 1);
+            ctx.bind_buf(idx_iq, 0, 2);
+            ctx.bind_buf(args, 0, 3);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(128, 1, 1));
+            ctx.barrier_dispatch(enc);
+            let mut g0 = 0usize;
+            let mut slot = 1usize;
+            while g0 < num_groups {
+                let cnt = (num_groups - g0).min(sub);
+                slots[slot * 2] = mk(stride, g0);
+                let off = (slot * 2 * std::mem::size_of::<BatchArgs>()) as u64;
+                enc.setComputePipelineState(&self.p_score);
+                ctx.bind_buf(idx_iq, 0, 0);
+                ctx.bind_buf(blk_tbl, 0, 1);
+                ctx.bind_buf(scores, 0, 2);
+                ctx.bind_buf(args, off, 3);
+                enc.setArgumentTable(Some(&ctx.arg_table));
+                let tiles = (stride / 64 + QWEN4_QSA_SCORE_PAGES - 1) / QWEN4_QSA_SCORE_PAGES;
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(tiles, (cnt + 7) / 8, 1), mtl_size(256, 1, 1));
+                ctx.barrier_dispatch(enc);
+                enc.setComputePipelineState(&self.p_topk);
+                ctx.bind_buf(scores, 0, 0);
+                ctx.bind_buf(blocks, 0, 1);
+                ctx.bind_buf(args, off, 2);
+                enc.setArgumentTable(Some(&ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(cnt, 1, 1), mtl_size(256, 1, 1));
+                ctx.barrier_dispatch(enc);
+                g0 += cnt;
+                slot += 1;
+            }
+        }
+    }
+
+    /// Long-context QSA prefill selection cost per 1024-token chunk per FA layer (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn qwen4_qsa_prefill_select_scaling_bench() {
+        let mut ctx = Metal4Context::new().expect("Metal4Context");
+        let (hdr, _) = qsa_test_header();
+        let lib = ctx.compile_library(&format!("{hdr}{QWEN4_SHADER}")).expect("compile qwen4.metal");
+        let sel = QsaPrefillSelect::new(&ctx, &lib);
+        eprintln!(
+            "q4_fa_qsa_batch_score: max_threads_per_tg={} tg_mem={}",
+            sel.p_score.maxTotalThreadsPerThreadgroup(),
+            sel.p_score.staticThreadgroupMemoryLength()
+        );
+        let b = 1024usize;
+        let max_tok = 1_048_576usize + b;
+        let n_pages = max_tok / 256 + 1;
+        // 32 distinct random 64-block pages cycled through the page table.
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 2.0
+        };
+        let mut pages = Vec::new();
+        for _ in 0..32 {
+            let pg = ctx.alloc_shared(64 * 128 * 2).unwrap();
+            let dst = buf_slice_mut::<u16>(&pg, 64 * 128);
+            for v in dst.iter_mut() {
+                *v = f32_to_f16(next_f());
+            }
+            pages.push(pg);
+        }
+        let b_tbl = ctx.alloc_shared(n_pages * 8).unwrap();
+        for p in 0..n_pages {
+            buf_slice_mut::<u64>(&b_tbl, n_pages)[p] = pages[p % 32].gpuAddress();
+        }
+        let b_idx_qk = ctx.alloc_shared(b * 640 * 4).unwrap();
+        for v in buf_slice_mut::<f32>(&b_idx_qk, b * 640).iter_mut() {
+            *v = next_f();
+        }
+        let b_qn = ctx.alloc_shared(128 * 4).unwrap();
+        buf_slice_mut::<f32>(&b_qn, 128).fill(1.0);
+        let b_scores = ctx.alloc_shared(QWEN4_QSA_SCORE_CAP_ELEMS * 4).unwrap();
+        let b_blks = ctx.alloc_shared((b / 4) * 512 * 4).unwrap();
+        let b_iq = ctx.alloc_shared_zeroed((b + 16) * 4 * 128 * 2).unwrap();
+        let b_args = ctx.alloc_shared(64 * 64).unwrap();
+        ctx.commit_residency();
+        for &pos0 in &[65_536usize, 131_072, 262_144, 524_288, 1_047_552] {
+            let stride = (((pos0 + b) / 4) + 63) & !63;
+            let sub = (QWEN4_QSA_SCORE_CAP_ELEMS / stride).clamp(1, b / 4);
+            let mut best = f64::MAX;
+            for _rep in 0..3 {
+                let cb = ctx.new_command_buffer4().unwrap();
+                let enc = cb.computeCommandEncoder().unwrap();
+                sel.encode(&ctx, &enc, &b_idx_qk, &b_qn, &b_iq, &b_tbl, &b_scores, &b_blks, &b_args, b, pos0, QWEN4_QSA_SCORE_CAP_ELEMS);
+                enc.endEncoding();
+                let t0 = std::time::Instant::now();
+                ctx.submit_and_wait4(&cb).unwrap();
+                best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            // Single-group radix top-512 (= the per-token decode / verify selection cost per FA layer).
+            let mut best_topk = f64::MAX;
+            for _rep in 0..3 {
+                buf_slice_mut::<BatchArgs>(&b_args, 64)[63] = BatchArgs {
+                    b: 4, m: stride as u32, k: 0, pos0: pos0 as u32, max_seq: max_tok as u32, eps: 1e-6, add_residual: 0, _pad: 0,
+                };
+                let cb = ctx.new_command_buffer4().unwrap();
+                let enc = cb.computeCommandEncoder().unwrap();
+                enc.setComputePipelineState(&sel.p_topk);
+                ctx.bind_buf(&b_scores, 0, 0);
+                ctx.bind_buf(&b_blks, 0, 1);
+                ctx.bind_buf(&b_args, 63 * 32, 2);
+                enc.setArgumentTable(Some(&ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+                enc.endEncoding();
+                let t0 = std::time::Instant::now();
+                ctx.submit_and_wait4(&cb).unwrap();
+                best_topk = best_topk.min(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            eprintln!("  single-token radix top-512 over {:>7} blocks: {best_topk:6.3} ms (incl. submit overhead)", pos0 / 4);
+            eprintln!(
+                "QSA prefill select: pos0={pos0:>8} n_hist_blocks~{:>7} sub_groups={sub:>3} -> {best:8.2} ms / chunk / FA layer",
+                pos0 / 4
+            );
         }
     }
 }

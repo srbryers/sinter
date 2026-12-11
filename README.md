@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused persistent GPU megakernel LLM inference engine for Apple Silicon (Metal 4) and NVIDIA GPUs (CUDA).**
 
-[![Release](https://img.shields.io/badge/release-v0.31.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.31.1-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA-CUDA%20sm__75%2B-76B900)](https://developer.nvidia.com/cuda-zone)
@@ -175,11 +175,22 @@ Measured on a single **NVIDIA L4 (24 GB VRAM, 300 GB/s)** running `mlx-community
 <details>
 <summary><strong>Long-Context Prefill, 1M Context, Prefix Cache & Vision</strong></summary>
 
-- **Linear O(N) QSA Sparse Prefill (Zero-Spill Hardware-MMA FlashAttention-2 + FP16 activations + radix top-512 block selection):**
+- **QSA Sparse Prefill (Zero-Spill Hardware-MMA FlashAttention-2 + FP16 activations + tiled-MMA block scoring + radix top-512 block selection):**
   - `19.7K` tokens: **1,796.1 tok/s** (`11.02s`, `2.40x` faster than `v0.15.0`)
   - `37.6K` tokens: **1,669.4 tok/s** (`22.55s`)
   - `65.8K` tokens: **1,544.2 tok/s** (`42.64s`) with exact needle retrieval
+  - Attention per token is constant (top-512 blocks + local block). The indexer still scores **every** earlier 4-token block for each new token, so that part grows with prompt length; with tiled-MMA scoring it is about 12% of a cold 512K-token prefill.
 - **1M-token context:** Verified at `--max-seq 1048576` in **29.45 GB** physical RAM via lazy 256-token CoW paged QSA indexers.
+- **Realistic long-prompt TTFT (cold, no prefix-cache hit):** measured on a 60-core M3 Ultra with `--kv-int8` + DFlash2, needle at 75% depth, greedy; all needles recovered:
+
+  | Prompt tokens | TTFT | Effective prefill |
+  |---:|---:|---:|
+  | 32K | 24 s | ~1,330 tok/s |
+  | 114K | 87 s | ~1,310 tok/s |
+  | 229K | 179 s | ~1,280 tok/s |
+  | 526K | 398 s (~6.6 min) | ~1,320 tok/s |
+
+  Scale roughly with GPU core count on other chips. Set client/proxy timeouts accordingly (a 300 s timeout is too short for 500K-token cold prompts). Repeat prompts hit the prefix cache (`cache_control` / `--prefix-cache-dir`) and skip this cost.
 - **Persistent Disk Prefix Cache (`cache_control`):** On a 1,462-token system prompt, warm RAM hits take **72.2 ms** (**28.4x** faster than 2,050.2 ms cold prefill) and cold restarts restore from `--prefix-cache-dir` in **375.2 ms** (**5.46x** faster).
 - **Per-64-group `--kv-int8` & Per-32-group `--kv-q4` (all 4 engine families):** `--kv-int8` cuts KV memory ~47–49% across Dense, Standard MoE, Hybrid MoE, and Qwen4 (`0.04185` max logit diff vs FP16, lossless DFlash2 parity). `--kv-q4` packs 4-bit affine KV caches across all 4 families for **68.75% less KV RAM** than FP16 (**41.2%** less than Int8), delivering **1,903 tok/s** `pp1024` and **166.2 tok/s** 4-workload MTP speculative decode on Qwen4-35B-A3B.
 - **Qwen4 Vision:** 27-layer ViT + 2x2 PatchMerger + 3D M-RoPE runs natively on Metal 4 with **257 ms** multimodal TTFT, **175 tok/s** DFlash2 decode, and **0 ms** ViT re-encode on subsequent turns.
@@ -319,7 +330,7 @@ sinter --version                         Print version
 | `--dflash <path-or-repo>` | off | Native Metal 4 DFlash2 drafter (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`) |
 | `--mtp <path-or-repo>` | HF cache auto | MTP neural draft head (disable with `--no-mtp`) |
 | `--kv-int8` / `--kv-q4` / `--kv-fp16` | auto | KV cache precision across all 4 engine families: Int8 (`-47%` RAM, auto when RAM tight or ctx `>= 64K`), affine Q4 (`-68.75%` RAM), or FP16 |
-| `--max-seq <n>` | `8192` | Maximum context length (up to `1048576` on Qwen4 QSA) |
+| `--max-seq <n>` | `8192` | Maximum context length (up to `1048576` on Qwen4 QSA; cold 500K-token prompts take several minutes to prefill, see Long-Context Prefill) |
 | `--max-batch <n>` | auto (`1..=8`) | Max concurrent continuous-batching slots (auto-scaled by RAM and chip tier) |
 | `--prefill-chunk <n>` | auto (`256..=1024`) | GPU prefill chunk size (auto-scaled by GPU cores for smooth UI on laptops) |
 | `--ui-friendly` | off | Reserve ~25% GPU headroom and split prefill/decode slices for smooth macOS cursor & UI during generation |

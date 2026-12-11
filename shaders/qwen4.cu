@@ -1082,7 +1082,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_forward_persistent(
                 grid.sync();
 
                 const bool use_qsa = (seq_len > Q4_IDX_BUDGET);
-                const unsigned int n_blocks = seq_len / Q4_IDX_COMPRESS;
+                const unsigned int n_blocks = (seq_len - 1U) / Q4_IDX_COMPRESS; // candidates before the current token's (always-local) block
                 if (use_qsa) {
                     const float inv_sq = rsqrtf((float)Q4_IDX_HD);
                     for (unsigned int b = global_warp; b < n_blocks; b += total_warps) {
@@ -2252,7 +2252,7 @@ __global__ void q4_prefill_fa_qsa_score(
     if (dyn_pos != nullptr) { start_pos = dyn_pos[0]; fb_limit = dyn_pos[1]; }
     const unsigned int seq_len = start_pos + t + 1U;
     if (seq_len <= Q4_IDX_BUDGET) return;
-    const unsigned int n_blocks = seq_len / Q4_IDX_COMPRESS;
+    const unsigned int n_blocks = (seq_len - 1U) / Q4_IDX_COMPRESS; // candidates before the current token's (always-local) block
     const unsigned int warp = threadIdx.x >> 5;
     const unsigned int lane = threadIdx.x & 31;
     const unsigned int blk = blockIdx.x * 8U + warp;
@@ -2293,7 +2293,7 @@ __global__ void q4_prefill_fa_qsa_topk(
     if (dyn_pos != nullptr) start_pos = dyn_pos[0];
     const unsigned int seq_len = start_pos + t + 1U;
     if (seq_len <= Q4_IDX_BUDGET) return;
-    const unsigned int n_blocks = seq_len / Q4_IDX_COMPRESS;
+    const unsigned int n_blocks = (seq_len - 1U) / Q4_IDX_COMPRESS; // candidates before the current token's (always-local) block
     __shared__ unsigned int s_raw[272];
     const unsigned int tid = threadIdx.x;
     q4_radix_topk_block(
@@ -2330,7 +2330,7 @@ __global__ void q4_prefill_fa_attn(
     const unsigned int hkv = hq / Q4_FA_GQA;
     const unsigned int seq_len = start_pos + t_tok + 1U;
     const bool use_qsa = (seq_len > Q4_IDX_BUDGET);
-    const unsigned int n_blocks = seq_len / Q4_IDX_COMPRESS;
+    const unsigned int n_blocks = (seq_len - 1U) / Q4_IDX_COMPRESS; // candidates before the current token's (always-local) block
     const float attn_scale = rsqrtf((float)Q4_FA_HD);
 
     __shared__ float svec[8 * Q4_FA_HD];
@@ -3295,7 +3295,7 @@ __global__ void q4_ms_fa_qsa_score(
     if (b >= b_count) return;
     const unsigned int seq_len = meta_ptr->slot_pos[b] + 1U;
     if (seq_len <= Q4_IDX_BUDGET) return;
-    const unsigned int n_blocks = seq_len / Q4_IDX_COMPRESS;
+    const unsigned int n_blocks = (seq_len - 1U) / Q4_IDX_COMPRESS; // candidates before the current token's (always-local) block
     const unsigned int warp = threadIdx.x >> 5;
     const unsigned int lane = threadIdx.x & 31;
     const unsigned int blk = blockIdx.x * 8U + warp;
@@ -3330,7 +3330,7 @@ __global__ void q4_ms_fa_qsa_topk(
     if (b >= b_count) return;
     const unsigned int seq_len = meta_ptr->slot_pos[b] + 1U;
     if (seq_len <= Q4_IDX_BUDGET) return;
-    const unsigned int n_blocks = seq_len / Q4_IDX_COMPRESS;
+    const unsigned int n_blocks = (seq_len - 1U) / Q4_IDX_COMPRESS; // candidates before the current token's (always-local) block
     __shared__ unsigned int s_raw[272];
     const unsigned int tid = threadIdx.x;
     q4_radix_topk_block(
@@ -3362,7 +3362,7 @@ __global__ void q4_ms_fa_attn(
     const unsigned int hkv = hq / Q4_FA_GQA;
     const unsigned int seq_len = meta_ptr->slot_pos[b] + 1U;
     const bool use_qsa = (seq_len > Q4_IDX_BUDGET);
-    const unsigned int n_blocks = seq_len / Q4_IDX_COMPRESS;
+    const unsigned int n_blocks = (seq_len - 1U) / Q4_IDX_COMPRESS; // candidates before the current token's (always-local) block
     const float attn_scale = rsqrtf((float)Q4_FA_HD);
 
     __shared__ float svec[8 * Q4_FA_HD];

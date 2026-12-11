@@ -1651,7 +1651,10 @@ kernel void qwen4_persistent_step_tpl(
 
             // Optional QSA block scoring + top-512 selection when seq_len > 2048
             const bool use_qsa = (seq_len > Q4_IDX_BUDGET);
-            const uint n_blocks = seq_len / Q4_IDX_COMPRESS;
+            // Candidates = complete history blocks BEFORE the block holding the current token (pos = seq_len - 1).
+            // That block is always visited as the local block (1..4 tokens), exactly like prefill, so the token
+            // never loses attention to itself / its block on every 4th position (seq_len % 4 == 0).
+            const uint n_blocks = (seq_len - 1u) / Q4_IDX_COMPRESS;
             if (use_qsa) {
                 // Score all complete blocks across all SGs (256-token paged!)
                 const float inv_sq = rsqrt(128.0f);
@@ -4402,103 +4405,184 @@ kernel void q4_fa_attn_batch(
     }
 }
 
-// Sparse QSA Prefill Block Selector (4-token groups, Grid: (sub_groups, 1, 1), TG: (256, 1, 1))
-// Fuses Indexer Q RMSNorm + RoPE (simd_shuffle), 4-token max-pooled block scoring, and O(N) 4-pass radix top-512!
-kernel void q4_fa_qsa_batch_select(
-    device const float*            idx_qk     [[buffer(0)]], // [B, 640]
-    device const float*            idx_qnorm  [[buffer(1)]], // [128]
-    device const half*             idx_blk_k  [[buffer(2)]], // [max_pages] u64 GPU addresses to half[64, 128]
-    device coherent(device) float* qsa_scores [[buffer(3)]], // [sub_groups, args.m]
-    device coherent(device) uint*  qsa_blocks [[buffer(4)]], // [ceil(B/4), 512]
-    constant BatchArgs&            args       [[buffer(5)]], // m=score_stride, k=group_offset
+// ============================================================================
+// Sparse QSA Prefill Block Selection (4-token groups share one top-512 block list)
+//   1. q4_fa_qsa_batch_iq    : indexer Q RMSNorm + RoPE + 1/sqrt(128) -> half [B, 4, 128] (once per token)
+//   2. q4_fa_qsa_batch_score : hardware-MMA block scoring, one TG = 8 groups x 4 indexer pages (256 blocks)
+//   3. q4_fa_qsa_batch_topk  : exact O(N) radix top-512 per group
+// Score(group, blk) = max over the group's tokens of sum_h ReLU(q_h . k_blk) (max preserves every needle).
+// Scoring every history block for every group is inherently O(N) per group (O(N^2) per prompt).
+// The old fused selector did it with 16 serial simd_sum reductions per block (one TG per group) at
+// ~3 TFLOP/s; the tiled MMA path below runs the same math ~3x faster (~10 TFLOP/s on M3 Ultra).
+// ============================================================================
+
+// Grid: (B, 1, 1), TG: (128, 1, 1) -> SG h handles indexer head h of token b.
+kernel void q4_fa_qsa_batch_iq(
+    device const float* idx_qk    [[buffer(0)]], // [B, 640]
+    device const float* idx_qnorm [[buffer(1)]], // [128]
+    device half*        idx_iq    [[buffer(2)]], // [B_pad, 4, 128]
+    constant BatchArgs& args      [[buffer(3)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    const uint b = tgid;
+    if (b >= args.B || sg >= 4u) return;
+    const uint h = sg;
+    const float inv_sq = rsqrt(128.0f);
+    const float4 qn4 = ((device const float4*)idx_qnorm)[lane];
+    const float pos_f = float(args.pos0 + b);
+    float4 q4 = ((device const float4*)(idx_qk + (ulong)b * 640ul + (ulong)(h * 128u)))[lane];
+    float qsq = simd_sum(dot(q4, q4));
+    float inv_rms = rsqrt(qsq / 128.0f + args.eps);
+    q4 *= (inv_rms * qn4);
+    float4 partner = simd_shuffle(q4, lane ^ 8u);
+    float4 out = q4;
+    if (lane < 8u) {
+        const uint d0 = lane * 4u;
+        float a0 = pos_f * Q4_ROPE_INV_FREQ[d0 + 0u];
+        float a1 = pos_f * Q4_ROPE_INV_FREQ[d0 + 1u];
+        float a2 = pos_f * Q4_ROPE_INV_FREQ[d0 + 2u];
+        float a3 = pos_f * Q4_ROPE_INV_FREQ[d0 + 3u];
+        out = float4(
+            q4.x * cos(a0) - partner.x * sin(a0),
+            q4.y * cos(a1) - partner.y * sin(a1),
+            q4.z * cos(a2) - partner.z * sin(a2),
+            q4.w * cos(a3) - partner.w * sin(a3)
+        );
+    } else if (lane < 16u) {
+        const uint d0 = (lane - 8u) * 4u;
+        float a0 = pos_f * Q4_ROPE_INV_FREQ[d0 + 0u];
+        float a1 = pos_f * Q4_ROPE_INV_FREQ[d0 + 1u];
+        float a2 = pos_f * Q4_ROPE_INV_FREQ[d0 + 2u];
+        float a3 = pos_f * Q4_ROPE_INV_FREQ[d0 + 3u];
+        out = float4(
+            q4.x * cos(a0) + partner.x * sin(a0),
+            q4.y * cos(a1) + partner.y * sin(a1),
+            q4.z * cos(a2) + partner.z * sin(a2),
+            q4.w * cos(a3) + partner.w * sin(a3)
+        );
+    }
+    ((device half4*)(idx_iq + ((ulong)b * 4ul + (ulong)h) * 128ul))[lane] = half4(out * inv_sq);
+}
+
+#ifndef Q4_QSA_SCORE_PAGES
+#define Q4_QSA_SCORE_PAGES 4u
+#endif
+// Grid: (ceil(n_pages / Q4_QSA_SCORE_PAGES), ceil(groups_in_dispatch / 8), 1), TG: (256, 1, 1)
+// SG s owns group (8 * tgid.y + s): 16 query rows (4 tokens x 4 heads). The TG walks
+// Q4_QSA_SCORE_PAGES 64-block indexer pages; each page is staged once in TG memory and shared by all
+// 8 groups (each K tile feeds 2 MMAs). Q tiles are re-read from device memory per k-step (L1-resident,
+// 4 KB per group): keeping all 32 Q tiles in registers spills and runs ~12x slower on M3.
+// The group score reduction only needs the SG's own 16 rows, so it runs from a 512 B per-SG scratch.
+// TG-SRAM: 17,408 B (K page, stride 136 bank-free) + 4,096 B (8 x [16, 8] fp32) = 21,504 B.
+kernel void q4_fa_qsa_batch_score(
+    device const half*  idx_iq     [[buffer(0)]], // [B_pad, 4, 128]
+    device const half*  idx_blk_k  [[buffer(1)]], // [max_pages] u64 GPU addresses to half[64, 128]
+    device float*       qsa_scores [[buffer(2)]], // [groups_in_dispatch, args.M]
+    constant BatchArgs& args       [[buffer(3)]], // M = score stride, K = first group of this dispatch
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    const uint n_groups = (args.B + 3u) / 4u;
+    const uint g_tile = args.K + tgid.y * 8u;
+    if (g_tile >= n_groups) return;
+    const uint g_last = min(g_tile + 7u, n_groups - 1u);
+    const uint tg_hist = (args.pos0 + g_last * 4u) / Q4_IDX_COMPRESS; // largest n_hist in this TG
+    const uint page0 = tgid.x * Q4_QSA_SCORE_PAGES;
+    if (page0 * 64u >= tg_hist) return;
+
+    threadgroup half  s_k[64 * 136];
+    threadgroup float s_red[8 * 128];
+
+    const uint g = g_tile + sg;
+    const bool g_valid = (g < n_groups);
+    const uint b0 = g * 4u;
+    const uint n_hist = g_valid ? ((args.pos0 + b0) / Q4_IDX_COMPRESS) : 0u;
+    const uint tok_cnt = g_valid ? min(4u, args.B - b0) : 0u;
+
+    device const half* qrow = idx_iq + (ulong)g * 16ul * 128ul;
+    threadgroup float* my_red = s_red + sg * 128u; // [16 rows, 8 blocks]
+    device const ulong* blk_pages = (device const ulong*)idx_blk_k;
+    device float* my_scores = qsa_scores + (ulong)(g - args.K) * (ulong)args.M;
+
+    for (uint pi = 0u; pi < Q4_QSA_SCORE_PAGES; ++pi) {
+        const uint page = page0 + pi;
+        const uint blk_base = page * 64u;
+        if (blk_base >= tg_hist) break; // uniform across the TG
+        device const half* bp = (device const half*)blk_pages[page];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 2048u; i += 256u) {
+            const uint r = i >> 5;
+            const uint c4 = i & 31u;
+            ((threadgroup half4*)(s_k + r * 136u))[c4] = ((device const half4*)(bp + (ulong)r * 128ul))[c4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!g_valid || blk_base >= n_hist) continue;
+
+        for (uint c = 0u; c < 8u; ++c) {
+            const uint blk_c = blk_base + c * 8u;
+            if (blk_c >= n_hist) break;
+            simdgroup_matrix<float, 8, 8> acc_lo = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> acc_hi = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) {
+                simdgroup_matrix<half, 8, 8> km, ql, qh;
+                simdgroup_load(ql, qrow + k * 8u, 128u);
+                simdgroup_load(qh, qrow + 8u * 128u + k * 8u, 128u);
+                simdgroup_load(km, s_k + c * 8u * 136u + k * 8u, 136u, 0, true);
+                simdgroup_multiply_accumulate(acc_lo, ql, km, acc_lo);
+                simdgroup_multiply_accumulate(acc_hi, qh, km, acc_hi);
+            }
+            simdgroup_store(acc_lo, my_red, 8u);
+            simdgroup_store(acc_hi, my_red + 64u, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            // lane = t * 8 + j: token t's head-summed ReLU score for block j, then max over t via xor shuffles
+            const uint t = lane >> 3;
+            const uint j = lane & 7u;
+            float s_tok = 0.0f;
+            if (t < tok_cnt) {
+                #pragma unroll
+                for (uint h = 0u; h < 4u; ++h) {
+                    s_tok += max(my_red[(t * 4u + h) * 8u + j], 0.0f);
+                }
+            }
+            s_tok = max(s_tok, simd_shuffle_xor(s_tok, 8u));
+            s_tok = max(s_tok, simd_shuffle_xor(s_tok, 16u));
+            if (lane < 8u && blk_c + lane < n_hist) {
+                my_scores[blk_c + lane] = s_tok;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Grid: (groups_in_dispatch, 1, 1), TG: (256, 1, 1)
+kernel void q4_fa_qsa_batch_topk(
+    device coherent(device) float* qsa_scores [[buffer(0)]], // [groups_in_dispatch, args.M]
+    device coherent(device) uint*  qsa_blocks [[buffer(1)]], // [ceil(B/4), 512]
+    constant BatchArgs&            args       [[buffer(2)]], // M = score stride, K = first group of this dispatch
     uint                           tgid       [[threadgroup_position_in_grid]],
     uint                           tid        [[thread_index_in_threadgroup]],
     uint                           sg         [[simdgroup_index_in_threadgroup]],
     uint                           lane       [[thread_index_in_simdgroup]]
 ) {
-    const uint g  = args.K + tgid;
+    const uint g = args.K + tgid;
     const uint b0 = g * 4u;
     if (b0 >= args.B) return;
-
-    const uint tok_cnt = min(4u, args.B - b0);
-    const uint n_hist_blocks = (args.pos0 + b0) / Q4_IDX_COMPRESS;
-    if (n_hist_blocks <= Q4_IDX_TOPK) return;
-
-    // 4,352 B TG-SRAM: holds 16 normalized+RoPE indexer Q vectors [16, 128], then reused as radix-select scratch!
-    threadgroup half s_iq[16 * 136];
-    const float inv_sq = rsqrt(128.0f);
-    const float4 qn4 = ((device const float4*)idx_qnorm)[lane];
-
-    // 1. All 8 SGs process 2 (tok, h) vectors each (16 total) with zero-barrier simd_shuffle RoPE!
-    for (uint pass = 0u; pass < 2u; ++pass) {
-        const uint row = pass * 8u + sg;
-        const uint tok = row >> 2;
-        const uint h   = row & 3u;
-        threadgroup half4* dst = (threadgroup half4*)(s_iq + row * 136u);
-        if (tok < tok_cnt) {
-            const uint my_b = b0 + tok;
-            const float pos_f = float(args.pos0 + my_b);
-            float4 q4 = ((device const float4*)(idx_qk + (ulong)my_b * 640ul + (ulong)(h * 128u)))[lane];
-            float qsq = simd_sum(dot(q4, q4));
-            float inv_rms = rsqrt(qsq / 128.0f + args.eps);
-            q4 *= (inv_rms * qn4);
-            float4 partner = simd_shuffle(q4, lane ^ 8u);
-            float4 out = q4;
-            if (lane < 8u) {
-                const uint d0 = lane * 4u;
-                float a0 = pos_f * Q4_ROPE_INV_FREQ[d0 + 0u];
-                float a1 = pos_f * Q4_ROPE_INV_FREQ[d0 + 1u];
-                float a2 = pos_f * Q4_ROPE_INV_FREQ[d0 + 2u];
-                float a3 = pos_f * Q4_ROPE_INV_FREQ[d0 + 3u];
-                out = float4(
-                    q4.x * cos(a0) - partner.x * sin(a0),
-                    q4.y * cos(a1) - partner.y * sin(a1),
-                    q4.z * cos(a2) - partner.z * sin(a2),
-                    q4.w * cos(a3) - partner.w * sin(a3)
-                );
-            } else if (lane < 16u) {
-                const uint d0 = (lane - 8u) * 4u;
-                float a0 = pos_f * Q4_ROPE_INV_FREQ[d0 + 0u];
-                float a1 = pos_f * Q4_ROPE_INV_FREQ[d0 + 1u];
-                float a2 = pos_f * Q4_ROPE_INV_FREQ[d0 + 2u];
-                float a3 = pos_f * Q4_ROPE_INV_FREQ[d0 + 3u];
-                out = float4(
-                    q4.x * cos(a0) + partner.x * sin(a0),
-                    q4.y * cos(a1) + partner.y * sin(a1),
-                    q4.z * cos(a2) + partner.z * sin(a2),
-                    q4.w * cos(a3) + partner.w * sin(a3)
-                );
-            }
-            dst[lane] = half4(out * inv_sq);
-        } else {
-            dst[lane] = half4(0.0h);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 2. Score all history blocks 0..n_hist_blocks across 8 SGs (max across the 4 tokens preserves every needle!)
-    device const ulong* blk_pages = (device const ulong*)idx_blk_k;
-    device coherent(device) float* my_scores = qsa_scores + (ulong)tgid * (ulong)args.M;
-    for (uint blk = sg; blk < n_hist_blocks; blk += 8u) {
-        device const half* bp = (device const half*)blk_pages[blk >> 6];
-        float4 k4 = float4(((device const half4*)(bp + (ulong)(blk & 63u) * 128ul))[lane]);
-        float best = 0.0f;
-        for (uint tok = 0u; tok < tok_cnt; ++tok) {
-            float s_tok = 0.0f;
-            #pragma unroll
-            for (uint h = 0u; h < 4u; ++h) {
-                float4 q4 = float4(((threadgroup half4*)(s_iq + (tok * 4u + h) * 136u))[lane]);
-                s_tok += max(simd_sum(dot(q4, k4)), 0.0f);
-            }
-            best = max(best, s_tok);
-        }
-        if (lane == 0u) my_scores[blk] = best;
-    }
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-
-    // 3. Exact O(N) 4-pass 8-bit MSB radix top-512 selection (reuses s_iq -> 0 extra TG-SRAM!)
+    const uint n_hist = (args.pos0 + b0) / Q4_IDX_COMPRESS;
     device coherent(device) uint* my_blocks = qsa_blocks + (ulong)g * (ulong)Q4_IDX_TOPK;
-    q4_radix_topk512_tg(my_scores, n_hist_blocks, my_blocks, (threadgroup uint*)s_iq, tid, sg, lane);
+    if (n_hist <= Q4_IDX_TOPK) {
+        // Short history: keep every block; unused slots are skipped by the attention kernel.
+        for (uint i = tid; i < Q4_IDX_TOPK; i += 256u) {
+            my_blocks[i] = (i < n_hist) ? i : 0xFFFFFFFFu;
+        }
+        return;
+    }
+    threadgroup uint s_radix[272];
+    q4_radix_topk512_tg(qsa_scores + (ulong)tgid * (ulong)args.M, n_hist, my_blocks, s_radix, tid, sg, lane);
 }
 
 // Full-Attn Sparse QSA Zero-Spill Hardware-MMA GQA-8 FlashAttention-2 + Sigmoid Gate for batch B (pos0 >= 2048)

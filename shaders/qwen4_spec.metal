@@ -2289,7 +2289,8 @@ kernel void qwen4_persistent_verify_b5_tpl(
                             const uint sl = MULTI_SLOT ? (slot_metas[layer].slot_pos[b] + 1u)
                                 : ((args.tree_mode == 0u) ? (args.pos0 + b + 1u) : (args.pos0 + B));
                             const uint nb = (sl + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
-                            uint fb = (MULTI_SLOT || args.tree_mode == 0u) ? (sl / Q4_IDX_COMPRESS) : (args.pos0 / Q4_IDX_COMPRESS);
+                            // fb = block holding this token (pos = sl - 1): it and anything after it is forced (1e30f).
+                            uint fb = (MULTI_SLOT || args.tree_mode == 0u) ? ((sl - 1u) / Q4_IDX_COMPRESS) : (args.pos0 / Q4_IDX_COMPRESS);
                             if (MULTI_SLOT && args.tree_mode == 3u) {
                                 for (uint g = 0u; g < args.num_multi_groups; ++g) {
                                     uint gp = (args.multi_groups_packed >> (g * 8u)) & 0xFFu;
@@ -4498,7 +4499,8 @@ kernel void q4s_stage_b_fa_qsa_score(
     for (uint b = 0u; b < B; ++b) {
         const uint sl = (args.tree_mode == 0u) ? (args.pos0 + b + 1u) : (args.pos0 + B);
         const uint nb = (sl + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
-        const uint fb = (args.tree_mode == 0u) ? (sl / Q4_IDX_COMPRESS) : (args.pos0 / Q4_IDX_COMPRESS);
+        // fb = block holding this token (pos = sl - 1): it and anything after it is forced (1e30f).
+        const uint fb = (args.tree_mode == 0u) ? ((sl - 1u) / Q4_IDX_COMPRESS) : (args.pos0 / Q4_IDX_COMPRESS);
         if (blk < nb) {
             float sc_val = 1e30f;
             if (blk < fb) {
@@ -6081,7 +6083,8 @@ kernel void q4s_ms_stage_b_fa_qsa_score(
     const uint nb = (sl + Q4_IDX_COMPRESS - 1u) / Q4_IDX_COMPRESS;
     const uint blk = tgid.x * 8u + sg;
     if (blk >= nb) return;
-    uint fb = sl / Q4_IDX_COMPRESS;
+    // fb = block holding this token (pos = sl - 1): it and anything after it is forced (1e30f).
+    uint fb = (sl - 1u) / Q4_IDX_COMPRESS;
     if (args.tree_mode == 3u) {
         // In multi-slot speculative verify (`tree_mode == 3`), `q4s_ms_stage_b_fa_prep` does NOT
         // finalize `idx_blk_k` (that happens on commit), so any block at or after `group_pos0 / 4`

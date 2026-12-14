@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused persistent GPU megakernel LLM inference engine for Apple Silicon (Metal 4) and NVIDIA GPUs (CUDA).**
 
-[![Release](https://img.shields.io/badge/release-v0.31.1-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.32.0-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA-CUDA%20sm__75%2B-76B900)](https://developer.nvidia.com/cuda-zone)
@@ -171,15 +171,17 @@ Measured on a single **NVIDIA L4 (24 GB VRAM, 300 GB/s)** running `mlx-community
 | **Multi-Slot Continuous Batching (`B = 4`)** | **192.3–197.2 tok/s** | 48.1–49.3 tok/s/user (`20.3–20.8 ms/step`) |
 | **Long Prefill (`2,560 tokens`, `QSA=true`)** | **899–919 tok/s** | Tensor Core WMMA prefill + grouped MoE |
 | **Live Multi-Turn Prefix Cache (`sinter serve`)** | **89.6% cache hit** | **11.9x** TTFT speedup across turns |
+| **Dense GQA (`Qwen3-4B-4bit`, `2.27 GB` VRAM)** | **1,089.7 tok/s** prefill, **91.2 tok/s** decode | **`11.4 ms` max decode gap** during concurrent 4,366-tok prefill |
 
 <details>
 <summary><strong>Long-Context Prefill, 1M Context, Prefix Cache & Vision</strong></summary>
 
-- **QSA Sparse Prefill (Zero-Spill Hardware-MMA FlashAttention-2 + FP16 activations + tiled-MMA block scoring + radix top-512 block selection):**
+- **QSA Sparse Prefill (Zero-Spill Hardware-MMA FlashAttention-2 + FP16 activations + 4-chunk tiled-MMA block scoring + 3-pass radix top-512 selection):**
   - `19.7K` tokens: **1,796.1 tok/s** (`11.02s`, `2.40x` faster than `v0.15.0`)
   - `37.6K` tokens: **1,669.4 tok/s** (`22.55s`)
   - `65.8K` tokens: **1,544.2 tok/s** (`42.64s`) with exact needle retrieval
-  - Attention per token is constant (top-512 blocks + local block). The indexer still scores **every** earlier 4-token block for each new token, so that part grows with prompt length; with tiled-MMA scoring it is about 12% of a cold 512K-token prefill.
+  - `v0.32.0` QSA block selection speeds up **21.9–26.2%** from 65K (`1.83 -> 1.43 ms`) to 1M context (`27.13 -> 20.01 ms`), with **2.02x** faster 1M single-token radix top-512 (`2.812 -> 1.392 ms`).
+  - Attention per token is constant (top-512 blocks + local block). The indexer still scores **every** earlier 4-token block for each new token, so that part grows with prompt length; with 4-chunk tiled-MMA scoring it stays compact as context grows.
 - **1M-token context:** Verified at `--max-seq 1048576` in **29.45 GB** physical RAM via lazy 256-token CoW paged QSA indexers.
 - **Realistic long-prompt TTFT (cold, no prefix-cache hit):** measured on a 60-core M3 Ultra with `--kv-int8` + DFlash2, needle at 75% depth, greedy; all needles recovered:
 
@@ -293,11 +295,11 @@ for chunk in stream:
 
 ## Architecture
 
-- **Persistent Metal 4 & CUDA Megakernels:** On Apple Silicon, uses `MTL4CommandQueue`, residency sets, argument tables, and 128-byte cache-line-padded grid barriers to run all layers inside one persistent GPU dispatch (dense greedy decoding streams up to 32 tokens per launch). On NVIDIA GPUs, loads `libcuda.so.1` and `libnvrtc.so` dynamically at runtime (zero C/C++ build dependencies), launching cooperative persistent megakernels for `B = 1` decode, Tensor Core WMMA prefill, and pre-captured CUDA Graphs (`1 cuGraphLaunch/step`) with 2-warp Tensor Core `mma.sync.aligned.m16n8k16` kernels for speculative verification (`B = 2..8`), DFlash2 drafting, and continuous multi-slot batching (`B = 1..4`).
-- **Apple Silicon Device-Adaptive Tuning:** Probes GPU core count (`AGXAccelerator`), unified RAM, GPU working set (`recommendedMaxWorkingSetSize`), and GPU family (`Apple8` / `Apple9` / `Apple10+` TensorOps) at startup to auto-scale persistent threadgroups, prefill chunk size (`256` / `512` / `1024`), continuous batching slots (`1..=8`), disk prefix cache size, and `--kv-int8` (auto-enabled when GPU headroom is tight or context `>= 64K`), while keeping every CLI flag as a strict override. Inspect your Mac anytime with `sinter --device`.
+- **Persistent Metal 4 & CUDA Megakernels:** On Apple Silicon, uses `MTL4CommandQueue`, residency sets, argument tables, and 128-byte cache-line-padded grid barriers to run all layers inside one persistent GPU dispatch (dense greedy decoding streams up to 32 tokens per launch). On NVIDIA GPUs, loads `libcuda.so.1` and `libnvrtc.so` dynamically at runtime (zero C/C++ build dependencies), launching cooperative persistent megakernels for `B = 1` decode, Tensor Core WMMA prefill, GPU-side penalty + exact Top-256 radix extraction (`2 KB/row` D2H instead of transferring full `248K`-vocab logits), and pre-captured CUDA Graphs (`1 cuGraphLaunch/step`) with 2-warp Tensor Core `mma.sync.aligned.m16n8k16` kernels for speculative verification (`B = 2..8`), DFlash2 drafting, and continuous multi-slot batching (`B = 1..4`).
+- **Apple Silicon Device-Adaptive Tuning:** Probes GPU core count (`AGXAccelerator`), unified RAM, GPU working set (`recommendedMaxWorkingSetSize`), and GPU family (`Apple8` / `Apple9` / `Apple10+` TensorOps) at startup to auto-scale persistent threadgroups, prefill chunk size (`128..=1024`), continuous batching slots (`1..=8`), disk prefix cache size, and `--kv-int8` (auto-enabled when GPU headroom is tight or context `>= 64K`), while keeping every CLI flag as a strict override. Inspect your Mac anytime with `sinter --device`.
 - **Apple9 Memory & SRAM Layout:** Packs 4-bit MLX weights into contiguous `StorageModePrivate` blocks (and native 8-bit blocks for `Q8_0`), pads 64-element activation groups to 68 elements to eliminate 32-way threadgroup SRAM bank conflicts, and leaves WindowServer headroom across 7-core laptops through 80-core Ultra workstations.
-- **Adaptive Speculative Decoding:** Combines zero-cost prompt-lookup n-gram drafting, single-command-buffer fused commit+draft **DFlash2** block diffusion (`B = 2..8`), official **MTP** 2-branch trees (`RootSplit` / `Depth1Split`) with hardware indirect-dispatch early stop, and EcoSpec online expert-overlap feedback.
-- **Continuous Batching & CoW Paged KV:** Serves up to `8` concurrent streams in a single GPU weight-read pass (`--max-batch 1..8`), backed by 256-token `Arc`-shared Copy-on-Write paged KV tables, multi-slot batched DFlash2 for `S = 2..3`, and zero-overhead solo fast paths when 1 stream is active.
+- **Adaptive Speculative Decoding:** Combines zero-cost prompt-lookup n-gram drafting, single-command-buffer fused commit+draft **DFlash2** block diffusion (`B = 2..8`, emitting the first target token immediately on TTFT before asynchronous draft commit), official **MTP** 2-branch trees (`RootSplit` / `Depth1Split`) with hardware indirect-dispatch early stop, and EcoSpec online expert-overlap feedback.
+- **Continuous Batching, Chunked Prefill Interleaving & CoW Paged KV:** Serves up to `8` concurrent streams in a single GPU weight-read pass (`--max-batch 1..8`), backed by 256-token `Arc`-shared Copy-on-Write paged KV tables, multi-slot batched DFlash2 for `S = 2..3`, chunk-interleaved prefill across Metal 4 and CUDA (cutting concurrent decode max pause **17x** on M3 Ultra during 9.4K prefill and keeping L4 decode `max_gap` at **11.4 ms** during 4.3K prefill), and zero-overhead solo fast paths when 1 stream is active.
 - **Zero-Allocation Grammar Guard & Agent Reliability:** Enforces `response_format: json_schema` and typed streaming `<tool_call>` grammars with O(1) free-string validation, XML entity decoding, hard `thinking_budget` caps with a universal post-think EOS guard, OpenAI `presence_penalty`, interruptible chunked prefill, and instant SSE client-disconnect abort.
 - **Load-Time Weight Transforms:** Fuses PEFT 2D linear + 3D MoE LoRAs and runs surgical Metal 4 refusal-direction abliteration at load time with `0.00 ms` runtime overhead.
 
@@ -332,7 +334,7 @@ sinter --version                         Print version
 | `--kv-int8` / `--kv-q4` / `--kv-fp16` | auto | KV cache precision across all 4 engine families: Int8 (`-47%` RAM, auto when RAM tight or ctx `>= 64K`), affine Q4 (`-68.75%` RAM), or FP16 |
 | `--max-seq <n>` | `8192` | Maximum context length (up to `1048576` on Qwen4 QSA; cold 500K-token prompts take several minutes to prefill, see Long-Context Prefill) |
 | `--max-batch <n>` | auto (`1..=8`) | Max concurrent continuous-batching slots (auto-scaled by RAM and chip tier) |
-| `--prefill-chunk <n>` | auto (`256..=1024`) | GPU prefill chunk size (auto-scaled by GPU cores for smooth UI on laptops) |
+| `--prefill-chunk <n>` | auto (`128..=1024`) | GPU prefill chunk size (auto-scaled by GPU cores for smooth UI and concurrent decode interleaving) |
 | `--ui-friendly` | off | Reserve ~25% GPU headroom and split prefill/decode slices for smooth macOS cursor & UI during generation |
 | `--idle-unload-secs <n>` | `300` | Unload GPU weights after idle seconds (`0` disables) |
 | `--lazy` | off | Defer loading weights until first request (or `/v1/warmup`) |

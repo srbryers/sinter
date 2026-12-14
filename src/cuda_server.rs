@@ -137,6 +137,9 @@ struct CudaServerState {
     job_tx: std_mpsc::Sender<CudaGenJob>,
 }
 
+const INTERLEAVE_CUDA_PREFILL_CHUNK: usize = 256;
+const IDLE_CUDA_PREFILL_CHUNK: usize = 1024;
+
 struct ActiveCudaSlot {
     slot_id: usize,
     prompt_len: usize,
@@ -144,6 +147,7 @@ struct ActiveCudaSlot {
     max_tokens: usize,
     pos: usize,
     next_tok: u32,
+    pending_prompt_snapshot: bool,
     generated: usize,
     generated_ids: Vec<u32>,
     all_tokens: Vec<u32>,
@@ -153,6 +157,7 @@ struct ActiveCudaSlot {
     sampler: Sampler,
     tool_guard: Option<ToolCallGuard>,
     drafter: RequestDrafter,
+    prefetched_df: Option<(u32, usize, Vec<u32>, Vec<f32>)>,
     event_tx: mpsc::UnboundedSender<CudaStreamEvent>,
     cancelled: bool,
 }
@@ -227,8 +232,39 @@ fn restore_best_slot(
     }
 }
 
+struct PendingCudaPrefill {
+    slot_id: usize,
+    job: CudaGenJob,
+    cached_len: usize,
+    cur_pos: usize,
+    prompt_len: usize,
+    boundary_opt: Option<usize>,
+    df_valid_slot0: bool,
+    tool_guard: Option<ToolCallGuard>,
+}
+
+enum CudaBeginPrefillOutcome {
+    Active(ActiveCudaSlot),
+    Prefilling(PendingCudaPrefill),
+    Done,
+}
+
+fn cuda_prefill_step_bounds(
+    cur_pos: usize,
+    prompt_len: usize,
+    boundary_opt: Option<usize>,
+    chunk_limit: usize,
+) -> (usize, bool, bool) {
+    let bp = boundary_opt.filter(|&b| b > cur_pos && b < prompt_len);
+    let limit = bp.unwrap_or(prompt_len);
+    let next_end = (cur_pos + chunk_limit.max(1)).min(limit).min(prompt_len);
+    let hit_boundary = bp.is_some_and(|b| next_end == b);
+    let is_last = next_end == prompt_len;
+    (next_end, hit_boundary, is_last)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prefill_job_into_slot(
+fn begin_cuda_job_into_slot(
     eng: &mut CudaEngine,
     dflash: &mut Option<Dflash2CudaState>,
     df_valid_slot0: &mut bool,
@@ -236,176 +272,203 @@ fn prefill_job_into_slot(
     tokenizer: &QwenTokenizer,
     slot_id: usize,
     job: CudaGenJob,
-) -> Option<ActiveCudaSlot> {
+) -> CudaBeginPrefillOutcome {
     let prompt_len = job.prompt_tokens.len();
+    if job.event_tx.is_closed() {
+        return CudaBeginPrefillOutcome::Done;
+    }
     if prompt_len == 0 || prompt_len >= eng.max_seq() {
         let _ = job.event_tx.send(CudaStreamEvent::Error(format!(
             "Prompt length {} exceeds max_seq {}",
             prompt_len,
             eng.max_seq()
         )));
-        return None;
+        return CudaBeginPrefillOutcome::Done;
     }
 
     let eos_ids = eng.eos_ids().to_vec();
     let tool_guard = job.tools.as_deref().and_then(ToolCallGuard::from_tools);
-    let (cached_len, df_restored_ok) = match restore_best_slot(eng, dflash, slot_id, prefix_cache, &job.prompt_tokens) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = job.event_tx.send(CudaStreamEvent::Error(e));
-            return None;
-        }
-    };
+    let (cached_len, df_restored_ok) =
+        match restore_best_slot(eng, dflash, slot_id, prefix_cache, &job.prompt_tokens) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = job.event_tx.send(CudaStreamEvent::Error(e));
+                return CudaBeginPrefillOutcome::Done;
+            }
+        };
 
+    let mut slot_df_valid = false;
     if slot_id == 0 {
-        *df_valid_slot0 = df_restored_ok && dflash.is_some();
+        slot_df_valid = df_restored_ok && dflash.is_some();
+        *df_valid_slot0 = slot_df_valid;
         if let Some(df) = dflash.as_mut() {
-            if *df_valid_slot0 {
+            if slot_df_valid {
                 df.prepare_vocab(&job.prompt_tokens, &eos_ids);
             }
         }
     }
 
-    let mut cur_pos = cached_len;
-    let first_argmax = match eng {
-        CudaEngine::Dense(e) => {
-            match e.forward_tokens(&job.prompt_tokens[cur_pos..], cur_pos, true) {
-                Ok(t) => t,
-                Err(err) => {
-                    let _ = job.event_tx.send(CudaStreamEvent::Error(err));
-                    return None;
-                }
-            }
-        }
-        CudaEngine::Qwen4(q4) => {
-            let use_df_taps = slot_id == 0 && *df_valid_slot0 && dflash.is_some();
-            if use_df_taps {
-                q4.set_df_tap_layers(dflash.as_ref().map(|d| d.cfg.tap_layers_u32()));
-            } else {
-                q4.set_df_tap_layers(None);
-            }
+    let boundary_opt = match eng {
+        CudaEngine::Qwen4(_) => tokenizer.token_to_id("<|im_end|>").and_then(|im_end| {
+            job.prompt_tokens[..prompt_len.saturating_sub(1)]
+                .iter()
+                .rposition(|&t| t == im_end)
+                .map(|last_end| last_end + 1)
+                .filter(|&b| b > cached_len && b >= 64)
+        }),
+        CudaEngine::Dense(_) => None,
+    };
 
-            // Checkpoint right after last `<|im_end|>` before `<|im_start|>assistant\n<think>...`
-            if let Some(im_end) = tokenizer.token_to_id("<|im_end|>") {
-                if let Some(last_end) = job.prompt_tokens[..prompt_len.saturating_sub(1)]
-                    .iter()
-                    .rposition(|&t| t == im_end)
-                {
-                    let boundary = last_end + 1;
-                    if boundary > cur_pos && boundary >= 64 {
-                        let pre_res = if slot_id == 0 && use_df_taps {
-                            let df_ref = dflash.as_mut().unwrap();
-                            q4.forward_tokens_with_taps(
-                                &job.prompt_tokens[cur_pos..boundary],
-                                cur_pos,
-                                false,
-                                |ctx, taps, nr, p0| df_ref.commit_taps(ctx, taps, 0, nr, p0 as u32),
-                            )
-                        } else {
-                            q4.forward_tokens_slot(slot_id, &job.prompt_tokens[cur_pos..boundary], cur_pos, false)
-                        };
-                        if let Err(err) = pre_res {
-                            let _ = job.event_tx.send(CudaStreamEvent::Error(err));
-                            return None;
-                        }
-                        if let Ok(snap) = q4.snapshot_slot(slot_id, &job.prompt_tokens[..boundary]) {
-                            let df_snap = if use_df_taps {
-                                dflash.as_ref().and_then(|d| d.snapshot().ok())
-                            } else {
-                                None
-                            };
-                            push_prefix_cache(prefix_cache, CudaPrefixSnap::Qwen4(snap, df_snap));
-                        }
-                        cur_pos = boundary;
+    CudaBeginPrefillOutcome::Prefilling(PendingCudaPrefill {
+        slot_id,
+        job,
+        cached_len,
+        cur_pos: cached_len,
+        prompt_len,
+        boundary_opt,
+        df_valid_slot0: slot_df_valid,
+        tool_guard,
+    })
+}
+
+fn finish_cuda_prefill_slot(
+    p: PendingCudaPrefill,
+    first_argmax: u32,
+    eng: &mut CudaEngine,
+    tokenizer: &QwenTokenizer,
+    eos_ids: &[u32],
+) -> Option<ActiveCudaSlot> {
+    let mut sampler = Sampler::new(p.job.sampling);
+    let inside_tool = p.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
+    let next_tok = if sampler.is_greedy() && !inside_tool {
+        first_argmax
+    } else if !inside_tool && sampler.can_use_gpu_topk() {
+        match eng {
+            CudaEngine::Qwen4(q4) => {
+                let (rep, pres, freq, pen_entries) = sampler.penalty_entries(&[], &[]);
+                match q4.read_logits_topk256(&pen_entries, rep, pres, freq) {
+                    Ok(cands) => sampler.sample_from_cands(cands, first_argmax),
+                    Err(err) => {
+                        let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
+                        return None;
                     }
                 }
             }
-
-            let suf_res = if slot_id == 0 && use_df_taps {
-                let df_ref = dflash.as_mut().unwrap();
-                q4.forward_tokens_with_taps(
-                    &job.prompt_tokens[cur_pos..],
-                    cur_pos,
-                    true,
-                    |ctx, taps, nr, p0| df_ref.commit_taps(ctx, taps, 0, nr, p0 as u32),
-                )
-            } else {
-                q4.forward_tokens_slot(slot_id, &job.prompt_tokens[cur_pos..], cur_pos, true)
-            };
-            match suf_res {
-                Ok(t) => t,
+            CudaEngine::Dense(e) => match e.read_logits() {
+                Ok(logits) => sampler.sample(&logits, first_argmax, &[]),
                 Err(err) => {
-                    let _ = job.event_tx.send(CudaStreamEvent::Error(err));
+                    let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
                     return None;
                 }
-            }
+            },
         }
-    };
-
-    // Cache full prompt snapshot
-    if prompt_len >= 128 {
-        match eng {
-            CudaEngine::Dense(e) => {
-                if let Ok(snap) = e.snapshot_kv(&job.prompt_tokens[..prompt_len]) {
-                    push_prefix_cache(prefix_cache, CudaPrefixSnap::Dense(snap));
-                }
-            }
-            CudaEngine::Qwen4(q4) => {
-                if let Ok(snap) = q4.snapshot_slot(slot_id, &job.prompt_tokens[..prompt_len]) {
-                    let df_snap = if slot_id == 0 && *df_valid_slot0 {
-                        dflash.as_ref().and_then(|d| d.snapshot().ok())
-                    } else {
-                        None
-                    };
-                    push_prefix_cache(prefix_cache, CudaPrefixSnap::Qwen4(snap, df_snap));
-                }
-            }
-        }
-    }
-
-    let mut sampler = Sampler::new(job.sampling);
-    let next_tok = if sampler.is_greedy() && !tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call()) {
-        first_argmax
     } else {
         match eng.read_logits() {
             Ok(logits) => {
                 let mut tok = sampler.sample(&logits, first_argmax, &[]);
-                if let Some(ref tg) = tool_guard {
+                if let Some(ref tg) = p.tool_guard {
                     if tg.is_inside_tool_call() {
-                        tok = tg.constrain_token(tok, &logits, tokenizer, &eos_ids);
+                        tok = tg.constrain_token(tok, &logits, tokenizer, eos_ids);
                     }
                 }
                 tok
             }
             Err(err) => {
-                let _ = job.event_tx.send(CudaStreamEvent::Error(err));
+                let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
                 return None;
             }
         }
     };
 
-    let drafter = RequestDrafter::new(&job.prompt_tokens);
-    let all_tokens = job.prompt_tokens;
-
+    let drafter = RequestDrafter::new(&p.job.prompt_tokens);
+    let all_tokens = p.job.prompt_tokens;
     Some(ActiveCudaSlot {
-        slot_id,
-        prompt_len,
-        cached_tokens: cached_len,
-        max_tokens: job.max_tokens,
-        pos: prompt_len,
+        slot_id: p.slot_id,
+        prompt_len: p.prompt_len,
+        cached_tokens: p.cached_len,
+        max_tokens: p.job.max_tokens,
+        pos: p.prompt_len,
         next_tok,
+        pending_prompt_snapshot: p.prompt_len >= 128,
         generated: 0,
-        generated_ids: Vec::with_capacity(job.max_tokens.min(1024)),
+        generated_ids: Vec::with_capacity(p.job.max_tokens.min(1024)),
         all_tokens,
         full_content: String::new(),
         full_reasoning: String::new(),
-        splitter: StreamTextSplitter::new_with_tools(job.enable_thinking, job.has_tools),
+        splitter: StreamTextSplitter::new_with_tools(p.job.enable_thinking, p.job.has_tools),
         sampler,
-        tool_guard,
+        tool_guard: p.tool_guard,
         drafter,
-        event_tx: job.event_tx,
+        prefetched_df: None,
+        event_tx: p.job.event_tx,
         cancelled: false,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_cuda_pending_prefill(
+    mut p: PendingCudaPrefill,
+    eng: &mut CudaEngine,
+    dflash: &mut Option<Dflash2CudaState>,
+    prefix_cache: &mut VecDeque<CudaPrefixSnap>,
+    tokenizer: &QwenTokenizer,
+    eos_ids: &[u32],
+    chunk_limit: usize,
+) -> CudaBeginPrefillOutcome {
+    if p.job.event_tx.is_closed() {
+        return CudaBeginPrefillOutcome::Done;
+    }
+
+    let (next_end, hit_boundary, is_last) =
+        cuda_prefill_step_bounds(p.cur_pos, p.prompt_len, p.boundary_opt, chunk_limit);
+    let slice = &p.job.prompt_tokens[p.cur_pos..next_end];
+    let step_res = match eng {
+        CudaEngine::Dense(e) => e.forward_tokens(slice, p.cur_pos, is_last),
+        CudaEngine::Qwen4(q4) => {
+            let use_df_taps = p.slot_id == 0 && p.df_valid_slot0 && dflash.is_some();
+            if use_df_taps {
+                q4.set_df_tap_layers(dflash.as_ref().map(|d| d.cfg.tap_layers_u32()));
+                let df_ref = dflash.as_mut().unwrap();
+                q4.forward_tokens_with_taps(slice, p.cur_pos, is_last, |ctx, taps, nr, p0| {
+                    df_ref.commit_taps(ctx, taps, 0, nr, p0 as u32)
+                })
+            } else {
+                q4.set_df_tap_layers(None);
+                q4.forward_tokens_slot(p.slot_id, slice, p.cur_pos, is_last)
+            }
+        }
+    };
+
+    match step_res {
+        Ok(argmax) => {
+            p.cur_pos = next_end;
+            if hit_boundary {
+                p.boundary_opt = None;
+                if let CudaEngine::Qwen4(q4) = eng {
+                    if let Ok(snap) = q4.snapshot_slot(p.slot_id, &p.job.prompt_tokens[..next_end]) {
+                        let df_snap = if p.slot_id == 0 && p.df_valid_slot0 {
+                            dflash.as_ref().and_then(|d| d.snapshot().ok())
+                        } else {
+                            None
+                        };
+                        push_prefix_cache(prefix_cache, CudaPrefixSnap::Qwen4(snap, df_snap));
+                    }
+                }
+            }
+            if is_last {
+                match finish_cuda_prefill_slot(p, argmax, eng, tokenizer, eos_ids) {
+                    Some(slot) => CudaBeginPrefillOutcome::Active(slot),
+                    None => CudaBeginPrefillOutcome::Done,
+                }
+            } else {
+                CudaBeginPrefillOutcome::Prefilling(p)
+            }
+        }
+        Err(err) => {
+            let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
+            CudaBeginPrefillOutcome::Done
+        }
+    }
 }
 
 fn emit_token_for_slot(
@@ -507,6 +570,7 @@ fn run_cuda_gpu_worker(
     let mut prefix_cache: VecDeque<CudaPrefixSnap> = VecDeque::new();
     let mut session_ngrams = SessionNgramBank::new();
     let mut active: Vec<ActiveCudaSlot> = Vec::with_capacity(max_batch);
+    let mut prefilling: VecDeque<PendingCudaPrefill> = VecDeque::with_capacity(max_batch);
     let mut df_valid_slot0 = false;
     let mut df_ctrl = match &mut eng {
         CudaEngine::Qwen4(q4) => {
@@ -524,36 +588,67 @@ fn run_cuda_gpu_worker(
     let max_seq = eng.max_seq();
 
     loop {
-        // 1. If idle, block until at least one job arrives.
-        if active.is_empty() {
+        // 1. If completely idle, block until at least one job arrives.
+        if active.is_empty() && prefilling.is_empty() {
             let Ok(job) = job_rx.recv() else { break };
-            if let Some(slot) = prefill_job_into_slot(
-                &mut eng, &mut dflash, &mut df_valid_slot0, &mut prefix_cache, &tokenizer, 0, job,
+            match begin_cuda_job_into_slot(
+                &mut eng,
+                &mut dflash,
+                &mut df_valid_slot0,
+                &mut prefix_cache,
+                &tokenizer,
+                0,
+                job,
             ) {
-                df_ctrl.reset_for_request();
-                active.push(slot);
+                CudaBeginPrefillOutcome::Active(slot) => {
+                    df_ctrl.reset_for_request();
+                    active.push(slot);
+                }
+                CudaBeginPrefillOutcome::Prefilling(p) => {
+                    df_ctrl.reset_for_request();
+                    prefilling.push_back(p);
+                }
+                CudaBeginPrefillOutcome::Done => {}
             }
         }
 
         // 2. Admit additional waiting jobs up to `max_batch` (continuous batching!)
-        while active.len() < max_batch {
+        while active.len() + prefilling.len() < max_batch {
             match job_rx.try_recv() {
                 Ok(job) => {
                     let free_slot = (0..max_batch)
-                        .find(|&s| !active.iter().any(|a| a.slot_id == s))
+                        .find(|&s| {
+                            !active.iter().any(|a| a.slot_id == s)
+                                && !prefilling.iter().any(|p| p.slot_id == s)
+                        })
                         .unwrap_or(0);
-                    if let Some(slot) = prefill_job_into_slot(
-                        &mut eng, &mut dflash, &mut df_valid_slot0, &mut prefix_cache, &tokenizer, free_slot, job,
+                    match begin_cuda_job_into_slot(
+                        &mut eng,
+                        &mut dflash,
+                        &mut df_valid_slot0,
+                        &mut prefix_cache,
+                        &tokenizer,
+                        free_slot,
+                        job,
                     ) {
-                        if free_slot == 0 {
-                            df_ctrl.reset_for_request();
+                        CudaBeginPrefillOutcome::Active(slot) => {
+                            if free_slot == 0 {
+                                df_ctrl.reset_for_request();
+                            }
+                            active.push(slot);
                         }
-                        active.push(slot);
+                        CudaBeginPrefillOutcome::Prefilling(p) => {
+                            if free_slot == 0 {
+                                df_ctrl.reset_for_request();
+                            }
+                            prefilling.push_back(p);
+                        }
+                        CudaBeginPrefillOutcome::Done => {}
                     }
                 }
                 Err(std_mpsc::TryRecvError::Empty) => break,
                 Err(std_mpsc::TryRecvError::Disconnected) => {
-                    if active.is_empty() {
+                    if active.is_empty() && prefilling.is_empty() {
                         return;
                     }
                     break;
@@ -561,7 +656,8 @@ fn run_cuda_gpu_worker(
             }
         }
 
-        if active.is_empty() {
+        prefilling.retain(|p| !p.job.event_tx.is_closed());
+        if active.is_empty() && prefilling.is_empty() {
             continue;
         }
 
@@ -580,14 +676,12 @@ fn run_cuda_gpu_worker(
             }
             i += 1;
         }
-        if active.is_empty() {
+        if active.is_empty() && prefilling.is_empty() {
             continue;
         }
 
-        // 4. Execute ONE GPU decode step:
-        //    - Solo Qwen4 slot 0: Speculative decode (DFlash2 + PromptLookup + SessionNgramBank) OR fast B=1 megakernel!
-        //    - Multi-slot Qwen4 (`active.len() >= 2` or non-zero slot): Single-pass `step_decode_multi_slot`!
-        //    - Dense: B=1 persistent megakernel.
+        // 4. Execute ONE GPU decode step when active streams exist, then interleave ONE prefill chunk.
+        if !active.is_empty() {
         match &mut eng {
             CudaEngine::Dense(de) => {
                 let slot = &mut active[0];
@@ -596,6 +690,12 @@ fn run_cuda_gpu_worker(
                     let mut done = active.remove(0);
                     finish_slot(&mut done, reason, &mut eng, &dflash, false, &mut prefix_cache, &mut session_ngrams);
                     continue;
+                }
+                if slot.pending_prompt_snapshot {
+                    slot.pending_prompt_snapshot = false;
+                    if let Ok(snap) = de.snapshot_kv(&slot.all_tokens[..slot.prompt_len]) {
+                        push_prefix_cache(&mut prefix_cache, CudaPrefixSnap::Dense(snap));
+                    }
                 }
                 match de.forward_tokens(&[tok], slot.pos, true) {
                     Ok(argmax) => {
@@ -639,6 +739,17 @@ fn run_cuda_gpu_worker(
                     finish_slot(&mut done, reason, &mut eng, &dflash, df_valid_slot0, &mut prefix_cache, &mut session_ngrams);
                     continue;
                 }
+                if slot.pending_prompt_snapshot {
+                    slot.pending_prompt_snapshot = false;
+                    if let Ok(snap) = q4.snapshot_slot(slot.slot_id, &slot.all_tokens[..slot.prompt_len]) {
+                        let df_snap = if df_valid_slot0 {
+                            dflash.as_ref().and_then(|d| d.snapshot().ok())
+                        } else {
+                            None
+                        };
+                        push_prefix_cache(&mut prefix_cache, CudaPrefixSnap::Qwen4(snap, df_snap));
+                    }
+                }
 
                 let rem_tokens = slot.max_tokens.saturating_sub(slot.generated);
                 let rem_seq = max_seq.saturating_sub(slot.pos + 1);
@@ -654,20 +765,33 @@ fn run_cuda_gpu_worker(
                     let use_df = dflash.is_some() && df_valid_slot0;
                     let n_ng = slot.drafter.propose(&session_ngrams, max_draft, use_df, &eos_ids, &mut draft_buf);
                     if n_ng > 0 {
+                        slot.prefetched_df = None;
                         used_ngram = true;
-                    } else if use_df && df_ctrl.should_draft() {
-                        let df = dflash.as_mut().unwrap();
-                        if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, cur_tok, slot.pos as u32, None) {
-                            used_dflash = true;
-                            step_draft_ms = df.last_draft_ms;
-                            let mut eff_k = 0usize;
-                            while eff_k < max_draft.min(df_toks.len()) && !eos_ids.contains(&df_toks[eff_k]) {
-                                eff_k += 1;
-                            }
-                            let k_use = df_ctrl.choose_k(&confs[..eff_k], eff_k);
-                            if k_use > 0 {
-                                draft_buf.extend_from_slice(&df_toks[..k_use]);
-                                df_confs_buf.extend_from_slice(&confs[..k_use]);
+                    } else if use_df {
+                        let df_res = if let Some((_ptok, _ppos, df_toks, confs)) = slot
+                            .prefetched_df
+                            .take()
+                            .filter(|&(ptok, ppos, _, _)| ptok == cur_tok && ppos == slot.pos)
+                        {
+                            Ok((df_toks, confs))
+                        } else if df_ctrl.should_draft() {
+                            dflash.as_mut().unwrap().draft_with_conf(&q4.ctx, cur_tok, slot.pos as u32, None)
+                        } else {
+                            Ok((Vec::new(), Vec::new()))
+                        };
+                        if let Ok((df_toks, confs)) = df_res {
+                            if !df_toks.is_empty() {
+                                used_dflash = true;
+                                step_draft_ms = dflash.as_ref().map(|d| d.last_draft_ms).unwrap_or(0.0);
+                                let mut eff_k = 0usize;
+                                while eff_k < max_draft.min(df_toks.len()) && !eos_ids.contains(&df_toks[eff_k]) {
+                                    eff_k += 1;
+                                }
+                                let k_use = df_ctrl.choose_k(&confs[..eff_k], eff_k);
+                                if k_use > 0 {
+                                    draft_buf.extend_from_slice(&df_toks[..k_use]);
+                                    df_confs_buf.extend_from_slice(&confs[..k_use]);
+                                }
                             }
                         }
                     }
@@ -697,6 +821,28 @@ fn run_cuda_gpu_worker(
                     let mut next_after: Option<u32> = None;
                     let mut read_err: Option<String> = None;
                     let is_greedy = slot.sampler.is_greedy();
+                    let use_gpu_topk = !is_greedy && slot.sampler.can_use_gpu_topk();
+                    let mut gpu_cands = if use_gpu_topk {
+                        let (rep, pres, freq, pen_entries) =
+                            slot.sampler.penalty_entries(&slot.generated_ids, &[]);
+                        match q4.read_batch_logits_topk256(
+                            1 + k_use,
+                            &pen_entries,
+                            rep,
+                            pres,
+                            freq,
+                            &draft_buf,
+                        ) {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                let done = active.remove(0);
+                                let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
 
                     for (di, &dtok) in draft_buf.iter().enumerate() {
                         if is_greedy {
@@ -705,6 +851,15 @@ fn run_cuda_gpu_worker(
                             } else {
                                 next_after = Some(argmaxes[di]);
                                 break;
+                            }
+                        } else if let Some(ref mut cands) = gpu_cands {
+                            let row_cands = std::mem::take(&mut cands[di]);
+                            match slot.sampler.verify_from_cands(dtok, row_cands, argmaxes[di]) {
+                                Ok(()) => accepted_extra.push(dtok),
+                                Err(corr) => {
+                                    next_after = Some(corr);
+                                    break;
+                                }
                             }
                         } else {
                             let logits = match q4.read_batch_logits_row(di) {
@@ -744,6 +899,9 @@ fn run_cuda_gpu_worker(
                         corr
                     } else if is_greedy {
                         argmaxes[bonus_row]
+                    } else if let Some(ref mut cands) = gpu_cands {
+                        let row_cands = std::mem::take(&mut cands[bonus_row]);
+                        slot.sampler.sample_from_cands(row_cands, argmaxes[bonus_row])
                     } else {
                         match q4.read_batch_logits_row(bonus_row) {
                             Ok(logits) => slot.sampler.sample_with_extra(
@@ -760,32 +918,30 @@ fn run_cuda_gpu_worker(
                         }
                     };
 
-                    // Commit `1 + n_acc_draft` tokens (cur_tok + accepted_extra) cleanly into DeltaNet/PLE/QSA + DFlash2!
+                    // Fused single-sync speculative round:
+                    //   1) enqueue `commit_spec_linear_async` + `df.commit_taps_async` onto CUDA stream
+                    //   2) emit accepted tokens on CPU while GPU executes commits
+                    //   3) enqueue next round's `df.draft_with_conf` on the SAME stream -> 1 sync total!
                     let t_com = Instant::now();
                     let n_commit = 1 + n_acc_draft;
-                    if let Err(e) = q4.commit_spec_linear(&cand[..n_commit], slot.pos) {
+                    let old_pos = slot.pos;
+                    if let Err(e) = q4.commit_spec_linear_async(&cand[..n_commit], old_pos) {
                         let done = active.remove(0);
                         let _ = done.event_tx.send(CudaStreamEvent::Error(e));
                         continue;
                     }
                     if use_df {
                         let df = dflash.as_mut().unwrap();
-                        if let Err(e) = df.commit_taps(&q4.ctx, q4.df_taps_buf(), 0, n_commit, slot.pos as u32) {
+                        if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, n_commit, old_pos as u32) {
                             let done = active.remove(0);
                             let _ = done.event_tx.send(CudaStreamEvent::Error(e));
                             continue;
                         }
                         df.observe_tokens(&cand[..n_commit]);
                     }
-                    let step_commit_ms = t_com.elapsed().as_secs_f64() * 1000.0;
-                    if used_dflash {
-                        df_ctrl.observe_verify(k_use, n_acc_draft, &df_confs_buf, step_draft_ms, step_verify_ms, step_commit_ms);
-                    } else if used_ngram {
-                        df_ctrl.observe_lookup_verify(k_use, n_acc_draft, step_verify_ms, step_commit_ms);
-                    }
                     slot.pos += n_commit;
 
-                    // Emit all accepted draft tokens
+                    // Emit all accepted draft tokens on CPU concurrently while GPU commits!
                     let mut finished_reason: Option<String> = None;
                     for &atok in &accepted_extra {
                         if let Some(reason) = emit_token_for_slot(slot, atok, &tokenizer, &eos_ids, max_seq) {
@@ -794,11 +950,36 @@ fn run_cuda_gpu_worker(
                         }
                     }
                     if let Some(reason) = finished_reason {
+                        let _ = q4.ctx.synchronize();
                         let mut done = active.remove(0);
                         finish_slot(&mut done, reason, &mut eng, &dflash, df_valid_slot0, &mut prefix_cache, &mut session_ngrams);
                         continue;
                     }
                     slot.next_tok = final_next;
+
+                    let next_needs_guard = slot.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
+                    let next_can_draft = use_df
+                        && !next_needs_guard
+                        && !eos_ids.contains(&final_next)
+                        && slot.generated + 1 < slot.max_tokens
+                        && slot.pos + 1 < max_seq;
+                    if used_dflash {
+                        df_ctrl.observe_verify(k_use, n_acc_draft, &df_confs_buf, step_draft_ms, step_verify_ms, 0.0);
+                    } else if used_ngram {
+                        df_ctrl.observe_lookup_verify(k_use, n_acc_draft, step_verify_ms, 0.0);
+                    }
+
+                    if next_can_draft && df_ctrl.should_draft() {
+                        let df = dflash.as_mut().unwrap();
+                        if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, final_next, slot.pos as u32, None) {
+                            slot.prefetched_df = Some((final_next, slot.pos, df_toks, confs));
+                        }
+                    } else if let Err(e) = q4.ctx.synchronize() {
+                        let done = active.remove(0);
+                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                        continue;
+                    }
+                    let _ = t_com.elapsed();
                 } else {
                     // Fast B=1 persistent cooperative megakernel!
                     let use_df = dflash.is_some() && df_valid_slot0;
@@ -806,23 +987,32 @@ fn run_cuda_gpu_worker(
                     let t_b1 = Instant::now();
                     match q4.forward_token(cur_tok, slot.pos, true) {
                         Ok(argmax) => {
+                            let step_b1_ms = t_b1.elapsed().as_secs_f64() * 1000.0;
+                            let old_pos = slot.pos;
                             if use_df {
                                 let df = dflash.as_mut().unwrap();
-                                if let Err(e) = df.commit_taps(&q4.ctx, q4.df_taps_buf(), 0, 1, slot.pos as u32) {
+                                if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, 1, old_pos as u32) {
                                     let done = active.remove(0);
                                     let _ = done.event_tx.send(CudaStreamEvent::Error(e));
                                     continue;
                                 }
                                 df.observe_tokens(&[cur_tok]);
                             }
-                            let step_b1_ms = t_b1.elapsed().as_secs_f64() * 1000.0;
-                            if use_df {
-                                df_ctrl.observe_b1(step_b1_ms, step_draft_ms, used_dflash);
-                            }
                             slot.pos += 1;
                             let need_g = slot.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
                             slot.next_tok = if slot.sampler.is_greedy() && !need_g {
                                 argmax
+                            } else if !need_g && slot.sampler.can_use_gpu_topk() {
+                                let (rep, pres, freq, pen_entries) =
+                                    slot.sampler.penalty_entries(&slot.generated_ids, &[]);
+                                match q4.read_logits_topk256(&pen_entries, rep, pres, freq) {
+                                    Ok(cands) => slot.sampler.sample_from_cands(cands, argmax),
+                                    Err(e) => {
+                                        let done = active.remove(0);
+                                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                        continue;
+                                    }
+                                }
                             } else {
                                 match q4.read_logits() {
                                     Ok(logits) => {
@@ -841,6 +1031,25 @@ fn run_cuda_gpu_worker(
                                     }
                                 }
                             };
+                            if use_df {
+                                df_ctrl.observe_b1(step_b1_ms, step_draft_ms, used_dflash);
+                                let nt = slot.next_tok;
+                                if !need_g
+                                    && !eos_ids.contains(&nt)
+                                    && slot.generated + 1 < slot.max_tokens
+                                    && slot.pos + 1 < max_seq
+                                    && df_ctrl.should_draft()
+                                {
+                                    let df = dflash.as_mut().unwrap();
+                                    if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, nt, slot.pos as u32, None) {
+                                        slot.prefetched_df = Some((nt, slot.pos, df_toks, confs));
+                                    }
+                                } else if let Err(e) = q4.ctx.synchronize() {
+                                    let done = active.remove(0);
+                                    let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                    continue;
+                                }
+                            }
                         }
                         Err(e) => {
                             let done = active.remove(0);
@@ -870,6 +1079,21 @@ fn run_cuda_gpu_worker(
                     }
                 }
 
+                for &idx in &step_indices {
+                    let slot = &mut active[idx];
+                    if slot.pending_prompt_snapshot {
+                        slot.pending_prompt_snapshot = false;
+                        if let Ok(snap) = q4.snapshot_slot(slot.slot_id, &slot.all_tokens[..slot.prompt_len]) {
+                            let df_snap = if slot.slot_id == 0 && df_valid_slot0 {
+                                dflash.as_ref().and_then(|d| d.snapshot().ok())
+                            } else {
+                                None
+                            };
+                            push_prefix_cache(&mut prefix_cache, CudaPrefixSnap::Qwen4(snap, df_snap));
+                        }
+                    }
+                }
+
                 if !step_pairs.is_empty() {
                     match q4.step_decode_multi_slot(&step_pairs) {
                         Ok(argmaxes) => {
@@ -880,6 +1104,18 @@ fn run_cuda_gpu_worker(
                                 let need_g = slot.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
                                 slot.next_tok = if slot.sampler.is_greedy() && !need_g {
                                     argmax
+                                } else if !need_g && slot.sampler.can_use_gpu_topk() {
+                                    let (rep, pres, freq, pen_entries) =
+                                        slot.sampler.penalty_entries(&slot.generated_ids, &[]);
+                                    match q4.read_batch_logits_row_topk256(bi, &pen_entries, rep, pres, freq) {
+                                        Ok(cands) => slot.sampler.sample_from_cands(cands, argmax),
+                                        Err(e) => {
+                                            let _ = slot.event_tx.send(CudaStreamEvent::Error(e));
+                                            slot.cancelled = true;
+                                            finished_indices.push((idx, "stop".into()));
+                                            0
+                                        }
+                                    }
                                 } else {
                                     match q4.read_batch_logits_row(bi) {
                                         Ok(logits) => {
@@ -918,6 +1154,29 @@ fn run_cuda_gpu_worker(
                         finish_slot(&mut done, reason, &mut eng, &dflash, df_valid_slot0, &mut prefix_cache, &mut session_ngrams);
                     }
                 }
+            }
+        }
+        } // end if !active.is_empty()
+
+        // 5. Interleave ONE chunk of prefill progress per tick (256 tokens while decoding, 1024 when idle).
+        if let Some(p) = prefilling.pop_front() {
+            let chunk_limit = if active.is_empty() {
+                IDLE_CUDA_PREFILL_CHUNK
+            } else {
+                INTERLEAVE_CUDA_PREFILL_CHUNK
+            };
+            match step_cuda_pending_prefill(
+                p,
+                &mut eng,
+                &mut dflash,
+                &mut prefix_cache,
+                &tokenizer,
+                &eos_ids,
+                chunk_limit,
+            ) {
+                CudaBeginPrefillOutcome::Active(slot) => active.push(slot),
+                CudaBeginPrefillOutcome::Prefilling(p) => prefilling.push_back(p),
+                CudaBeginPrefillOutcome::Done => {}
             }
         }
     }

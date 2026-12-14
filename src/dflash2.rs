@@ -16,7 +16,7 @@ use crate::config::Qwen4Config;
 use crate::metal4::{buf_slice, buf_slice_mut, mtl_size, ComputeEncoder, Metal4Context};
 
 const DFLASH2_SHADER: &str = include_str!("../shaders/dflash2.metal");
-const MAX_COMMIT_CHUNK: usize = 1024;
+pub const MAX_COMMIT_CHUNK: usize = 1024;
 /// Default compact DFlash2 draft-head base vocabulary (top 65,536 BPE tokens, ~75.5 MB at Q4 —
 /// fits inside M3 Ultra SLC while matching full-248K acceptance length `AL=2.89`; target model
 /// still verifies over full 248K vocab = 100% lossless!).

@@ -853,6 +853,30 @@ impl Dflash2CudaState {
         n_rows: usize,
         pos0: u32,
     ) -> Result<(), String> {
+        self.commit_taps_inner(ctx, taps_buf, taps_row_offset, n_rows, pos0, true)
+    }
+
+    /// Enqueue DFlash2 tap commit on the current CUDA stream without calling `ctx.synchronize()`.
+    pub fn commit_taps_async(
+        &mut self,
+        ctx: &CudaContext,
+        taps_buf: &CudaBuffer,
+        taps_row_offset: usize,
+        n_rows: usize,
+        pos0: u32,
+    ) -> Result<(), String> {
+        self.commit_taps_inner(ctx, taps_buf, taps_row_offset, n_rows, pos0, false)
+    }
+
+    fn commit_taps_inner(
+        &mut self,
+        ctx: &CudaContext,
+        taps_buf: &CudaBuffer,
+        taps_row_offset: usize,
+        n_rows: usize,
+        pos0: u32,
+        sync: bool,
+    ) -> Result<(), String> {
         if n_rows == 0 {
             return Ok(());
         }
@@ -937,7 +961,9 @@ impl Dflash2CudaState {
             done += chunk;
         }
 
-        ctx.synchronize()?;
+        if sync {
+            ctx.synchronize()?;
+        }
         self.pos = pos0 + n_rows as u32;
         self.last_commit_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(())

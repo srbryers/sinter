@@ -3215,6 +3215,7 @@ struct PrefillBufs {
     x_in: Retained<ProtocolObject<dyn MTLBuffer>>,
     x_in_f16: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_emb: Retained<ProtocolObject<dyn MTLBuffer>>,
+    ple_emb_next: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_key_raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     ple_val: Retained<ProtocolObject<dyn MTLBuffer>>,
     qkv: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -3876,6 +3877,7 @@ impl Qwen4Engine {
             x_in: ctx.alloc_shared(bmax * h_dim * 4)?,
             x_in_f16: ctx.alloc_shared(bmax * h_dim * 2)?,
             ple_emb: ctx.alloc_shared(bmax * h_dim * 4)?,
+            ple_emb_next: ctx.alloc_shared(bmax * h_dim * 4)?,
             ple_key_raw: ctx.alloc_shared(bmax * hc_dim * 4)?,
             ple_val: ctx.alloc_shared(bmax * h_dim * 4)?,
             qkv: ctx.alloc_shared(bmax * qkv_scratch_dim * 4)?,
@@ -4243,7 +4245,7 @@ impl Qwen4Engine {
             ple_reader,
             max_seq,
             prefill_chunk: default_prefill_chunk,
-            prefill_layers_per_cb: 8,
+            prefill_layers_per_cb: exec_layers.len().max(1),
             ui_friendly: false,
             pos: 0,
             last_ple_ms: 0.0,
@@ -5492,10 +5494,21 @@ impl Qwen4Engine {
 
         let mut last_res = (0u32, 0.0f32);
         let chunk_sz = self.prefill_chunk.clamp(128, QWEN4_PREFILL_CHUNK);
-        let total_chunks = (tokens.len() + chunk_sz - 1) / chunk_sz;
-        for (ci, chunk) in tokens.chunks(chunk_sz).enumerate() {
+        let chunks: Vec<&[u32]> = tokens.chunks(chunk_sz).collect();
+        let total_chunks = chunks.len();
+        let mut ple_preloaded = false;
+        for (ci, &chunk) in chunks.iter().enumerate() {
             let is_last = ci + 1 == total_chunks;
-            last_res = self.prefill_chunk_with_vision(chunk, None, None, compute_logits && is_last)?;
+            let next_chunk = chunks.get(ci + 1).copied();
+            last_res = self.prefill_chunk_with_vision_pipelined(
+                chunk,
+                None,
+                None,
+                compute_logits && is_last,
+                ple_preloaded,
+                next_chunk,
+            )?;
+            ple_preloaded = next_chunk.is_some() && self.ple_reader.is_some();
         }
         Ok(last_res)
     }
@@ -5533,9 +5546,11 @@ impl Qwen4Engine {
 
         let mut last_res = (0u32, 0.0f32);
         let chunk_sz = self.prefill_chunk.clamp(128, QWEN4_PREFILL_CHUNK);
-        let total_chunks = (tokens.len() + chunk_sz - 1) / chunk_sz;
+        let chunks: Vec<&[u32]> = tokens.chunks(chunk_sz).collect();
+        let total_chunks = chunks.len();
         let mut vis_cursor = 0usize;
-        for (ci, chunk) in tokens.chunks(chunk_sz).enumerate() {
+        let mut ple_preloaded = false;
+        for (ci, &chunk) in chunks.iter().enumerate() {
             let c_start = ci * chunk_sz;
             let c_end = c_start + chunk.len();
             let mut chunk_vis: Vec<(u32, &[f32])> = Vec::new();
@@ -5547,22 +5562,39 @@ impl Qwen4Engine {
                 vis_cursor += 1;
             }
             let is_last = ci + 1 == total_chunks;
-            last_res = self.prefill_chunk_with_vision(
+            let next_chunk = chunks.get(ci + 1).copied();
+            last_res = self.prefill_chunk_with_vision_pipelined(
                 chunk,
                 if chunk_vis.is_empty() { None } else { Some(&chunk_vis) },
                 Some(&mrope_pos[c_start..c_end]),
                 compute_logits && is_last,
+                ple_preloaded,
+                next_chunk,
             )?;
+            ple_preloaded = next_chunk.is_some() && self.ple_reader.is_some();
         }
         Ok(last_res)
     }
 
+    #[allow(dead_code)]
     fn prefill_chunk_with_vision(
         &mut self,
         chunk: &[u32],
         chunk_vis: Option<&[(u32, &[f32])]>,
         chunk_mrope: Option<&[[u32; 3]]>,
         compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
+        self.prefill_chunk_with_vision_pipelined(chunk, chunk_vis, chunk_mrope, compute_logits, false, None)
+    }
+
+    fn prefill_chunk_with_vision_pipelined(
+        &mut self,
+        chunk: &[u32],
+        chunk_vis: Option<&[(u32, &[f32])]>,
+        chunk_mrope: Option<&[[u32; 3]]>,
+        compute_logits: bool,
+        ple_preloaded: bool,
+        next_chunk: Option<&[u32]>,
     ) -> Result<(u32, f32), String> {
         let b = chunk.len();
         let pos0 = self.pos;
@@ -5599,9 +5631,11 @@ impl Qwen4Engine {
             buf_slice_mut::<u32>(&lrt.pf_think_mask, b).copy_from_slice(&think_vec[..b]);
         }
 
-        if let Some(ref mut pr) = self.ple_reader {
-            let dst = buf_slice_mut::<f32>(&self.pf.ple_emb, b * h_dim);
-            pr.lookup_and_advance(chunk, dst);
+        if !ple_preloaded {
+            if let Some(ref mut pr) = self.ple_reader {
+                let dst = buf_slice_mut::<f32>(&self.pf.ple_emb, b * h_dim);
+                pr.lookup_and_advance(chunk, dst);
+            }
         }
 
         let has_mrope = if let Some(mp) = chunk_mrope {
@@ -5648,8 +5682,12 @@ impl Qwen4Engine {
             }
         }
 
-        let layers_per_cb = self.prefill_layers_per_cb.max(1);
         let ui_friendly = self.ui_friendly;
+        let layers_per_cb = if ui_friendly {
+            self.prefill_layers_per_cb.max(1)
+        } else {
+            self.exec_layers.len().max(1)
+        };
         let ctx = &mut self.ctx;
         let mut cb = ctx.new_command_buffer4()?;
         let mut enc = cb.computeCommandEncoder().ok_or("qwen4 prefill encoder failed")?;
@@ -6471,12 +6509,34 @@ impl Qwen4Engine {
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
         }
 
+        let mut df_committed_inline = false;
+        if !ui_friendly && b <= crate::dflash2::MAX_COMMIT_CHUNK {
+            if let Some(ref mut df) = self.dflash2 {
+                ctx.barrier_dispatch(&enc);
+                let mut df_arg_slot = 0usize;
+                df.encode_commit_offset(ctx, &enc, &mut df_arg_slot, &self.pf.df_taps, 0, b, pos0)?;
+                df_committed_inline = true;
+            }
+        }
+
         enc.endEncoding();
-        ctx.submit_and_wait4(&cb)?;
+        if let Some(nxt) = next_chunk.filter(|nxt| !nxt.is_empty() && self.ple_reader.is_some()) {
+            let ev = self.ctx.submit_async4(&cb);
+            if let Some(ref mut pr) = self.ple_reader {
+                let dst_next = buf_slice_mut::<f32>(&self.pf.ple_emb_next, nxt.len() * h_dim);
+                pr.lookup_and_advance(nxt, dst_next);
+            }
+            self.ctx.wait_event4_fast(ev)?;
+            std::mem::swap(&mut self.pf.ple_emb, &mut self.pf.ple_emb_next);
+        } else {
+            self.ctx.submit_and_wait4(&cb)?;
+        }
         self.pos += b as u32;
 
-        if let Some(ref mut df) = self.dflash2 {
-            df.commit(&mut self.ctx, &self.pf.df_taps, b, pos0)?;
+        if !df_committed_inline {
+            if let Some(ref mut df) = self.dflash2 {
+                df.commit(&mut self.ctx, &self.pf.df_taps, b, pos0)?;
+            }
         }
         if self.mtp.is_some() {
             self.mtp_prefill_after_chunk(chunk)?;

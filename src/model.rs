@@ -53,6 +53,7 @@ pub struct StateSnapshot {
     vision_hash: u64,
     mtp: Option<MtpSnapshot>,
     dflash2: Option<crate::dflash2::Dflash2Snapshot>,
+    exact_logits: Option<(Vec<f32>, u32, f32)>,
 }
 
 impl StateSnapshot {
@@ -71,6 +72,7 @@ impl StateSnapshot {
             vision_hash: 0,
             mtp: None,
             dflash2: None,
+            exact_logits: None,
         }
     }
 
@@ -97,6 +99,7 @@ impl StateSnapshot {
             vision_hash: 0,
             mtp,
             dflash2: None,
+            exact_logits: None,
         }
     }
 
@@ -150,6 +153,16 @@ impl StateSnapshot {
         self.dflash2.as_ref()
     }
 
+    pub fn set_exact_logits(&mut self, logits: Vec<f32>, argmax_idx: u32, argmax_val: f32) {
+        self.exact_logits = Some((logits, argmax_idx, argmax_val));
+    }
+
+    pub fn exact_logits(&self) -> Option<(&[f32], u32, f32)> {
+        self.exact_logits
+            .as_ref()
+            .map(|(v, idx, val)| (v.as_slice(), *idx, *val))
+    }
+
     pub fn mtp_snapshot(&self) -> Option<&MtpSnapshot> {
         self.mtp.as_ref()
     }
@@ -180,7 +193,12 @@ impl StateSnapshot {
                     + d.v_rings.iter().map(|v| v.len()).sum::<usize>()
             })
             .unwrap_or(0);
-        dn + kv + mtp_b + df_b
+        let logits_b = self
+            .exact_logits
+            .as_ref()
+            .map(|(v, _, _)| v.len() * std::mem::size_of::<f32>())
+            .unwrap_or(0);
+        dn + kv + mtp_b + df_b + logits_b
     }
 
     /// Persist this prefix snapshot atomically to `path` in `SPFX0001` binary format.
@@ -404,6 +422,7 @@ impl StateSnapshot {
             vision_hash,
             mtp: None,
             dflash2,
+            exact_logits: None,
         }))
     }
 }
@@ -1475,6 +1494,7 @@ impl Qwen36Engine {
             vision_hash: 0,
             mtp,
             dflash2: None,
+            exact_logits: None,
         }
     }
 

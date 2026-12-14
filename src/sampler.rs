@@ -88,6 +88,61 @@ impl Sampler {
             && self.params.frequency_penalty.abs() < 1e-5
     }
 
+    /// True when the GPU top-256 penalized candidate extractor covers all post-penalty
+    /// candidates needed by `Sampler::sample_from_cands` / `verify_from_cands` cleanly.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn can_use_gpu_topk(&self) -> bool {
+        !self.is_greedy() && self.params.top_k <= 256
+    }
+
+    /// Extract active penalty parameters and `(token_id, seen_count)` entries for GPU execution,
+    /// combining `recent_tokens` and optional speculative `extra_seen`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn penalty_entries(
+        &mut self,
+        recent_tokens: &[u32],
+        extra_seen: &[u32],
+    ) -> (f32, f32, f32, Vec<(u32, u32)>) {
+        let has_seen = !recent_tokens.is_empty() || !extra_seen.is_empty();
+        let apply_rep = (self.params.repetition_penalty - 1.0).abs() >= 1e-5 && has_seen;
+        let apply_pres = self.params.presence_penalty.abs() >= 1e-5 && has_seen;
+        let apply_freq = self.params.frequency_penalty.abs() >= 1e-5 && has_seen;
+        if !(apply_rep || apply_pres || apply_freq) {
+            return (1.0, 0.0, 0.0, Vec::new());
+        }
+        self.sync_seen(recent_tokens);
+        let rep = if apply_rep { self.params.repetition_penalty } else { 1.0 };
+        let pres = if apply_pres { self.params.presence_penalty } else { 0.0 };
+        let freq = if apply_freq { self.params.frequency_penalty } else { 0.0 };
+        let mut entries: Vec<(u32, u32)> = Vec::with_capacity(self.seen_counts.len() + extra_seen.len());
+        if extra_seen.is_empty() {
+            for (&tok, &cnt) in &self.seen_counts {
+                if cnt > 0 {
+                    entries.push((tok, cnt));
+                }
+            }
+        } else {
+            for (&tok, &cnt) in &self.seen_counts {
+                let mut ex = 0u32;
+                for &et in extra_seen {
+                    if et == tok {
+                        ex += 1;
+                    }
+                }
+                if cnt + ex > 0 {
+                    entries.push((tok, cnt + ex));
+                }
+            }
+            for (ei, &et) in extra_seen.iter().enumerate() {
+                if !self.seen_counts.contains_key(&et) && !extra_seen[..ei].contains(&et) {
+                    let ex = extra_seen[ei..].iter().filter(|&&t| t == et).count() as u32;
+                    entries.push((et, ex));
+                }
+            }
+        }
+        (rep, pres, freq, entries)
+    }
+
     fn next_f32(&mut self) -> f32 {
         // xorshift64*
         let mut x = self.rng_state;
@@ -387,6 +442,79 @@ impl Sampler {
             }
         }
     }
+
+    /// Build exact filtered probability distribution from GPU-extracted post-penalty top-256
+    /// `(token_id, adjusted_logit)` candidates (matching `build_filtered_probs_with_extra`!).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn build_probs_from_cands(
+        &self,
+        mut cands: Vec<(u32, f32)>,
+        gpu_argmax: u32,
+    ) -> Result<Vec<(u32, f32)>, u32> {
+        if self.is_greedy() {
+            return Err(gpu_argmax);
+        }
+        if cands.is_empty() {
+            return Err(gpu_argmax);
+        }
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let (best_id, best_v) = cands[0];
+        if self.params.temperature <= 1e-5 {
+            return Err(best_id);
+        }
+        let k_limit = if self.params.top_k > 0 {
+            self.params.top_k.min(cands.len())
+        } else {
+            256.min(cands.len())
+        };
+        let inv_temp = 1.0 / self.params.temperature;
+        let exact_thresh = best_v - 16.0 * self.params.temperature;
+        cands.retain(|&(_, v)| v >= exact_thresh);
+        self.finalize_probs(cands, k_limit, inv_temp, best_id)
+    }
+
+    /// Sample next token directly from GPU-extracted penalized top-256 `(token_id, adjusted_logit)`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn sample_from_cands(&mut self, cands: Vec<(u32, f32)>, gpu_argmax: u32) -> u32 {
+        match self.build_probs_from_cands(cands, gpu_argmax) {
+            Err(id) => id,
+            Ok(probs) => self.draw_from_probs(&probs),
+        }
+    }
+
+    /// Exact lossless verification directly from GPU-extracted penalized top-256 candidates.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn verify_from_cands(
+        &mut self,
+        draft_tok: u32,
+        cands: Vec<(u32, f32)>,
+        gpu_argmax: u32,
+    ) -> Result<(), u32> {
+        match self.build_probs_from_cands(cands, gpu_argmax) {
+            Err(best_id) => {
+                if best_id == draft_tok {
+                    Ok(())
+                } else {
+                    Err(best_id)
+                }
+            }
+            Ok(mut probs) => {
+                let p_draft = probs
+                    .iter()
+                    .find(|&&(id, _)| id == draft_tok)
+                    .map(|&(_, p)| p)
+                    .unwrap_or(0.0);
+                if self.next_f32() < p_draft {
+                    return Ok(());
+                }
+                probs.retain(|&(id, _)| id != draft_tok);
+                if probs.is_empty() {
+                    return Ok(());
+                }
+                Err(self.draw_from_probs(&probs))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -576,6 +704,82 @@ mod tests {
             assert_eq!(inc.seen_synced_len, base.len() - (draft_batches.last().unwrap().len() + 1));
             let _ = inc.sample(&logits, 5, &base);
             assert_eq!(inc.seen_synced_len, base.len());
+        }
+    }
+
+    #[test]
+    fn gpu_topk_candidates_sampling_and_verify_match_full_logits() {
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 20.0
+        };
+        let vocab = 2048usize;
+        let logits: Vec<f32> = (0..vocab).map(|_| next_f()).collect();
+        let mut recent: Vec<u32> = vec![12, 45, 45, 99, 512, 1024, 12];
+        let extra: Vec<u32> = vec![45, 777];
+
+        for &(rep, pres, freq) in &[
+            (1.0f32, 0.0f32, 0.0f32),
+            (1.15, 0.4, 0.2),
+            (0.9, -0.3, 0.0),
+        ] {
+            for &temp in &[0.0f32, 0.7f32, 1.3f32] {
+                let params = SamplingParams {
+                    temperature: temp,
+                    top_p: 0.9,
+                    top_k: 40,
+                    min_p: 0.05,
+                    repetition_penalty: rep,
+                    presence_penalty: pres,
+                    frequency_penalty: freq,
+                    seed: Some(99),
+                };
+                let mut ref_sampler = Sampler::new(params.clone());
+                let mut cand_sampler = Sampler::new(params);
+                if rep == 1.0 && pres == 0.0 && freq == 0.0 && temp == 0.0 {
+                    assert!(!cand_sampler.can_use_gpu_topk());
+                    continue;
+                }
+                assert!(cand_sampler.can_use_gpu_topk());
+
+                // Simulate exact GPU penalized top-256 extraction
+                let mut all_adj: Vec<(u32, f32)> = logits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &raw)| {
+                        let id = i as u32;
+                        let c = recent.iter().chain(extra.iter()).filter(|&&t| t == id).count();
+                        let mut v = raw;
+                        if c > 0 {
+                            if (rep - 1.0).abs() >= 1e-5 {
+                                v = if v > 0.0 { v / rep } else { v * rep };
+                            }
+                            v -= pres + freq * (c as f32);
+                        }
+                        (id, v)
+                    })
+                    .collect();
+                all_adj.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let gpu_argmax = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32;
+                let top256 = all_adj[..256].to_vec();
+
+                let ref_s = ref_sampler.sample_with_extra(&logits, gpu_argmax, &recent, &extra);
+                let cand_s = cand_sampler.sample_from_cands(top256.clone(), gpu_argmax);
+                assert_eq!(cand_s, ref_s);
+
+                for &dtok in &[top256[0].0, top256[3].0, 1234u32] {
+                    let rv = ref_sampler.verify_draft_token_with_extra(dtok, &logits, gpu_argmax, &recent, &extra);
+                    let cv = cand_sampler.verify_from_cands(dtok, top256.clone(), gpu_argmax);
+                    assert_eq!(cv, rv);
+                }
+            }
+            recent.push(777);
         }
     }
 }

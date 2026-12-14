@@ -577,6 +577,7 @@ fn check_stop_suffix(text: &str, stops: &[String]) -> Option<usize> {
 }
 
 const INTERLEAVE_QUANTUM: usize = 16;
+const INTERLEAVE_PREFILL_CHUNK: usize = 256;
 
 struct ActiveSlot {
     slot_id: usize,
@@ -1529,6 +1530,7 @@ where
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn prefill_range_interruptible_with_chunk<F>(
     tokens: &[u32],
     start: usize,
@@ -1551,6 +1553,271 @@ where
         cur = next;
     }
     Ok(None)
+}
+
+struct PendingPrefillSlot {
+    slot_id: usize,
+    job: GenerateJob,
+    req_t0: Instant,
+    cached_tokens: usize,
+    cache_creation_tokens: usize,
+    cursor: usize,
+    prompt_len: usize,
+    disk_sig: String,
+    kv_page_bytes: usize,
+}
+
+enum BeginPrefillOutcome {
+    Active(ActiveSlot),
+    Prefilling(PendingPrefillSlot),
+    Done,
+}
+
+/// Compute the next chunk slice bounds `(next_end, reached_breakpoint, is_last_of_prompt)` for
+/// interleaved chunked prefill, respecting explicit `cache_breakpoints`.
+fn prefill_step_bounds(
+    cursor: usize,
+    prompt_len: usize,
+    cache_breakpoints: &[usize],
+    chunk_limit: usize,
+) -> (usize, Option<usize>, bool) {
+    let bp_hit = cache_breakpoints
+        .iter()
+        .copied()
+        .find(|&bp| bp > cursor && bp < prompt_len.saturating_sub(1));
+    let limit = bp_hit.unwrap_or(prompt_len);
+    let next_end = (cursor + chunk_limit.max(1)).min(limit).min(prompt_len);
+    let reached_bp = bp_hit.filter(|&bp| next_end == bp);
+    let is_last = next_end == prompt_len;
+    (next_end, reached_bp, is_last)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_job_into_slot(
+    slot_id: usize,
+    job: GenerateJob,
+    eng: &mut SinterEngine,
+    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    disk_cache: Option<&DiskPrefixCache>,
+    model_id: &str,
+    session_bank: &mut SessionNgramBank,
+    tokenizer: &QwenTokenizer,
+    metrics: &StatusMetrics,
+    prefill_chunk: usize,
+) -> BeginPrefillOutcome {
+    if job.event_tx.is_closed() {
+        return BeginPrefillOutcome::Done;
+    }
+    if !job.images.is_empty() {
+        return match admit_job_into_slot(
+            slot_id,
+            job,
+            eng,
+            prefix_cache,
+            disk_cache,
+            model_id,
+            session_bank,
+            tokenizer,
+            metrics,
+            prefill_chunk,
+        ) {
+            Some(slot) => BeginPrefillOutcome::Active(slot),
+            None => BeginPrefillOutcome::Done,
+        };
+    }
+
+    let req_t0 = Instant::now();
+    let prompt_len = job.prompt_tokens.len();
+    if prompt_len == 0 {
+        let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
+        return BeginPrefillOutcome::Done;
+    }
+    if prompt_len >= eng.max_seq() {
+        let _ = job.event_tx.send(GenEvent::Error(format!(
+            "Prompt length {prompt_len} exceeds max_seq {}",
+            eng.max_seq()
+        )));
+        return BeginPrefillOutcome::Done;
+    }
+    if let Err(e) = eng.ensure_slot(slot_id) {
+        let _ = job.event_tx.send(GenEvent::Error(e));
+        return BeginPrefillOutcome::Done;
+    }
+
+    let mut best_idx: Option<usize> = None;
+    let mut best_len = 0usize;
+    for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+        let exact_ok = snap.tokens.len() == prompt_len && snap.exact_logits().is_some();
+        if snap.vision_hash() == 0
+            && (snap.tokens.len() < prompt_len || exact_ok)
+            && snap.tokens.len() > best_len
+            && job.prompt_tokens.starts_with(&snap.tokens)
+        {
+            best_len = snap.tokens.len();
+            best_idx = Some(idx);
+        }
+    }
+
+    let (disk_sig, kv_page_bytes) = if disk_cache.is_some() {
+        eng.disk_cache_sig(model_id)
+    } else {
+        (String::new(), 0)
+    };
+    let mut disk_hit: Option<StateSnapshot> = None;
+    if let Some(dc) = disk_cache {
+        for &bp in job.cache_breakpoints.iter().rev() {
+            if bp > best_len && bp < prompt_len {
+                if let Some(snap) = dc.load(eng, &disk_sig, &job.prompt_tokens[..bp]) {
+                    disk_hit = Some(snap);
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut exact_logits_opt: Option<(Vec<f32>, u32, f32)> = None;
+    let cached_tokens = if let Some(snap) = disk_hit {
+        let n = snap.tokens.len();
+        let restore_res = eng.restore_slot(slot_id, &snap);
+        push_prefix_snapshot(prefix_cache, snap, true, metrics);
+        metrics.disk_prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = restore_res {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return BeginPrefillOutcome::Done;
+        }
+        n
+    } else if let Some(idx) = best_idx {
+        let (snap, pinned) = prefix_cache.remove(idx).unwrap();
+        let n = snap.tokens.len();
+        if n == prompt_len {
+            if let Some((logits, argmax_idx, argmax_val)) = snap.exact_logits() {
+                exact_logits_opt = Some((logits.to_vec(), argmax_idx, argmax_val));
+            }
+        }
+        let restore_res = eng.restore_slot(slot_id, &snap);
+        prefix_cache.push_back((snap, pinned));
+        if let Err(e) = restore_res {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return BeginPrefillOutcome::Done;
+        }
+        n
+    } else {
+        if let Err(e) = eng.reset_slot(slot_id) {
+            let _ = job.event_tx.send(GenEvent::Error(e));
+            return BeginPrefillOutcome::Done;
+        }
+        0
+    };
+
+    if let Some((logits_vec, first_argmax, first_val)) = exact_logits_opt {
+        return match finish_prefill_and_emit_first(
+            slot_id,
+            job,
+            req_t0,
+            0,
+            prompt_len,
+            cached_tokens,
+            0,
+            Some((logits_vec, first_argmax, first_val)),
+            first_argmax,
+            first_val,
+            eng,
+            prefix_cache,
+            session_bank,
+            tokenizer,
+            metrics,
+        ) {
+            Some(slot) => BeginPrefillOutcome::Active(slot),
+            None => BeginPrefillOutcome::Done,
+        };
+    }
+
+    BeginPrefillOutcome::Prefilling(PendingPrefillSlot {
+        slot_id,
+        job,
+        req_t0,
+        cached_tokens,
+        cache_creation_tokens: 0,
+        cursor: cached_tokens,
+        prompt_len,
+        disk_sig,
+        kv_page_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_pending_prefill_slot(
+    mut p: PendingPrefillSlot,
+    eng: &mut SinterEngine,
+    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    disk_cache: Option<&DiskPrefixCache>,
+    session_bank: &mut SessionNgramBank,
+    tokenizer: &QwenTokenizer,
+    metrics: &StatusMetrics,
+    chunk_limit: usize,
+) -> BeginPrefillOutcome {
+    if p.job.event_tx.is_closed() {
+        if p.cursor > p.cached_tokens && p.cursor >= 8 {
+            if let Ok(snap) =
+                eng.snapshot_slot(p.slot_id, p.job.prompt_tokens[..p.cursor].to_vec())
+            {
+                push_prefix_snapshot(prefix_cache, snap, false, metrics);
+            }
+        }
+        return BeginPrefillOutcome::Done;
+    }
+
+    let step = chunk_limit.clamp(64, INTERRUPTIBLE_PREFILL_CHUNK);
+    let (next_end, reached_bp, is_last) =
+        prefill_step_bounds(p.cursor, p.prompt_len, &p.job.cache_breakpoints, step);
+
+    let res = eng.prefill_tokens_slot(
+        p.slot_id,
+        &p.job.prompt_tokens[p.cursor..next_end],
+        is_last,
+    );
+    match res {
+        Ok((first_argmax, first_val)) => {
+            if let Some(bp) = reached_bp {
+                if let Ok(snap) = eng.snapshot_slot(p.slot_id, p.job.prompt_tokens[..bp].to_vec()) {
+                    if let Some(dc) = disk_cache {
+                        dc.save(&snap, &p.disk_sig, p.kv_page_bytes);
+                    }
+                    push_prefix_snapshot(prefix_cache, snap, true, metrics);
+                }
+                p.cache_creation_tokens += bp - p.cursor;
+            }
+            p.cursor = next_end;
+            if is_last {
+                match finish_prefill_and_emit_first(
+                    p.slot_id,
+                    p.job,
+                    p.req_t0,
+                    0,
+                    p.prompt_len,
+                    p.cached_tokens,
+                    p.cache_creation_tokens,
+                    None,
+                    first_argmax,
+                    first_val,
+                    eng,
+                    prefix_cache,
+                    session_bank,
+                    tokenizer,
+                    metrics,
+                ) {
+                    Some(slot) => BeginPrefillOutcome::Active(slot),
+                    None => BeginPrefillOutcome::Done,
+                }
+            } else {
+                BeginPrefillOutcome::Prefilling(p)
+            }
+        }
+        Err(e) => {
+            let _ = p.job.event_tx.send(GenEvent::Error(e));
+            BeginPrefillOutcome::Done
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1590,7 +1857,8 @@ fn admit_job_into_slot(
         return None;
     }
 
-    let (cached_tokens, cache_creation_tokens, prefill_res) = if !job.images.is_empty() {
+    let (cached_tokens, cache_creation_tokens, exact_logits_opt, prefill_res) =
+        if !job.images.is_empty() {
         let SinterEngine::Qwen4(q4) = eng else {
             let _ = job.event_tx.send(GenEvent::Error(
                 "Vision image inputs are currently supported on Qwen4 models only.".into(),
@@ -1688,7 +1956,7 @@ fn admit_job_into_slot(
                     .collect();
                 q4.prefill_tokens_multimodal(suffix, &[], &suffix_mrope, rope_delta, true)
             };
-            (cached_n, 0usize, res)
+            (cached_n, 0usize, None, res)
         } else {
             let mut encoded_imgs: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(job.images.len());
             for (idx, img_bytes) in job.images.iter().enumerate() {
@@ -1778,15 +2046,17 @@ fn admit_job_into_slot(
             } else {
                 q4.prefill_tokens_multimodal(&job.prompt_tokens, &vis_refs, &mrope_pos, rope_delta, true)
             };
-            (0usize, 0usize, res)
+            (0usize, 0usize, None, res)
         }
     } else {
-        // 1. Find longest strict prefix match in RAM LRU cache (strict so final token runs fresh -> logits!)
+        // 1. Find longest prefix match in RAM LRU cache (preferring < prompt_len,
+        // or exact prompt_len when the snapshot carries stored post-prefill logits).
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+            let exact_ok = snap.tokens.len() == prompt_len && snap.exact_logits().is_some();
             if snap.vision_hash() == 0
-                && snap.tokens.len() < prompt_len
+                && (snap.tokens.len() < prompt_len || exact_ok)
                 && snap.tokens.len() > best_len
                 && job.prompt_tokens.starts_with(&snap.tokens)
             {
@@ -1813,6 +2083,7 @@ fn admit_job_into_slot(
             }
         }
 
+        let mut exact_logits_opt: Option<(Vec<f32>, u32, f32)> = None;
         let cached_tokens = if let Some(snap) = disk_hit {
             let n = snap.tokens.len();
             let restore_res = eng.restore_slot(slot_id, &snap);
@@ -1826,6 +2097,11 @@ fn admit_job_into_slot(
         } else if let Some(idx) = best_idx {
             let (snap, pinned) = prefix_cache.remove(idx).unwrap();
             let n = snap.tokens.len();
+            if n == prompt_len {
+                if let Some((logits, argmax_idx, argmax_val)) = snap.exact_logits() {
+                    exact_logits_opt = Some((logits.to_vec(), argmax_idx, argmax_val));
+                }
+            }
             let restore_res = eng.restore_slot(slot_id, &snap);
             prefix_cache.push_back((snap, pinned));
             if let Err(e) = restore_res {
@@ -1891,62 +2167,91 @@ fn admit_job_into_slot(
             return None;
         }
 
-        let suffix = &job.prompt_tokens[cursor..];
         let prefill_res = if let Some(e) = sys_err {
             Err(e)
-        } else if suffix.len() >= 2 && prompt_len >= 8 {
-            let body_end = prompt_len - 1;
-            let last_tok = *suffix.last().unwrap();
-            match prefill_range_interruptible_with_chunk(
-                &job.prompt_tokens,
-                cursor,
-                body_end,
-                prefill_chunk,
-                &|| job.event_tx.is_closed(),
-                |chunk| eng.prefill_tokens_slot(slot_id, chunk, false).map(|_| ()),
-            ) {
-                Ok(Some(aborted_pos)) => {
-                    if aborted_pos > cached_tokens && aborted_pos >= 8 {
-                        if let Ok(snap) =
-                            eng.snapshot_slot(slot_id, job.prompt_tokens[..aborted_pos].to_vec())
-                        {
-                            push_prefix_snapshot(prefix_cache, snap, false, metrics);
-                        }
-                    }
-                    return None;
+        } else if let Some((_, argmax_idx, argmax_val)) = exact_logits_opt {
+            Ok((argmax_idx, argmax_val))
+        } else {
+            let step = prefill_chunk.clamp(64, INTERRUPTIBLE_PREFILL_CHUNK);
+            let mut cur = cursor;
+            let mut last_res = Ok((0u32, 0.0f32));
+            let mut aborted_pos: Option<usize> = None;
+            while cur < prompt_len {
+                if job.event_tx.is_closed() {
+                    aborted_pos = Some(cur);
+                    break;
                 }
-                Ok(None) => {
-                    if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..body_end].to_vec()) {
+                let next = (cur + step).min(prompt_len);
+                let is_last = next == prompt_len;
+                match eng.prefill_tokens_slot(slot_id, &job.prompt_tokens[cur..next], is_last) {
+                    Ok(r) => last_res = Ok(r),
+                    Err(e) => {
+                        last_res = Err(e);
+                        break;
+                    }
+                }
+                cur = next;
+            }
+            if let Some(apos) = aborted_pos {
+                if apos > cached_tokens && apos >= 8 {
+                    if let Ok(snap) =
+                        eng.snapshot_slot(slot_id, job.prompt_tokens[..apos].to_vec())
+                    {
                         push_prefix_snapshot(prefix_cache, snap, false, metrics);
                     }
-                    if job.event_tx.is_closed() {
-                        return None;
-                    }
-                    eng.prefill_tokens_slot(slot_id, &[last_tok], true)
                 }
-                Err(e) => Err(e),
-            }
-        } else if suffix.len() == 1 {
-            if job.event_tx.is_closed() {
                 return None;
             }
-            eng.prefill_tokens_slot(slot_id, &[suffix[0]], true)
-        } else {
-            if job.event_tx.is_closed() {
-                return None;
-            }
-            eng.prefill_tokens_slot(slot_id, suffix, true)
+            last_res
         };
-        (cached_tokens, cache_creation_tokens, prefill_res)
+        (cached_tokens, cache_creation_tokens, exact_logits_opt, prefill_res)
     };
 
-    let (first_argmax, _) = match prefill_res {
+    let (first_argmax, first_val) = match prefill_res {
         Ok(r) => r,
         Err(e) => {
             let _ = job.event_tx.send(GenEvent::Error(e));
             return None;
         }
     };
+
+    finish_prefill_and_emit_first(
+        slot_id,
+        job,
+        req_t0,
+        vision_hash,
+        prompt_len,
+        cached_tokens,
+        cache_creation_tokens,
+        exact_logits_opt,
+        first_argmax,
+        first_val,
+        eng,
+        prefix_cache,
+        session_bank,
+        tokenizer,
+        metrics,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_prefill_and_emit_first(
+    slot_id: usize,
+    mut job: GenerateJob,
+    req_t0: Instant,
+    vision_hash: u64,
+    prompt_len: usize,
+    cached_tokens: usize,
+    cache_creation_tokens: usize,
+    exact_logits_opt: Option<(Vec<f32>, u32, f32)>,
+    first_argmax: u32,
+    first_val: f32,
+    eng: &mut SinterEngine,
+    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    session_bank: &mut SessionNgramBank,
+    tokenizer: &QwenTokenizer,
+    metrics: &StatusMetrics,
+) -> Option<ActiveSlot> {
 
     let eos_ids = eng.eos_token_ids().to_vec();
     let mut mtp_vocab_limit = crate::mtp::choose_mtp_vocab_limit(&job.prompt_tokens, eng.vocab_size());
@@ -1964,7 +2269,12 @@ fn admit_job_into_slot(
     }
 
     let mut sampler = Sampler::new(job.sampling.clone());
-    let mut next_tok = sampler.sample(eng.logits_slice(), first_argmax, &[]);
+    let prefill_logits: &[f32] = if let Some((ref v, _, _)) = exact_logits_opt {
+        v.as_slice()
+    } else {
+        eng.logits_slice()
+    };
+    let mut next_tok = sampler.sample(prefill_logits, first_argmax, &[]);
     let schema_guard = job.schema_guard.take();
     let tool_guard = job.tool_guard.take();
     if job.started_in_thinking && job.thinking_budget == Some(0) {
@@ -1973,7 +2283,7 @@ fn admit_job_into_slot(
         }
     } else if !job.started_in_thinking {
         if let Some(ref g) = schema_guard {
-            next_tok = g.constrain_token(next_tok, eng.logits_slice(), tokenizer, &eos_ids);
+            next_tok = g.constrain_token(next_tok, prefill_logits, tokenizer, &eos_ids);
         }
     }
     let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2036,7 +2346,22 @@ fn admit_job_into_slot(
     }
 
     // Immediately stream token 0 so concurrent requests achieve instant TTFT!
-    if slot.emit_verified(next_tok, &eos_ids, tokenizer) {
+    let done_on_first = slot.emit_verified(next_tok, &eos_ids, tokenizer);
+
+    // Move full-prompt prefix snapshot OFF the TTFT critical path: execute AFTER token 0 is on the wire.
+    if exact_logits_opt.is_none()
+        && vision_hash == 0
+        && prompt_len >= 8
+        && prompt_len.saturating_sub(cached_tokens) >= 2
+        && !slot.client_disconnected
+    {
+        if let Ok(mut snap) = eng.snapshot_slot(slot_id, slot.job.prompt_tokens.clone()) {
+            snap.set_exact_logits(eng.logits_slice().to_vec(), first_argmax, first_val);
+            push_prefix_snapshot(prefix_cache, snap, false, metrics);
+        }
+    }
+
+    if done_on_first {
         finalize_active_slot(slot, eng, prefix_cache, session_bank, metrics);
         return None;
     }
@@ -2766,7 +3091,7 @@ fn spawn_gpu_worker(
                             )?;
                             eng.prefill_chunk =
                                 cfg.prefill_chunk.clamp(128, crate::qwen4::QWEN4_PREFILL_CHUNK);
-                            eng.prefill_layers_per_cb = if cfg.ui_friendly { 4 } else { 8 };
+                            eng.prefill_layers_per_cb = if cfg.ui_friendly { 4 } else { usize::MAX };
                             eng.ui_friendly = cfg.ui_friendly;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
@@ -2926,13 +3251,20 @@ fn spawn_gpu_worker(
             let max_supported = max_supported_batch_for_dir(&cfg.model_dir);
             let max_batch = cfg.max_batch.clamp(1, max_supported);
             let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_batch);
+            let mut prefilling: VecDeque<PendingPrefillSlot> = VecDeque::with_capacity(max_batch);
             let mut pending_jobs: VecDeque<GenerateJob> = VecDeque::new();
             let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
             let mut pending_warmups: Vec<oneshot::Sender<Result<(bool, u64), String>>> = Vec::new();
             let mut rx_disconnected = false;
 
-            let pick_free_slot = |active: &[ActiveSlot], max_batch: usize| -> Option<usize> {
-                (0..max_batch).find(|&sid| !active.iter().any(|s| s.slot_id == sid))
+            let pick_free_slot = |active: &[ActiveSlot],
+                                  prefilling: &VecDeque<PendingPrefillSlot>,
+                                  max_batch: usize|
+             -> Option<usize> {
+                (0..max_batch).find(|&sid| {
+                    !active.iter().any(|s| s.slot_id == sid)
+                        && !prefilling.iter().any(|p| p.slot_id == sid)
+                })
             };
 
             if !cfg.lazy_load {
@@ -2947,7 +3279,7 @@ fn spawn_gpu_worker(
 
             loop {
                 // 1. Wait for work when idle, or drain incoming requests without blocking when active.
-                if active.is_empty() && pending_jobs.is_empty() {
+                if active.is_empty() && prefilling.is_empty() && pending_jobs.is_empty() {
                     if !pending_unloads.is_empty() {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                         let rss = current_phys_footprint_bytes();
@@ -3049,11 +3381,15 @@ fn spawn_gpu_worker(
                     metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
 
                     // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0)
-                    while active.len() < max_batch {
-                        if active.iter().any(|s| !s.job.images.is_empty()) {
+                    while active.len() + prefilling.len() < max_batch {
+                        if active.iter().any(|s| !s.job.images.is_empty())
+                            || prefilling.iter().any(|p| !p.job.images.is_empty())
+                        {
                             break;
                         }
-                        if !active.is_empty() && pending_jobs.front().is_some_and(|j| !j.images.is_empty()) {
+                        if (!active.is_empty() || !prefilling.is_empty())
+                            && pending_jobs.front().is_some_and(|j| !j.images.is_empty())
+                        {
                             break;
                         }
                         let Some(job) = pending_jobs.pop_front() else {
@@ -3066,12 +3402,12 @@ fn spawn_gpu_worker(
                             let _ = job.event_tx.send(GenEvent::Error(e));
                             continue;
                         }
-                        let Some(slot_id) = pick_free_slot(&active, max_batch) else {
+                        let Some(slot_id) = pick_free_slot(&active, &prefilling, max_batch) else {
                             pending_jobs.push_front(job);
                             break;
                         };
                         let eng = engine.as_mut().unwrap();
-                        if let Some(slot) = admit_job_into_slot(
+                        match begin_job_into_slot(
                             slot_id,
                             job,
                             eng,
@@ -3083,15 +3419,44 @@ fn spawn_gpu_worker(
                             &metrics,
                             cfg.prefill_chunk,
                         ) {
-                            let is_mm = !slot.job.images.is_empty();
-                            active.push(slot);
-                            if is_mm {
-                                break;
+                            BeginPrefillOutcome::Active(slot) => {
+                                let is_mm = !slot.job.images.is_empty();
+                                active.push(slot);
+                                if is_mm {
+                                    break;
+                                }
                             }
+                            BeginPrefillOutcome::Prefilling(p) => {
+                                prefilling.push_back(p);
+                            }
+                            BeginPrefillOutcome::Done => {}
                         }
                     }
 
-                    // Drop any active slot whose client already disconnected before scheduling GPU work.
+                    // Drop any active or prefilling slot whose client already disconnected.
+                    let mut pi = 0usize;
+                    while pi < prefilling.len() {
+                        if prefilling[pi].job.event_tx.is_closed() {
+                            let p = prefilling.remove(pi).unwrap();
+                            if p.cursor > p.cached_tokens && p.cursor >= 8 {
+                                if let Some(eng) = engine.as_mut() {
+                                    if let Ok(snap) = eng.snapshot_slot(
+                                        p.slot_id,
+                                        p.job.prompt_tokens[..p.cursor].to_vec(),
+                                    ) {
+                                        push_prefix_snapshot(
+                                            &mut prefix_cache,
+                                            snap,
+                                            false,
+                                            &metrics,
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            pi += 1;
+                        }
+                    }
                     let mut di = 0usize;
                     while di < active.len() {
                         if active[di].job.event_tx.is_closed() {
@@ -3112,13 +3477,22 @@ fn spawn_gpu_worker(
                         }
                     }
 
-                    metrics.active_requests.store(active.len(), Ordering::Relaxed);
-                    if active.is_empty() {
+                    metrics
+                        .active_requests
+                        .store(active.len() + prefilling.len(), Ordering::Relaxed);
+                    if active.is_empty() && prefilling.is_empty() {
                         return;
                     }
 
                     let eng = engine.as_mut().unwrap();
                     let eos_ids = eng.eos_token_ids().to_vec();
+
+                    if !active.is_empty() {
+                        let solo_quantum = if prefilling.is_empty() {
+                            INTERLEAVE_QUANTUM
+                        } else {
+                            (INTERLEAVE_QUANTUM / 2).max(4)
+                        };
 
                     // 3. Advance active requests!
                     //    - Solo request on slot 0: zero-overhead solo fast path (Adaptive DFlash2 / MTP / N-gram / GPU greedy burst)
@@ -3329,13 +3703,38 @@ fn spawn_gpu_worker(
                             eng,
                             &session_bank,
                             &tokenizer,
-                            INTERLEAVE_QUANTUM,
+                            solo_quantum,
                             true,
                             cfg.ui_friendly,
                         );
                     }
                     if cfg.ui_friendly && active.len() >= 2 {
                         std::thread::sleep(Duration::from_micros(1500));
+                    }
+                    } // end if !active.is_empty()
+
+                    // 3b. Interleave ONE prefill chunk per tick (smaller chunks when active decodes
+                    //     are streaming so concurrent decode streams never stall for seconds!).
+                    if let Some(p) = prefilling.pop_front() {
+                        let chunk_limit = if active.is_empty() {
+                            cfg.prefill_chunk
+                        } else {
+                            INTERLEAVE_PREFILL_CHUNK.min(cfg.prefill_chunk)
+                        };
+                        match step_pending_prefill_slot(
+                            p,
+                            eng,
+                            &mut prefix_cache,
+                            disk_cache.as_ref(),
+                            &mut session_bank,
+                            &tokenizer,
+                            &metrics,
+                            chunk_limit,
+                        ) {
+                            BeginPrefillOutcome::Active(slot) => active.push(slot),
+                            BeginPrefillOutcome::Prefilling(p) => prefilling.push_back(p),
+                            BeginPrefillOutcome::Done => {}
+                        }
                     }
 
                     // 4. Retire finished slots immediately so waiting requests enter on the next tick.
@@ -3355,7 +3754,9 @@ fn spawn_gpu_worker(
                         }
                     }
 
-                    metrics.active_requests.store(active.len(), Ordering::Relaxed);
+                    metrics
+                        .active_requests
+                        .store(active.len() + prefilling.len(), Ordering::Relaxed);
                     last_active = Instant::now();
                     metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
                 });
@@ -7572,6 +7973,36 @@ mod models_api_tests {
         .expect("adaptive prefill ok");
         assert_eq!(res, None);
         assert_eq!(sizes, vec![256, 256, 188]);
+    }
+
+    #[test]
+    fn chunked_prefill_step_bounds_interleaving_and_breakpoints() {
+        // Without breakpoints: advances by interleave chunk size (256) and marks only the tail chunk `is_last`.
+        let mut cursor = 0usize;
+        let mut steps = Vec::new();
+        while cursor < 700 {
+            let (next_end, hit_bp, is_last) = prefill_step_bounds(cursor, 700, &[], INTERLEAVE_PREFILL_CHUNK);
+            steps.push((cursor, next_end, hit_bp, is_last));
+            cursor = next_end;
+        }
+        assert_eq!(
+            steps,
+            vec![
+                (0, 256, None, false),
+                (256, 512, None, false),
+                (512, 700, None, true),
+            ]
+        );
+
+        // With explicit cache_control breakpoint inside the chunk window: stops cleanly at breakpoint first.
+        let bps = [300usize];
+        assert_eq!(prefill_step_bounds(0, 700, &bps, 256), (256, None, false));
+        assert_eq!(prefill_step_bounds(256, 700, &bps, 256), (300, Some(300), false));
+        assert_eq!(prefill_step_bounds(300, 700, &bps, 256), (556, None, false));
+        assert_eq!(prefill_step_bounds(556, 700, &bps, 256), (700, None, true));
+
+        // Breakpoint at prompt_len - 1 is ignored (must stop at or before prompt_len - 2).
+        assert_eq!(prefill_step_bounds(500, 700, &[699], 256), (700, None, true));
     }
 
     #[test]

@@ -815,6 +815,8 @@ struct Qwen4PrefillKernels {
     lm_head_coop: CudaFunction,
     copy_tap_rows: CudaFunction,
     batch_argmax: CudaFunction,
+    pen_map_ops: CudaFunction,
+    extract_topk256: CudaFunction,
     ms_ple_conv: CudaFunction,
     ms_deltanet: CudaFunction,
     ms_dn_conv_qk: CudaFunction,
@@ -857,6 +859,8 @@ impl Qwen4PrefillKernels {
             lm_head_coop: module.function("q4_lm_head_cooperative")?,
             copy_tap_rows: module.function("q4_copy_tap_rows")?,
             batch_argmax: module.function("q4_batch_argmax")?,
+            pen_map_ops: module.function("q4_pen_map_ops")?,
+            extract_topk256: module.function("q4_extract_penalized_topk256")?,
             ms_ple_conv: module.function("q4_ms_ple_conv")?,
             ms_deltanet: module.function("q4_ms_deltanet")?,
             ms_dn_conv_qk: module.function("q4_ms_dn_conv_qk")?,
@@ -926,6 +930,12 @@ struct Qwen4PrefillScratch {
     replay_b: CudaBuffer,
     batch_logits: CudaBuffer,
     batch_out_tokens: CudaBuffer,
+    topk_ids: CudaBuffer,
+    topk_vals: CudaBuffer,
+    pen_map: CudaBuffer,
+    pen_toks: CudaBuffer,
+    pen_cnts: CudaBuffer,
+    extra_toks_dev: CudaBuffer,
     df_taps: CudaBuffer,
     spec_dyn_dev: CudaBuffer,
     ms_metas_dev: CudaBuffer,
@@ -997,6 +1007,12 @@ impl Qwen4PrefillScratch {
             replay_b: ctx.alloc_zeros(cfg.num_linear_layers.max(1) * QWEN4_CUDA_MAX_SPEC_B * cfg.linear_num_value_heads * 4)?,
             batch_logits: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * cfg.vocab_size * 4)?,
             batch_out_tokens: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 4)?,
+            topk_ids: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 256 * 4)?,
+            topk_vals: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 256 * 4)?,
+            pen_map: ctx.alloc_zeros(cfg.vocab_size * 4)?,
+            pen_toks: ctx.alloc_zeros(cfg.vocab_size * 4)?,
+            pen_cnts: ctx.alloc_zeros(cfg.vocab_size * 4)?,
+            extra_toks_dev: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 4)?,
             df_taps: ctx.alloc_zeros(max_t * 5 * h * 4)?,
             spec_dyn_dev: ctx.alloc_zeros(16)?,
             ms_metas_dev: ctx.alloc_zeros(cfg.num_layers * std::mem::size_of::<Qwen4MultiSlotMeta>())?,
@@ -1728,6 +1744,33 @@ fn run_qwen4_spec_commit(
     accepted: &[u32],
     start_pos: usize,
 ) -> Result<(), String> {
+    run_qwen4_spec_commit_ex(
+        ctx,
+        cfg,
+        pf,
+        ps,
+        model_desc,
+        layer_descs,
+        ple_reader,
+        accepted,
+        start_pos,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_spec_commit_ex(
+    ctx: &CudaContext,
+    cfg: &Qwen4Config,
+    pf: &Qwen4PrefillKernels,
+    ps: &Qwen4PrefillScratch,
+    model_desc: Qwen4ModelDesc,
+    layer_descs: &[Qwen4LayerDesc],
+    ple_reader: Option<&mut PleNgramReader>,
+    accepted: &[u32],
+    start_pos: usize,
+    sync: bool,
+) -> Result<(), String> {
     let n_acc = accepted.len();
     if n_acc == 0 || n_acc > QWEN4_CUDA_MAX_SPEC_B {
         return Err(format!("invalid spec commit n_acc={n_acc}"));
@@ -1806,11 +1849,121 @@ fn run_qwen4_spec_commit(
             unsafe { pf.fa_idx_blocks.launch(ctx, (nb, 1, 1), (128, 1, 1), 0, &mut p_ib)?; }
         }
     }
-    ctx.synchronize()?;
+    if sync {
+        ctx.synchronize()?;
+    }
     if let Some(pr) = ple_reader {
         pr.advance_history(accepted);
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_extract_topk256(
+    ctx: &CudaContext,
+    pf: &Qwen4PrefillKernels,
+    ps: &Qwen4PrefillScratch,
+    vocab_size: usize,
+    logits_ptr: u64,
+    b_count: usize,
+    pen_entries: &[(u32, u32)],
+    rep_pen: f32,
+    pres_pen: f32,
+    freq_pen: f32,
+    extra_toks: &[u32],
+) -> Result<Vec<Vec<(u32, f32)>>, String> {
+    if b_count == 0 || b_count > QWEN4_CUDA_MAX_SPEC_B {
+        return Err(format!("extract_topk256 b_count {b_count} out of 1..={QWEN4_CUDA_MAX_SPEC_B}"));
+    }
+    ctx.make_current()?;
+    let n_pen = pen_entries.len().min(vocab_size);
+    let mut ptoks: Vec<u32> = Vec::with_capacity(n_pen);
+    let mut pcnts: Vec<u32> = Vec::with_capacity(n_pen);
+    if n_pen > 0 {
+        for &(tok, cnt) in pen_entries.iter().take(n_pen) {
+            ptoks.push(tok);
+            pcnts.push(cnt);
+        }
+        ps.pen_toks.copy_from_slice(&ptoks)?;
+        ps.pen_cnts.copy_from_slice(&pcnts)?;
+        let mut pm = ps.pen_map.ptr;
+        let mut pt = ps.pen_toks.ptr;
+        let mut pc = ps.pen_cnts.ptr;
+        let mut np = n_pen as u32;
+        let mut clr = 0u32;
+        let mut params = [
+            &mut pm as *mut _ as *mut c_void,
+            &mut pt as *mut _ as *mut c_void,
+            &mut pc as *mut _ as *mut c_void,
+            &mut np as *mut _ as *mut c_void,
+            &mut clr as *mut _ as *mut c_void,
+        ];
+        unsafe { pf.pen_map_ops.launch(ctx, (((n_pen + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &mut params)?; }
+    }
+
+    let n_extra = extra_toks.len().min(QWEN4_CUDA_MAX_SPEC_B);
+    if n_extra > 0 {
+        ps.extra_toks_dev.copy_from_slice(&extra_toks[..n_extra])?;
+    }
+
+    let mut lb = logits_ptr;
+    let mut oi = ps.topk_ids.ptr;
+    let mut ov = ps.topk_vals.ptr;
+    let mut pm = ps.pen_map.ptr;
+    let mut pt = ps.pen_toks.ptr;
+    let mut np = n_pen as u32;
+    let mut rep = rep_pen;
+    let mut pres = pres_pen;
+    let mut freq = freq_pen;
+    let mut ex = ps.extra_toks_dev.ptr;
+    let mut ne = n_extra as u32;
+    let mut bc = b_count as u32;
+    let mut p_tk = [
+        &mut lb as *mut _ as *mut c_void,
+        &mut oi as *mut _ as *mut c_void,
+        &mut ov as *mut _ as *mut c_void,
+        &mut pm as *mut _ as *mut c_void,
+        &mut pt as *mut _ as *mut c_void,
+        &mut np as *mut _ as *mut c_void,
+        &mut rep as *mut _ as *mut c_void,
+        &mut pres as *mut _ as *mut c_void,
+        &mut freq as *mut _ as *mut c_void,
+        &mut ex as *mut _ as *mut c_void,
+        &mut ne as *mut _ as *mut c_void,
+        &mut bc as *mut _ as *mut c_void,
+    ];
+    unsafe { pf.extract_topk256.launch(ctx, (bc, 1, 1), (256, 1, 1), 0, &mut p_tk)?; }
+
+    if n_pen > 0 {
+        let mut pm = ps.pen_map.ptr;
+        let mut pt = ps.pen_toks.ptr;
+        let mut pc = ps.pen_cnts.ptr;
+        let mut np = n_pen as u32;
+        let mut clr = 1u32;
+        let mut params = [
+            &mut pm as *mut _ as *mut c_void,
+            &mut pt as *mut _ as *mut c_void,
+            &mut pc as *mut _ as *mut c_void,
+            &mut np as *mut _ as *mut c_void,
+            &mut clr as *mut _ as *mut c_void,
+        ];
+        unsafe { pf.pen_map_ops.launch(ctx, (((n_pen + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &mut params)?; }
+    }
+
+    ctx.synchronize()?;
+    let k_out = 256usize.min(vocab_size);
+    let ids = ps.topk_ids.copy_to_vec::<u32>(b_count * 256)?;
+    let vals = ps.topk_vals.copy_to_vec::<f32>(b_count * 256)?;
+    let mut out = Vec::with_capacity(b_count);
+    for b in 0..b_count {
+        let base = b * 256;
+        let mut row = Vec::with_capacity(k_out);
+        for j in 0..k_out {
+            row.push((ids[base + j], vals[base + j]));
+        }
+        out.push(row);
+    }
+    Ok(out)
 }
 
 /// Single-pass Multi-Slot Batched Decode (`1..=8` concurrent independent slots) reading ALL 40 layers
@@ -2932,8 +3085,17 @@ impl Qwen4CudaEngine {
 
     /// Exact replay-commit of `1..=QWEN4_CUDA_MAX_SPEC_B` accepted tokens after `verify_spec_linear`.
     pub fn commit_spec_linear(&mut self, accepted: &[u32], start_pos: usize) -> Result<(), String> {
+        self.commit_spec_linear_ex(accepted, start_pos, true)
+    }
+
+    /// Enqueue exact replay-commit on the active CUDA stream without calling `ctx.synchronize()`.
+    pub fn commit_spec_linear_async(&mut self, accepted: &[u32], start_pos: usize) -> Result<(), String> {
+        self.commit_spec_linear_ex(accepted, start_pos, false)
+    }
+
+    fn commit_spec_linear_ex(&mut self, accepted: &[u32], start_pos: usize, sync: bool) -> Result<(), String> {
         self.ctx.make_current()?;
-        run_qwen4_spec_commit(
+        run_qwen4_spec_commit_ex(
             &self.ctx,
             &self.cfg,
             &self.prefill_kernels,
@@ -2943,6 +3105,7 @@ impl Qwen4CudaEngine {
             self.ple_reader.as_mut(),
             accepted,
             start_pos,
+            sync,
         )?;
         self.pos = start_pos + accepted.len();
         Ok(())
@@ -2952,12 +3115,87 @@ impl Qwen4CudaEngine {
         self.logits_buf.copy_to_vec(self.cfg.vocab_size)
     }
 
+    pub fn read_logits_topk256(
+        &self,
+        pen_entries: &[(u32, u32)],
+        rep_pen: f32,
+        pres_pen: f32,
+        freq_pen: f32,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let mut rows = run_qwen4_extract_topk256(
+            &self.ctx,
+            &self.prefill_kernels,
+            &self.prefill_scratch,
+            self.cfg.vocab_size,
+            self.logits_buf.ptr,
+            1,
+            pen_entries,
+            rep_pen,
+            pres_pen,
+            freq_pen,
+            &[],
+        )?;
+        Ok(rows.swap_remove(0))
+    }
+
     pub fn read_batch_logits_row(&self, bi: usize) -> Result<Vec<f32>, String> {
         if bi >= QWEN4_CUDA_MAX_SPEC_B {
             return Err(format!("batch logits row {bi} out of bounds"));
         }
         let off = bi * self.cfg.vocab_size * 4;
         self.prefill_scratch.batch_logits.copy_range_to_vec(off, self.cfg.vocab_size)
+    }
+
+    pub fn read_batch_logits_row_topk256(
+        &self,
+        bi: usize,
+        pen_entries: &[(u32, u32)],
+        rep_pen: f32,
+        pres_pen: f32,
+        freq_pen: f32,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        if bi >= QWEN4_CUDA_MAX_SPEC_B {
+            return Err(format!("batch logits row {bi} out of bounds"));
+        }
+        let ptr = self.prefill_scratch.batch_logits.ptr + (bi * self.cfg.vocab_size * 4) as u64;
+        let mut rows = run_qwen4_extract_topk256(
+            &self.ctx,
+            &self.prefill_kernels,
+            &self.prefill_scratch,
+            self.cfg.vocab_size,
+            ptr,
+            1,
+            pen_entries,
+            rep_pen,
+            pres_pen,
+            freq_pen,
+            &[],
+        )?;
+        Ok(rows.swap_remove(0))
+    }
+
+    pub fn read_batch_logits_topk256(
+        &self,
+        b_count: usize,
+        pen_entries: &[(u32, u32)],
+        rep_pen: f32,
+        pres_pen: f32,
+        freq_pen: f32,
+        extra_toks: &[u32],
+    ) -> Result<Vec<Vec<(u32, f32)>>, String> {
+        run_qwen4_extract_topk256(
+            &self.ctx,
+            &self.prefill_kernels,
+            &self.prefill_scratch,
+            self.cfg.vocab_size,
+            self.prefill_scratch.batch_logits.ptr,
+            b_count,
+            pen_entries,
+            rep_pen,
+            pres_pen,
+            freq_pen,
+            extra_toks,
+        )
     }
 
     pub fn slot_pos(&self, slot: usize) -> usize {
@@ -4172,6 +4410,50 @@ pub fn verify_qwen4_cuda_parity() -> Result<(), String> {
                 return Err(format!("Qwen4 CUDA multi-slot S=2 parity failed step={step} slot={bi}: max_err={max_err:.4e} cos={cos:.7}"));
             }
         }
+    }
+
+    // Verify GPU penalized Top-256 extraction kernel (`q4_extract_penalized_topk256` + `q4_pen_map_ops`)
+    // against CPU `Sampler::sample_with_extra` on synthetic batched logits + cumulative extra tokens.
+    {
+        let pen_list = [(3u32, 2u32), (17u32, 1u32), (99u32, 4u32)];
+        let extra = [17u32, 42u32];
+        let gpu_cands = run_qwen4_extract_topk256(
+            &ctx,
+            &pf_kernels,
+            &pf_scratch,
+            cfg.vocab_size,
+            pf_scratch.batch_logits.ptr,
+            2,
+            &pen_list,
+            1.15,
+            0.3,
+            0.2,
+            &extra,
+        )?;
+        let recent_base = [3u32, 3u32, 17u32, 99u32, 99u32, 99u32, 99u32];
+        for bi in 0..2usize {
+            let row: Vec<f32> = pf_scratch.batch_logits.copy_range_to_vec(bi * cfg.vocab_size * 4, cfg.vocab_size)?;
+            let sp = crate::sampler::SamplingParams {
+                temperature: 0.7,
+                top_p: 0.9,
+                top_k: 40,
+                min_p: 0.05,
+                repetition_penalty: 1.15,
+                presence_penalty: 0.3,
+                frequency_penalty: 0.2,
+                seed: Some(77),
+            };
+            let mut s_ref = crate::sampler::Sampler::new(sp.clone());
+            let mut s_gpu = crate::sampler::Sampler::new(sp);
+            let ex_slice = &extra[..bi.min(extra.len())];
+            let gpu_amax = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            let ref_tok = s_ref.sample_with_extra(&row, gpu_amax, &recent_base, ex_slice);
+            let gpu_tok = s_gpu.sample_from_cands(gpu_cands[bi].clone(), gpu_amax);
+            if ref_tok != gpu_tok {
+                return Err(format!("CUDA GPU Top-K parity mismatch row={bi}: ref={ref_tok} gpu={gpu_tok}"));
+            }
+        }
+        eprintln!("[sinter-cuda] Qwen4 CUDA penalized Top-256 kernel matches CPU Sampler 100%");
     }
     Ok(())
 }

@@ -4020,4 +4020,241 @@ __global__ void q4_smallb_moe_down(
     }
 }
 
+__device__ __forceinline__ unsigned int q4_float_to_ordered(float f) {
+    unsigned int u = __float_as_uint(f);
+    return u ^ ((u & 0x80000000U) ? 0xFFFFFFFFU : 0x80000000U);
+}
+
+__device__ __forceinline__ float q4_apply_tok_penalty(
+    float raw,
+    unsigned int tok,
+    unsigned int b_row,
+    const unsigned int* __restrict__ pen_map,
+    unsigned int n_pen,
+    float rep_pen,
+    float pres_pen,
+    float freq_pen,
+    const unsigned int* s_bloom,
+    const unsigned int* s_extra,
+    unsigned int n_extra
+) {
+    float v = isfinite(raw) ? raw : -1e30f;
+    unsigned int cnt = 0U;
+    if (n_pen > 0U && (s_bloom[(tok >> 5) & 1023U] & (1U << (tok & 31U))) != 0U) {
+        cnt += pen_map[tok];
+    }
+    if (b_row > 0U && n_extra > 0U) {
+        const unsigned int ex_lim = (b_row < n_extra) ? b_row : n_extra;
+        for (unsigned int j = 0U; j < ex_lim; ++j) {
+            if (s_extra[j] == tok) ++cnt;
+        }
+    }
+    if (cnt > 0U) {
+        if (fabsf(rep_pen - 1.0f) >= 1e-5f) {
+            v = (v > 0.0f) ? (v / rep_pen) : (v * rep_pen);
+        }
+        v -= pres_pen;
+        v -= freq_pen * (float)cnt;
+    }
+    return v;
+}
+
+// Scatter or zero active `(tok, count)` entries into `pen_map[VOCAB_SIZE]` in O(n_pen) time.
+// Grid: (ceil(n_pen / 256), 1, 1), Block: (256, 1, 1)
+__global__ void q4_pen_map_ops(
+    unsigned int* __restrict__ pen_map,
+    const unsigned int* __restrict__ pen_toks,
+    const unsigned int* __restrict__ pen_cnts,
+    unsigned int n_pen,
+    unsigned int is_clear
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_pen) {
+        unsigned int tok = pen_toks[i];
+        if (tok < Q4_VOCAB_SIZE) {
+            pen_map[tok] = is_clear ? 0U : pen_cnts[i];
+        }
+    }
+}
+
+// GPU penalty adjustment + exact Top-256 extraction per logits row (`2 KB/row` D2H instead of `993 KB/row`!).
+// Grid: (b_count, 1, 1), Block: (256, 1, 1)
+__global__ void q4_extract_penalized_topk256(
+    const float* __restrict__ logits_base,
+    unsigned int* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    const unsigned int* __restrict__ pen_map,
+    const unsigned int* __restrict__ pen_toks,
+    unsigned int n_pen,
+    float rep_pen,
+    float pres_pen,
+    float freq_pen,
+    const unsigned int* __restrict__ extra_toks,
+    unsigned int n_extra,
+    unsigned int b_count
+) {
+    const unsigned int b = blockIdx.x;
+    if (b >= b_count) return;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31U;
+
+    const float* row = logits_base + (size_t)b * Q4_VOCAB_SIZE;
+    unsigned int* my_ids = out_ids + (size_t)b * 256U;
+    float* my_vals = out_vals + (size_t)b * 256U;
+
+    __shared__ unsigned int s_hist[256];
+    __shared__ unsigned int s_meta[12];
+    __shared__ unsigned int s_out_cnt;
+    __shared__ unsigned int s_bloom[1024];
+    __shared__ unsigned int s_extra[8];
+
+    if (n_pen > 0U) {
+        for (unsigned int i = tid; i < 1024U; i += 256U) s_bloom[i] = 0U;
+        __syncthreads();
+        for (unsigned int i = tid; i < n_pen; i += 256U) {
+            unsigned int t = pen_toks[i];
+            if (t < Q4_VOCAB_SIZE) {
+                atomicOr(&s_bloom[(t >> 5) & 1023U], 1U << (t & 31U));
+            }
+        }
+    }
+    if (tid < 8U && tid < n_extra) {
+        s_extra[tid] = extra_toks[tid];
+    }
+    const unsigned int top_n = (Q4_VOCAB_SIZE < 256U) ? Q4_VOCAB_SIZE : 256U;
+    if (tid == 0U) {
+        s_meta[0] = 0U;
+        s_meta[1] = top_n;
+    }
+    __syncthreads();
+
+    const unsigned int v4_n = Q4_VOCAB_SIZE >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (unsigned int pass = 0U; pass < 4U; ++pass) {
+        const unsigned int shift = 24U - pass * 8U;
+        const unsigned int filt_shift = shift + 8U;
+        s_hist[tid] = 0U;
+        __syncthreads();
+
+        const unsigned int pref = s_meta[0];
+        if (pass == 0U) {
+            for (unsigned int r4 = tid; r4 < v4_n; r4 += 256U) {
+                float4 v4 = __ldg(&row4[r4]);
+                unsigned int base = r4 << 2;
+                unsigned int o0 = q4_float_to_ordered(q4_apply_tok_penalty(v4.x, base + 0U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                unsigned int o1 = q4_float_to_ordered(q4_apply_tok_penalty(v4.y, base + 1U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                unsigned int o2 = q4_float_to_ordered(q4_apply_tok_penalty(v4.z, base + 2U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                unsigned int o3 = q4_float_to_ordered(q4_apply_tok_penalty(v4.w, base + 3U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                atomicAdd(&s_hist[(o0 >> 24) & 0xFFU], 1U);
+                atomicAdd(&s_hist[(o1 >> 24) & 0xFFU], 1U);
+                atomicAdd(&s_hist[(o2 >> 24) & 0xFFU], 1U);
+                atomicAdd(&s_hist[(o3 >> 24) & 0xFFU], 1U);
+            }
+            for (unsigned int r = (v4_n << 2) + tid; r < Q4_VOCAB_SIZE; r += 256U) {
+                unsigned int ov = q4_float_to_ordered(q4_apply_tok_penalty(__ldg(&row[r]), r, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                atomicAdd(&s_hist[(ov >> 24) & 0xFFU], 1U);
+            }
+        } else {
+            for (unsigned int r4 = tid; r4 < v4_n; r4 += 256U) {
+                float4 v4 = __ldg(&row4[r4]);
+                unsigned int base = r4 << 2;
+                unsigned int o0 = q4_float_to_ordered(q4_apply_tok_penalty(v4.x, base + 0U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                unsigned int o1 = q4_float_to_ordered(q4_apply_tok_penalty(v4.y, base + 1U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                unsigned int o2 = q4_float_to_ordered(q4_apply_tok_penalty(v4.z, base + 2U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                unsigned int o3 = q4_float_to_ordered(q4_apply_tok_penalty(v4.w, base + 3U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                if ((o0 >> filt_shift) == pref) atomicAdd(&s_hist[(o0 >> shift) & 0xFFU], 1U);
+                if ((o1 >> filt_shift) == pref) atomicAdd(&s_hist[(o1 >> shift) & 0xFFU], 1U);
+                if ((o2 >> filt_shift) == pref) atomicAdd(&s_hist[(o2 >> shift) & 0xFFU], 1U);
+                if ((o3 >> filt_shift) == pref) atomicAdd(&s_hist[(o3 >> shift) & 0xFFU], 1U);
+            }
+            for (unsigned int r = (v4_n << 2) + tid; r < Q4_VOCAB_SIZE; r += 256U) {
+                unsigned int ov = q4_float_to_ordered(q4_apply_tok_penalty(__ldg(&row[r]), r, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra));
+                if ((ov >> filt_shift) == pref) atomicAdd(&s_hist[(ov >> shift) & 0xFFU], 1U);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0U) {
+            unsigned int rem = s_meta[1];
+            unsigned int chosen = 0U;
+            for (int bin = 255; bin >= 0; --bin) {
+                unsigned int c = s_hist[bin];
+                if (c >= rem) {
+                    chosen = (unsigned int)bin;
+                    break;
+                }
+                rem -= c;
+            }
+            s_meta[0] = (pref << 8U) | chosen;
+            s_meta[1] = rem;
+        }
+        __syncthreads();
+    }
+
+    const unsigned int thresh = s_meta[0];
+    if (tid == 0U) s_out_cnt = 0U;
+    __syncthreads();
+
+    for (unsigned int r4 = tid; r4 < v4_n; r4 += 256U) {
+        float4 v4 = __ldg(&row4[r4]);
+        unsigned int base = r4 << 2;
+        float f0 = q4_apply_tok_penalty(v4.x, base + 0U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra);
+        float f1 = q4_apply_tok_penalty(v4.y, base + 1U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra);
+        float f2 = q4_apply_tok_penalty(v4.z, base + 2U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra);
+        float f3 = q4_apply_tok_penalty(v4.w, base + 3U, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra);
+        unsigned int o0 = q4_float_to_ordered(f0);
+        unsigned int o1 = q4_float_to_ordered(f1);
+        unsigned int o2 = q4_float_to_ordered(f2);
+        unsigned int o3 = q4_float_to_ordered(f3);
+        if (o0 > thresh) { unsigned int p = atomicAdd(&s_out_cnt, 1U); if (p < top_n) { my_ids[p] = base + 0U; my_vals[p] = f0; } }
+        if (o1 > thresh) { unsigned int p = atomicAdd(&s_out_cnt, 1U); if (p < top_n) { my_ids[p] = base + 1U; my_vals[p] = f1; } }
+        if (o2 > thresh) { unsigned int p = atomicAdd(&s_out_cnt, 1U); if (p < top_n) { my_ids[p] = base + 2U; my_vals[p] = f2; } }
+        if (o3 > thresh) { unsigned int p = atomicAdd(&s_out_cnt, 1U); if (p < top_n) { my_ids[p] = base + 3U; my_vals[p] = f3; } }
+    }
+    for (unsigned int r = (v4_n << 2) + tid; r < Q4_VOCAB_SIZE; r += 256U) {
+        float fv = q4_apply_tok_penalty(__ldg(&row[r]), r, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra);
+        if (q4_float_to_ordered(fv) > thresh) {
+            unsigned int p = atomicAdd(&s_out_cnt, 1U);
+            if (p < top_n) { my_ids[p] = r; my_vals[p] = fv; }
+        }
+    }
+    __syncthreads();
+
+    unsigned int cur = s_out_cnt;
+    for (unsigned int base = 0U; base < Q4_VOCAB_SIZE && cur < top_n; base += 256U) {
+        const unsigned int r = base + tid;
+        float fv = 0.0f;
+        unsigned int is_tie = 0U;
+        if (r < Q4_VOCAB_SIZE) {
+            fv = q4_apply_tok_penalty(__ldg(&row[r]), r, b, pen_map, n_pen, rep_pen, pres_pen, freq_pen, s_bloom, s_extra, n_extra);
+            if (q4_float_to_ordered(fv) == thresh) is_tie = 1U;
+        }
+        unsigned int mask = __ballot_sync(0xffffffffU, is_tie != 0U);
+        unsigned int w_off = __popc(mask & ((1U << lane) - 1U));
+        unsigned int w_tot = __popc(mask);
+        if (lane == 0U) s_meta[2U + warp] = w_tot;
+        __syncthreads();
+        if (tid == 0U) {
+            unsigned int run = 0U;
+            for (unsigned int w = 0U; w < 8U; ++w) {
+                unsigned int c = s_meta[2U + w];
+                s_meta[2U + w] = run;
+                run += c;
+            }
+            s_meta[10] = run;
+        }
+        __syncthreads();
+        if (is_tie != 0U) {
+            unsigned int dst = cur + s_meta[2U + warp] + w_off;
+            if (dst < top_n) {
+                my_ids[dst] = r;
+                my_vals[dst] = fv;
+            }
+        }
+        cur += s_meta[10];
+        __syncthreads();
+    }
+}
+
 } // extern "C"

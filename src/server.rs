@@ -293,16 +293,69 @@ impl SinterEngine {
     }
 }
 
+/// Wrapper allowing immutable `Arc<StateSnapshot>` to be persisted to disk on a dedicated
+/// background I/O thread without blocking Metal prefill or decode.
+/// SAFETY: `StateSnapshot` is immutable once created; `write_disk_file` only reads its slices
+/// and Metal shared `MTLBuffer::contents()` bytes while the `Arc` keeps the buffers alive.
+struct SendSnapshot(Arc<StateSnapshot>);
+unsafe impl Send for SendSnapshot {}
+
+struct DiskSaveJob {
+    snap: SendSnapshot,
+    path: PathBuf,
+    sig: String,
+    kv_page_bytes: usize,
+}
+
 struct DiskPrefixCache {
     dir: PathBuf,
     max_bytes: u64,
+    tx: Option<std_mpsc::SyncSender<DiskSaveJob>>,
+    in_flight: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
 }
 
 impl DiskPrefixCache {
     fn new(dir: PathBuf, max_gb: u64) -> Self {
+        let max_bytes = max_gb.saturating_mul(1024 * 1024 * 1024);
+        let in_flight = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let tx = if max_bytes > 0 {
+            let (tx, rx) = std_mpsc::sync_channel::<DiskSaveJob>(4);
+            let bg_dir = dir.clone();
+            let bg_in_flight = Arc::clone(&in_flight);
+            let _ = std::thread::Builder::new()
+                .name("sinter-prefix-save".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        if !job.path.exists() {
+                            match job.snap.0.write_disk_file(&job.path, &job.sig, job.kv_page_bytes) {
+                                Ok(written) => {
+                                    eprintln!(
+                                        "[sinter] Disk prefix cache saved {} tokens ({:.1} MB) -> {}",
+                                        job.snap.0.tokens.len(),
+                                        written as f64 / (1024.0 * 1024.0),
+                                        job.path.display()
+                                    );
+                                    prune_disk_prefix_dir(&bg_dir, max_bytes);
+                                }
+                                Err(e) => {
+                                    eprintln!("[sinter] Disk prefix cache write skipped: {e}");
+                                }
+                            }
+                        }
+                        if let Ok(mut guard) = bg_in_flight.lock() {
+                            guard.remove(&job.path);
+                        }
+                    }
+                });
+            Some(tx)
+        } else {
+            None
+        };
         Self {
             dir,
-            max_bytes: max_gb.saturating_mul(1024 * 1024 * 1024),
+            max_bytes,
+            tx,
+            in_flight,
         }
     }
 
@@ -311,26 +364,35 @@ impl DiskPrefixCache {
         self.dir.join(format!("{key}.spfx"))
     }
 
-    fn save(&self, snap: &StateSnapshot, sig: &str, kv_page_bytes: usize) {
+    /// Enqueue a non-blocking background write of `snap` so prefill TTFT never stalls on SSD I/O.
+    fn save(&self, snap: Arc<StateSnapshot>, sig: &str, kv_page_bytes: usize) {
         if self.max_bytes == 0 || snap.tokens.len() < 64 {
             return;
         }
+        let Some(tx) = &self.tx else {
+            return;
+        };
         let path = self.path_for(sig, &snap.tokens);
         if path.exists() {
             return;
         }
-        match snap.write_disk_file(&path, sig, kv_page_bytes) {
-            Ok(written) => {
-                eprintln!(
-                    "[sinter] Disk prefix cache saved {} tokens ({:.1} MB) -> {}",
-                    snap.tokens.len(),
-                    written as f64 / (1024.0 * 1024.0),
-                    path.display()
-                );
-                self.prune_if_needed();
+        {
+            let Ok(mut guard) = self.in_flight.lock() else {
+                return;
+            };
+            if !guard.insert(path.clone()) {
+                return;
             }
-            Err(e) => {
-                eprintln!("[sinter] Disk prefix cache write skipped: {e}");
+        }
+        let job = DiskSaveJob {
+            snap: SendSnapshot(snap),
+            path: path.clone(),
+            sig: sig.to_string(),
+            kv_page_bytes,
+        };
+        if tx.try_send(job).is_err() {
+            if let Ok(mut guard) = self.in_flight.lock() {
+                guard.remove(&path);
             }
         }
     }
@@ -373,35 +435,36 @@ impl DiskPrefixCache {
         }
     }
 
-    fn prune_if_needed(&self) {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else {
-            return;
-        };
-        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-        let mut total: u64 = 0;
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("spfx") {
-                continue;
-            }
-            if let Ok(meta) = ent.metadata() {
-                let len = meta.len();
-                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                total = total.saturating_add(len);
-                entries.push((p, len, mtime));
-            }
+}
+
+fn prune_disk_prefix_dir(dir: &std::path::Path, max_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("spfx") {
+            continue;
         }
-        if total <= self.max_bytes {
-            return;
+        if let Ok(meta) = ent.metadata() {
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total = total.saturating_add(len);
+            entries.push((p, len, mtime));
         }
-        entries.sort_by_key(|(_, _, mt)| *mt);
-        for (p, len, _) in entries {
-            if total <= self.max_bytes {
-                break;
-            }
-            if std::fs::remove_file(&p).is_ok() {
-                total = total.saturating_sub(len);
-            }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(_, _, mt)| *mt);
+    for (p, len, _) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(len);
         }
     }
 }
@@ -1362,11 +1425,12 @@ impl ActiveSlot {
 }
 
 fn push_prefix_snapshot(
-    cache: &mut VecDeque<(StateSnapshot, bool)>,
-    snap: StateSnapshot,
+    cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
+    snap: impl Into<Arc<StateSnapshot>>,
     is_sys: bool,
     metrics: &StatusMetrics,
 ) {
+    let snap = snap.into();
     let mut pinned = is_sys;
     if let Some(pos) = cache.iter().position(|(s, _)| s.tokens == snap.tokens) {
         pinned |= cache[pos].1;
@@ -1389,7 +1453,7 @@ fn push_prefix_snapshot(
 fn finalize_active_slot(
     mut slot: ActiveSlot,
     eng: &mut SinterEngine,
-    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
     session_bank: &mut SessionNgramBank,
     metrics: &StatusMetrics,
 ) {
@@ -1597,7 +1661,7 @@ fn begin_job_into_slot(
     slot_id: usize,
     job: GenerateJob,
     eng: &mut SinterEngine,
-    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
     disk_cache: Option<&DiskPrefixCache>,
     model_id: &str,
     session_bank: &mut SessionNgramBank,
@@ -1749,7 +1813,7 @@ fn begin_job_into_slot(
 fn step_pending_prefill_slot(
     mut p: PendingPrefillSlot,
     eng: &mut SinterEngine,
-    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
     disk_cache: Option<&DiskPrefixCache>,
     session_bank: &mut SessionNgramBank,
     tokenizer: &QwenTokenizer,
@@ -1780,8 +1844,9 @@ fn step_pending_prefill_slot(
         Ok((first_argmax, first_val)) => {
             if let Some(bp) = reached_bp {
                 if let Ok(snap) = eng.snapshot_slot(p.slot_id, p.job.prompt_tokens[..bp].to_vec()) {
+                    let snap = Arc::new(snap);
                     if let Some(dc) = disk_cache {
-                        dc.save(&snap, &p.disk_sig, p.kv_page_bytes);
+                        dc.save(Arc::clone(&snap), &p.disk_sig, p.kv_page_bytes);
                     }
                     push_prefix_snapshot(prefix_cache, snap, true, metrics);
                 }
@@ -1825,7 +1890,7 @@ fn admit_job_into_slot(
     slot_id: usize,
     mut job: GenerateJob,
     eng: &mut SinterEngine,
-    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
     disk_cache: Option<&DiskPrefixCache>,
     model_id: &str,
     session_bank: &mut SessionNgramBank,
@@ -2140,8 +2205,9 @@ fn admit_job_into_slot(
                     }
                     Ok(None) => {
                         if let Ok(snap) = eng.snapshot_slot(slot_id, job.prompt_tokens[..bp].to_vec()) {
+                            let snap = Arc::new(snap);
                             if let Some(dc) = disk_cache {
-                                dc.save(&snap, &disk_sig, kv_page_bytes);
+                                dc.save(Arc::clone(&snap), &disk_sig, kv_page_bytes);
                             }
                             push_prefix_snapshot(prefix_cache, snap, true, metrics);
                         }
@@ -2247,7 +2313,7 @@ fn finish_prefill_and_emit_first(
     first_argmax: u32,
     first_val: f32,
     eng: &mut SinterEngine,
-    prefix_cache: &mut VecDeque<(StateSnapshot, bool)>,
+    prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
     session_bank: &mut SessionNgramBank,
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
@@ -3016,7 +3082,7 @@ fn spawn_gpu_worker(
         .name("sinter-gpu-worker".into())
         .spawn(move || {
             let mut engine: Option<SinterEngine> = None;
-            let mut prefix_cache: VecDeque<(StateSnapshot, bool)> =
+            let mut prefix_cache: VecDeque<(Arc<StateSnapshot>, bool)> =
                 VecDeque::with_capacity(PREFIX_CACHE_SLOTS + SYS_PREFIX_CACHE_SLOTS);
             let disk_cache = cfg
                 .prefix_cache_dir
@@ -3217,7 +3283,7 @@ fn spawn_gpu_worker(
             };
 
             let unload_model = |eng_slot: &mut Option<SinterEngine>,
-                                cache: &mut VecDeque<(StateSnapshot, bool)>,
+                                cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
                                 bank: &mut SessionNgramBank,
                                 metrics: &StatusMetrics| {
                 if eng_slot.is_some() || !cache.is_empty() {
@@ -5581,6 +5647,19 @@ fn compute_cache_breakpoints(
 
     breakpoints.sort_unstable();
     breakpoints.dedup();
+    // Coalesce closely-spaced semantic breakpoints (e.g. 3-12 tokens apart between system,
+    // short first user turn, and penultimate turn) so prefill does not repeat 60-260 MB
+    // KV/DeltaNet snapshots back-to-back within a single turn.
+    let mut coalesced: Vec<usize> = Vec::with_capacity(breakpoints.len());
+    for bp in breakpoints {
+        if let Some(&prev) = coalesced.last() {
+            if bp.saturating_sub(prev) < 128 {
+                continue;
+            }
+        }
+        coalesced.push(bp);
+    }
+    let mut breakpoints = coalesced;
 
     // 5. Periodic 4K checkpoints along long transcripts so Qwen4/HybridMoE DeltaNet states are jumpable
     append_periodic_cache_breakpoints(

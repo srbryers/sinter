@@ -40,6 +40,8 @@ jobs:
             metal4::tests::address_range_map_resolves_offsets_and_bounds \
             model::disk_prefix_cache_tests:: \
             qwen4::tests::dflash2_controller_adapts_verify_width_and_latency_seeds_by_device \
+            qwen4::tests::ple_sharded_layout_matches_flat_concat_uniform_and_variable_shards \
+            qwen4::tests::fold_one_detection_distinguishes_zero_centered_and_prefolded_hc_norm \
             sampler::tests:: \
             schema_guard::tests:: \
             server:: \

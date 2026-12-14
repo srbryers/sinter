@@ -235,9 +235,114 @@ struct NgramHeadTable {
     ggml_type: Option<u32>,
 }
 
+enum PleTableLayout {
+    PerHead(Vec<NgramHeadTable>),
+    Sharded {
+        head_rows: Vec<u64>,
+        head_offsets: Vec<u64>,
+        shards: Vec<NgramHeadTable>,
+        uniform_shard_rows: Option<u64>,
+        shard_starts: Vec<u64>,
+    },
+}
+
+impl PleTableLayout {
+    #[inline]
+    fn num_heads(&self) -> usize {
+        match self {
+            PleTableLayout::PerHead(heads) => heads.len(),
+            PleTableLayout::Sharded { head_rows, .. } => head_rows.len(),
+        }
+    }
+
+    #[inline]
+    fn head_dim(&self) -> usize {
+        match self {
+            PleTableLayout::PerHead(heads) => heads.first().map(|h| h.head_dim).unwrap_or(0),
+            PleTableLayout::Sharded { shards, .. } => shards.first().map(|s| s.head_dim).unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn all_tables(&self) -> &[NgramHeadTable] {
+        match self {
+            PleTableLayout::PerHead(heads) => heads,
+            PleTableLayout::Sharded { shards, .. } => shards,
+        }
+    }
+
+    #[inline]
+    fn resolve(&self, head_idx: usize, mixed: u64) -> (&NgramHeadTable, usize) {
+        match self {
+            PleTableLayout::PerHead(heads) => {
+                let tbl = &heads[head_idx];
+                (tbl, (mixed % tbl.rows) as usize)
+            }
+            PleTableLayout::Sharded {
+                head_rows,
+                head_offsets,
+                shards,
+                uniform_shard_rows,
+                shard_starts,
+            } => {
+                let flat_row = head_offsets[head_idx] + (mixed % head_rows[head_idx]);
+                if let Some(sr) = uniform_shard_rows {
+                    let s_idx = (flat_row / *sr) as usize;
+                    let local_row = (flat_row % *sr) as usize;
+                    (&shards[s_idx], local_row)
+                } else {
+                    let s_idx = shard_starts
+                        .partition_point(|&start| start <= flat_row)
+                        .saturating_sub(1);
+                    let local_row = (flat_row - shard_starts[s_idx]) as usize;
+                    (&shards[s_idx], local_row)
+                }
+            }
+        }
+    }
+}
+
+fn read_sf_u64_vec(
+    model_dir: &Path,
+    weight_map: &HashMap<String, String>,
+    file_headers: &HashMap<String, (usize, HashMap<String, SfMeta>)>,
+    key: &str,
+) -> Option<Vec<u64>> {
+    let fn_name = weight_map.get(key)?;
+    let (hdr_base, metas) = file_headers.get(fn_name)?;
+    let meta = metas.get(key)?;
+    let byte_len = meta.end.checked_sub(meta.start)?;
+    let f = File::open(model_dir.join(fn_name)).ok()?;
+    let mut buf = vec![0u8; byte_len];
+    f.read_exact_at(&mut buf, (hdr_base + meta.start) as u64).ok()?;
+    match meta.dtype.as_str() {
+        "I64" | "U64" => {
+            if byte_len % 8 != 0 {
+                return None;
+            }
+            Some(
+                buf.chunks_exact(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            )
+        }
+        "I32" | "U32" => {
+            if byte_len % 4 != 0 {
+                return None;
+            }
+            Some(
+                buf.chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64)
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
 struct PleNgramReader {
     _mmaps: Vec<MmapFile>,
-    heads: Vec<NgramHeadTable>,
+    layout: PleTableLayout,
     mults: Vec<u64>,
     ngram_size: usize,
     heads_per_ngram: usize,
@@ -257,23 +362,35 @@ impl PleNgramReader {
     ) -> Result<Self, String> {
         let n_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
         let head_dim = cfg.ple_embed_dim / n_heads;
-        let base_prefix = format!(
-            "{model_prefix}layers.{ple_layer_idx}.ple.ple_embedding.ngram_embedding."
-        );
-        let prefix = if weight_map.contains_key(&format!("{base_prefix}0.weight")) {
-            base_prefix
+        let ple_emb_prefix = format!("{model_prefix}layers.{ple_layer_idx}.ple.ple_embedding.");
+        let base_prefix = format!("{ple_emb_prefix}ngram_embedding.");
+        let (prefix, is_shards_prefix) = if weight_map.contains_key(&format!("{base_prefix}0.weight")) {
+            (base_prefix, false)
         } else if weight_map.contains_key(&format!("{base_prefix}shards.0.weight")) {
-            format!("{base_prefix}shards.")
+            (format!("{base_prefix}shards."), true)
         } else {
             return Err(format!(
                 "Missing PLE n-gram tensor `{base_prefix}0.weight` (also checked `{base_prefix}shards.0.weight`)"
             ));
         };
 
+        let table_count = if is_shards_prefix {
+            let mut count = 0usize;
+            while weight_map.contains_key(&format!("{prefix}{count}.weight")) {
+                count += 1;
+            }
+            if count == 0 {
+                return Err(format!("Missing PLE n-gram shard tensor `{prefix}0.weight`"));
+            }
+            count
+        } else {
+            n_heads
+        };
+
         let mut needed_files: BTreeSet<String> = BTreeSet::new();
-        for h in 0..n_heads {
+        for idx in 0..table_count {
             for suf in ["weight", "scales", "biases"] {
-                let k = format!("{prefix}{h}.{suf}");
+                let k = format!("{prefix}{idx}.{suf}");
                 let fn_name = weight_map
                     .get(&k)
                     .ok_or_else(|| format!("Missing PLE n-gram tensor `{k}`"))?;
@@ -292,45 +409,73 @@ impl PleNgramReader {
             mmaps.push(MmapFile::open(&model_dir.join(fn_name))?);
         }
 
-        let mut heads = Vec::with_capacity(n_heads);
-        for h in 0..n_heads {
-            let g = ple_index * n_heads + h;
-            let expected_rows = nth_prime_after((cfg.ngram_vocab_size_base - 1) as u64, g + 1);
-            let wk = format!("{prefix}{h}.weight");
-            let sk = format!("{prefix}{h}.scales");
-            let bk = format!("{prefix}{h}.biases");
+        let head_rows: Vec<u64> = read_sf_u64_vec(
+            model_dir,
+            weight_map,
+            file_headers,
+            &format!("{ple_emb_prefix}ngram_heads_vocab_sizes"),
+        )
+        .filter(|v| v.len() == n_heads && v.iter().all(|&r| r > 0))
+        .unwrap_or_else(|| {
+            (0..n_heads)
+                .map(|h| {
+                    let g = ple_index * n_heads + h;
+                    nth_prime_after((cfg.ngram_vocab_size_base - 1) as u64, g + 1)
+                })
+                .collect()
+        });
+
+        let head_offsets: Vec<u64> = read_sf_u64_vec(
+            model_dir,
+            weight_map,
+            file_headers,
+            &format!("{ple_emb_prefix}ngram_heads_offsets"),
+        )
+        .filter(|v| v.len() == n_heads)
+        .unwrap_or_else(|| {
+            let mut offs = Vec::with_capacity(n_heads);
+            let mut acc = 0u64;
+            for &r in &head_rows {
+                offs.push(acc);
+                acc += r;
+            }
+            offs
+        });
+
+        let mut tables = Vec::with_capacity(table_count);
+        for idx in 0..table_count {
+            let wk = format!("{prefix}{idx}.weight");
+            let sk = format!("{prefix}{idx}.scales");
+            let bk = format!("{prefix}{idx}.biases");
             let fn_w = &weight_map[&wk];
             let fn_s = &weight_map[&sk];
             let fn_b = &weight_map[&bk];
             if fn_w != fn_s || fn_w != fn_b {
-                return Err(format!("PLE n-gram head {h} split across safetensors shards"));
+                return Err(format!("PLE n-gram table {idx} split across safetensors shards"));
             }
             let (hdr_base, metas) = &file_headers[fn_w];
             let wm = &metas[&wk];
             let sm = &metas[&sk];
             let bm = &metas[&bk];
-            if wm.shape.first().copied().unwrap_or(0) as u64 != expected_rows {
-                return Err(format!(
-                    "PLE n-gram head {h} rows mismatch: safetensors={} vs expected prime={}",
-                    wm.shape.first().copied().unwrap_or(0),
-                    expected_rows
-                ));
+            let rows = wm.shape.first().copied().unwrap_or(0) as u64;
+            if rows == 0 {
+                return Err(format!("PLE n-gram table {idx} has 0 rows"));
             }
             let w_cols = wm.shape.get(1).copied().unwrap_or(head_dim / 8);
             let s_cols = sm.shape.get(1).copied().unwrap_or(head_dim / 64).max(1);
             let group_size = head_dim / s_cols;
             if head_dim % s_cols != 0 || !matches!(group_size, 32 | 64 | 128) {
                 return Err(format!(
-                    "Unsupported PLE n-gram group_size={group_size} for head {h} (s_cols={s_cols}, head_dim={head_dim})"
+                    "Unsupported PLE n-gram group_size={group_size} for table {idx} (s_cols={s_cols}, head_dim={head_dim})"
                 ));
             }
             let bits = ((w_cols * 32) / head_dim) as u8;
             if !matches!(bits, 4 | 5 | 6 | 8) {
                 return Err(format!(
-                    "Unsupported PLE n-gram bit-width {bits} for head {h} (w_cols={w_cols}, head_dim={head_dim})"
+                    "Unsupported PLE n-gram bit-width {bits} for table {idx} (w_cols={w_cols}, head_dim={head_dim})"
                 ));
             }
-            heads.push(NgramHeadTable {
+            tables.push(NgramHeadTable {
                 file_idx: file_to_idx[fn_w],
                 w_offset: hdr_base + wm.start,
                 s_offset: hdr_base + sm.start,
@@ -338,21 +483,82 @@ impl PleNgramReader {
                 sb_is_f16: sm.dtype == "F16",
                 bits,
                 group_size,
-                rows: expected_rows,
+                rows,
                 head_dim,
                 ggml_type: None,
             });
         }
 
-        let mults = ngram_multipliers(
-            cfg.vocab_size as u64,
-            cfg.ngram_size,
-            cfg.ple_seed.wrapping_add(PRIME_1.wrapping_mul(ple_index as u64)),
-        );
+        let per_head_exact = tables.len() == n_heads
+            && tables
+                .iter()
+                .zip(head_rows.iter())
+                .all(|(t, &r)| t.rows == r);
+
+        let layout = if per_head_exact {
+            PleTableLayout::PerHead(tables)
+        } else if is_shards_prefix {
+            let mut shard_starts = Vec::with_capacity(tables.len());
+            let mut total_rows = 0u64;
+            for t in &tables {
+                shard_starts.push(total_rows);
+                total_rows += t.rows;
+            }
+            let required_rows = head_offsets
+                .iter()
+                .zip(head_rows.iter())
+                .map(|(&o, &r)| o + r)
+                .max()
+                .unwrap_or(0);
+            if total_rows < required_rows {
+                return Err(format!(
+                    "PLE n-gram sharded tables too small: total_rows={total_rows} across {} shards < required={required_rows}",
+                    tables.len()
+                ));
+            }
+            let first_rows = tables[0].rows;
+            let uniform_shard_rows = if tables.iter().all(|t| t.rows == first_rows) {
+                Some(first_rows)
+            } else {
+                None
+            };
+            PleTableLayout::Sharded {
+                head_rows,
+                head_offsets,
+                shards: tables,
+                uniform_shard_rows,
+                shard_starts,
+            }
+        } else {
+            let h = tables
+                .iter()
+                .zip(head_rows.iter())
+                .position(|(t, &r)| t.rows != r)
+                .unwrap_or(0);
+            return Err(format!(
+                "PLE n-gram head {h} rows mismatch: safetensors={} vs expected prime={}",
+                tables[h].rows, head_rows[h]
+            ));
+        };
+
+        let mults = read_sf_u64_vec(
+            model_dir,
+            weight_map,
+            file_headers,
+            &format!("{ple_emb_prefix}layer_multipliers"),
+        )
+        .filter(|v| v.len() >= cfg.ngram_size)
+        .unwrap_or_else(|| {
+            ngram_multipliers(
+                cfg.vocab_size as u64,
+                cfg.ngram_size,
+                cfg.ple_seed.wrapping_add(PRIME_1.wrapping_mul(ple_index as u64)),
+            )
+        });
         let history = vec![cfg.ple_eos_token_id; cfg.ngram_size - 1];
         Ok(Self {
             _mmaps: mmaps,
-            heads,
+            layout,
             mults,
             ngram_size: cfg.ngram_size,
             heads_per_ngram: cfg.heads_per_ngram,
@@ -422,7 +628,7 @@ impl PleNgramReader {
         let history = vec![cfg.ple_eos_token_id; cfg.ngram_size - 1];
         Ok(Self {
             _mmaps: vec![mmap],
-            heads,
+            layout: PleTableLayout::PerHead(heads),
             mults,
             ngram_size: cfg.ngram_size,
             heads_per_ngram: cfg.heads_per_ngram,
@@ -441,7 +647,7 @@ impl PleNgramReader {
     /// (zero wired GPU RAM, ~2s at NVMe sequential bandwidth -> eliminates 3ms cold page faults!).
     fn warm_page_cache(&self) {
         let mut ranges: Vec<(std::path::PathBuf, usize, usize)> = Vec::new();
-        for tbl in &self.heads {
+        for tbl in self.layout.all_tables() {
             let p = self._mmaps[tbl.file_idx].path.clone();
             let rows = tbl.rows as usize;
             if let Some(gt) = tbl.ggml_type {
@@ -483,7 +689,7 @@ impl PleNgramReader {
 
     fn spawn_bg_warmer(&self) -> std::thread::JoinHandle<()> {
         let mut ranges: Vec<(std::path::PathBuf, usize, usize)> = Vec::new();
-        for tbl in &self.heads {
+        for tbl in self.layout.all_tables() {
             let p = self._mmaps[tbl.file_idx].path.clone();
             let rows = tbl.rows as usize;
             if let Some(gt) = tbl.ggml_type {
@@ -552,7 +758,7 @@ impl PleNgramReader {
     ) {
         let n = self.ngram_size;
         let eos = self.eos_id;
-        let emb_dim = self.heads.len() * self.heads[0].head_dim;
+        let emb_dim = self.layout.num_heads() * self.layout.head_dim();
         let mut prev_toks_stack = [0u32; 8];
         let mut prev_toks_heap;
         let prev_toks: &mut [u32] = if n <= 8 {
@@ -582,8 +788,7 @@ impl PleNgramReader {
                 let lo = (s - 1) * self.heads_per_ngram;
                 for j in 0..self.heads_per_ngram {
                     let h = lo + j;
-                    let tbl = &self.heads[h];
-                    let row = (mixed % tbl.rows) as usize;
+                    let (tbl, row) = self.layout.resolve(h, mixed);
                     let hd = tbl.head_dim;
                     let slice = self._mmaps[tbl.file_idx].as_slice();
                     let h_dst = &mut out[dst_base + h * hd..dst_base + (h + 1) * hd];
@@ -618,7 +823,7 @@ impl PleNgramReader {
     /// Compute PLE n-gram embeddings for `tokens` (`B` tokens -> `out[B * 2048]`) WITHOUT mutating history.
     /// Zero heap alloc & zero thread-spawn overhead for `B <= 8`; parallelizes across 8 threads during prefill (`B >= 16`).
     fn lookup_speculative(&self, tokens: &[u32], out: &mut [f32]) {
-        let emb_dim = self.heads.len() * self.heads[0].head_dim;
+        let emb_dim = self.layout.num_heads() * self.layout.head_dim();
         debug_assert!(out.len() >= tokens.len() * emb_dim);
 
         let b = tokens.len();
@@ -664,7 +869,7 @@ impl PleNgramReader {
             self.lookup_speculative(tokens, out);
             return;
         }
-        let emb_dim = self.heads.len() * self.heads[0].head_dim;
+        let emb_dim = self.layout.num_heads() * self.layout.head_dim();
         self.lookup_speculative(&tokens[..3], &mut out[..3 * emb_dim]);
         let mut alt_hist: Vec<u32> = Vec::with_capacity(self.history.len() + 3);
         alt_hist.extend_from_slice(&self.history);
@@ -1122,6 +1327,18 @@ fn dequant_affine_to_f16(
         }
     }
     Ok(out)
+}
+
+/// Detect whether Qwen4 RMSNorm weights are stored zero-centered (`w`, requiring `1 + w`)
+/// vs pre-folded (`1 + w`). Layer-0 `attn_hyper_connection.hc_norm.weight` has mean ~`0.0`
+/// (e.g. `-0.06`) when zero-centered and ~`+1.0` (e.g. `+0.94`) when pre-folded.
+fn detect_fold_one_from_hc_norm(hc_norm_vals: &[f32]) -> bool {
+    if hc_norm_vals.is_empty() {
+        return false;
+    }
+    let mean: f64 =
+        hc_norm_vals.iter().map(|&v| v as f64).sum::<f64>() / hc_norm_vals.len() as f64;
+    mean < 0.45
 }
 
 struct ArenaLoader<'a> {
@@ -1593,9 +1810,107 @@ impl<'b> ArenaBatchBuilder<'b> {
         })
     }
 
+    fn stage_quant_concat(
+        &mut self,
+        first_prefix: &str,
+        second_prefix: &str,
+        expected_k: usize,
+        target_bits: usize,
+    ) -> Result<QWeight, String> {
+        let dst_bits = target_bits as u8;
+        let read_part = |loader: &ArenaLoader<'_>, pfx: &str| -> Result<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>, u8), String> {
+            let sk = format!("{pfx}.scales");
+            if loader.weight_map.contains_key(&sk) {
+                let w = loader.read_tensor(&format!("{pfx}.weight"))?;
+                let s = loader.read_tensor(&sk)?;
+                let b = loader.read_tensor(&format!("{pfx}.biases"))?;
+                let (rows, k, src_bits, src_gs) = detect_mlx_bits_gs(&w, &s, Some(expected_k))?;
+                if src_gs == 64 && s.dtype == "BF16" && b.dtype == "BF16" {
+                    let (w_bytes, job_bits) = if src_bits == dst_bits || (src_bits == 6 && dst_bits == 8) {
+                        (w.raw, src_bits)
+                    } else if dst_bits == 8 {
+                        (widen_mlx_to_u8(&w.raw, rows, k, src_bits), 8u8)
+                    } else {
+                        return Err(format!("Cannot pack `{pfx}` ({src_bits}-bit) into {dst_bits}-bit"));
+                    };
+                    Ok((rows, k, w_bytes, s.raw, b.raw, job_bits))
+                } else {
+                    let (rw, rs, rb) =
+                        requant_mlx_to_gs64_bf16(&w, &s, &b, rows, k, src_bits, src_gs, dst_bits);
+                    Ok((rows, k, rw, rs, rb, dst_bits))
+                }
+            } else {
+                let w = loader.read_tensor(&format!("{pfx}.weight"))?;
+                let k = *w.shape.last().ok_or("bad float weight shape")?;
+                let rows: usize = w.shape[..w.shape.len() - 1].iter().product();
+                let vals = w.to_f32_vec(false)?;
+                let (rw, rs, rb) = quant_float_to_gs64_bf16(&vals, rows, k, dst_bits);
+                Ok((rows, k, rw, rs, rb, dst_bits))
+            }
+        };
+        let (rows_a, k_a, mut wa, mut sa, mut ba, bits_a) = read_part(self.loader, first_prefix)?;
+        let (rows_b, k_b, mut wb, sb, bb, bits_b) = read_part(self.loader, second_prefix)?;
+        if k_a != k_b {
+            return Err(format!(
+                "Cannot concat `{first_prefix}` (k={k_a}) with `{second_prefix}` (k={k_b})"
+            ));
+        }
+        let job_src_bits = if bits_a == bits_b {
+            bits_a
+        } else if dst_bits == 8 {
+            if bits_a != 8 {
+                wa = widen_mlx_to_u8(&wa, rows_a, k_a, bits_a);
+            }
+            if bits_b != 8 {
+                wb = widen_mlx_to_u8(&wb, rows_b, k_b, bits_b);
+            }
+            8u8
+        } else {
+            return Err(format!(
+                "Mismatched src_bits ({bits_a} vs {bits_b}) concatenating `{first_prefix}` and `{second_prefix}`"
+            ));
+        };
+        wa.extend_from_slice(&wb);
+        sa.extend_from_slice(&sb);
+        ba.extend_from_slice(&bb);
+        let total_rows = rows_a + rows_b;
+        let w_off = self.push_staging(&wa);
+        let s_off = self.push_staging(&sa);
+        let b_off = self.push_staging(&ba);
+        let group_bytes = match dst_bits {
+            4 => 36usize,
+            5 => 44usize,
+            8 => 68usize,
+            _ => return Err(format!("Unsupported target_bits {dst_bits}")),
+        };
+        let dst_bytes = total_rows * (k_a / 64) * group_bytes;
+        let dst_off = self.alloc_priv(dst_bytes);
+        self.q4_jobs.push(PackQ4Job {
+            w_off,
+            s_off,
+            b_off,
+            dst_off,
+            total_rows: total_rows as u32,
+            k: k_a as u32,
+            src_bits: job_src_bits,
+            dst_bits,
+        });
+        Ok(QWeight {
+            packed: dst_off as u64,
+            m: total_rows as u32,
+            k: k_a as u32,
+        })
+    }
+
     fn stage_hc(&mut self, prefix: &str, cfg: &Qwen4Config, ne_bits: usize) -> Result<HcWeights, String> {
         let hc_norm = self.stage_f32_tensor(&format!("{prefix}.hc_norm.weight"), self.loader.fold_one)?;
-        let down = self.stage_quant(&format!("{prefix}.input_mix_weight_down"), cfg.hc_dim(), ne_bits)?;
+        let down_pfx = format!("{prefix}.input_mix_weight_down");
+        let inject_pfx = format!("{prefix}.block_inject_weight");
+        let down = if self.loader.weight_map.contains_key(&format!("{inject_pfx}.weight")) {
+            self.stage_quant_concat(&down_pfx, &inject_pfx, cfg.hc_dim(), ne_bits)?
+        } else {
+            self.stage_quant(&down_pfx, cfg.hc_dim(), ne_bits)?
+        };
         let up = self.stage_quant(&format!("{prefix}.input_mix_weight_up"), cfg.hc_lowrank, ne_bits)?;
         Ok(HcWeights { hc_norm, down, up })
     }
@@ -1665,7 +1980,7 @@ impl Qwen4Weights {
         } else {
             "model.embed_tokens"
         };
-        let fold_one = weight_map
+        let mut fold_one = weight_map
             .keys()
             .any(|k| k.starts_with("model.language_model."));
 
@@ -1685,6 +2000,15 @@ impl Qwen4Weights {
         };
 
         let mut loader = ArenaLoader::new(ctx, model_dir, &weight_map, &file_headers, fold_one)?;
+        if !fold_one {
+            let probe_key = format!("{model_prefix}layers.0.attn_hyper_connection.hc_norm.weight");
+            if let Ok(t) = loader.read_tensor(&probe_key) {
+                if let Ok(vals) = t.to_f32_vec(false) {
+                    fold_one = detect_fold_one_from_hc_norm(&vals);
+                    loader.fold_one = fold_one;
+                }
+            }
+        }
 
         let ne_bits = cfg.non_expert_bits;
         let egu_bits = cfg.expert_gu_bits;
@@ -12909,5 +13233,82 @@ mod tests {
                 pos0 / 4
             );
         }
+    }
+
+    #[test]
+    fn ple_sharded_layout_matches_flat_concat_uniform_and_variable_shards() {
+        let head_rows: Vec<u64> = (0..16).map(|h| nth_prime_after(9_999_999, h + 1)).collect();
+        let mut head_offsets = Vec::with_capacity(16);
+        let mut acc = 0u64;
+        for &r in &head_rows {
+            head_offsets.push(acc);
+            acc += r;
+        }
+        assert_eq!(head_rows[0], 10_000_019);
+        assert_eq!(acc, 160_003_086);
+
+        let shard_rows = 1_250_028u64;
+        let shards: Vec<NgramHeadTable> = (0..128)
+            .map(|i| NgramHeadTable {
+                file_idx: i,
+                w_offset: i * 100,
+                s_offset: 0,
+                b_offset: 0,
+                sb_is_f16: false,
+                bits: 4,
+                group_size: 64,
+                rows: shard_rows,
+                head_dim: 128,
+                ggml_type: None,
+            })
+            .collect();
+        let shard_starts: Vec<u64> = (0..128).map(|i| i as u64 * shard_rows).collect();
+
+        let uniform = PleTableLayout::Sharded {
+            head_rows: head_rows.clone(),
+            head_offsets: head_offsets.clone(),
+            shards: shards.iter().map(|s| NgramHeadTable { ..*s }).collect(),
+            uniform_shard_rows: Some(shard_rows),
+            shard_starts: shard_starts.clone(),
+        };
+        let variable = PleTableLayout::Sharded {
+            head_rows: head_rows.clone(),
+            head_offsets: head_offsets.clone(),
+            shards,
+            uniform_shard_rows: None,
+            shard_starts,
+        };
+
+        // Head 0, row 0 -> shard 0, row 0
+        let (t, r) = uniform.resolve(0, 0);
+        assert_eq!((t.file_idx, r), (0, 0));
+        // Head 0, row 1_250_028 -> shard 1, row 0
+        let (t, r) = uniform.resolve(0, 1_250_028);
+        assert_eq!((t.file_idx, r), (1, 0));
+        // Head 1, row 0 -> flat row 10_000_019 -> shard 7, row 1_249_823
+        let (t, r) = uniform.resolve(1, 0);
+        assert_eq!((t.file_idx, r), (7, 1_249_823));
+        // Head 5, row 42 -> shard 39, row 1_249_411
+        let (t, r) = uniform.resolve(5, 42);
+        assert_eq!((t.file_idx, r), (39, 1_249_411));
+        // Head 15, last row -> shard 127, row 1_249_529
+        let (t, r) = uniform.resolve(15, head_rows[15] - 1);
+        assert_eq!((t.file_idx, r), (127, 1_249_529));
+
+        // Verify variable-shard binary search path matches uniform O(1) path across all 16 heads
+        for h in 0..16 {
+            for probe in [0u64, 1, 42, 1_250_028, head_rows[h] - 1, u64::MAX] {
+                let (tu, ru) = uniform.resolve(h, probe);
+                let (tv, rv) = variable.resolve(h, probe);
+                assert_eq!((tu.file_idx, ru), (tv.file_idx, rv));
+            }
+        }
+    }
+
+    #[test]
+    fn fold_one_detection_distinguishes_zero_centered_and_prefolded_hc_norm() {
+        assert!(detect_fold_one_from_hc_norm(&[-0.06, -0.02, -0.10, -0.06]));
+        assert!(!detect_fold_one_from_hc_norm(&[0.94, 0.98, 0.90, 0.94]));
+        assert!(!detect_fold_one_from_hc_norm(&[]));
     }
 }

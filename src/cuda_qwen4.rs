@@ -211,9 +211,69 @@ struct NgramHeadTable {
     head_dim: usize,
 }
 
+enum PleTableLayout {
+    PerHead(Vec<NgramHeadTable>),
+    Sharded {
+        head_rows: Vec<u64>,
+        head_offsets: Vec<u64>,
+        shards: Vec<NgramHeadTable>,
+        uniform_shard_rows: Option<u64>,
+        shard_starts: Vec<u64>,
+    },
+}
+
+impl PleTableLayout {
+    #[inline]
+    fn resolve(&self, head_idx: usize, mixed: u64) -> (&NgramHeadTable, usize) {
+        match self {
+            PleTableLayout::PerHead(heads) => {
+                let tbl = &heads[head_idx];
+                (tbl, (mixed % tbl.rows) as usize)
+            }
+            PleTableLayout::Sharded {
+                head_rows,
+                head_offsets,
+                shards,
+                uniform_shard_rows,
+                shard_starts,
+            } => {
+                let flat_row = head_offsets[head_idx] + (mixed % head_rows[head_idx]);
+                if let Some(sr) = uniform_shard_rows {
+                    let s_idx = (flat_row / *sr) as usize;
+                    let local_row = (flat_row % *sr) as usize;
+                    (&shards[s_idx], local_row)
+                } else {
+                    let s_idx = shard_starts
+                        .partition_point(|&start| start <= flat_row)
+                        .saturating_sub(1);
+                    let local_row = (flat_row - shard_starts[s_idx]) as usize;
+                    (&shards[s_idx], local_row)
+                }
+            }
+        }
+    }
+}
+
+fn read_st_u64_vec(st: &SafeTensorsReader, key: &str) -> Option<Vec<u64>> {
+    let (meta, buf) = st.read_raw(key).ok()?;
+    match meta.dtype.as_str() {
+        "I64" | "U64" if buf.len() % 8 == 0 => Some(
+            buf.chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        ),
+        "I32" | "U32" if buf.len() % 4 == 0 => Some(
+            buf.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 struct PleNgramReader {
     mmaps: Vec<MmapFile>,
-    heads: Vec<NgramHeadTable>,
+    layout: PleTableLayout,
     mults: Vec<u64>,
     ngram_size: usize,
     heads_per_ngram: usize,
@@ -231,21 +291,35 @@ impl PleNgramReader {
     ) -> Result<Self, String> {
         let n_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
         let head_dim = cfg.ple_embed_dim / n_heads;
-        let base_prefix = format!("{model_prefix}layers.{ple_layer_idx}.ple.ple_embedding.ngram_embedding.");
-        let prefix = if st.has(&format!("{base_prefix}0.weight")) {
-            base_prefix
+        let ple_emb_prefix = format!("{model_prefix}layers.{ple_layer_idx}.ple.ple_embedding.");
+        let base_prefix = format!("{ple_emb_prefix}ngram_embedding.");
+        let (prefix, is_shards_prefix) = if st.has(&format!("{base_prefix}0.weight")) {
+            (base_prefix, false)
         } else if st.has(&format!("{base_prefix}shards.0.weight")) {
-            format!("{base_prefix}shards.")
+            (format!("{base_prefix}shards."), true)
         } else {
             return Err(format!("Missing PLE n-gram tensor `{base_prefix}0.weight`"));
         };
 
+        let table_count = if is_shards_prefix {
+            let mut count = 0usize;
+            while st.has(&format!("{prefix}{count}.weight")) {
+                count += 1;
+            }
+            if count == 0 {
+                return Err(format!("Missing PLE n-gram shard tensor `{prefix}0.weight`"));
+            }
+            count
+        } else {
+            n_heads
+        };
+
         let mut file_set: BTreeSet<PathBuf> = BTreeSet::new();
-        for h in 0..n_heads {
+        for idx in 0..table_count {
             for suf in ["weight", "scales", "biases"] {
                 let meta = st
-                    .meta(&format!("{prefix}{h}.{suf}"))
-                    .ok_or_else(|| format!("Missing PLE n-gram tensor `{prefix}{h}.{suf}`"))?;
+                    .meta(&format!("{prefix}{idx}.{suf}"))
+                    .ok_or_else(|| format!("Missing PLE n-gram tensor `{prefix}{idx}.{suf}`"))?;
                 file_set.insert(meta.file_path.clone());
             }
         }
@@ -260,20 +334,43 @@ impl PleNgramReader {
             mmaps.push(MmapFile::open(p)?);
         }
 
-        let mut heads = Vec::with_capacity(n_heads);
-        for h in 0..n_heads {
-            let expected_rows = nth_prime_after((cfg.ngram_vocab_size_base - 1) as u64, h + 1);
-            let wm = st.meta(&format!("{prefix}{h}.weight")).unwrap();
-            let sm = st.meta(&format!("{prefix}{h}.scales")).unwrap();
-            let bm = st.meta(&format!("{prefix}{h}.biases")).unwrap();
+        let head_rows: Vec<u64> = read_st_u64_vec(st, &format!("{ple_emb_prefix}ngram_heads_vocab_sizes"))
+            .filter(|v| v.len() == n_heads && v.iter().all(|&r| r > 0))
+            .unwrap_or_else(|| {
+                (0..n_heads)
+                    .map(|h| nth_prime_after((cfg.ngram_vocab_size_base - 1) as u64, h + 1))
+                    .collect()
+            });
+
+        let head_offsets: Vec<u64> = read_st_u64_vec(st, &format!("{ple_emb_prefix}ngram_heads_offsets"))
+            .filter(|v| v.len() == n_heads)
+            .unwrap_or_else(|| {
+                let mut offs = Vec::with_capacity(n_heads);
+                let mut acc = 0u64;
+                for &r in &head_rows {
+                    offs.push(acc);
+                    acc += r;
+                }
+                offs
+            });
+
+        let mut tables = Vec::with_capacity(table_count);
+        for idx in 0..table_count {
+            let wm = st.meta(&format!("{prefix}{idx}.weight")).unwrap();
+            let sm = st.meta(&format!("{prefix}{idx}.scales")).unwrap();
+            let bm = st.meta(&format!("{prefix}{idx}.biases")).unwrap();
             if wm.file_path != sm.file_path || wm.file_path != bm.file_path {
-                return Err(format!("PLE head {h} split across shards"));
+                return Err(format!("PLE table {idx} split across shards"));
+            }
+            let rows = wm.shape.first().copied().unwrap_or(0) as u64;
+            if rows == 0 {
+                return Err(format!("PLE table {idx} has 0 rows"));
             }
             let w_cols = wm.shape.get(1).copied().unwrap_or(head_dim / 8);
             let s_cols = sm.shape.get(1).copied().unwrap_or(head_dim / 64).max(1);
             let group_size = head_dim / s_cols;
             let bits = (w_cols * 32) / head_dim;
-            heads.push(NgramHeadTable {
+            tables.push(NgramHeadTable {
                 file_idx: file_to_idx[&wm.file_path],
                 w_offset: wm.data_start as usize + wm.offsets.0,
                 s_offset: sm.data_start as usize + sm.offsets.0,
@@ -281,15 +378,70 @@ impl PleNgramReader {
                 sb_is_f16: sm.dtype == "F16",
                 bits,
                 group_size,
-                rows: expected_rows,
+                rows,
                 head_dim,
             });
         }
-        let mults = ngram_multipliers(cfg.vocab_size as u64, cfg.ngram_size, cfg.ple_seed);
+
+        let per_head_exact = tables.len() == n_heads
+            && tables
+                .iter()
+                .zip(head_rows.iter())
+                .all(|(t, &r)| t.rows == r);
+
+        let layout = if per_head_exact {
+            PleTableLayout::PerHead(tables)
+        } else if is_shards_prefix {
+            let mut shard_starts = Vec::with_capacity(tables.len());
+            let mut total_rows = 0u64;
+            for t in &tables {
+                shard_starts.push(total_rows);
+                total_rows += t.rows;
+            }
+            let required_rows = head_offsets
+                .iter()
+                .zip(head_rows.iter())
+                .map(|(&o, &r)| o + r)
+                .max()
+                .unwrap_or(0);
+            if total_rows < required_rows {
+                return Err(format!(
+                    "PLE n-gram sharded tables too small: total_rows={total_rows} across {} shards < required={required_rows}",
+                    tables.len()
+                ));
+            }
+            let first_rows = tables[0].rows;
+            let uniform_shard_rows = if tables.iter().all(|t| t.rows == first_rows) {
+                Some(first_rows)
+            } else {
+                None
+            };
+            PleTableLayout::Sharded {
+                head_rows,
+                head_offsets,
+                shards: tables,
+                uniform_shard_rows,
+                shard_starts,
+            }
+        } else {
+            let h = tables
+                .iter()
+                .zip(head_rows.iter())
+                .position(|(t, &r)| t.rows != r)
+                .unwrap_or(0);
+            return Err(format!(
+                "PLE n-gram head {h} rows mismatch: safetensors={} vs expected prime={}",
+                tables[h].rows, head_rows[h]
+            ));
+        };
+
+        let mults = read_st_u64_vec(st, &format!("{ple_emb_prefix}layer_multipliers"))
+            .filter(|v| v.len() >= cfg.ngram_size)
+            .unwrap_or_else(|| ngram_multipliers(cfg.vocab_size as u64, cfg.ngram_size, cfg.ple_seed));
         let history = vec![cfg.ple_eos_token_id; cfg.ngram_size - 1];
         Ok(Self {
             mmaps,
-            heads,
+            layout,
             mults,
             ngram_size: cfg.ngram_size,
             heads_per_ngram: cfg.heads_per_ngram,
@@ -325,8 +477,7 @@ impl PleNgramReader {
             let lo = (s - 1) * self.heads_per_ngram;
             for j in 0..self.heads_per_ngram {
                 let h = lo + j;
-                let tbl = &self.heads[h];
-                let row = (mixed % tbl.rows) as usize;
+                let (tbl, row) = self.layout.resolve(h, mixed);
                 let hd = tbl.head_dim;
                 let slice = self.mmaps[tbl.file_idx].as_slice();
                 let groups = hd / tbl.group_size;
@@ -2465,6 +2616,18 @@ fn build_rope_inv_freq(cfg: &Qwen4Config) -> Vec<f32> {
         .collect()
 }
 
+/// Detect whether Qwen4 RMSNorm weights are stored zero-centered (`w`, requiring `1 + w`)
+/// vs pre-folded (`1 + w`). Layer-0 `attn_hyper_connection.hc_norm.weight` has mean ~`0.0`
+/// when zero-centered and ~`+1.0` when pre-folded.
+fn detect_fold_one_from_hc_norm(hc_norm_vals: &[f32]) -> bool {
+    if hc_norm_vals.is_empty() {
+        return false;
+    }
+    let mean: f64 =
+        hc_norm_vals.iter().map(|&v| v as f64).sum::<f64>() / hc_norm_vals.len() as f64;
+    mean < 0.45
+}
+
 impl Qwen4CudaEngine {
     pub fn load(model_path: &Path, max_seq: usize) -> Result<Self, String> {
         let t0 = Instant::now();
@@ -2502,7 +2665,13 @@ impl Qwen4CudaEngine {
         } else {
             "model.embed_tokens"
         };
-        let fold_one = st.tensors.keys().any(|k| k.starts_with("model.language_model."));
+        let mut fold_one = st.tensors.keys().any(|k| k.starts_with("model.language_model."));
+        if !fold_one {
+            let probe_key = format!("{model_prefix}layers.0.attn_hyper_connection.hc_norm.weight");
+            if let Ok(vals) = st.read_f32(&probe_key, false) {
+                fold_one = detect_fold_one_from_hc_norm(&vals);
+            }
+        }
 
         let ple_reader = if let Some(&ple_l) = cfg.ple_layer_indices.first() {
             Some(PleNgramReader::open(model_path, &cfg, ple_l, model_prefix, &st)?)
@@ -2541,6 +2710,19 @@ impl Qwen4CudaEngine {
             let (w, sb) = st.read_q4_bf16(prefix, k)?;
             push_q4(&ctx, bufs, total, &w, &sb)
         };
+        let load_hc_down = |hc_prefix: &str, k: usize, bufs: &mut Vec<CudaBuffer>, total: &mut usize| -> Result<Q4Mat, String> {
+            let down_pfx = format!("{hc_prefix}.input_mix_weight_down");
+            let inject_pfx = format!("{hc_prefix}.block_inject_weight");
+            if st.has(&format!("{inject_pfx}.weight")) {
+                let (mut w, mut sb) = st.read_q4_bf16(&down_pfx, k)?;
+                let (wi, sbi) = st.read_q4_bf16(&inject_pfx, k)?;
+                w.extend_from_slice(&wi);
+                sb.extend_from_slice(&sbi);
+                push_q4(&ctx, bufs, total, &w, &sb)
+            } else {
+                load_q4(&down_pfx, k, bufs, total)
+            }
+        };
 
         let h_dim = cfg.hidden_size;
         let hc_dim = cfg.hc_dim();
@@ -2555,7 +2737,7 @@ impl Qwen4CudaEngine {
         let fhc_pfx = format!("{model_prefix}hyper_connection_mixer");
         let fhc_norm_v = st.read_f32(&format!("{fhc_pfx}.hc_norm.weight"), fold_one)?;
         let final_hc_norm = push_f32(&ctx, &mut weight_bufs, &mut weight_bytes, &fhc_norm_v)?;
-        let final_hc_down = load_q4(&format!("{fhc_pfx}.input_mix_weight_down"), hc_dim, &mut weight_bufs, &mut weight_bytes)?;
+        let final_hc_down = load_hc_down(&fhc_pfx, hc_dim, &mut weight_bufs, &mut weight_bytes)?;
         let final_hc_up = load_q4(&format!("{fhc_pfx}.input_mix_weight_up"), hc_lr, &mut weight_bufs, &mut weight_bytes)?;
 
         let mut layer_descs = Vec::with_capacity(cfg.num_layers);
@@ -2572,12 +2754,12 @@ impl Qwen4CudaEngine {
 
             let ahc_n = st.read_f32(&format!("{lp}.attn_hyper_connection.hc_norm.weight"), fold_one)?;
             let attn_hc_norm = push_f32(&ctx, &mut weight_bufs, &mut weight_bytes, &ahc_n)?;
-            let attn_hc_down = load_q4(&format!("{lp}.attn_hyper_connection.input_mix_weight_down"), hc_dim, &mut weight_bufs, &mut weight_bytes)?;
+            let attn_hc_down = load_hc_down(&format!("{lp}.attn_hyper_connection"), hc_dim, &mut weight_bufs, &mut weight_bytes)?;
             let attn_hc_up = load_q4(&format!("{lp}.attn_hyper_connection.input_mix_weight_up"), hc_lr, &mut weight_bufs, &mut weight_bytes)?;
 
             let mhc_n = st.read_f32(&format!("{lp}.mlp_hyper_connection.hc_norm.weight"), fold_one)?;
             let mlp_hc_norm = push_f32(&ctx, &mut weight_bufs, &mut weight_bytes, &mhc_n)?;
-            let mlp_hc_down = load_q4(&format!("{lp}.mlp_hyper_connection.input_mix_weight_down"), hc_dim, &mut weight_bufs, &mut weight_bytes)?;
+            let mlp_hc_down = load_hc_down(&format!("{lp}.mlp_hyper_connection"), hc_dim, &mut weight_bufs, &mut weight_bytes)?;
             let mlp_hc_up = load_q4(&format!("{lp}.mlp_hyper_connection.input_mix_weight_up"), hc_lr, &mut weight_bufs, &mut weight_bytes)?;
 
             let (in0, in1, in2, in3, in2_f16, in3_f16, out_proj, aux0, aux1, aux2, aux3, state0, state1, state2, state3) =

@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused persistent GPU megakernel LLM inference engine for Apple Silicon (Metal 4) and NVIDIA GPUs (CUDA).**
 
-[![Release](https://img.shields.io/badge/release-v0.32.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.32.1-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA-CUDA%20sm__75%2B-76B900)](https://developer.nvidia.com/cuda-zone)

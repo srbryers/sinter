@@ -16,6 +16,10 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::compact::{
+    execute_compact_http, execute_score_http, maybe_compact_messages, score_yes_no_logits,
+    CompactHttpRequest, RankedCompactionConfig, ScoreHttpRequest, ScoreJob, YesNoTokenIds,
+};
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
 use crate::metal4::{detect_preferred_backend, Metal4Context, MetalBackend};
@@ -505,6 +509,7 @@ pub struct ServerConfig {
     pub prefix_cache_dir: Option<PathBuf>,
     pub prefix_cache_max_gb: u64,
     pub device_profile: Option<crate::device::DeviceProfile>,
+    pub ranked_compaction: RankedCompactionConfig,
 }
 
 struct StatusMetrics {
@@ -537,9 +542,11 @@ struct AppState {
     default_thinking_budget: Option<usize>,
     vision_capable: bool,
     prefill_chunk: usize,
-    ui_friendly: bool,
-    kv_int8: bool,
-    kv_q4: bool,
+    pub ui_friendly: bool,
+    pub kv_int8: bool,
+    pub kv_q4: bool,
+    max_seq: usize,
+    ranked_compaction: RankedCompactionConfig,
     device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -563,6 +570,7 @@ struct GenerateJob {
 
 enum WorkerCmd {
     Generate(GenerateJob),
+    Score(ScoreJob),
     Unload(oneshot::Sender<u64>),
     Warmup(oneshot::Sender<Result<(bool, u64), String>>),
 }
@@ -3319,6 +3327,7 @@ fn spawn_gpu_worker(
             let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_batch);
             let mut prefilling: VecDeque<PendingPrefillSlot> = VecDeque::with_capacity(max_batch);
             let mut pending_jobs: VecDeque<GenerateJob> = VecDeque::new();
+            let mut pending_scores: VecDeque<ScoreJob> = VecDeque::new();
             let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
             let mut pending_warmups: Vec<oneshot::Sender<Result<(bool, u64), String>>> = Vec::new();
             let mut rx_disconnected = false;
@@ -3345,7 +3354,11 @@ fn spawn_gpu_worker(
 
             loop {
                 // 1. Wait for work when idle, or drain incoming requests without blocking when active.
-                if active.is_empty() && prefilling.is_empty() && pending_jobs.is_empty() {
+                if active.is_empty()
+                    && prefilling.is_empty()
+                    && pending_jobs.is_empty()
+                    && pending_scores.is_empty()
+                {
                     if !pending_unloads.is_empty() {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                         let rss = current_phys_footprint_bytes();
@@ -3400,6 +3413,9 @@ fn spawn_gpu_worker(
                         Ok(WorkerCmd::Generate(job)) => {
                             pending_jobs.push_back(job);
                         }
+                        Ok(WorkerCmd::Score(sjob)) => {
+                            pending_scores.push_back(sjob);
+                        }
                         Err(std_mpsc::RecvTimeoutError::Timeout) => {
                             if cfg.idle_unload_secs > 0
                                 && engine.is_some()
@@ -3425,6 +3441,7 @@ fn spawn_gpu_worker(
                 loop {
                     match rx.try_recv() {
                         Ok(WorkerCmd::Generate(job)) => pending_jobs.push_back(job),
+                        Ok(WorkerCmd::Score(sjob)) => pending_scores.push_back(sjob),
                         Ok(WorkerCmd::Unload(reply)) => pending_unloads.push(reply),
                         Ok(WorkerCmd::Warmup(reply)) => {
                             if engine.is_some() {
@@ -3445,6 +3462,35 @@ fn spawn_gpu_worker(
                 objc2::rc::autoreleasepool(|_| {
                     last_active = Instant::now();
                     metrics.last_activity_epoch_ms.store(now_unix_ms(), Ordering::Relaxed);
+
+                    // Execute queued `/v1/score` jobs on any free slot without interrupting active decode slots.
+                    while !pending_scores.is_empty() {
+                        if active.iter().any(|s| !s.job.images.is_empty())
+                            || prefilling.iter().any(|p| !p.job.images.is_empty())
+                        {
+                            break;
+                        }
+                        let Some(slot_id) = pick_free_slot(&active, &prefilling, max_batch) else {
+                            break;
+                        };
+                        let Some(sjob) = pending_scores.pop_front() else {
+                            break;
+                        };
+                        if let Err(e) = load_model(&mut engine, &metrics) {
+                            let _ = sjob.reply_tx.send(Err(e));
+                            continue;
+                        }
+                        let eng = engine.as_mut().unwrap();
+                        let res = execute_metal_score_job(
+                            slot_id,
+                            &sjob,
+                            eng,
+                            &mut prefix_cache,
+                            &tokenizer,
+                            &metrics,
+                        );
+                        let _ = sjob.reply_tx.send(res);
+                    }
 
                     // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0)
                     while active.len() + prefilling.len() < max_batch {
@@ -4054,7 +4100,9 @@ fn build_models_response_with_device(
         "supports_vision": vision,
         "supports_thinking_budget": true,
         "supports_reasoning_effort": true,
-        "supports_responses_api": true
+        "supports_responses_api": true,
+        "supports_score": true,
+        "supports_compact": true
     });
     if let (Some(profile), Some(obj)) = (device, sinter_meta.as_object_mut()) {
         obj.insert(
@@ -4154,6 +4202,150 @@ async fn handle_unload(State(st): State<AppState>) -> Response {
     }
 }
 
+fn execute_metal_score_job(
+    slot_id: usize,
+    job: &ScoreJob,
+    eng: &mut SinterEngine,
+    prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
+    tokenizer: &QwenTokenizer,
+    metrics: &StatusMetrics,
+) -> Result<(Vec<f32>, usize), String> {
+    let yn = YesNoTokenIds::from_tokenizer(tokenizer)?;
+    eng.ensure_slot(slot_id)?;
+
+    let prefix_len = job.shared_prefix.len();
+    if prefix_len >= eng.max_seq() {
+        return Err(format!(
+            "Score query prefix length {prefix_len} exceeds max_seq {}",
+            eng.max_seq()
+        ));
+    }
+    for (idx, c) in job.candidates.iter().enumerate() {
+        let tot = prefix_len + c.suffix_tokens.len();
+        if tot >= eng.max_seq() || c.suffix_tokens.is_empty() {
+            return Err(format!(
+                "Score candidate {idx} length {tot} invalid for max_seq {}",
+                eng.max_seq()
+            ));
+        }
+    }
+
+    let mut cached_tokens = 0usize;
+    let mut prefix_snap: Option<Arc<StateSnapshot>> = None;
+    if prefix_len > 0 {
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+            if snap.vision_hash() == 0
+                && snap.tokens.len() <= prefix_len
+                && snap.tokens.len() > best_len
+                && job.shared_prefix.starts_with(&snap.tokens)
+            {
+                best_len = snap.tokens.len();
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let (snap, pinned) = prefix_cache.remove(idx).unwrap();
+            if best_len == prefix_len {
+                prefix_snap = Some(Arc::clone(&snap));
+                prefix_cache.push_back((snap, pinned));
+                cached_tokens = prefix_len;
+            } else {
+                eng.restore_slot(slot_id, &snap)?;
+                prefix_cache.push_back((snap, pinned));
+                eng.prefill_tokens_slot(slot_id, &job.shared_prefix[best_len..], false)?;
+                let snap_full = Arc::new(eng.snapshot_slot(slot_id, job.shared_prefix.clone())?);
+                if prefix_len >= 64 {
+                    push_prefix_snapshot(prefix_cache, Arc::clone(&snap_full), false, metrics);
+                }
+                prefix_snap = Some(snap_full);
+                cached_tokens = best_len;
+            }
+        } else {
+            eng.reset_slot(slot_id)?;
+            eng.prefill_tokens_slot(slot_id, &job.shared_prefix, false)?;
+            let snap_full = Arc::new(eng.snapshot_slot(slot_id, job.shared_prefix.clone())?);
+            if prefix_len >= 64 {
+                push_prefix_snapshot(prefix_cache, Arc::clone(&snap_full), false, metrics);
+            }
+            prefix_snap = Some(snap_full);
+        }
+    }
+
+    let mut scores = Vec::with_capacity(job.candidates.len());
+    for (idx, cand) in job.candidates.iter().enumerate() {
+        if let Some(ref snap) = prefix_snap {
+            eng.restore_slot(slot_id, snap)?;
+            if idx > 0 {
+                cached_tokens += prefix_len;
+            }
+        } else {
+            eng.reset_slot(slot_id)?;
+        }
+        eng.prefill_tokens_slot(slot_id, &cand.suffix_tokens, true)?;
+        let prob = score_yes_no_logits(eng.logits_slice(), &yn.yes_ids, &yn.no_ids);
+        scores.push(prob);
+    }
+
+    Ok((scores, cached_tokens))
+}
+
+async fn maybe_compact_request_messages(
+    st: &AppState,
+    messages: &mut Vec<ChatMessage>,
+    tools: Option<&[Value]>,
+) -> Result<(), (StatusCode, String)> {
+    maybe_compact_messages(
+        &st.ranked_compaction,
+        st.max_seq,
+        st.chat_format,
+        &st.tokenizer,
+        messages,
+        tools,
+        |sjob| {
+            st.worker_tx
+                .send(WorkerCmd::Score(sjob))
+                .map_err(|_| "GPU worker unavailable".to_string())
+        },
+    )
+    .await
+}
+
+async fn handle_score(
+    State(st): State<AppState>,
+    Json(req): Json<ScoreHttpRequest>,
+) -> Response {
+    let (status, body) = execute_score_http(st.chat_format, &st.tokenizer, &st.model_id, req, |sjob| {
+        st.worker_tx
+            .send(WorkerCmd::Score(sjob))
+            .map_err(|_| "GPU worker unavailable".to_string())
+    })
+    .await;
+    (status, Json(body)).into_response()
+}
+
+async fn handle_compact(
+    State(st): State<AppState>,
+    Json(req): Json<CompactHttpRequest>,
+) -> Response {
+    let (status, body) = execute_compact_http(
+        st.chat_format,
+        &st.tokenizer,
+        &st.model_id,
+        st.max_seq,
+        &st.ranked_compaction,
+        req,
+        |sjob| {
+            st.worker_tx
+                .send(WorkerCmd::Score(sjob))
+                .map_err(|_| "GPU worker unavailable".to_string())
+        },
+    )
+    .await;
+    (status, Json(body)).into_response()
+}
+
 async fn handle_chat_completions(
     State(st): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
@@ -4197,6 +4389,11 @@ async fn handle_chat_completions(
                 },
             );
         }
+    }
+    if let Err((status, msg)) =
+        maybe_compact_request_messages(&st, &mut messages, req.tools.as_deref()).await
+    {
+        return (status, Json(json!({"error": {"message": msg}}))).into_response();
     }
     let last_is_assistant = messages.last().is_some_and(|m| m.role == "assistant");
     let continue_final_message = req.continue_final_message.unwrap_or(last_is_assistant);
@@ -4869,6 +5066,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let ui_friendly = cfg.ui_friendly;
     let kv_int8 = cfg.kv_int8;
     let kv_q4 = cfg.kv_q4;
+    let max_seq = cfg.max_seq;
+    let ranked_compaction = cfg.ranked_compaction.clone();
     let device_profile = cfg.device_profile.clone();
     let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
 
@@ -4887,6 +5086,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         ui_friendly,
         kv_int8,
         kv_q4,
+        max_seq,
+        ranked_compaction,
         device_profile,
         tokenizer,
         worker_tx,
@@ -4909,6 +5110,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/responses", post(handle_openai_responses))
             .route("/v1/messages", post(handle_anthropic_messages))
             .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+            .route("/v1/score", post(handle_score))
+            .route("/v1/compact", post(handle_compact))
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);
 
@@ -6024,6 +6227,15 @@ async fn handle_anthropic_count_tokens(
         }
     }
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
+    if let Err((status, msg)) =
+        maybe_compact_request_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await
+    {
+        return (
+            status,
+            Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
+        )
+            .into_response();
+    }
     let continue_final_message = chat_msgs.last().is_some_and(|m| m.role == "assistant");
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
@@ -6079,6 +6291,15 @@ async fn handle_anthropic_messages(
         }
     }
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
+    if let Err((status, msg)) =
+        maybe_compact_request_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await
+    {
+        return (
+            status,
+            Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
+        )
+            .into_response();
+    }
     let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = openai_tools
         .as_deref()
@@ -6885,7 +7106,7 @@ async fn handle_openai_responses(
     State(st): State<AppState>,
     Json(req): Json<OpenAiResponsesRequest>,
 ) -> Response {
-    let messages = match convert_responses_input_to_messages(
+    let mut messages = match convert_responses_input_to_messages(
         req.instructions.as_deref(),
         &req.input,
         st.default_system_prompt.as_deref(),
@@ -6918,6 +7139,11 @@ async fn handle_openai_responses(
         .unwrap_or(false);
 
     let openai_tools = normalize_responses_tools(req.tools.as_deref());
+    if let Err((status, msg)) =
+        maybe_compact_request_messages(&st, &mut messages, openai_tools.as_deref()).await
+    {
+        return (status, Json(json!({"error": {"message": msg}}))).into_response();
+    }
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
         preserve_thinking,

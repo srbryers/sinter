@@ -3,6 +3,7 @@ mod abliterate;
 #[cfg(target_os = "macos")]
 mod bench;
 mod bench_cli;
+mod compact;
 mod config;
 #[cfg(not(target_os = "macos"))]
 mod cuda;
@@ -52,6 +53,17 @@ use std::path::PathBuf;
 
 fn flag_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn parse_ranked_compaction_flags(args: &[String]) -> compact::RankedCompactionConfig {
+    let mut cfg = compact::RankedCompactionConfig::default();
+    cfg.enabled = args.iter().any(|a| a == "--ranked-compaction");
+    cfg.use_gpu_judge = args.iter().any(|a| a == "--ranked-compaction-judge");
+    cfg.compact_at_tokens = flag_val(args, "--compact-at").and_then(|s| s.parse::<usize>().ok());
+    if cfg.use_gpu_judge {
+        cfg.enabled = true;
+    }
+    cfg
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -167,7 +179,8 @@ fn main() {
                 }
             }
         });
-        if let Err(e) = cuda_server::run_cuda_server(model_path, model_id, host, port, max_seq, dflash_path, max_batch) {
+        let ranked_compaction = parse_ranked_compaction_flags(&args);
+        if let Err(e) = cuda_server::run_cuda_server(model_path, model_id, host, port, max_seq, dflash_path, max_batch, ranked_compaction) {
             eprintln!("sinter serve (CUDA) failed: {e}");
             std::process::exit(1);
         }
@@ -427,6 +440,9 @@ fn print_usage() {
          \t--prefix-cache-dir <dir> Persistent disk prefix cache dir (default: ~/.cache/sinter/prefixes; 'none' disables)\n\
          \t--prefix-cache-max-gb <n> Max disk prefix cache size in GB (default: auto by RAM)\n\
          \t--no-disk-prefix-cache   Disable persistent disk prefix cache\n\
+         \t--ranked-compaction      Opt-in stateless Ranked Recall Compaction (pins constraints, BM25 recalls across /v1/chat/completions, /v1/messages, /v1/responses)\n\
+         \t--ranked-compaction-judge Also run Stage-2 GPU yes/no logprob rescoring during --ranked-compaction (implies --ranked-compaction)\n\
+         \t--compact-at <n>         Token threshold triggering --ranked-compaction (default: ~85% of --max-seq)\n\
          \t--lazy                   Defer weight load until first request\n\
          \t--no-mtp                 Disable MTP neural drafter\n\
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
@@ -903,6 +919,7 @@ fn main() {
                 }
             })
         };
+        let ranked_compaction = parse_ranked_compaction_flags(&args);
         let cfg = server::ServerConfig {
             host,
             port,
@@ -934,6 +951,7 @@ fn main() {
             prefix_cache_dir,
             prefix_cache_max_gb,
             device_profile,
+            ranked_compaction,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");

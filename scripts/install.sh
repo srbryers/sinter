@@ -2,7 +2,7 @@
 set -eu
 
 REPO="srbryers/sinter"
-VERSION="${SINTER_VERSION:-v0.32.1}"
+VERSION="${SINTER_VERSION:-v0.33.0}"
 INSTALL_DIR="${SINTER_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s)"

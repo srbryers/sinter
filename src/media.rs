@@ -595,6 +595,10 @@ pub async fn run_video_generation(
                 "txt_cfg": cfg_scale
             }
         },
+        "vae_tiling_params": {
+            "enabled": true,
+            "temporal_tiling": true
+        },
         "output_format": out_fmt,
         "preview": "none"
     });

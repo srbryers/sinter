@@ -3942,6 +3942,12 @@ pub struct Qwen4Engine {
     last_qsa_decode_pos: u32,
 }
 
+impl Drop for Qwen4Engine {
+    fn drop(&mut self) {
+        self.ctx.reset_residency();
+    }
+}
+
 /// Aggregate QSA top-512 attention-selected 4-token block IDs into per-turn `[0.0, 1.0]` salience scores.
 pub fn accumulate_qsa_salience_blocks(
     qsa_blocks: &[u32],

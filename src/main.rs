@@ -25,6 +25,7 @@ mod download;
 mod gguf;
 #[cfg(target_os = "macos")]
 mod lora;
+mod media;
 #[cfg(target_os = "macos")]
 mod metal4;
 #[cfg(target_os = "macos")]
@@ -966,6 +967,12 @@ fn main() {
         let ranked_compaction = parse_ranked_compaction_flags(&args);
         let (judge_model_dir, judge_model_id) = resolve_optional_model_flag(&args, "--judge-model");
         let (embed_model_dir, embed_model_id) = resolve_optional_model_flag(&args, "--embed-model");
+        let media_backend = flag_val(&args, "--media-url").map(|base_url| {
+            let out_dir = flag_val(&args, "--media-out-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/Volumes/Vault/media/generated"));
+            media::MediaBackendConfig { base_url, out_dir }
+        });
         let cfg = server::ServerConfig {
             host,
             port,
@@ -1002,6 +1009,7 @@ fn main() {
             judge_model_id,
             embed_model_dir,
             embed_model_id,
+            media_backend,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");

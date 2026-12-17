@@ -302,6 +302,12 @@ impl ResidencySet {
             rs.requestResidency();
         }
     }
+
+    pub fn end_residency(&self) {
+        if let ResidencySet::Metal4(rs) = self {
+            rs.endResidency();
+        }
+    }
 }
 
 enum Metal3ArgBinding {
@@ -599,6 +605,7 @@ pub struct Metal4Context {
     m4: Option<Metal4Handles>,
     pub queue3: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pub residency_set: ResidencySet,
+    residency_active: std::cell::Cell<bool>,
     pub shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub arg_table: ArgTable,
     pub timestamp_freq: u64,
@@ -743,6 +750,7 @@ impl Metal4Context {
                     }),
                     queue3,
                     residency_set: ResidencySet::Metal4(residency_set),
+                    residency_active: std::cell::Cell::new(false),
                     shared_event,
                     arg_table: ArgTable::Metal4(arg_table),
                     timestamp_freq,
@@ -766,6 +774,7 @@ impl Metal4Context {
             m4: None,
             queue3,
             residency_set: ResidencySet::Metal3(Rc::new(RefCell::new(Metal3BufferRegistry::new()))),
+            residency_active: std::cell::Cell::new(false),
             shared_event,
             arg_table: ArgTable::Metal3(RefCell::new(Metal3ArgTable::new())),
             timestamp_freq: 0,
@@ -962,7 +971,9 @@ impl Metal4Context {
 
     pub fn commit_residency(&self) {
         self.residency_set.commit();
-        self.residency_set.request_residency();
+        if !self.residency_active.replace(true) {
+            self.residency_set.request_residency();
+        }
     }
 
     #[allow(dead_code)]
@@ -973,6 +984,9 @@ impl Metal4Context {
     pub fn reset_residency(&self) {
         self.residency_set.remove_all();
         self.residency_set.commit();
+        if self.residency_active.replace(false) {
+            self.residency_set.end_residency();
+        }
         self.arg_table.clear_metal3();
     }
 
@@ -1158,6 +1172,16 @@ impl Metal4Context {
         self.queue3
             .commandBuffer()
             .ok_or_else(|| "Metal 3 commandBuffer failed".to_string())
+    }
+}
+
+impl Drop for Metal4Context {
+    fn drop(&mut self) {
+        self.reset_residency();
+        if let (Some(m4), ResidencySet::Metal4(rs4)) = (&self.m4, &self.residency_set) {
+            m4.queue4.removeResidencySet(rs4);
+            m4.allocator.reset();
+        }
     }
 }
 

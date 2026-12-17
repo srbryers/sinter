@@ -1388,9 +1388,9 @@ impl Qwen36Engine {
         }
     }
 
-    pub fn snapshot_state(&mut self, tokens: Vec<u32>) -> StateSnapshot {
-        let _ = self.flush_pending_dn_commit();
-        let _ = self.flush_mtp_pending();
+    pub fn snapshot_state(&mut self, tokens: Vec<u32>) -> Result<StateSnapshot, String> {
+        self.flush_pending_dn_commit()?;
+        self.flush_mtp_pending()?;
         let kv_len = self.pos as usize;
         let conv_bytes = 8192 * 4 * 4;
         let rec_bytes = 32 * 128 * 128 * 4;
@@ -1480,7 +1480,7 @@ impl Qwen36Engine {
         }
 
         let mtp = self.mtp.as_ref().map(|m| m.snapshot());
-        StateSnapshot {
+        Ok(StateSnapshot {
             tokens,
             dn_conv,
             dn_rec,
@@ -1495,7 +1495,7 @@ impl Qwen36Engine {
             mtp,
             dflash2: None,
             exact_logits: None,
-        }
+        })
     }
 
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
@@ -2463,8 +2463,8 @@ impl Qwen36Engine {
         Ok(())
     }
 
-    pub fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> StateSnapshot {
-        let _ = self.flush_pending_dn_commit();
+    pub fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> Result<StateSnapshot, String> {
+        self.flush_pending_dn_commit()?;
         if slot == 0 {
             return self.snapshot_state(tokens);
         }
@@ -4735,7 +4735,7 @@ pub fn run_phase1_verify_and_bench(model_dir: &Path, ref_dir: &Path) -> Result<P
     // Verify prefix snapshot + restore produces exact same continuation!
     engine.reset_state();
     engine.prefill_tokens(&meta.prompt_ids[..meta.prompt_ids.len() - 1], false)?;
-    let snap = engine.snapshot_state(meta.prompt_ids[..meta.prompt_ids.len() - 1].to_vec());
+    let snap = engine.snapshot_state(meta.prompt_ids[..meta.prompt_ids.len() - 1].to_vec())?;
     engine.reset_state();
     let t_restore = Instant::now();
     engine.restore_state(&snap);
@@ -5044,6 +5044,34 @@ mod disk_prefix_cache_tests {
         .expect("wrong kv mode read");
         assert!(wrong_kv_mode.is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spock_witness_prefix_cache_atomic_disk_io() {
+        // spock_witness binding for `specs/sinter_prefix_cache_lifecycle.spock`
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_prefix_cache_lifecycle.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        let dir = std::env::temp_dir().join(format!(
+            "sinter_spock_atomic_spfx_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens: Vec<u32> = (10..90).collect();
+        let sig = "qwen4|spock-atomic|kv_int8=true|max_seq=8192";
+        let path = dir.join(format!("{}.spfx", prefix_cache_key_hex(sig, &tokens)));
+        let snap = StateSnapshot::new_qwen4(tokens.clone(), tokens.len(), vec![], vec![], vec![], vec![], None);
+        let written = snap.write_disk_file(&path, sig, 0).expect("atomic write_disk_file");
+        assert!(written > 0);
+        // Verify atomic temp-file rename leaves zero `.tmp.<pid>` residue (`inv_atomic_visibility`).
+        let tmp_leftovers = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(tmp_leftovers, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

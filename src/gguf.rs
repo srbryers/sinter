@@ -2138,7 +2138,7 @@ mod tests {
         let (q8_t0, q8_v0) = eng8.prefill_tokens(&[1, 3, 5], true).unwrap();
         assert!(q8_v0.is_finite() && (q8_t0 as usize) < v);
         assert_eq!(q8_t0, tok0, "Qwen3.6 kv_int8 prefill argmax mismatch");
-        let snap8 = eng8.snapshot_state(vec![1, 3, 5]);
+        let snap8 = eng8.snapshot_state(vec![1, 3, 5]).unwrap();
         let (q8_t1, _) = eng8.step_decode(q8_t0).unwrap();
         assert_eq!(q8_t1, tok1, "Qwen3.6 kv_int8 decode step 1 argmax mismatch");
         eng8.restore_state(&snap8);
@@ -2156,7 +2156,7 @@ mod tests {
         let mut eng4 = crate::model::Qwen36Engine::load_with_kv_mode(&path, 128, false, false, true).unwrap();
         let (q4_t0, q4_v0) = eng4.prefill_tokens(&[1, 3, 5], true).unwrap();
         assert!(q4_v0.is_finite() && (q4_t0 as usize) < v);
-        let snap4 = eng4.snapshot_state(vec![1, 3, 5]);
+        let snap4 = eng4.snapshot_state(vec![1, 3, 5]).unwrap();
         let (q4_t1, q4_v1) = eng4.step_decode(q4_t0).unwrap();
         assert!(q4_v1.is_finite() && (q4_t1 as usize) < v);
         eng4.restore_state(&snap4);

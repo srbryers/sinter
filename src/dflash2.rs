@@ -1096,6 +1096,14 @@ impl Dflash2State {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn commit_chunk_overflow_err(n_rows: usize) -> String {
+        format!(
+            "DFlash2 commit n_rows={n_rows} > MAX_COMMIT_CHUNK ({MAX_COMMIT_CHUNK})"
+        )
+    }
+
     /// Encode DFlash2 sliding-window KV ring commit into an existing Metal 4 compute encoder,
     /// enabling zero-bubble single-CB fusion with target DeltaNet/PLE commit and next DFlash2 draft!
     pub fn encode_commit_offset(
@@ -1112,9 +1120,7 @@ impl Dflash2State {
             return Ok(());
         }
         if n_rows > MAX_COMMIT_CHUNK {
-            return Err(format!(
-                "DFlash2 commit n_rows={n_rows} > MAX_COMMIT_CHUNK ({MAX_COMMIT_CHUNK})"
-            ));
+            return Err(Self::commit_chunk_overflow_err(n_rows));
         }
         let n = self.cfg.hidden_size;
         let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;

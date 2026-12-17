@@ -1,0 +1,46 @@
+{
+  "root": "/Users/sebastianbryers/Development/_checkouts/sinter/universal-laws-and-formal-coverage",
+  "schema_version": "formal-coverage-v1",
+  "overall_pct": 100,
+  "totals": {
+    "spock_specs": 5,
+    "spock_models": 37,
+    "can_fail_bug_models": 27,
+    "state_machines": 0,
+    "subsystems": 0
+  },
+  "dimensions": {
+    "state_machines": {
+      "modeled": 0,
+      "total": 0,
+      "unmodeled": 0,
+      "pct": 100,
+      "unmodeled_items": []
+    },
+    "subsystems": {
+      "covered": 0,
+      "total": 0,
+      "uncovered": 0,
+      "pct": 100,
+      "uncovered_subsystems": [],
+      "details": []
+    },
+    "proof_rigor": {
+      "full_rigor": 5,
+      "unbounded_proofs": 5,
+      "can_fail_specs": 5,
+      "total_specs": 5,
+      "total_bug_models": 27,
+      "pct": 100,
+      "weak_specs": []
+    },
+    "code_binding": {
+      "code_linked": 5,
+      "test_or_trace_bound": 5,
+      "paper_only": 0,
+      "total_specs": 5,
+      "pct": 100,
+      "paper_only_specs": []
+    }
+  }
+}

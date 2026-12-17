@@ -144,7 +144,7 @@ impl SinterEngine {
 
     fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> Result<StateSnapshot, String> {
         match self {
-            SinterEngine::Hybrid(e) => Ok(e.snapshot_slot(slot, tokens)),
+            SinterEngine::Hybrid(e) => e.snapshot_slot(slot, tokens),
             SinterEngine::Qwen4(e) => e.snapshot_slot(slot, tokens),
             SinterEngine::StandardMoe(e) => Ok(e.snapshot_slot(slot, tokens)),
             SinterEngine::Dense(e) => Ok(e.snapshot_slot(slot, tokens)),
@@ -607,6 +607,33 @@ enum GenEvent {
         spec_accepted: usize,
     },
     Error(String),
+}
+
+fn emit_gen_event(tx: &mpsc::UnboundedSender<GenEvent>, event: GenEvent) -> bool {
+    match tx.send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::SendError(GenEvent::Error(msg))) => {
+            eprintln!("[sinter] Inference error (client already disconnected): {msg}");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn emit_sse_event(tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, ev: Event) -> bool {
+    tx.send(Ok(ev)).is_ok()
+}
+
+fn deliver_reply<T>(tx: oneshot::Sender<T>, val: T, label: &str) {
+    if tx.send(val).is_err() {
+        eprintln!("[sinter] Caller disconnected before receiving {label} reply");
+    }
+}
+
+fn deliver_sync_ready(tx: &std_mpsc::SyncSender<Result<(), String>>, val: Result<(), String>) {
+    if let Err(err) = tx.send(val) {
+        eprintln!("[sinter] Sidecar readiness receiver dropped before delivery: {err:?}");
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -1486,7 +1513,7 @@ fn finalize_active_slot(
     if !slot.client_disconnected {
         let (r_rem, c_rem) = slot.splitter.flush();
         if !r_rem.is_empty() || !c_rem.is_empty() {
-            let _ = slot.job.event_tx.send(GenEvent::Delta {
+            emit_gen_event(&slot.job.event_tx, GenEvent::Delta {
                 reasoning: r_rem,
                 content: c_rem,
             });
@@ -1516,7 +1543,7 @@ fn finalize_active_slot(
             0.0
         };
 
-        let _ = slot.job.event_tx.send(GenEvent::Done {
+        emit_gen_event(&slot.job.event_tx, GenEvent::Done {
             finish_reason: slot.finish_reason,
             prompt_tokens: slot.prompt_len,
             cached_tokens: slot.cached_tokens,
@@ -1716,18 +1743,18 @@ fn begin_job_into_slot(
     let req_t0 = Instant::now();
     let prompt_len = job.prompt_tokens.len();
     if prompt_len == 0 {
-        let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
+        emit_gen_event(&job.event_tx, GenEvent::Error("Empty prompt".into()));
         return BeginPrefillOutcome::Done;
     }
     if prompt_len >= eng.max_seq() {
-        let _ = job.event_tx.send(GenEvent::Error(format!(
+        emit_gen_event(&job.event_tx, GenEvent::Error(format!(
             "Prompt length {prompt_len} exceeds max_seq {}",
             eng.max_seq()
         )));
         return BeginPrefillOutcome::Done;
     }
     if let Err(e) = eng.ensure_slot(slot_id) {
-        let _ = job.event_tx.send(GenEvent::Error(e));
+        emit_gen_event(&job.event_tx, GenEvent::Error(e));
         return BeginPrefillOutcome::Done;
     }
 
@@ -1769,7 +1796,7 @@ fn begin_job_into_slot(
         push_prefix_snapshot(prefix_cache, snap, true, metrics);
         metrics.disk_prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = restore_res {
-            let _ = job.event_tx.send(GenEvent::Error(e));
+            emit_gen_event(&job.event_tx, GenEvent::Error(e));
             return BeginPrefillOutcome::Done;
         }
         n
@@ -1784,13 +1811,13 @@ fn begin_job_into_slot(
         let restore_res = eng.restore_slot(slot_id, &snap);
         prefix_cache.push_back((snap, pinned));
         if let Err(e) = restore_res {
-            let _ = job.event_tx.send(GenEvent::Error(e));
+            emit_gen_event(&job.event_tx, GenEvent::Error(e));
             return BeginPrefillOutcome::Done;
         }
         n
     } else {
         if let Err(e) = eng.reset_slot(slot_id) {
-            let _ = job.event_tx.send(GenEvent::Error(e));
+            emit_gen_event(&job.event_tx, GenEvent::Error(e));
             return BeginPrefillOutcome::Done;
         }
         0
@@ -1902,7 +1929,7 @@ fn step_pending_prefill_slot(
             }
         }
         Err(e) => {
-            let _ = p.job.event_tx.send(GenEvent::Error(e));
+            emit_gen_event(&p.job.event_tx, GenEvent::Error(e));
             BeginPrefillOutcome::Done
         }
     }
@@ -1929,11 +1956,11 @@ fn admit_job_into_slot(
     let vision_hash = compute_vision_hash(&job.images);
 
     if prompt_len == 0 {
-        let _ = job.event_tx.send(GenEvent::Error("Empty prompt".into()));
+        emit_gen_event(&job.event_tx, GenEvent::Error("Empty prompt".into()));
         return None;
     }
     if prompt_len >= eng.max_seq() {
-        let _ = job.event_tx.send(GenEvent::Error(format!(
+        emit_gen_event(&job.event_tx, GenEvent::Error(format!(
             "Prompt length {prompt_len} exceeds max_seq {}",
             eng.max_seq()
         )));
@@ -1941,26 +1968,26 @@ fn admit_job_into_slot(
     }
 
     if let Err(e) = eng.ensure_slot(slot_id) {
-        let _ = job.event_tx.send(GenEvent::Error(e));
+        emit_gen_event(&job.event_tx, GenEvent::Error(e));
         return None;
     }
 
     let (cached_tokens, cache_creation_tokens, exact_logits_opt, prefill_res) =
         if !job.images.is_empty() {
         let SinterEngine::Qwen4(q4) = eng else {
-            let _ = job.event_tx.send(GenEvent::Error(
+            emit_gen_event(&job.event_tx, GenEvent::Error(
                 "Vision image inputs are currently supported on Qwen4 models only.".into(),
             ));
             return None;
         };
         if !q4.has_vision() {
-            let _ = job.event_tx.send(GenEvent::Error(
+            emit_gen_event(&job.event_tx, GenEvent::Error(
                 "Vision tower is not loaded (pass --vision <path-or-repo> or cache unsloth/Qwen4-35B-A3B-MLX-4bit).".into(),
             ));
             return None;
         }
         if slot_id != 0 {
-            let _ = job.event_tx.send(GenEvent::Error(
+            emit_gen_event(&job.event_tx, GenEvent::Error(
                 "Internal error: multimodal request must run on slot 0".into(),
             ));
             return None;
@@ -1988,7 +2015,7 @@ fn admit_job_into_slot(
 
         if let Some((mm_idx, expanded_tokens)) = best_mm {
             if expanded_tokens.len() >= q4.max_seq {
-                let _ = job.event_tx.send(GenEvent::Error(format!(
+                emit_gen_event(&job.event_tx, GenEvent::Error(format!(
                     "Multimodal prompt length {} exceeds max_seq {}",
                     expanded_tokens.len(),
                     q4.max_seq
@@ -2001,7 +2028,7 @@ fn admit_job_into_slot(
             let restore_res = q4.restore_slot(0, &snap);
             prefix_cache.push_back((snap, pinned));
             if let Err(e) = restore_res {
-                let _ = job.event_tx.send(GenEvent::Error(e));
+                emit_gen_event(&job.event_tx, GenEvent::Error(e));
                 return None;
             }
             job.prompt_tokens = expanded_tokens;
@@ -2089,7 +2116,7 @@ fn admit_job_into_slot(
             }
 
             if expanded_tokens.len() >= q4.max_seq {
-                let _ = job.event_tx.send(GenEvent::Error(format!(
+                emit_gen_event(&job.event_tx, GenEvent::Error(format!(
                     "Multimodal prompt length {} (with {} vision tokens) exceeds max_seq {}",
                     expanded_tokens.len(),
                     vis_spans.len(),
@@ -2109,7 +2136,7 @@ fn admit_job_into_slot(
             job.prompt_tokens = expanded_tokens;
             prompt_len = job.prompt_tokens.len();
             if let Err(e) = q4.reset_slot(0) {
-                let _ = job.event_tx.send(GenEvent::Error(e));
+                emit_gen_event(&job.event_tx, GenEvent::Error(e));
                 return None;
             }
             // Checkpoint right after the last `<|im_end|>` (contains all images, before `<|im_start|>assistant\n<think>`)
@@ -2178,7 +2205,7 @@ fn admit_job_into_slot(
             push_prefix_snapshot(prefix_cache, snap, true, metrics);
             metrics.disk_prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = restore_res {
-                let _ = job.event_tx.send(GenEvent::Error(e));
+                emit_gen_event(&job.event_tx, GenEvent::Error(e));
                 return None;
             }
             n
@@ -2193,13 +2220,13 @@ fn admit_job_into_slot(
             let restore_res = eng.restore_slot(slot_id, &snap);
             prefix_cache.push_back((snap, pinned));
             if let Err(e) = restore_res {
-                let _ = job.event_tx.send(GenEvent::Error(e));
+                emit_gen_event(&job.event_tx, GenEvent::Error(e));
                 return None;
             }
             n
         } else {
             if let Err(e) = eng.reset_slot(slot_id) {
-                let _ = job.event_tx.send(GenEvent::Error(e));
+                emit_gen_event(&job.event_tx, GenEvent::Error(e));
                 return None;
             }
             0
@@ -2299,7 +2326,7 @@ fn admit_job_into_slot(
     let (first_argmax, first_val) = match prefill_res {
         Ok(r) => r,
         Err(e) => {
-            let _ = job.event_tx.send(GenEvent::Error(e));
+            emit_gen_event(&job.event_tx, GenEvent::Error(e));
             return None;
         }
     };
@@ -2510,7 +2537,7 @@ fn step_single_slot_quantum(
                     }
                     true
                 }) {
-                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                    emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                     slot.client_disconnected = true;
                     slot.done = true;
                     return;
@@ -2541,7 +2568,7 @@ fn step_single_slot_quantum(
                     }
                     true
                 }) {
-                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                    emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                     slot.client_disconnected = true;
                     slot.done = true;
                     return;
@@ -2667,7 +2694,7 @@ fn step_single_slot_quantum(
                             }
                             Ok(_) => crate::mtp::SpecPlan::Abort,
                             Err(e) => {
-                                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                                 slot.client_disconnected = true;
                                 slot.done = true;
                                 break;
@@ -2707,7 +2734,7 @@ fn step_single_slot_quantum(
                                 }
                                 Ok(_) => crate::mtp::SpecPlan::Abort,
                                 Err(e) => {
-                                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                    emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                                     slot.client_disconnected = true;
                                     slot.done = true;
                                     break;
@@ -2753,7 +2780,7 @@ fn step_single_slot_quantum(
                                 crate::mtp::SpecPlan::Abort
                             }
                             Err(e) => {
-                                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                                emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                                 slot.client_disconnected = true;
                                 slot.done = true;
                                 break;
@@ -2809,7 +2836,7 @@ fn step_single_slot_quantum(
                     slot.next_tok = new_tok;
                 }
                 Err(e) => {
-                    let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                    emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                     slot.client_disconnected = true;
                     slot.done = true;
                     break;
@@ -2827,7 +2854,7 @@ fn step_single_slot_quantum(
         let argmaxes = match eng.verify_spec_tree(&batch_buf, tree_mode) {
             Ok(v) => v,
             Err(e) => {
-                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                 slot.client_disconnected = true;
                 slot.done = true;
                 break;
@@ -3061,7 +3088,7 @@ fn step_single_slot_quantum(
                             Some((next_after_batch, next_drafts, next_confs, est_d));
                     }
                     Err(e) => {
-                        let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                        emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                         slot.client_disconnected = true;
                         slot.done = true;
                         break;
@@ -3070,7 +3097,7 @@ fn step_single_slot_quantum(
             }
         } else {
             if let Err(e) = eng.commit_spec_path(&batch_buf, tree_mode, &path_slots, used_mtp) {
-                let _ = slot.job.event_tx.send(GenEvent::Error(e));
+                emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
                 slot.client_disconnected = true;
                 slot.done = true;
                 break;
@@ -3380,7 +3407,7 @@ fn spawn_gpu_worker(
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                         let rss = current_phys_footprint_bytes();
                         for reply in pending_unloads.drain(..) {
-                            let _ = reply.send(rss);
+                            deliver_reply(reply, rss, "control");
                         }
                     }
                     if !pending_warmups.is_empty() {
@@ -3397,7 +3424,7 @@ fn spawn_gpu_worker(
                             .last_activity_epoch_ms
                             .store(now_unix_ms(), Ordering::Relaxed);
                         for reply in pending_warmups.drain(..) {
-                            let _ = reply.send(res.clone());
+                            deliver_reply(reply, res.clone(), "control");
                         }
                     }
                     if rx_disconnected {
@@ -3408,7 +3435,7 @@ fn spawn_gpu_worker(
                     match rx.recv_timeout(poll) {
                         Ok(WorkerCmd::Unload(reply)) => {
                             unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                            let _ = reply.send(current_phys_footprint_bytes());
+                            deliver_reply(reply, current_phys_footprint_bytes(), "control");
                             continue;
                         }
                         Ok(WorkerCmd::Warmup(reply)) => {
@@ -3424,7 +3451,7 @@ fn spawn_gpu_worker(
                             metrics
                                 .last_activity_epoch_ms
                                 .store(now_unix_ms(), Ordering::Relaxed);
-                            let _ = reply.send(res);
+                            deliver_reply(reply, res, "control");
                             continue;
                         }
                         Ok(WorkerCmd::Generate(job)) => {
@@ -3441,7 +3468,7 @@ fn spawn_gpu_worker(
                                 Some(SinterEngine::Qwen4(q4)) => q4.extract_qsa_salience(&spans),
                                 _ => None,
                             };
-                            let _ = reply_tx.send(res);
+                            deliver_reply(reply_tx, res, "salience");
                             continue;
                         }
                         Err(std_mpsc::RecvTimeoutError::Timeout) => {
@@ -3476,12 +3503,12 @@ fn spawn_gpu_worker(
                                 Some(SinterEngine::Qwen4(q4)) => q4.extract_qsa_salience(&spans),
                                 _ => None,
                             };
-                            let _ = reply_tx.send(res);
+                            deliver_reply(reply_tx, res, "salience");
                         }
                         Ok(WorkerCmd::Unload(reply)) => pending_unloads.push(reply),
                         Ok(WorkerCmd::Warmup(reply)) => {
                             if engine.is_some() {
-                                let _ = reply.send(Ok((true, 0u64)));
+                                deliver_reply(reply, Ok((true, 0u64)), "control");
                             } else {
                                 pending_warmups.push(reply);
                             }
@@ -3518,7 +3545,7 @@ fn spawn_gpu_worker(
                             break;
                         };
                         if let Err(e) = load_model(&mut engine, &metrics) {
-                            let _ = sjob.reply_tx.send(Err(e));
+                            deliver_reply(sjob.reply_tx, Err(e), "score");
                             continue;
                         }
                         let eng = engine.as_mut().unwrap();
@@ -3531,7 +3558,7 @@ fn spawn_gpu_worker(
                             &tokenizer,
                             &metrics,
                         );
-                        let _ = sjob.reply_tx.send(res);
+                        deliver_reply(sjob.reply_tx, res, "score");
                     }
 
                     // Execute queued `/v1/embeddings` jobs on Dense engines when no active decode uses slot 0.
@@ -3543,7 +3570,7 @@ fn spawn_gpu_worker(
                             break;
                         };
                         if let Err(e) = load_model(&mut engine, &metrics) {
-                            let _ = ejob.reply_tx.send(Err(e));
+                            deliver_reply(ejob.reply_tx, Err(e), "embed");
                             continue;
                         }
                         let eng = engine.as_mut().unwrap();
@@ -3554,7 +3581,7 @@ fn spawn_gpu_worker(
                                     .to_string(),
                             ),
                         };
-                        let _ = ejob.reply_tx.send(res);
+                        deliver_reply(ejob.reply_tx, res, "embed");
                     }
 
                     // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0)
@@ -3576,7 +3603,7 @@ fn spawn_gpu_worker(
                             continue;
                         }
                         if let Err(e) = load_model(&mut engine, &metrics) {
-                            let _ = job.event_tx.send(GenEvent::Error(e));
+                            emit_gen_event(&job.event_tx, GenEvent::Error(e));
                             continue;
                         }
                         let Some(slot_id) = pick_free_slot(&active, &prefilling, max_batch) else {
@@ -3748,7 +3775,7 @@ fn spawn_gpu_worker(
                         }
                         if let Some(e) = draft_err {
                             for slot in active.iter_mut() {
-                                let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                emit_gen_event(&slot.job.event_tx, GenEvent::Error(e.clone()));
                                 slot.client_disconnected = true;
                                 slot.done = true;
                             }
@@ -3833,7 +3860,7 @@ fn spawn_gpu_worker(
                                         .collect();
                                     if let Err(e) = q4.commit_multi_slot_spec(&commit_refs) {
                                         for slot in active.iter_mut() {
-                                            let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                            emit_gen_event(&slot.job.event_tx, GenEvent::Error(e.clone()));
                                             slot.client_disconnected = true;
                                             slot.done = true;
                                         }
@@ -3841,7 +3868,7 @@ fn spawn_gpu_worker(
                                 }
                                 Err(e) => {
                                     for slot in active.iter_mut() {
-                                        let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                        emit_gen_event(&slot.job.event_tx, GenEvent::Error(e.clone()));
                                         slot.client_disconnected = true;
                                         slot.done = true;
                                     }
@@ -3868,7 +3895,7 @@ fn spawn_gpu_worker(
                             }
                             Err(e) => {
                                 for slot in active.iter_mut() {
-                                    let _ = slot.job.event_tx.send(GenEvent::Error(e.clone()));
+                                    emit_gen_event(&slot.job.event_tx, GenEvent::Error(e.clone()));
                                     slot.client_disconnected = true;
                                     slot.done = true;
                                 }
@@ -4284,11 +4311,11 @@ fn spawn_metal_dense_sidecar(
         .spawn(move || {
             let mut engine = match DenseEngine::load(&thread_dir, max_seq.min(8192)) {
                 Ok(e) => {
-                    let _ = ready_tx.send(Ok(()));
+                    deliver_sync_ready(&ready_tx, Ok(()));
                     e
                 }
                 Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+                    deliver_sync_ready(&ready_tx, Err(e));
                     return;
                 }
             };
@@ -4296,10 +4323,10 @@ fn spawn_metal_dense_sidecar(
                 objc2::rc::autoreleasepool(|_| match cmd {
                     SidecarCmd::Score(sjob) => {
                         let Some(ref yn) = yn_opt else {
-                            let _ = sjob.reply_tx.send(Err((
+                            deliver_reply(sjob.reply_tx, Err((
                                 StatusCode::BAD_REQUEST,
                                 "Sidecar tokenizer lacks single-token yes/no IDs".to_string(),
-                            )));
+                            )), "score");
                             return;
                         };
                         let doc_ids: Vec<String> =
@@ -4313,7 +4340,7 @@ fn spawn_metal_dense_sidecar(
                         ) {
                             Ok(b) => b,
                             Err(e) => {
-                                let _ = sjob.reply_tx.send(Err((StatusCode::BAD_REQUEST, e)));
+                                deliver_reply(sjob.reply_tx, Err((StatusCode::BAD_REQUEST, e)), "score");
                                 return;
                             }
                         };
@@ -4343,10 +4370,10 @@ fn spawn_metal_dense_sidecar(
                                 (items, batch.total_prompt_tokens, cached)
                             })
                             .map_err(|e| (StatusCode::BAD_REQUEST, e));
-                        let _ = sjob.reply_tx.send(res);
+                        deliver_reply(sjob.reply_tx, res, "score");
                     }
                     SidecarCmd::Embed(ejob) => {
-                        let _ = ejob.reply_tx.send(engine.embed_tokens_batch(&ejob.inputs));
+                        deliver_reply(ejob.reply_tx, engine.embed_tokens_batch(&ejob.inputs), "embed");
                     }
                 });
             }
@@ -4992,7 +5019,7 @@ async fn handle_chat_completions(
                                         "finish_reason": Value::Null
                                     }]
                                 });
-                                let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                                emit_sse_event(&sse_tx, Event::default().data(chunk.to_string()));
                             }
                             for tc in tail_calls {
                                 let chunk = json!({
@@ -5018,7 +5045,7 @@ async fn handle_chat_completions(
                                         "finish_reason": Value::Null
                                     }]
                                 });
-                                let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                                emit_sse_event(&sse_tx, Event::default().data(chunk.to_string()));
                             }
                             finish_reason = resolve_tool_finish_reason(&finish_reason, parser);
                         }
@@ -5040,7 +5067,7 @@ async fn handle_chat_completions(
                                 "spec_accepted": spec_accepted
                             }
                         });
-                        let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+                        emit_sse_event(&sse_tx, Event::default().data(final_chunk.to_string()));
 
                         if include_usage {
                             let usage_chunk = json!({
@@ -5058,15 +5085,15 @@ async fn handle_chat_completions(
                                     }
                                 }
                             });
-                            let _ = sse_tx.send(Ok(Event::default().data(usage_chunk.to_string())));
+                            emit_sse_event(&sse_tx, Event::default().data(usage_chunk.to_string()));
                         }
-                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        emit_sse_event(&sse_tx, Event::default().data("[DONE]"));
                         break;
                     }
                     GenEvent::Error(msg) => {
                         let err_chunk = json!({"error": {"message": msg}});
-                        let _ = sse_tx.send(Ok(Event::default().data(err_chunk.to_string())));
-                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        emit_sse_event(&sse_tx, Event::default().data(err_chunk.to_string()));
+                        emit_sse_event(&sse_tx, Event::default().data("[DONE]"));
                         break;
                     }
                 }
@@ -5292,13 +5319,13 @@ async fn handle_completions(
                                 "finish_reason": finish_reason
                             }]
                         });
-                        let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
-                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        emit_sse_event(&sse_tx, Event::default().data(chunk.to_string()));
+                        emit_sse_event(&sse_tx, Event::default().data("[DONE]"));
                         break;
                     }
                     GenEvent::Error(msg) => {
-                        let _ = sse_tx.send(Ok(Event::default().data(json!({"error": {"message": msg}}).to_string())));
-                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        emit_sse_event(&sse_tx, Event::default().data(json!({"error": {"message": msg}}).to_string()));
+                        emit_sse_event(&sse_tx, Event::default().data("[DONE]"));
                         break;
                     }
                 }
@@ -8747,5 +8774,115 @@ mod models_api_tests {
         let mut long_bps = vec![600, 4200];
         append_periodic_cache_breakpoints(&mut long_bps, 15_000, 4096);
         assert_eq!(long_bps, vec![600, 4200, 8192, 12_288]);
+    }
+
+    #[test]
+    fn spock_witness_server_batch_and_slots() {
+        // Code-binding witness for `specs/sinter_server_batch_and_slots.spock`
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_server_batch_and_slots.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        // Verify chunked prefill cursor monotonically respects prompt & breakpoint bounds (`inv_seq_bounds`).
+        let mut cursor = 0usize;
+        let prompt_len = 2048usize;
+        let bps = [512usize, 1024usize];
+        while cursor < prompt_len {
+            let (next_end, _hit_bp, is_last) =
+                prefill_step_bounds(cursor, prompt_len, &bps, 384);
+            assert!(next_end > cursor && next_end <= prompt_len);
+            cursor = next_end;
+            assert_eq!(is_last, cursor == prompt_len);
+        }
+
+        // Verify `emit_gen_event` and `deliver_reply` handle disconnected clients cleanly without panicking.
+        let (tx, rx) = mpsc::unbounded_channel::<GenEvent>();
+        assert!(emit_gen_event(
+            &tx,
+            GenEvent::Delta {
+                reasoning: String::new(),
+                content: "ok".into()
+            }
+        ));
+        drop(rx);
+        assert!(!emit_gen_event(&tx, GenEvent::Error("client dropped".into())));
+
+        let (otx, orx) = oneshot::channel::<u64>();
+        drop(orx);
+        deliver_reply(otx, 42, "spock_witness");
+    }
+
+    #[test]
+    fn spock_witness_prefix_cache_lifecycle() {
+        // Code-binding witness for `specs/sinter_prefix_cache_lifecycle.spock`
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_prefix_cache_lifecycle.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        // Verify RAM LRU eviction keeps pinned & unpinned prefix slots within their hard caps (`inv_ram_quota_bounded`).
+        let metrics = StatusMetrics {
+            initializing: AtomicBool::new(false),
+            load_failed: AtomicBool::new(false),
+            loaded: AtomicBool::new(true),
+            vision_loaded: AtomicBool::new(false),
+            metal3_backend: AtomicBool::new(false),
+            weight_bytes: AtomicU64::new(0),
+            prefix_cache_entries: AtomicUsize::new(0),
+            prefix_cache_bytes: AtomicU64::new(0),
+            disk_prefix_cache_hits: AtomicU64::new(0),
+            last_activity_epoch_ms: AtomicU64::new(0),
+            requests_served: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
+            max_batch: 2,
+            idle_unload_secs: 0,
+        };
+        let mut cache: VecDeque<(Arc<StateSnapshot>, bool)> = VecDeque::new();
+        for i in 0..(PREFIX_CACHE_SLOTS + 6) {
+            let snap = StateSnapshot::new_qwen4(
+                vec![i as u32; 8],
+                8,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                None,
+            );
+            push_prefix_snapshot(&mut cache, snap, false, &metrics);
+            assert!(cache.iter().filter(|(_, p)| !*p).count() <= PREFIX_CACHE_SLOTS);
+        }
+        for i in 0..(SYS_PREFIX_CACHE_SLOTS + 4) {
+            let snap = StateSnapshot::new_qwen4(
+                vec![1000 + i as u32; 8],
+                8,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                None,
+            );
+            push_prefix_snapshot(&mut cache, snap, true, &metrics);
+            assert!(cache.iter().filter(|(_, p)| *p).count() <= SYS_PREFIX_CACHE_SLOTS);
+        }
+        assert_eq!(cache.len(), PREFIX_CACHE_SLOTS + SYS_PREFIX_CACHE_SLOTS);
+
+        // Verify disk prefix cache pruning enforces `max_bytes` quota (`inv_disk_quota_bounded`).
+        let dir = std::env::temp_dir().join(format!(
+            "sinter_spock_prefix_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        for idx in 0..4u8 {
+            let f = dir.join(format!("entry_{idx}.spfx"));
+            std::fs::write(&f, vec![idx; 64]).expect("write test spfx");
+        }
+        prune_disk_prefix_dir(&dir, 128);
+        let remaining_bytes: u64 = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        assert!(remaining_bytes <= 128, "expected <= 128 bytes after prune, got {remaining_bytes}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

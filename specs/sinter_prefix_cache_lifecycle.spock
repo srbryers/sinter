@@ -1,0 +1,261 @@
+// Formal specification of Sinter's non-blocking disk & RAM prefix-cache lifecycle
+// (`DiskPrefixCache` & `push_prefix_snapshot` in `src/server.rs`,
+//  `StateSnapshot::write_disk_file` / `read_disk_file` in `src/model.rs`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// 1. Background `try_send` save enqueueing never stalls prefill TTFT on full queues.
+// 2. `in_flight` deduplication entries equal `queued_saves + active_tmp_writes` with zero leaks.
+// 3. Atomic temp-file write + rename never exposes corrupt/partial `.spfx` files to readers.
+// 4. Both disk quota pruning (`prune_disk_prefix_dir`) and RAM LRU eviction keep counts bounded.
+// 5. Four can-fail bug controls prove each defect violates its invariant immediately.
+
+const MAX_QUEUE: Int;
+const MAX_DISK_ENTRIES: Int;
+const MAX_RAM_SLOTS: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_ALLOW_STALL_ON_FULL_QUEUE: Bool;
+const BUG_ALLOW_LEAKED_IN_FLIGHT: Bool;
+const BUG_ALLOW_NON_ATOMIC_PUBLISH: Bool;
+const BUG_ALLOW_UNPRUNED_DISK_OVERFLOW: Bool;
+
+fn valid_config() -> Bool {
+    MAX_QUEUE >= 1
+        && MAX_QUEUE <= 64
+        && MAX_DISK_ENTRIES >= 1
+        && MAX_DISK_ENTRIES <= 1024
+        && MAX_RAM_SLOTS >= 1
+        && MAX_RAM_SLOTS <= 128
+}
+
+struct State {
+    queued_saves: Int,
+    active_tmp_writes: Int,
+    in_flight_keys: Int,
+    committed_disk_entries: Int,
+    ram_entries: Int,
+    prefill_stalls: Int,
+    corrupt_visible_files: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            queued_saves: 0,
+            active_tmp_writes: 0,
+            in_flight_keys: 0,
+            committed_disk_entries: 0,
+            ram_entries: 0,
+            prefill_stalls: 0,
+            corrupt_visible_files: 0,
+        }
+    }
+
+    action enqueue_save_ok(self) -> State {
+        require self.queued_saves < MAX_QUEUE;
+        State {
+            ..self,
+            queued_saves: self.queued_saves + 1,
+            in_flight_keys: self.in_flight_keys + 1,
+        }
+    }
+
+    action enqueue_save_queue_full(self) -> State {
+        require self.queued_saves == MAX_QUEUE;
+        State {
+            ..self,
+            prefill_stalls: if BUG_ALLOW_STALL_ON_FULL_QUEUE {
+                self.prefill_stalls + 1
+            } else {
+                self.prefill_stalls
+            },
+            in_flight_keys: if BUG_ALLOW_LEAKED_IN_FLIGHT {
+                self.in_flight_keys + 1
+            } else {
+                self.in_flight_keys
+            },
+        }
+    }
+
+    action worker_begin_tmp_write(self) -> State {
+        require self.queued_saves > 0 && self.active_tmp_writes == 0;
+        State {
+            ..self,
+            queued_saves: self.queued_saves - 1,
+            active_tmp_writes: 1,
+        }
+    }
+
+    action worker_commit_atomic_rename(self) -> State {
+        require self.active_tmp_writes == 1;
+        let next_disk = if BUG_ALLOW_UNPRUNED_DISK_OVERFLOW {
+            self.committed_disk_entries + 1
+        } else if self.committed_disk_entries < MAX_DISK_ENTRIES {
+            self.committed_disk_entries + 1
+        } else {
+            MAX_DISK_ENTRIES
+        };
+        State {
+            ..self,
+            active_tmp_writes: 0,
+            in_flight_keys: if BUG_ALLOW_LEAKED_IN_FLIGHT {
+                self.in_flight_keys
+            } else {
+                self.in_flight_keys - 1
+            },
+            committed_disk_entries: next_disk,
+            corrupt_visible_files: if BUG_ALLOW_NON_ATOMIC_PUBLISH {
+                self.corrupt_visible_files + 1
+            } else {
+                self.corrupt_visible_files
+            },
+        }
+    }
+
+    action worker_abort_and_cleanup_tmp(self) -> State {
+        require self.active_tmp_writes == 1;
+        State {
+            ..self,
+            active_tmp_writes: 0,
+            in_flight_keys: if BUG_ALLOW_LEAKED_IN_FLIGHT {
+                self.in_flight_keys
+            } else {
+                self.in_flight_keys - 1
+            },
+        }
+    }
+
+    action push_ram_snapshot(self) -> State {
+        let next_ram = if self.ram_entries < MAX_RAM_SLOTS {
+            self.ram_entries + 1
+        } else {
+            MAX_RAM_SLOTS
+        };
+        State {
+            ..self,
+            ram_entries: next_ram,
+        }
+    }
+
+    action evict_invalid_disk_entry(self) -> State {
+        require self.committed_disk_entries > 0;
+        State {
+            ..self,
+            committed_disk_entries: self.committed_disk_entries - 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.enqueue_save_ok(),
+            self.enqueue_save_queue_full(),
+            self.worker_begin_tmp_write(),
+            self.worker_commit_atomic_rename(),
+            self.worker_abort_and_cleanup_tmp(),
+            self.push_ram_snapshot(),
+            self.evict_invalid_disk_entry(),
+        }
+    }
+
+    fn inv_non_blocking_prefill(self) -> Bool {
+        self.prefill_stalls == 0
+    }
+
+    fn inv_queue_bounded(self) -> Bool {
+        self.queued_saves >= 0 && self.queued_saves <= MAX_QUEUE
+    }
+
+    fn inv_single_worker_tmp(self) -> Bool {
+        self.active_tmp_writes >= 0 && self.active_tmp_writes <= 1
+    }
+
+    fn inv_in_flight_exact(self) -> Bool {
+        self.in_flight_keys == self.queued_saves + self.active_tmp_writes
+    }
+
+    fn inv_atomic_visibility(self) -> Bool {
+        self.corrupt_visible_files == 0
+    }
+
+    fn inv_disk_quota_bounded(self) -> Bool {
+        self.committed_disk_entries >= 0 && self.committed_disk_entries <= MAX_DISK_ENTRIES
+    }
+
+    fn inv_ram_quota_bounded(self) -> Bool {
+        self.ram_entries >= 0 && self.ram_entries <= MAX_RAM_SLOTS
+    }
+}
+
+// 1. Bounded exhaustive model
+model prefix_cache_lifecycle_bounded {
+    const MAX_QUEUE = 2;
+    const MAX_DISK_ENTRIES = 2;
+    const MAX_RAM_SLOTS = 2;
+    const BUG_ALLOW_STALL_ON_FULL_QUEUE = false;
+    const BUG_ALLOW_LEAKED_IN_FLIGHT = false;
+    const BUG_ALLOW_NON_ATOMIC_PUBLISH = false;
+    const BUG_ALLOW_UNPRUNED_DISK_OVERFLOW = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_non_blocking_prefill,
+        State::inv_queue_bounded,
+        State::inv_single_worker_tmp,
+        State::inv_in_flight_exact,
+        State::inv_atomic_visibility,
+        State::inv_disk_quota_bounded,
+        State::inv_ram_quota_bounded,
+    ];
+    deadlock = false;
+}
+
+// 2. Can-fail bug controls
+model bug_stall_on_full_queue {
+    ..prefix_cache_lifecycle_bounded;
+    const BUG_ALLOW_STALL_ON_FULL_QUEUE = true;
+    invariants = [State::inv_non_blocking_prefill];
+    expect = invariant(State::inv_non_blocking_prefill);
+}
+
+model bug_leaked_in_flight {
+    ..prefix_cache_lifecycle_bounded;
+    const BUG_ALLOW_LEAKED_IN_FLIGHT = true;
+    invariants = [State::inv_in_flight_exact];
+    expect = invariant(State::inv_in_flight_exact);
+}
+
+model bug_non_atomic_publish {
+    ..prefix_cache_lifecycle_bounded;
+    const BUG_ALLOW_NON_ATOMIC_PUBLISH = true;
+    invariants = [State::inv_atomic_visibility];
+    expect = invariant(State::inv_atomic_visibility);
+}
+
+model bug_unpruned_disk_overflow {
+    ..prefix_cache_lifecycle_bounded;
+    const BUG_ALLOW_UNPRUNED_DISK_OVERFLOW = true;
+    invariants = [State::inv_disk_quota_bounded];
+    expect = invariant(State::inv_disk_quota_bounded);
+}
+
+// 3. Unbounded SMT induction proof
+model unbounded_prefix_cache_lifecycle_proof {
+    const BUG_ALLOW_STALL_ON_FULL_QUEUE = false;
+    const BUG_ALLOW_LEAKED_IN_FLIGHT = false;
+    const BUG_ALLOW_NON_ATOMIC_PUBLISH = false;
+    const BUG_ALLOW_UNPRUNED_DISK_OVERFLOW = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_non_blocking_prefill,
+        State::inv_queue_bounded,
+        State::inv_single_worker_tmp,
+        State::inv_in_flight_exact,
+        State::inv_atomic_visibility,
+        State::inv_disk_quota_bounded,
+        State::inv_ram_quota_bounded,
+    ];
+    deadlock = false;
+}

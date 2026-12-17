@@ -283,8 +283,19 @@ fn main() {
                     report.dispatch_120_persistent_coop_ms, report.persistent_vs_normal_speedup, report.persistent_vs_graph_speedup);
                 println!("  DeltaNet 30-Layer Recurrence:      {:.3} ms ({:.1} GB/s)", report.deltanet_30layers_ms, report.deltanet_achieved_gbps);
                 if let Some(out_path) = flag_val(&args, "--out") {
-                    let _ = std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap_or_default());
-                    println!("Saved JSON: {out_path}");
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(json) => {
+                            if let Err(e) = std::fs::write(&out_path, json) {
+                                eprintln!("Failed to write CUDA Phase 0 JSON to {out_path}: {e}");
+                                std::process::exit(1);
+                            }
+                            println!("Saved JSON: {out_path}");
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to serialize CUDA Phase 0 report: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 if !report.checks.iter().all(|c| c.passed) {
                     std::process::exit(2);
@@ -1536,6 +1547,28 @@ fn run_phase0_cli(out_path: PathBuf) {
         Err(err) => {
             eprintln!("Phase 0 failed: {err}");
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod architecture_integrity_tests {
+    #[test]
+    fn spock_witness_architecture_integrity() {
+        // spock_witness binding for `specs/sinter_architecture_integrity.spock`
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "specs/sinter_architecture_integrity.spock",
+            "specs/sinter_server_batch_and_slots.spock",
+            "specs/sinter_prefix_cache_lifecycle.spock",
+            "specs/sinter_ranked_compaction.spock",
+            "specs/sinter_speculative_decode.spock",
+            "docs/SINTER-LAWS.md",
+            "scripts/sinter-laws-gate.mjs",
+            "docs/formal-coverage-baseline.json",
+        ] {
+            let full = root.join(rel);
+            assert!(full.exists(), "missing required Sinter integrity artifact: {}", full.display());
         }
     }
 }

@@ -123,6 +123,27 @@ enum CudaStreamEvent {
     Error(String),
 }
 
+fn emit_cuda_event(tx: &mpsc::UnboundedSender<CudaStreamEvent>, event: CudaStreamEvent) -> bool {
+    match tx.send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::SendError(CudaStreamEvent::Error(msg))) => {
+            eprintln!("[sinter-cuda] Inference error (client already disconnected): {msg}");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn emit_cuda_sse(tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, ev: Event) -> bool {
+    tx.send(Ok(ev)).is_ok()
+}
+
+fn deliver_cuda_reply<T>(tx: tokio::sync::oneshot::Sender<T>, val: T, label: &str) {
+    if tx.send(val).is_err() {
+        eprintln!("[sinter-cuda] Caller disconnected before receiving {label} reply");
+    }
+}
+
 struct CudaGenJob {
     prompt_tokens: Vec<u32>,
     max_tokens: usize,
@@ -298,7 +319,7 @@ fn begin_cuda_job_into_slot(
         return CudaBeginPrefillOutcome::Done;
     }
     if prompt_len == 0 || prompt_len >= eng.max_seq() {
-        let _ = job.event_tx.send(CudaStreamEvent::Error(format!(
+        emit_cuda_event(&job.event_tx, CudaStreamEvent::Error(format!(
             "Prompt length {} exceeds max_seq {}",
             prompt_len,
             eng.max_seq()
@@ -316,7 +337,7 @@ fn begin_cuda_job_into_slot(
         match restore_best_slot(eng, dflash, slot_id, prefix_cache, &job.prompt_tokens) {
             Ok(v) => v,
             Err(e) => {
-                let _ = job.event_tx.send(CudaStreamEvent::Error(e));
+                emit_cuda_event(&job.event_tx, CudaStreamEvent::Error(e));
                 return CudaBeginPrefillOutcome::Done;
             }
         };
@@ -373,7 +394,7 @@ fn finish_cuda_prefill_slot(
                 match q4.read_logits_topk256(&pen_entries, rep, pres, freq) {
                     Ok(cands) => sampler.sample_from_cands(cands, first_argmax),
                     Err(err) => {
-                        let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
+                        emit_cuda_event(&p.job.event_tx, CudaStreamEvent::Error(err));
                         return None;
                     }
                 }
@@ -381,7 +402,7 @@ fn finish_cuda_prefill_slot(
             CudaEngine::Dense(e) => match e.read_logits() {
                 Ok(logits) => sampler.sample(&logits, first_argmax, &[]),
                 Err(err) => {
-                    let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
+                    emit_cuda_event(&p.job.event_tx, CudaStreamEvent::Error(err));
                     return None;
                 }
             },
@@ -398,7 +419,7 @@ fn finish_cuda_prefill_slot(
                 tok
             }
             Err(err) => {
-                let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
+                emit_cuda_event(&p.job.event_tx, CudaStreamEvent::Error(err));
                 return None;
             }
         }
@@ -489,7 +510,7 @@ fn step_cuda_pending_prefill(
             }
         }
         Err(err) => {
-            let _ = p.job.event_tx.send(CudaStreamEvent::Error(err));
+            emit_cuda_event(&p.job.event_tx, CudaStreamEvent::Error(err));
             CudaBeginPrefillOutcome::Done
         }
     }
@@ -548,7 +569,7 @@ fn finish_slot(
         slot.full_reasoning.push_str(&rc_tail);
     }
     if (!cc_tail.is_empty() || !rc_tail.is_empty()) && !slot.cancelled {
-        let _ = slot.event_tx.send(CudaStreamEvent::Delta { content: cc_tail, reasoning: rc_tail });
+        emit_cuda_event(&slot.event_tx, CudaStreamEvent::Delta { content: cc_tail, reasoning: rc_tail });
     }
     if !slot.generated_ids.is_empty() {
         session_ngrams.push_slice(&slot.generated_ids);
@@ -573,7 +594,7 @@ fn finish_slot(
         }
     }
     if !slot.cancelled {
-        let _ = slot.event_tx.send(CudaStreamEvent::Done(CudaGenOutput {
+        emit_cuda_event(&slot.event_tx, CudaStreamEvent::Done(CudaGenOutput {
             content: std::mem::take(&mut slot.full_content),
             reasoning: std::mem::take(&mut slot.full_reasoning),
             finish_reason,
@@ -739,7 +760,7 @@ fn run_cuda_gpu_worker(
                 &mut prefix_cache,
                 &tokenizer,
             );
-            let _ = sjob.reply_tx.send(res);
+            deliver_cuda_reply(sjob.reply_tx, res, "score");
         }
 
         // Run any queued `/v1/embeddings` jobs when idle on Dense models.
@@ -751,7 +772,7 @@ fn run_cuda_gpu_worker(
                     "Embeddings require a Dense model or `--embed-model <repo>` sidecar".to_string(),
                 ),
             };
-            let _ = ejob.reply_tx.send(res);
+            deliver_cuda_reply(ejob.reply_tx, res, "embed");
         }
 
         // 1. If completely idle, block until at least one job arrives.
@@ -902,7 +923,7 @@ fn run_cuda_gpu_worker(
                                 }
                                 Err(e) => {
                                     let done = active.remove(0);
-                                    let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                    emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                                     continue;
                                 }
                             }
@@ -910,7 +931,7 @@ fn run_cuda_gpu_worker(
                     }
                     Err(e) => {
                         let done = active.remove(0);
-                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                        emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                     }
                 }
             }
@@ -996,7 +1017,7 @@ fn run_cuda_gpu_worker(
                         Ok(v) => v,
                         Err(e) => {
                             let done = active.remove(0);
-                            let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                            emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                             continue;
                         }
                     };
@@ -1022,7 +1043,7 @@ fn run_cuda_gpu_worker(
                             Ok(c) => Some(c),
                             Err(e) => {
                                 let done = active.remove(0);
-                                let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                                 continue;
                             }
                         }
@@ -1072,7 +1093,7 @@ fn run_cuda_gpu_worker(
                     }
                     if let Some(e) = read_err {
                         let done = active.remove(0);
-                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                        emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                         continue;
                     }
 
@@ -1098,7 +1119,7 @@ fn run_cuda_gpu_worker(
                             ),
                             Err(e) => {
                                 let done = active.remove(0);
-                                let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                                 continue;
                             }
                         }
@@ -1113,14 +1134,14 @@ fn run_cuda_gpu_worker(
                     let old_pos = slot.pos;
                     if let Err(e) = q4.commit_spec_linear_async(&cand[..n_commit], old_pos) {
                         let done = active.remove(0);
-                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                        emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                         continue;
                     }
                     if use_df {
                         let df = dflash.as_mut().unwrap();
                         if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, n_commit, old_pos as u32) {
                             let done = active.remove(0);
-                            let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                            emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                             continue;
                         }
                         df.observe_tokens(&cand[..n_commit]);
@@ -1162,7 +1183,7 @@ fn run_cuda_gpu_worker(
                         }
                     } else if let Err(e) = q4.ctx.synchronize() {
                         let done = active.remove(0);
-                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                        emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                         continue;
                     }
                     let _ = t_com.elapsed();
@@ -1179,7 +1200,7 @@ fn run_cuda_gpu_worker(
                                 let df = dflash.as_mut().unwrap();
                                 if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, 1, old_pos as u32) {
                                     let done = active.remove(0);
-                                    let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                    emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                                     continue;
                                 }
                                 df.observe_tokens(&[cur_tok]);
@@ -1195,7 +1216,7 @@ fn run_cuda_gpu_worker(
                                     Ok(cands) => slot.sampler.sample_from_cands(cands, argmax),
                                     Err(e) => {
                                         let done = active.remove(0);
-                                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                        emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                                         continue;
                                     }
                                 }
@@ -1212,7 +1233,7 @@ fn run_cuda_gpu_worker(
                                     }
                                     Err(e) => {
                                         let done = active.remove(0);
-                                        let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                        emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                                         continue;
                                     }
                                 }
@@ -1232,14 +1253,14 @@ fn run_cuda_gpu_worker(
                                     }
                                 } else if let Err(e) = q4.ctx.synchronize() {
                                     let done = active.remove(0);
-                                    let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                                    emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                                     continue;
                                 }
                             }
                         }
                         Err(e) => {
                             let done = active.remove(0);
-                            let _ = done.event_tx.send(CudaStreamEvent::Error(e));
+                            emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
                         }
                     }
                 }
@@ -1296,7 +1317,7 @@ fn run_cuda_gpu_worker(
                                     match q4.read_batch_logits_row_topk256(bi, &pen_entries, rep, pres, freq) {
                                         Ok(cands) => slot.sampler.sample_from_cands(cands, argmax),
                                         Err(e) => {
-                                            let _ = slot.event_tx.send(CudaStreamEvent::Error(e));
+                                            emit_cuda_event(&slot.event_tx, CudaStreamEvent::Error(e));
                                             slot.cancelled = true;
                                             finished_indices.push((idx, "stop".into()));
                                             0
@@ -1314,7 +1335,7 @@ fn run_cuda_gpu_worker(
                                             nt
                                         }
                                         Err(e) => {
-                                            let _ = slot.event_tx.send(CudaStreamEvent::Error(e));
+                                            emit_cuda_event(&slot.event_tx, CudaStreamEvent::Error(e));
                                             slot.cancelled = true;
                                             finished_indices.push((idx, "stop".into()));
                                             0
@@ -1325,7 +1346,7 @@ fn run_cuda_gpu_worker(
                         }
                         Err(e) => {
                             for slot in active.drain(..) {
-                                let _ = slot.event_tx.send(CudaStreamEvent::Error(e.clone()));
+                                emit_cuda_event(&slot.event_tx, CudaStreamEvent::Error(e.clone()));
                             }
                             continue;
                         }
@@ -2136,7 +2157,7 @@ async fn handle_chat_completions(
                 "model": model_name,
                 "choices": [{ "index": 0, "delta": Value::Object(delta), "finish_reason": Value::Null }]
             });
-            let _ = tx.send(Ok(Event::default().data(chunk.to_string())));
+            emit_cuda_sse(tx, Event::default().data(chunk.to_string()));
         };
         let send_tool = |tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, tc: &CudaParsedToolCall| {
             let chunk = json!({
@@ -2158,7 +2179,7 @@ async fn handle_chat_completions(
                     "finish_reason": Value::Null
                 }]
             });
-            let _ = tx.send(Ok(Event::default().data(chunk.to_string())));
+            emit_cuda_sse(tx, Event::default().data(chunk.to_string()));
         };
 
         while let Some(ev) = ev_rx.recv().await {
@@ -2200,13 +2221,13 @@ async fn handle_chat_completions(
                             "prompt_tokens_details": { "cached_tokens": gen_out.cached_tokens }
                         }
                     });
-                    let _ = tx.send(Ok(Event::default().data(done_chunk.to_string())));
-                    let _ = tx.send(Ok(Event::default().data("[DONE]")));
+                    emit_cuda_sse(&tx, Event::default().data(done_chunk.to_string()));
+                    emit_cuda_sse(&tx, Event::default().data("[DONE]"));
                     break;
                 }
                 CudaStreamEvent::Error(e) => {
-                    let _ = tx.send(Ok(Event::default().data(json!({ "error": { "message": e } }).to_string())));
-                    let _ = tx.send(Ok(Event::default().data("[DONE]")));
+                    emit_cuda_sse(&tx, Event::default().data(json!({ "error": { "message": e } }).to_string()));
+                    emit_cuda_sse(&tx, Event::default().data("[DONE]"));
                     break;
                 }
             }
@@ -2437,7 +2458,7 @@ async fn handle_anthropic_messages(
     let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     tokio::spawn(async move {
         let send_ev = |tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, name: &str, payload: Value| {
-            let _ = tx.send(Ok(Event::default().event(name).data(payload.to_string())));
+            emit_cuda_sse(tx, Event::default().event(name).data(payload.to_string()));
         };
 
         send_ev(
@@ -2731,7 +2752,7 @@ async fn handle_openai_responses(
     let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     tokio::spawn(async move {
         let send_ev = |tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, name: &str, payload: Value| {
-            let _ = tx.send(Ok(Event::default().event(name).data(payload.to_string())));
+            emit_cuda_sse(tx, Event::default().event(name).data(payload.to_string()));
         };
         let msg_item_id = format!("msg_{resp_id}");
         send_ev(
@@ -3188,10 +3209,10 @@ fn spawn_cuda_dense_sidecar(
                 match cmd {
                     SidecarCmd::Score(sjob) => {
                         let Some(ref yn) = yn_opt else {
-                            let _ = sjob.reply_tx.send(Err((
+                            deliver_cuda_reply(sjob.reply_tx, Err((
                                 StatusCode::BAD_REQUEST,
                                 "Sidecar tokenizer lacks single-token yes/no IDs".to_string(),
-                            )));
+                            )), "score");
                             continue;
                         };
                         let doc_ids: Vec<String> =
@@ -3205,7 +3226,7 @@ fn spawn_cuda_dense_sidecar(
                         ) {
                             Ok(b) => b,
                             Err(e) => {
-                                let _ = sjob.reply_tx.send(Err((StatusCode::BAD_REQUEST, e)));
+                                deliver_cuda_reply(sjob.reply_tx, Err((StatusCode::BAD_REQUEST, e)), "score");
                                 continue;
                             }
                         };
@@ -3235,10 +3256,10 @@ fn spawn_cuda_dense_sidecar(
                                 (items, batch.total_prompt_tokens, cached)
                             })
                             .map_err(|e| (StatusCode::BAD_REQUEST, e));
-                        let _ = sjob.reply_tx.send(res);
+                        deliver_cuda_reply(sjob.reply_tx, res, "score");
                     }
                     SidecarCmd::Embed(ejob) => {
-                        let _ = ejob.reply_tx.send(engine.embed_tokens_batch(&ejob.inputs));
+                        deliver_cuda_reply(ejob.reply_tx, engine.embed_tokens_batch(&ejob.inputs), "embed");
                     }
                 }
             }

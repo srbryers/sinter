@@ -509,6 +509,12 @@ const SYS_PREFIX_CACHE_SLOTS: usize = 16;
 const PERIODIC_PREFIX_CHECKPOINT_STRIDE: usize = 4096;
 
 #[derive(Debug, Clone)]
+pub struct AltModelSpec {
+    pub model_id: String,
+    pub model_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -546,6 +552,50 @@ pub struct ServerConfig {
     pub embed_model_dir: Option<PathBuf>,
     pub embed_model_id: Option<String>,
     pub media_backend: Option<crate::media::MediaBackendConfig>,
+    pub alt_models: Vec<AltModelSpec>,
+}
+
+struct RegisteredModel {
+    idx: usize,
+    model_id: String,
+    model_dir: PathBuf,
+    tokenizer: Arc<QwenTokenizer>,
+    chat_format: ChatFormat,
+    thinking_default: bool,
+    #[allow(dead_code)]
+    is_qwen_thinking_model: bool,
+    vision_capable: bool,
+    max_batch: usize,
+}
+
+fn match_registered_model_idx(models: &[RegisteredModel], req_model: Option<&str>) -> usize {
+    let Some(raw) = req_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let bare = lower.strip_prefix("sinter/").unwrap_or(&lower);
+    // 1. Exact case-insensitive match on full id or repo name after '/'
+    for m in models {
+        let mid = m.model_id.to_ascii_lowercase();
+        let mbare = mid.rsplit('/').next().unwrap_or(&mid);
+        if lower == mid || bare == mid || bare == mbare {
+            return m.idx;
+        }
+    }
+    // 2. Friendly alias match (e.g. "mistral5-nano" / "nemochonk" -> NemoChonk-Nano)
+    let is_mistral5_alias = bare.contains("mistral5")
+        || bare.contains("mistral-5")
+        || bare.contains("nemochonk");
+    if is_mistral5_alias {
+        for m in models {
+            let mid = m.model_id.to_ascii_lowercase();
+            if mid.contains("nemochonk") || mid.contains("mistral5") || mid.contains("mistral-5") {
+                return m.idx;
+            }
+        }
+    }
+    // 3. Fallback to primary model (index 0) for OpenAI clients sending arbitrary model names
+    0
 }
 
 struct StatusMetrics {
@@ -563,13 +613,16 @@ struct StatusMetrics {
     active_requests: AtomicUsize,
     max_batch: usize,
     idle_unload_secs: u64,
+    active_model_idx: AtomicUsize,
 }
 
 #[derive(Clone)]
 struct AppState {
     model_id: String,
+    models: Arc<Vec<RegisteredModel>>,
     chat_format: ChatFormat,
     thinking_default: bool,
+    #[allow(dead_code)]
     is_qwen_thinking_model: bool,
     default_speculative: bool,
     default_system_prompt: Option<String>,
@@ -595,7 +648,15 @@ struct AppState {
     metrics: Arc<StatusMetrics>,
 }
 
+impl AppState {
+    fn resolve_model(&self, req_model: Option<&str>) -> &RegisteredModel {
+        let idx = match_registered_model_idx(&self.models, req_model);
+        &self.models[idx]
+    }
+}
+
 struct GenerateJob {
+    model_idx: usize,
     prompt_tokens: Vec<u32>,
     images: Vec<Vec<u8>>,
     cache_breakpoints: Vec<usize>,
@@ -933,6 +994,7 @@ fn resolve_presence_penalty(
     server_default: Option<f32>,
     temperature: f32,
     _started_in_thinking: bool,
+    #[allow(dead_code)]
     is_qwen_thinking_model: bool,
 ) -> f32 {
     if let Some(p) = req_presence {
@@ -3159,7 +3221,7 @@ fn step_single_slot_quantum(
 
 fn spawn_gpu_worker(
     cfg: ServerConfig,
-    tokenizer: Arc<QwenTokenizer>,
+    models: Arc<Vec<RegisteredModel>>,
     metrics: Arc<StatusMetrics>,
 ) -> std_mpsc::Sender<WorkerCmd> {
     let (tx, rx) = std_mpsc::channel::<WorkerCmd>();
@@ -3168,6 +3230,7 @@ fn spawn_gpu_worker(
         .name("sinter-gpu-worker".into())
         .spawn(move || {
             let mut engine: Option<SinterEngine> = None;
+            let mut loaded_model_idx: usize = 0;
             let mut prefix_cache: VecDeque<(Arc<StateSnapshot>, bool)> =
                 VecDeque::with_capacity(PREFIX_CACHE_SLOTS + SYS_PREFIX_CACHE_SLOTS);
             let disk_cache = cfg
@@ -3177,21 +3240,26 @@ fn spawn_gpu_worker(
             let mut session_bank = SessionNgramBank::new();
             let mut last_active = Instant::now();
 
-            let load_model = |eng_slot: &mut Option<SinterEngine>, metrics: &StatusMetrics| -> Result<(), String> {
+            let load_model = |eng_slot: &mut Option<SinterEngine>,
+                              target_idx: usize,
+                              metrics: &StatusMetrics|
+             -> Result<(), String> {
                 if eng_slot.is_some() {
                     return Ok(());
                 }
+                let reg = &models[target_idx];
+                let is_primary = target_idx == 0;
                 objc2::rc::autoreleasepool(|_| {
                     let mode_label = if cfg.moe_3bit { "3-bit MoE (opt-in)" } else { "4-bit lossless" };
                     eprintln!(
                         "[sinter] Loading {} ({mode_label}) from {} ...",
-                        cfg.model_id,
-                        cfg.model_dir.display()
+                        reg.model_id,
+                        reg.model_dir.display()
                     );
                     let t0 = Instant::now();
-                    let (wrapped, wbytes, dev_name, backend, gpu_cores, ptgs, mtgs) = match detect_model_family(&cfg.model_dir)? {
+                    let (wrapped, wbytes, dev_name, backend, gpu_cores, ptgs, mtgs) = match detect_model_family(&reg.model_dir)? {
                         ModelFamily::HybridMoe(_) => {
-                            let mut eng = Qwen36Engine::load_with_kv_mode(&cfg.model_dir, cfg.max_seq, cfg.moe_3bit, cfg.kv_int8, cfg.kv_q4)?;
+                            let mut eng = Qwen36Engine::load_with_kv_mode(&reg.model_dir, cfg.max_seq, cfg.moe_3bit, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             eng.moe_budget = cfg.moe_budget;
                             if let Some(tgs) = cfg.tgs_override {
@@ -3206,20 +3274,22 @@ fn spawn_gpu_worker(
                                 eng.ctx.persistent_tgs = ut;
                                 eng.ctx.mtp_persistent_tgs = um;
                             }
-                            if let Some(mtp_dir) = &cfg.mtp_dir {
-                                match eng.load_mtp(mtp_dir) {
-                                    Ok(()) => {
-                                        let m = eng.mtp.as_ref().unwrap();
-                                        eprintln!(
-                                            "[sinter] Loaded official MTP draft head: {:.1} MB in {:.2}s",
-                                            m.weights.total_weight_bytes as f64 / 1e6,
-                                            m.weights.load_seconds
-                                        );
+                            if is_primary {
+                                if let Some(mtp_dir) = &cfg.mtp_dir {
+                                    match eng.load_mtp(mtp_dir) {
+                                        Ok(()) => {
+                                            let m = eng.mtp.as_ref().unwrap();
+                                            eprintln!(
+                                                "[sinter] Loaded official MTP draft head: {:.1} MB in {:.2}s",
+                                                m.weights.total_weight_bytes as f64 / 1e6,
+                                                m.weights.load_seconds
+                                            );
+                                        }
+                                        Err(e) if !cfg.mtp_explicit => {
+                                            eprintln!("[sinter] Skipping auto-discovered MTP draft head: {e}");
+                                        }
+                                        Err(e) => return Err(e),
                                     }
-                                    Err(e) if !cfg.mtp_explicit => {
-                                        eprintln!("[sinter] Skipping auto-discovered MTP draft head: {e}");
-                                    }
-                                    Err(e) => return Err(e),
                                 }
                             }
                             let wb = eng.total_weight_bytes();
@@ -3236,10 +3306,10 @@ fn spawn_gpu_worker(
                             let ctx = Metal4Context::new()?;
                             let mut eng = Qwen4Engine::new_with_loop(
                                 ctx,
-                                &cfg.model_dir,
+                                &reg.model_dir,
                                 q4cfg,
                                 cfg.max_seq,
-                                cfg.qwen4_loop.as_ref(),
+                                if is_primary { cfg.qwen4_loop.as_ref() } else { None },
                             )?;
                             eng.prefill_chunk =
                                 cfg.prefill_chunk.clamp(128, crate::qwen4::QWEN4_PREFILL_CHUNK);
@@ -3256,45 +3326,47 @@ fn spawn_gpu_worker(
                                 eng.ctx.persistent_tgs = (ut & !3).max(16);
                                 eng.ctx.mtp_persistent_tgs = um;
                             }
-                            if let Some(df_dir) = &cfg.dflash_dir {
-                                eng.attach_dflash2(df_dir)?;
-                                if cfg.dflash_full_head {
-                                    eng.set_dflash2_full_head(true);
-                                }
-                                let df = eng.dflash2.as_ref().unwrap();
-                                eprintln!(
-                                    "[sinter] Loaded DFlash2 block-diffusion drafter: {:.1} MB in {:.2}s (block={}, W={}, head={})",
-                                    df.total_weight_bytes as f64 / 1e6,
-                                    df.load_seconds,
-                                    df.cfg.block_size,
-                                    df.cfg.sliding_window,
-                                    if df.full_head { "full-248k" } else { "65k+512supp" },
-                                );
-                            } else if let Some(mtp_dir) = &cfg.mtp_dir {
-                                match eng.attach_mtp(mtp_dir) {
-                                    Ok(()) => {
-                                        let m = eng.mtp.as_ref().unwrap();
-                                        eprintln!(
-                                            "[sinter] Loaded official Qwen4 MTP draft head: {:.1} MB in {:.2}s",
-                                            m.weights.total_weight_bytes as f64 / 1e6,
-                                            m.weights.load_seconds
-                                        );
+                            if is_primary {
+                                if let Some(df_dir) = &cfg.dflash_dir {
+                                    eng.attach_dflash2(df_dir)?;
+                                    if cfg.dflash_full_head {
+                                        eng.set_dflash2_full_head(true);
                                     }
-                                    Err(e) if !cfg.mtp_explicit => {
-                                        eprintln!("[sinter] Skipping auto-discovered MTP draft head: {e}");
+                                    let df = eng.dflash2.as_ref().unwrap();
+                                    eprintln!(
+                                        "[sinter] Loaded DFlash2 block-diffusion drafter: {:.1} MB in {:.2}s (block={}, W={}, head={})",
+                                        df.total_weight_bytes as f64 / 1e6,
+                                        df.load_seconds,
+                                        df.cfg.block_size,
+                                        df.cfg.sliding_window,
+                                        if df.full_head { "full-248k" } else { "65k+512supp" },
+                                    );
+                                } else if let Some(mtp_dir) = &cfg.mtp_dir {
+                                    match eng.attach_mtp(mtp_dir) {
+                                        Ok(()) => {
+                                            let m = eng.mtp.as_ref().unwrap();
+                                            eprintln!(
+                                                "[sinter] Loaded official Qwen4 MTP draft head: {:.1} MB in {:.2}s",
+                                                m.weights.total_weight_bytes as f64 / 1e6,
+                                                m.weights.load_seconds
+                                            );
+                                        }
+                                        Err(e) if !cfg.mtp_explicit => {
+                                            eprintln!("[sinter] Skipping auto-discovered MTP draft head: {e}");
+                                        }
+                                        Err(e) => return Err(e),
                                     }
-                                    Err(e) => return Err(e),
                                 }
-                            }
-                            if !cfg.no_vision {
-                                if let Some(ref vpath) = cfg.vision_dir {
-                                    eng.attach_vision(vpath)?;
-                                } else if let Some(vpath) = crate::vision::discover_qwen4_vision_path(&cfg.model_dir) {
-                                    if let Err(e) = eng.attach_vision(&vpath) {
-                                        eprintln!(
-                                            "[sinter] Skipping auto-discovered Qwen4 Vision tower {}: {e}",
-                                            vpath.display()
-                                        );
+                                if !cfg.no_vision {
+                                    if let Some(ref vpath) = cfg.vision_dir {
+                                        eng.attach_vision(vpath)?;
+                                    } else if let Some(vpath) = crate::vision::discover_qwen4_vision_path(&reg.model_dir) {
+                                        if let Err(e) = eng.attach_vision(&vpath) {
+                                            eprintln!(
+                                                "[sinter] Skipping auto-discovered Qwen4 Vision tower {}: {e}",
+                                                vpath.display()
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3310,7 +3382,7 @@ fn spawn_gpu_worker(
                             (SinterEngine::Qwen4(eng), wb, dev, bk, gc, pt, mt)
                         }
                         ModelFamily::StandardMoe(_) => {
-                            let mut eng = MoeEngine::load_with_kv_mode(&cfg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
+                            let mut eng = MoeEngine::load_with_kv_mode(&reg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -3329,7 +3401,7 @@ fn spawn_gpu_worker(
                             (SinterEngine::StandardMoe(eng), wb, dev, bk, gc, pt, 0)
                         }
                         ModelFamily::Dense(_) => {
-                            let mut eng = DenseEngine::load_with_kv_mode(&cfg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
+                            let mut eng = DenseEngine::load_with_kv_mode(&reg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -3348,16 +3420,21 @@ fn spawn_gpu_worker(
                             (SinterEngine::Dense(eng), wb, dev, bk, gc, pt, 0)
                         }
                         ModelFamily::NemoChonk(_) => {
-                            let eng = NemoChonkEngine::load(&cfg.model_dir, cfg.max_seq)?;
+                            // Cap flat KV + indexer cache to 32k tokens (~335 MB/slot) so NemoChonk
+                            // stays ~58.4 GB even when the primary Qwen4 server sets --max-seq 1048576.
+                            let nc_max_seq = cfg.max_seq.min(32_768);
+                            let eng = NemoChonkEngine::load(&reg.model_dir, nc_max_seq)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary());
                             let wb = eng.total_weight_bytes;
                             let dev = eng.ctx.summary().name;
                             let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
+                            metrics.vision_loaded.store(false, Ordering::Relaxed);
                             (SinterEngine::NemoChonk(eng), wb, dev, bk, gc, pt, 0)
                         }
                     };
+                    metrics.active_model_idx.store(target_idx, Ordering::Relaxed);
                     metrics.metal3_backend.store(backend.is_metal3(), Ordering::Relaxed);
                     eprintln!(
                         "[sinter] Ready: {:.3} GB weights loaded in {:.2}s on {} | Backend: {} ({} GPU cores, {}/{} TGs, moe_budget={}, phys {:.2} GB)",
@@ -3441,7 +3518,7 @@ fn spawn_gpu_worker(
             };
 
             if !cfg.lazy_load {
-                if let Err(e) = load_model(&mut engine, &metrics) {
+                if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
                     eprintln!("[sinter] Initial model load failed: {e}");
                     metrics.load_failed.store(true, Ordering::Release);
                 }
@@ -3480,7 +3557,7 @@ fn spawn_gpu_worker(
                         let res = if already_loaded {
                             Ok((true, 0u64))
                         } else {
-                            load_model(&mut engine, &metrics)
+                            load_model(&mut engine, loaded_model_idx, &metrics)
                                 .map(|()| (false, t0.elapsed().as_millis() as u64))
                         };
                         last_active = Instant::now();
@@ -3516,7 +3593,7 @@ fn spawn_gpu_worker(
                             let res = if already_loaded {
                                 Ok((true, 0u64))
                             } else {
-                                load_model(&mut engine, &metrics)
+                                load_model(&mut engine, loaded_model_idx, &metrics)
                                     .map(|()| (false, t0.elapsed().as_millis() as u64))
                             };
                             last_active = Instant::now();
@@ -3619,7 +3696,7 @@ fn spawn_gpu_worker(
                         let Some(sjob) = pending_scores.pop_front() else {
                             break;
                         };
-                        if let Err(e) = load_model(&mut engine, &metrics) {
+                        if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
                             deliver_reply(sjob.reply_tx, Err(e), "score");
                             continue;
                         }
@@ -3630,7 +3707,7 @@ fn spawn_gpu_worker(
                             &sjob,
                             eng,
                             &mut prefix_cache,
-                            &tokenizer,
+                            &models[loaded_model_idx].tokenizer,
                             &metrics,
                         );
                         deliver_reply(sjob.reply_tx, res, "score");
@@ -3644,7 +3721,7 @@ fn spawn_gpu_worker(
                         let Some(ejob) = pending_embeds.pop_front() else {
                             break;
                         };
-                        if let Err(e) = load_model(&mut engine, &metrics) {
+                        if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
                             deliver_reply(ejob.reply_tx, Err(e), "embed");
                             continue;
                         }
@@ -3659,15 +3736,20 @@ fn spawn_gpu_worker(
                         deliver_reply(ejob.reply_tx, res, "embed");
                     }
 
-                    // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0)
+                    // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0,
+                    // and requests targeting a different registered model wait for active slots to drain before hot-swapping).
                     while active.len() + prefilling.len() < max_batch {
+                        let cur_max_batch = models[loaded_model_idx].max_batch.min(max_batch);
+                        if active.len() + prefilling.len() >= cur_max_batch {
+                            break;
+                        }
                         if active.iter().any(|s| !s.job.images.is_empty())
                             || prefilling.iter().any(|p| !p.job.images.is_empty())
                         {
                             break;
                         }
                         if (!active.is_empty() || !prefilling.is_empty())
-                            && pending_jobs.front().is_some_and(|j| !j.images.is_empty())
+                            && pending_jobs.front().is_some_and(|j| !j.images.is_empty() || j.model_idx != loaded_model_idx)
                         {
                             break;
                         }
@@ -3677,24 +3759,35 @@ fn spawn_gpu_worker(
                         if job.event_tx.is_closed() {
                             continue;
                         }
-                        if let Err(e) = load_model(&mut engine, &metrics) {
+                        if job.model_idx != loaded_model_idx {
+                            eprintln!(
+                                "[sinter] Switching active model: {} -> {}",
+                                models[loaded_model_idx].model_id,
+                                models[job.model_idx].model_id
+                            );
+                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                            loaded_model_idx = job.model_idx;
+                        }
+                        if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
                             emit_gen_event(&job.event_tx, GenEvent::Error(e));
                             continue;
                         }
-                        let Some(slot_id) = pick_free_slot(&active, &prefilling, max_batch) else {
+                        let slot_cap = models[loaded_model_idx].max_batch.min(max_batch);
+                        let Some(slot_id) = pick_free_slot(&active, &prefilling, slot_cap) else {
                             pending_jobs.push_front(job);
                             break;
                         };
                         let eng = engine.as_mut().unwrap();
+                        let active_reg = &models[loaded_model_idx];
                         match begin_job_into_slot(
                             slot_id,
                             job,
                             eng,
                             &mut prefix_cache,
                             disk_cache.as_ref(),
-                            &cfg.model_id,
+                            &active_reg.model_id,
                             &mut session_bank,
-                            &tokenizer,
+                            &active_reg.tokenizer,
                             &metrics,
                             cfg.prefill_chunk,
                         ) {
@@ -3764,6 +3857,7 @@ fn spawn_gpu_worker(
                     }
 
                     let eng = engine.as_mut().unwrap();
+                    let tokenizer = &models[loaded_model_idx].tokenizer;
                     let eos_ids = eng.eos_token_ids().to_vec();
 
                     if !active.is_empty() {
@@ -4201,12 +4295,13 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
     } else {
         "sinter-metal4"
     };
+    let active_idx = st.metrics.active_model_idx.load(Ordering::Relaxed).min(st.models.len().saturating_sub(1));
     (
         code,
         Json(HealthResponse {
             status,
             engine: engine_tag,
-            model: st.model_id.clone(),
+            model: st.models[active_idx].model_id.clone(),
             loaded: st.metrics.loaded.load(Ordering::Relaxed),
             vision: st.metrics.vision_loaded.load(Ordering::Relaxed),
             weight_bytes: st.metrics.weight_bytes.load(Ordering::Relaxed),
@@ -4342,6 +4437,30 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         if let Some(sinter_obj) = body.pointer_mut("/data/0/sinter").and_then(Value::as_object_mut) {
             sinter_obj.insert("supports_media_handoff".to_string(), Value::Bool(true));
             sinter_obj.insert("media_models".to_string(), json!(media_models));
+        }
+    }
+    if st.models.len() > 1 {
+        let active_idx = st.metrics.active_model_idx.load(Ordering::Relaxed);
+        if let Some(arr) = body.get_mut("data").and_then(Value::as_array_mut) {
+            for m in st.models.iter().skip(1) {
+                arr.push(json!({
+                    "id": m.model_id,
+                    "object": "model",
+                    "created": now_unix_secs(),
+                    "owned_by": "sinter",
+                    "sinter": {
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "metal_backend": metal_backend.as_str(),
+                        "max_batch": m.max_batch,
+                        "loaded": loaded && active_idx == m.idx,
+                        "supports_vision": m.vision_capable,
+                        "supports_thinking_budget": true,
+                        "supports_reasoning_effort": true,
+                        "supports_responses_api": true,
+                        "hot_swap": true
+                    }
+                }));
+            }
         }
     }
     Json(body)
@@ -4951,6 +5070,7 @@ async fn handle_chat_completions(
     State(st): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    let reg = st.resolve_model(req.model.as_deref());
     let effort_str = req.reasoning_effort.as_deref().or_else(|| {
         req.reasoning
             .as_ref()
@@ -4964,7 +5084,7 @@ async fn handle_chat_completions(
         .and_then(|k| k.enable_thinking)
         .or(req.enable_thinking)
         .or(effort_enable_thinking)
-        .unwrap_or(st.thinking_default);
+        .unwrap_or(reg.thinking_default);
     let preserve_thinking = req
         .chat_template_kwargs
         .as_ref()
@@ -5012,19 +5132,19 @@ async fn handle_chat_completions(
         Ok(imgs) => imgs,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
     };
-    let formatted = match apply_chat_template(st.chat_format, &messages, req.tools.as_deref(), &tpl_opts) {
+    let formatted = match apply_chat_template(reg.chat_format, &messages, req.tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
     };
-    let prompt_tokens = match if st.chat_format == ChatFormat::Llama3 {
-        st.tokenizer.encode_no_special(&formatted)
+    let prompt_tokens = match if reg.chat_format == ChatFormat::Llama3 {
+        reg.tokenizer.encode_no_special(&formatted)
     } else {
-        st.tokenizer.encode(&formatted)
+        reg.tokenizer.encode(&formatted)
     } {
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
     };
-    let started_in_thinking = if !matches!(st.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
+    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
         false
     } else if continue_final_message && last_is_assistant {
         let last_txt = messages
@@ -5043,8 +5163,8 @@ async fn handle_chat_completions(
     //     e.g. Mahi's stable prefix ahead of per-turn ranked recall slices).
     //  2) Automatic system-prompt boundary when message 0 is `system` (>= 64 tokens).
     let cache_breakpoints = compute_cache_breakpoints(
-        st.chat_format,
-        &st.tokenizer,
+        reg.chat_format,
+        &reg.tokenizer,
         &messages,
         req.tools.as_deref(),
         &prompt_tokens,
@@ -5052,7 +5172,7 @@ async fn handle_chat_completions(
         preserve_thinking,
     );
 
-    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let model_name = req.model.unwrap_or_else(|| reg.model_id.clone());
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048);
     let thinking_budget = clamp_thinking_budget_for_max_tokens(
         resolve_thinking_budget(
@@ -5074,7 +5194,7 @@ async fn handle_chat_completions(
         st.default_presence_penalty,
         temperature,
         started_in_thinking,
-        st.is_qwen_thinking_model,
+        reg.is_qwen_thinking_model,
     );
     let frequency_penalty = resolve_frequency_penalty(
         req.frequency_penalty,
@@ -5113,6 +5233,7 @@ async fn handle_chat_completions(
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
+        model_idx: reg.idx,
         prompt_tokens,
         images,
         cache_breakpoints,
@@ -5485,6 +5606,7 @@ async fn handle_completions(
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
+        model_idx: st.resolve_model(Some(&model_name)).idx,
         prompt_tokens,
         images: Vec::new(),
         cache_breakpoints: Vec::new(),
@@ -5658,6 +5780,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         active_requests: AtomicUsize::new(0),
         max_batch,
         idle_unload_secs: cfg.idle_unload_secs,
+        active_model_idx: AtomicUsize::new(0),
     });
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
@@ -5700,10 +5823,53 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     };
     let device_profile = cfg.device_profile.clone();
     let media_backend = cfg.media_backend.clone();
-    let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
+    let mut models_vec: Vec<RegisteredModel> = Vec::with_capacity(1 + cfg.alt_models.len());
+    models_vec.push(RegisteredModel {
+        idx: 0,
+        model_id: cfg.model_id.clone(),
+        model_dir: cfg.model_dir.clone(),
+        tokenizer: tokenizer.clone(),
+        chat_format,
+        thinking_default,
+        is_qwen_thinking_model,
+        vision_capable,
+        max_batch,
+    });
+    for alt in &cfg.alt_models {
+        let alt_tok = Arc::new(QwenTokenizer::load(&alt.model_dir)?);
+        let alt_cf = detect_chat_format(&alt.model_dir);
+        let alt_td = detect_thinking_default(&alt.model_dir, alt_cf);
+        let alt_qwen = matches!(
+            detect_model_family(&alt.model_dir),
+            Ok(ModelFamily::Qwen4Moe(_) | ModelFamily::HybridMoe(_))
+        );
+        let alt_vis = !cfg.no_vision
+            && crate::vision::discover_qwen4_vision_path(&alt.model_dir).is_some();
+        let alt_mb = cfg.max_batch.clamp(1, max_supported_batch_for_dir(&alt.model_dir));
+        let idx = models_vec.len();
+        eprintln!(
+            "[sinter] Registered alt model #{idx}: {} ({})",
+            alt.model_id,
+            alt.model_dir.display()
+        );
+        models_vec.push(RegisteredModel {
+            idx,
+            model_id: alt.model_id.clone(),
+            model_dir: alt.model_dir.clone(),
+            tokenizer: alt_tok,
+            chat_format: alt_cf,
+            thinking_default: alt_td,
+            is_qwen_thinking_model: alt_qwen,
+            vision_capable: alt_vis,
+            max_batch: alt_mb,
+        });
+    }
+    let models = Arc::new(models_vec);
+    let worker_tx = spawn_gpu_worker(cfg, models.clone(), metrics.clone());
 
     let state = AppState {
         model_id: model_id.clone(),
+        models,
         chat_format,
         thinking_default,
         is_qwen_thinking_model,
@@ -6968,7 +7134,8 @@ async fn handle_anthropic_messages(
                 .into_response();
         }
     };
-    let formatted = match apply_chat_template(st.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
+    let reg = st.resolve_model(req.model.as_deref());
+    let formatted = match apply_chat_template(reg.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -6978,10 +7145,10 @@ async fn handle_anthropic_messages(
                 .into_response();
         }
     };
-    let prompt_tokens = match if st.chat_format == ChatFormat::Llama3 {
-        st.tokenizer.encode_no_special(&formatted)
+    let prompt_tokens = match if reg.chat_format == ChatFormat::Llama3 {
+        reg.tokenizer.encode_no_special(&formatted)
     } else {
-        st.tokenizer.encode(&formatted)
+        reg.tokenizer.encode(&formatted)
     } {
         Ok(ids) => ids,
         Err(e) => {
@@ -6993,7 +7160,7 @@ async fn handle_anthropic_messages(
         }
     };
     let input_tok_count = prompt_tokens.len();
-    let started_in_thinking = if !matches!(st.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
+    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
         false
     } else if last_is_assistant {
         let last_txt = chat_msgs
@@ -7008,8 +7175,8 @@ async fn handle_anthropic_messages(
     };
 
     let cache_breakpoints = compute_cache_breakpoints(
-        st.chat_format,
-        &st.tokenizer,
+        reg.chat_format,
+        &reg.tokenizer,
         &chat_msgs,
         openai_tools.as_deref(),
         &prompt_tokens,
@@ -7017,7 +7184,7 @@ async fn handle_anthropic_messages(
         false,
     );
 
-    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let model_name = req.model.unwrap_or_else(|| reg.model_id.clone());
     let max_tokens = req.max_tokens.unwrap_or(4096);
     let thinking_budget = clamp_thinking_budget_for_max_tokens(
         resolve_thinking_budget(
@@ -7040,7 +7207,7 @@ async fn handle_anthropic_messages(
         st.default_presence_penalty,
         temperature,
         started_in_thinking,
-        st.is_qwen_thinking_model,
+        reg.is_qwen_thinking_model,
     );
     let frequency_penalty = resolve_frequency_penalty(
         None,
@@ -7061,6 +7228,7 @@ async fn handle_anthropic_messages(
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
+        model_idx: reg.idx,
         prompt_tokens,
         images,
         cache_breakpoints,
@@ -7809,8 +7977,9 @@ async fn handle_openai_responses(
                 .into_response();
         }
     };
+    let reg = st.resolve_model(req.model.as_deref());
     let formatted = match apply_chat_template(
-        st.chat_format,
+        reg.chat_format,
         &messages,
         openai_tools.as_deref(),
         &tpl_opts,
@@ -7821,10 +7990,10 @@ async fn handle_openai_responses(
                 .into_response();
         }
     };
-    let prompt_tokens = match if st.chat_format == ChatFormat::Llama3 {
-        st.tokenizer.encode_no_special(&formatted)
+    let prompt_tokens = match if reg.chat_format == ChatFormat::Llama3 {
+        reg.tokenizer.encode_no_special(&formatted)
     } else {
-        st.tokenizer.encode(&formatted)
+        reg.tokenizer.encode(&formatted)
     } {
         Ok(ids) => ids,
         Err(e) => {
@@ -7836,10 +8005,10 @@ async fn handle_openai_responses(
         }
     };
 
-    let started_in_thinking = matches!(st.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) && enable_thinking;
+    let started_in_thinking = matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) && enable_thinking;
     let cache_breakpoints = compute_cache_breakpoints(
-        st.chat_format,
-        &st.tokenizer,
+        reg.chat_format,
+        &reg.tokenizer,
         &messages,
         openai_tools.as_deref(),
         &prompt_tokens,
@@ -7847,7 +8016,7 @@ async fn handle_openai_responses(
         preserve_thinking,
     );
 
-    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let model_name = req.model.unwrap_or_else(|| reg.model_id.clone());
     let max_tokens = req.max_output_tokens.or(req.max_tokens).unwrap_or(2048);
     let thinking_budget = clamp_thinking_budget_for_max_tokens(
         resolve_thinking_budget(
@@ -7869,7 +8038,7 @@ async fn handle_openai_responses(
         st.default_presence_penalty,
         temperature,
         started_in_thinking,
-        st.is_qwen_thinking_model,
+        reg.is_qwen_thinking_model,
     );
     let frequency_penalty = resolve_frequency_penalty(
         req.frequency_penalty,
@@ -7903,6 +8072,7 @@ async fn handle_openai_responses(
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let job = GenerateJob {
+        model_idx: reg.idx,
         prompt_tokens,
         images,
         cache_breakpoints,

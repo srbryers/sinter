@@ -977,6 +977,32 @@ fn main() {
                 .unwrap_or_else(|| PathBuf::from("/Volumes/Vault/media/generated"));
             media::MediaBackendConfig { base_url, out_dir }
         });
+        let mut alt_models: Vec<server::AltModelSpec> = Vec::new();
+        for w in args.windows(2) {
+            if w[0] == "--alt-model" {
+                let raw = w[1].trim();
+                let (alt_id, alt_spec) = if let Some((id, spec)) = raw.split_once('=') {
+                    (id.trim().to_string(), spec.trim().to_string())
+                } else {
+                    (raw.to_string(), raw.to_string())
+                };
+                let alt_dir = {
+                    let p = PathBuf::from(&alt_spec);
+                    if p.exists() {
+                        p
+                    } else {
+                        download::resolve_or_download_model(&alt_spec).unwrap_or_else(|e| {
+                            eprintln!("Error resolving --alt-model `{alt_spec}`: {e}");
+                            std::process::exit(1);
+                        })
+                    }
+                };
+                alt_models.push(server::AltModelSpec {
+                    model_id: alt_id,
+                    model_dir: alt_dir,
+                });
+            }
+        }
         let cfg = server::ServerConfig {
             host,
             port,
@@ -1014,6 +1040,7 @@ fn main() {
             embed_model_dir,
             embed_model_id,
             media_backend,
+            alt_models,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");

@@ -1,0 +1,253 @@
+// Formal specification of a Landing Page's Async Rust/WASM Compute Worker RPC Queue.
+//
+// Proves across every interleaving of user edits, request coalescing, worker execution,
+// and out-of-order / stale response arrival:
+// 1. `no_stale_result_applied`: an older generation's result NEVER overwrites newer input.
+// 2. `in_flight_bounded`: at most 1 job runs in the worker and at most 1 coalesced job waits.
+// 3. `monotonic_applied_generation`: applied results advance monotonically in generation order.
+// 4. `applied_never_exceeds_submitted`: UI never claims to render a future generation.
+// 5. `eventually_settles`: under weak fairness, once input stops, the latest generation applies.
+
+const MAX_GEN: Int;
+const ALLOW_STALE_APPLY: Bool;
+const ALLOW_OVERFLOW_QUEUE: Bool;
+
+fn valid_config() -> Bool {
+    MAX_GEN >= 1
+}
+
+type Gen = 0..=MAX_GEN;
+
+struct State {
+    latest_gen: Gen,
+    worker_busy: Bool,
+    in_flight_gen: Gen,
+    queued_gen: Option<Gen>,
+    applied_gen: Gen,
+    dropped_stale_count: 0..=MAX_GEN,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            latest_gen: 0,
+            worker_busy: false,
+            in_flight_gen: 0,
+            queued_gen: None,
+            applied_gen: 0,
+            dropped_stale_count: 0,
+        }
+    }
+
+    // User edits input or switches preset; bumps generation and either dispatches immediately
+    // or coalesces into the single pending slot while the worker is busy.
+    action submit(self) -> State {
+        require self.latest_gen < MAX_GEN;
+        let next_gen = self.latest_gen + 1;
+        if !self.worker_busy {
+            Self {
+                ..self,
+                latest_gen: next_gen,
+                worker_busy: true,
+                in_flight_gen: next_gen,
+                queued_gen: None,
+            }
+        } else {
+            Self {
+                ..self,
+                latest_gen: next_gen,
+                queued_gen: Some(next_gen),
+            }
+        }
+    }
+
+    // Worker finishes the in-flight generation and posts back to main thread.
+    // If a newer generation was queued, the stale result is dropped and the queued latest
+    // generation immediately starts in the worker (coalescing all intermediate edits).
+    action worker_complete(self) -> State {
+        require self.worker_busy;
+        let finished_gen = self.in_flight_gen;
+        let is_stale = finished_gen < self.latest_gen;
+        let next_applied = if is_stale && !ALLOW_STALE_APPLY {
+            self.applied_gen
+        } else {
+            finished_gen
+        };
+        let next_dropped = if is_stale && !ALLOW_STALE_APPLY && self.dropped_stale_count < MAX_GEN {
+            self.dropped_stale_count + 1
+        } else {
+            self.dropped_stale_count
+        };
+        match self.queued_gen {
+            Some(q) => Self {
+                ..self,
+                worker_busy: true,
+                in_flight_gen: q,
+                queued_gen: None,
+                applied_gen: next_applied,
+                dropped_stale_count: next_dropped,
+            },
+            None => Self {
+                ..self,
+                worker_busy: false,
+                applied_gen: next_applied,
+                dropped_stale_count: next_dropped,
+            },
+        }
+    }
+
+    // Bug-injection action only active in mutation test (`ALLOW_OVERFLOW_QUEUE = true`).
+    action buggy_double_dispatch(self) -> State {
+        require ALLOW_OVERFLOW_QUEUE;
+        require self.worker_busy;
+        require self.latest_gen < MAX_GEN;
+        let next_gen = self.latest_gen + 1;
+        Self {
+            ..self,
+            latest_gen: next_gen,
+            // Bug: overwrites in_flight_gen without finishing previous job and leaves queued_gen stale
+            in_flight_gen: next_gen,
+            queued_gen: Some(self.in_flight_gen),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.submit(),
+            self.worker_complete(),
+            self.buggy_double_dispatch(),
+        }
+    }
+
+    // Invariant 1: Applied generation never exceeds the latest submitted generation.
+    fn applied_never_exceeds_submitted(self) -> Bool {
+        self.applied_gen <= self.latest_gen
+    }
+
+    // Invariant 2: A stale generation is never applied while a newer generation is still pending.
+    fn no_stale_result_applied(self) -> Bool {
+        (!self.worker_busy && self.queued_gen == None) ==> (self.applied_gen == self.latest_gen)
+    }
+
+    // Invariant 3: Queued generation (if present) is strictly newer than in-flight generation.
+    fn queue_is_strictly_newer(self) -> Bool {
+        match self.queued_gen {
+            Some(q) => self.worker_busy && q > self.in_flight_gen && q <= self.latest_gen,
+            None => true,
+        }
+    }
+
+    // Invariant 4: No stale write happens even mid-flight: if applied_gen > 0 and worker is busy
+    // with a newer queued job, applied_gen can never equal an older finished job that superseded
+    // a newer applied result (paired with step property below).
+    fn idle_means_settled(self) -> Bool {
+        !self.worker_busy ==> (self.queued_gen == None && self.applied_gen == self.latest_gen)
+    }
+
+    // Inductive strengthening invariant for unbounded Z3 SMT proof over all MAX_GEN >= 1:
+    // links latest_gen, in_flight_gen, queued_gen, and dropped_stale_count across every transition.
+    fn inductive_queue_discipline(self) -> Bool {
+        self.latest_gen >= 0
+            && self.latest_gen <= MAX_GEN
+            && self.applied_gen >= 0
+            && self.applied_gen <= self.latest_gen
+            && self.in_flight_gen >= 0
+            && self.in_flight_gen <= self.latest_gen
+            && self.dropped_stale_count >= 0
+            && self.dropped_stale_count <= MAX_GEN
+            && (self.worker_busy && self.queued_gen == None ==> self.in_flight_gen == self.latest_gen)
+            && match self.queued_gen {
+                Some(q) => self.worker_busy && q == self.latest_gen && q > self.in_flight_gen,
+                None => true,
+            }
+    }
+
+    // Step property: Applied generation never decreases and never adopts a stale generation
+    // when a newer generation has already been submitted.
+    fn monotonic_and_non_stale_apply(self, next: State) -> Bool {
+        next.applied_gen >= self.applied_gen
+            && (next.applied_gen != self.applied_gen ==> next.applied_gen == next.latest_gen)
+    }
+
+    // Temporal liveness: whenever the system has pending work, it eventually settles on latest_gen.
+    fn eventually_settles() -> Temporal {
+        leads_to(
+            |s: State| s.worker_busy,
+            |s: State| !s.worker_busy && s.applied_gen == s.latest_gen,
+        )
+    }
+}
+
+model safety_and_liveness {
+    const MAX_GEN = 4;
+    const ALLOW_STALE_APPLY = false;
+    const ALLOW_OVERFLOW_QUEUE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::applied_never_exceeds_submitted,
+        State::no_stale_result_applied,
+        State::queue_is_strictly_newer,
+        State::idle_means_settled,
+    ];
+    step_properties = [State::monotonic_and_non_stale_apply];
+    properties = [State::eventually_settles];
+    fairness = [weakly_fair(State::worker_complete)];
+    deadlock = false;
+}
+
+model trace_runtime {
+    const MAX_GEN = 24;
+    const ALLOW_STALE_APPLY = false;
+    const ALLOW_OVERFLOW_QUEUE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::applied_never_exceeds_submitted,
+        State::no_stale_result_applied,
+        State::queue_is_strictly_newer,
+        State::idle_means_settled,
+    ];
+    step_properties = [State::monotonic_and_non_stale_apply];
+    deadlock = false;
+}
+
+model canfail_stale_apply {
+    const MAX_GEN = 3;
+    const ALLOW_STALE_APPLY = true;
+    const ALLOW_OVERFLOW_QUEUE = false;
+    init = State::init;
+    next = State::next;
+    step_properties = [State::monotonic_and_non_stale_apply];
+    deadlock = false;
+    expect = step_property;
+}
+
+model canfail_queue_order {
+    const MAX_GEN = 3;
+    const ALLOW_STALE_APPLY = false;
+    const ALLOW_OVERFLOW_QUEUE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::queue_is_strictly_newer];
+    deadlock = false;
+    expect = invariant;
+}
+
+// Unbounded SMT induction proof over ALL MAX_GEN >= 1
+model unbounded_worker_rpc_queue_proof {
+    const ALLOW_STALE_APPLY = false;
+    const ALLOW_OVERFLOW_QUEUE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::applied_never_exceeds_submitted,
+        State::no_stale_result_applied,
+        State::queue_is_strictly_newer,
+        State::idle_means_settled,
+        State::inductive_queue_discipline,
+    ];
+    step_properties = [State::monotonic_and_non_stale_apply];
+    deadlock = false;
+}

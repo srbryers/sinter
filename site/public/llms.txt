@@ -1,0 +1,19 @@
+# Sinter
+> Pure Rust + hand-fused persistent GPU megakernel LLM inference engine for Apple Silicon (Metal 4) and NVIDIA GPUs (CUDA). Apache-2.0 open source.
+
+- Canonical Site: https://sinter.showerthoughts.dev/
+- Studio Hub: https://showerthoughts.dev/
+- Build Log: https://showerthoughts.dev/writing/sinter-rust-metal-inference/
+- Repository: https://github.com/srbryers/sinter
+- Latest Release: v0.34.0 (https://github.com/srbryers/sinter/releases/tag/v0.34.0)
+
+## Install
+- macOS / Linux (NVIDIA CUDA): `curl -fsSL https://raw.githubusercontent.com/srbryers/sinter/main/scripts/install.sh | sh`
+- Homebrew (macOS Apple Silicon): `brew install srbryers/tap/sinter`
+
+## Key Capabilities
+- Persistent Metal 4 and CUDA NVRTC megakernels with 100% lossless greedy parity.
+- OpenAI Chat (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`), Embeddings (`/v1/embeddings`), Tree-Masked Reranker (`/v1/score`), Ranked Recall Compaction (`/v1/compact`), Image Generation (`/v1/images/generations`), and Video Generation (`/v1/videos/generations`).
+- Single-GPU memory handoff and co-residency: keeps Qwen4 + image models co-resident on 64 GB+ hosts and cleanly releases video weights with immediate Metal 4 buffer teardown before text reloads.
+- Dedicated `--judge-model` and `--embed-model` Dense sidecar workers alongside primary MoE/Hybrid models.
+- Enforced compaction negative constraints wired directly into streaming `ToolCallGuard`.

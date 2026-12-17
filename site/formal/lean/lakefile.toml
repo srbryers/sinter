@@ -1,0 +1,5 @@
+name = "SinterCompaction"
+defaultTargets = ["SinterCompaction"]
+
+[[lean_lib]]
+name = "SinterCompaction"

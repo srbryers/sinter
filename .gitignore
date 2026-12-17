@@ -6,3 +6,7 @@ target/
 phase0_results.json
 parity_and_bench.json
 bench_results.json
+site/node_modules/
+site/dist/
+site/formal/lean/.lake/
+site/wasm/target/

@@ -1,0 +1,25 @@
+{
+  "name": "sinter-site",
+  "version": "0.34.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm:build": "cd wasm && CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/sinter-wasm-target} wasm-pack build --target web --out-dir ../src/wasm-pkg --release",
+    "dev": "vite --port 9960 --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 9960 --host 127.0.0.1",
+    "verify:formal": "spock test specs/ && spock prove specs/canvas_lifecycle_and_scroll.spock --model unbounded_canvas_lifecycle_proof && spock prove specs/worker_rpc_queue.spock --model unbounded_worker_rpc_queue_proof && spock prove specs/pipeline_mode.spock --model unbounded_pipeline_mode_proof && (cd formal/lean && lake build)",
+    "verify:site": "node scripts/verify-site.mjs",
+    "verify:site:canfail": "node scripts/verify-site.mjs --canfail",
+    "verify": "npm run verify:formal && npm run build && npm run verify:site"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1"
+  }
+}

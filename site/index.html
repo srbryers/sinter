@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sinter — Fast, exact local AI inference</title>
+    <meta
+      name="description"
+      content="One Rust binary for local language, vision, image, and video models on Apple Silicon and NVIDIA GPUs. Exact greedy parity, 35% less GPU memory, automatic single-GPU handoff."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Sinter — Fast, exact local AI inference" />
+    <meta
+      property="og:description"
+      content="Single Rust binary for Apple Silicon and NVIDIA GPUs. Up to 362 tok/s on Qwen4-35B-A3B, unified text/image/video GPU handoff, exact greedy parity, and 35% less GPU memory."
+    />
+    <meta property="og:url" content="https://sinter.showerthoughts.dev/" />
+    <meta property="og:image" content="https://sinter.showerthoughts.dev/art/sinter-monolith.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://sinter.showerthoughts.dev/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/src/styles/foundation.css" />
+    <link rel="stylesheet" href="/src/styles/sinter.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <div class="brand-group">
+          <a class="brand-link" href="/" aria-label="Sinter home">
+            <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+              <rect width="24" height="24" rx="5" fill="currentColor" opacity="0.10" />
+              <rect x="4" y="6.5" width="16" height="3.5" rx="1" fill="currentColor" />
+              <rect x="4" y="14" width="16" height="3.5" rx="1" fill="var(--accent)" />
+            </svg>
+            <span>sinter</span>
+          </a>
+          <span class="brand-sep" aria-hidden="true">/</span>
+          <a class="studio-link" href="https://showerthoughts.dev" rel="noopener">Shower Thoughts</a>
+        </div>
+
+        <nav class="header-nav" aria-label="Primary">
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="/demo/">Playground</a>
+          <a href="https://github.com/srbryers/sinter" target="_blank" rel="noopener">GitHub</a>
+          <button type="button" class="theme-toggle interactive" id="theme-toggle" aria-label="Toggle color theme">
+            Dark
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="wrap">
+          <div class="hero-split">
+            <div>
+              <div class="hero-kicker">Apple Silicon · NVIDIA CUDA · Apache-2.0</div>
+              <h1>Run local models at cloud speed.</h1>
+              <p class="hero-sub">
+                A single Rust binary serving language, vision, image, and video models on one port.
+                One fused GPU pass, exact greedy parity, and 35% less memory with zero Python runtime.
+              </p>
+
+              <div class="install-bar" aria-label="Install Sinter">
+                <div class="bar-top">
+                  <div class="seg-group" role="tablist" aria-label="Install method">
+                    <button
+                      type="button"
+                      class="seg-btn interactive"
+                      role="tab"
+                      aria-selected="true"
+                      data-install-tab="curl"
+                    >Install</button>
+                    <button
+                      type="button"
+                      class="seg-btn interactive"
+                      role="tab"
+                      aria-selected="false"
+                      data-install-tab="brew"
+                    >Homebrew</button>
+                    <button
+                      type="button"
+                      class="seg-btn interactive"
+                      role="tab"
+                      aria-selected="false"
+                      data-install-tab="serve"
+                    >Serve</button>
+                  </div>
+                  <button type="button" class="copy-btn interactive" id="install-copy-btn">Copy</button>
+                </div>
+                <div class="install-cmd-row">
+                  <pre class="install-cmd" id="install-cmd">curl -fsSL https://raw.githubusercontent.com/srbryers/sinter/main/scripts/install.sh | sh</pre>
+                </div>
+              </div>
+
+              <div class="hero-links">
+                <a class="link-primary interactive" href="/demo/">Try compaction playground</a>
+                <a class="link-quiet" href="https://showerthoughts.dev/writing/sinter-rust-metal-inference/" rel="noopener">
+                  Read the build log
+                </a>
+                <a class="link-quiet" href="https://github.com/srbryers/sinter/releases" target="_blank" rel="noopener">
+                  Releases
+                </a>
+              </div>
+            </div>
+
+            <div class="hero-art-plate">
+              <picture>
+                <source srcset="/art/sinter-monolith.webp" type="image/webp" />
+                <img
+                  class="hero-art-img"
+                  src="/art/sinter-monolith.jpg"
+                  alt="Sculptural matte dark basalt block inlaid with brushed bronze strata fusing out of loose metallic powder"
+                  width="887"
+                  height="484"
+                />
+              </picture>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="kinetic-band" aria-label="Interactive GPU execution and memory handoff">
+        <div class="wrap">
+          <div class="kinetic-header">
+            <div>
+              <h2 id="kinetic-heading">One fused pass, not hundreds of hops.</h2>
+              <p class="section-lead" id="kinetic-lead">
+                Sinter compiles every layer from <code>config.json</code> into a single continuous GPU
+                kernel—streaming tokens through all layers without stopping between ops.
+              </p>
+            </div>
+            <div class="seg-group" role="tablist" aria-label="Visual mode">
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="true"
+                data-view-tab="fusion"
+              >One GPU pass</button>
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="false"
+                data-view-tab="handoff"
+              >GPU handoff</button>
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="false"
+                data-view-tab="video"
+              >1x capture</button>
+            </div>
+          </div>
+
+          <div class="kinetic-stage">
+            <div class="field-canvas-wrap" id="race-pane" data-active="true">
+              <canvas
+                id="pipeline-canvas"
+                class="field-canvas"
+                width="940"
+                height="360"
+                aria-label="Interactive 3D isometric visualization of Sinter's fused multi-layer GPU pass and single-GPU media memory handoff"
+              ></canvas>
+            </div>
+            <div class="video-pane" id="video-pane" data-active="false">
+              <video
+                controls
+                playsinline
+                preload="metadata"
+                poster="/media/sinter-rust-metal-cover.jpg"
+              >
+                <source src="/media/sinter-vs-mlx-qwen4.mp4" type="video/mp4" />
+              </video>
+            </div>
+          </div>
+
+          <div class="kinetic-caption">
+            <span id="kinetic-caption-text">
+              Unedited 1x capture (Qwen4-35B-A3B 4-bit, <code>temperature=0</code>):
+              <strong>4.40s</strong> (20.2 GB) vs <code>mlx-lm</code> in <strong>12.28s</strong> (31.3 GB) — identical tokens.
+            </span>
+            <button type="button" class="replay-btn interactive" id="replay-race-btn">Replay</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="benchmarks" class="section">
+        <div class="wrap">
+          <div class="section-head">
+            <div>
+              <h2>Speed and accuracy</h2>
+              <p class="section-lead">
+                Measured on identical 4-bit checkpoints with exact greedy parity verified on every path.
+              </p>
+            </div>
+            <div class="seg-group" role="tablist" aria-label="Hardware platform">
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="true"
+                data-bench-platform="metal4"
+              >Apple Silicon (M3 Ultra)</button>
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="false"
+                data-bench-platform="cuda"
+              >NVIDIA (L4 &amp; T4 CUDA)</button>
+            </div>
+          </div>
+
+          <div class="ledger-wrap">
+            <table class="ledger">
+              <thead>
+                <tr>
+                  <th>Workload</th>
+                  <th>Sinter</th>
+                  <th class="ledger-bar-cell" aria-hidden="true"></th>
+                  <th>Baseline / Memory</th>
+                  <th>Accuracy</th>
+                </tr>
+              </thead>
+              <tbody id="bench-tbody">
+                <tr>
+                  <td>Code edits (Adaptive DFlash2 + Lookup)</td>
+                  <td class="num-strong">362.1 tok/s</td>
+                  <td class="ledger-bar-cell"><div class="ledger-bar-track"><div class="ledger-bar-fill" style="width: 100%"></div></div></td>
+                  <td class="num">21.9 tok/s (mlx-lm)</td>
+                  <td class="num">Exact greedy</td>
+                </tr>
+                <tr>
+                  <td>Structured JSON (<code>tg128</code>)</td>
+                  <td class="num-strong">271.4 tok/s</td>
+                  <td class="ledger-bar-cell"><div class="ledger-bar-track"><div class="ledger-bar-fill" style="width: 75%"></div></div></td>
+                  <td class="num">21.9 tok/s (mlx-lm)</td>
+                  <td class="num">Exact greedy</td>
+                </tr>
+                <tr>
+                  <td>Concurrent HTTP (<code>S = 4</code>)</td>
+                  <td class="num-strong">218.5 tok/s</td>
+                  <td class="ledger-bar-cell"><div class="ledger-bar-track"><div class="ledger-bar-fill" style="width: 60%"></div></div></td>
+                  <td class="num">99.1% prefix cache hit</td>
+                  <td class="num">Exact greedy</td>
+                </tr>
+                <tr>
+                  <td>4-task average (Qwen4-35B-A3B 4-bit)</td>
+                  <td class="num-strong">162.3 tok/s</td>
+                  <td class="ledger-bar-cell"><div class="ledger-bar-track"><div class="ledger-bar-fill" style="width: 45%"></div></div></td>
+                  <td class="num">20.2 GB vs 31.5 GB</td>
+                  <td class="num">Exact greedy</td>
+                </tr>
+                <tr>
+                  <td>Batched embeddings &amp; 32-doc rerank</td>
+                  <td class="num-strong">3.43 ms/doc</td>
+                  <td class="ledger-bar-cell"><div class="ledger-bar-track"><div class="ledger-bar-fill" style="width: 32%"></div></div></td>
+                  <td class="num">82.3 ms (24) · 453 ms (32)</td>
+                  <td class="num">Exact 2-row head</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="ledger-note" id="bench-note">
+            Apple M3 Ultra (60-core GPU, 96 GB unified memory), Qwen4-35B-A3B 4-bit + RadixArk DFlash2, temperature=0.
+          </p>
+
+          <div class="guarantees-grid">
+            <div class="guarantee-item">
+              <div class="guarantee-num">01</div>
+              <h3>Exact speculative rollback</h3>
+              <p>
+                Draft verification always rolls KV and recurrent cursors back to the exact committed
+                token—never drifting from single-token greedy output.
+              </p>
+            </div>
+            <div class="guarantee-item">
+              <div class="guarantee-num">02</div>
+              <h3>Non-blocking prefix persistence</h3>
+              <p>
+                Warm conversation prefixes flush atomically to disk in the background so multi-turn
+                coding sessions hit 95%+ cache without stalling first-token latency.
+              </p>
+            </div>
+            <div class="guarantee-item">
+              <div class="guarantee-num">03</div>
+              <h3>Apple Silicon &amp; CUDA parity</h3>
+              <p>
+                Metal 4 and dynamic NVRTC CUDA share the same batching bounds, schema validation,
+                tool-call guards, and API behavior.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="wrap">
+          <div class="monograph-stack">
+            <div class="monograph-row">
+              <div class="monograph-art">
+                <picture>
+                  <source srcset="/art/sinter-memory-print.webp" type="image/webp" />
+                  <img
+                    src="/art/sinter-memory-print.jpg"
+                    alt="Architectural isometric diagram comparing loose separated layers with a 35% denser sintered block bound by bronze seams"
+                    width="1059"
+                    height="795"
+                  />
+                </picture>
+              </div>
+              <div class="monograph-copy">
+                <div class="monograph-kicker">20.2 GB vs 31.5 GB</div>
+                <h3>35% less GPU memory, room left for your machine.</h3>
+                <p>
+                  Weights pack tightly into contiguous private GPU buffers alongside Int8 KV caches
+                  and Copy-on-Write paged tables. A 35B model fits on a single 24 GB NVIDIA GPU or
+                  stays open all day on Apple Silicon without starving your desktop.
+                </p>
+              </div>
+            </div>
+
+            <div class="monograph-row monograph-row--reverse">
+              <div class="monograph-art">
+                <picture>
+                  <source srcset="/art/sinter-handoff-print.webp" type="image/webp" />
+                  <img
+                    src="/art/sinter-handoff-print.jpg"
+                    alt="Architectural isometric print showing two co-resident models inside a shared GPU memory bay while a larger video cartridge glides in on steel rails"
+                    width="1059"
+                    height="795"
+                  />
+                </picture>
+              </div>
+              <div class="monograph-copy">
+                <div class="monograph-kicker">Text · Image · Video</div>
+                <h3>One local server, clean single-GPU handoff.</h3>
+                <p>
+                  Serve chat alongside local image generation (<code>flux3-klein</code>,
+                  <code>qwen-image-2.1</code>) and video (<code>ltx-2.5</code>) on the same port.
+                  Language and image models stay co-resident on 64 GB+ machines; heavy video models
+                  release cleanly and return GPU memory to the OS before text resumes.
+                </p>
+              </div>
+            </div>
+
+            <div class="monograph-row">
+              <div class="monograph-art">
+                <picture>
+                  <source srcset="/art/sinter-pin-print.webp" type="image/webp" />
+                  <img
+                    src="/art/sinter-pin-print.jpg"
+                    alt="Architectural isometric print showing folding layers receding cleanly while a bronze pin anchors one foreground stone plate"
+                    width="1059"
+                    height="795"
+                  />
+                </picture>
+              </div>
+              <div class="monograph-copy">
+                <div class="monograph-kicker">Ranked Recall Compaction</div>
+                <h3>Keep rules pinned when long agent threads fold.</h3>
+                <p>
+                  Opt-in compaction extracts imperative rules verbatim (like
+                  <em>"leave <code>weights.bin</code> untouched"</em>), never splits tool-call pairs,
+                  and blocks mutating calls targeting protected paths before the tokens are emitted.
+                </p>
+                <p>
+                  <a class="link-quiet" href="/demo/">Try the interactive compaction playground →</a>
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="wrap">
+          <div class="section-head">
+            <div>
+              <h2>Drop-in for your existing tools</h2>
+              <p class="section-lead">
+                Point Claude Code, Cursor, Cline, Open WebUI, or custom scripts at
+                <code>127.0.0.1:8089</code>. Add lightweight <code>--judge-model</code> and
+                <code>--embed-model</code> sidecars, or generate images and video on the same host.
+              </p>
+            </div>
+          </div>
+
+          <div class="code-box" aria-label="Client configuration snippets">
+            <div class="bar-top">
+              <div class="seg-group" role="tablist" aria-label="Client setup">
+                <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-client-tab="claude">
+                  Claude Code
+                </button>
+                <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-client-tab="media">
+                  Images &amp; Video
+                </button>
+                <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-client-tab="sidecars">
+                  Judge + Embed
+                </button>
+                <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-client-tab="cuda">
+                  NVIDIA CUDA
+                </button>
+              </div>
+              <button type="button" class="copy-btn interactive" id="client-copy-btn">Copy</button>
+            </div>
+            <pre class="code-pre" id="client-code">ANTHROPIC_BASE_URL=http://127.0.0.1:8089 \
+ANTHROPIC_API_KEY=sinter \
+claude --model unsloth/Qwen4-35B-A3B-MLX-4bit</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap footer-inner">
+        <span>sinter v0.34.0 · Apache-2.0 · Sebastian Bryers</span>
+        <div class="footer-links">
+          <a href="https://showerthoughts.dev" rel="noopener">Shower Thoughts</a>
+          <a href="https://showerthoughts.dev/writing/sinter-rust-metal-inference/" rel="noopener">Build Log</a>
+          <a href="/demo/">Playground</a>
+          <a href="https://github.com/srbryers/sinter" target="_blank" rel="noopener">GitHub</a>
+          <a href="/llms.txt">llms.txt</a>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

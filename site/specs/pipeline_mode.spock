@@ -1,0 +1,266 @@
+// Formal specification of `PipelineMode` synchronization between the landing-page
+// hardware benchmark ledger (`site/src/main.ts`), canvas lifecycle controller
+// (`site/src/lib/canvas-controller.ts`), and OffscreenCanvas render worker
+// (`site/src/workers/pipeline-render.worker.ts`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded Z3 SMT induction over
+// all `MAX_SWITCHES >= 1` that:
+// 1. `inv_ledger_worker_mode_synced`: benchmark ledger and render worker agree on `PipelineMode`.
+// 2. `inv_palette_matches_mode`: rendered accent palette always matches `PipelineMode`
+//    (`Metal4` -> `Terracotta`, `Cuda` -> `Emerald`).
+// 3. `inv_paused_stays_paused`: switching `PipelineMode`, toggling `CanvasTheme`, or
+//    replaying the wave NEVER restarts continuous RAF while animation is paused.
+// 4. `inv_switch_epoch_bounded` & `monotonic_switch_epoch`: mode switches advance monotonically.
+// 5. Three can-fail bug controls prove each defect violates its invariant immediately.
+
+const MAX_SWITCHES: Int;
+const BUG_ALLOW_MODE_DESYNC: Bool;
+const BUG_ALLOW_WRONG_PALETTE: Bool;
+const BUG_ALLOW_UNPAUSED_SWITCH: Bool;
+
+fn valid_config() -> Bool {
+    MAX_SWITCHES >= 1
+}
+
+type PipelineMode =
+    | Metal4
+    | Cuda;
+
+type CanvasTheme =
+    | Light
+    | Dark;
+
+type AccentPalette =
+    | Terracotta
+    | Emerald;
+
+struct State {
+    worker_initialized: Bool,
+    ledger_mode: PipelineMode,
+    worker_mode: PipelineMode,
+    theme: CanvasTheme,
+    accent_palette: AccentPalette,
+    animate_allowed: Bool,
+    raf_running: Bool,
+    switch_epoch: Int,
+}
+
+impl State {
+    fn expected_palette(mode: PipelineMode) -> AccentPalette {
+        match mode {
+            Metal4 => Terracotta,
+            Cuda => Emerald,
+        }
+    }
+
+    action init() -> State {
+        any {
+            State {
+                worker_initialized: true,
+                ledger_mode: Metal4,
+                worker_mode: Metal4,
+                theme: Light,
+                accent_palette: Terracotta,
+                animate_allowed: true,
+                raf_running: true,
+                switch_epoch: 0,
+            },
+            State {
+                worker_initialized: true,
+                ledger_mode: Metal4,
+                worker_mode: Metal4,
+                theme: Dark,
+                accent_palette: Terracotta,
+                animate_allowed: true,
+                raf_running: true,
+                switch_epoch: 0,
+            },
+            State {
+                worker_initialized: true,
+                ledger_mode: Metal4,
+                worker_mode: Metal4,
+                theme: Light,
+                accent_palette: Terracotta,
+                animate_allowed: false,
+                raf_running: false,
+                switch_epoch: 0,
+            },
+            State {
+                worker_initialized: true,
+                ledger_mode: Metal4,
+                worker_mode: Metal4,
+                theme: Dark,
+                accent_palette: Terracotta,
+                animate_allowed: false,
+                raf_running: false,
+                switch_epoch: 0,
+            },
+        }
+    }
+
+    action switch_pipeline_mode(self, next_mode: PipelineMode) -> State {
+        require self.switch_epoch < MAX_SWITCHES;
+        let next_worker_mode = if BUG_ALLOW_MODE_DESYNC {
+            self.worker_mode
+        } else {
+            next_mode
+        };
+        let next_palette = if BUG_ALLOW_WRONG_PALETTE {
+            self.accent_palette
+        } else {
+            State::expected_palette(next_worker_mode)
+        };
+        let next_raf = if !self.animate_allowed && BUG_ALLOW_UNPAUSED_SWITCH {
+            true
+        } else {
+            self.raf_running
+        };
+        Self {
+            ..self,
+            ledger_mode: next_mode,
+            worker_mode: next_worker_mode,
+            accent_palette: next_palette,
+            raf_running: next_raf,
+            switch_epoch: self.switch_epoch + 1,
+        }
+    }
+
+    action set_theme(self, next_theme: CanvasTheme) -> State {
+        require self.theme != next_theme;
+        Self {
+            ..self,
+            theme: next_theme,
+        }
+    }
+
+    action set_animate_allowed(self, allowed: Bool) -> State {
+        require self.animate_allowed != allowed;
+        Self {
+            ..self,
+            animate_allowed: allowed,
+            raf_running: allowed,
+        }
+    }
+
+    action replay_wave(self) -> State {
+        let next_raf = if !self.animate_allowed && BUG_ALLOW_UNPAUSED_SWITCH {
+            true
+        } else {
+            self.raf_running
+        };
+        Self {
+            ..self,
+            raf_running: next_raf,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.switch_pipeline_mode(Metal4),
+            self.switch_pipeline_mode(Cuda),
+            self.set_theme(Light),
+            self.set_theme(Dark),
+            self.set_animate_allowed(false),
+            self.set_animate_allowed(true),
+            self.replay_wave(),
+        }
+    }
+
+    fn inv_ledger_worker_mode_synced(self) -> Bool {
+        self.worker_initialized ==> (self.ledger_mode == self.worker_mode)
+    }
+
+    fn inv_palette_matches_mode(self) -> Bool {
+        self.accent_palette == State::expected_palette(self.worker_mode)
+    }
+
+    fn inv_paused_stays_paused(self) -> Bool {
+        !self.animate_allowed ==> !self.raf_running
+    }
+
+    fn inv_switch_epoch_bounded(self) -> Bool {
+        self.switch_epoch >= 0 && self.switch_epoch <= MAX_SWITCHES
+    }
+
+    fn monotonic_switch_epoch(self, next: State) -> Bool {
+        next.switch_epoch >= self.switch_epoch
+    }
+}
+
+// 1. Bounded exhaustive model
+model pipeline_mode_bounded {
+    const MAX_SWITCHES = 3;
+    const BUG_ALLOW_MODE_DESYNC = false;
+    const BUG_ALLOW_WRONG_PALETTE = false;
+    const BUG_ALLOW_UNPAUSED_SWITCH = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_ledger_worker_mode_synced,
+        State::inv_palette_matches_mode,
+        State::inv_paused_stays_paused,
+        State::inv_switch_epoch_bounded,
+    ];
+    step_properties = [State::monotonic_switch_epoch];
+    deadlock = false;
+}
+
+// 2. Runtime trace replay model
+model trace_runtime {
+    const MAX_SWITCHES = 24;
+    const BUG_ALLOW_MODE_DESYNC = false;
+    const BUG_ALLOW_WRONG_PALETTE = false;
+    const BUG_ALLOW_UNPAUSED_SWITCH = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_ledger_worker_mode_synced,
+        State::inv_palette_matches_mode,
+        State::inv_paused_stays_paused,
+        State::inv_switch_epoch_bounded,
+    ];
+    step_properties = [State::monotonic_switch_epoch];
+    deadlock = false;
+}
+
+// 3. Can-fail bug controls
+model bug_mode_desync {
+    ..pipeline_mode_bounded;
+    const BUG_ALLOW_MODE_DESYNC = true;
+    invariants = [State::inv_ledger_worker_mode_synced];
+    expect = invariant(State::inv_ledger_worker_mode_synced);
+}
+
+model bug_wrong_palette {
+    ..pipeline_mode_bounded;
+    const BUG_ALLOW_WRONG_PALETTE = true;
+    invariants = [State::inv_palette_matches_mode];
+    expect = invariant(State::inv_palette_matches_mode);
+}
+
+model bug_unpaused_mode_switch {
+    ..pipeline_mode_bounded;
+    const BUG_ALLOW_UNPAUSED_SWITCH = true;
+    invariants = [State::inv_paused_stays_paused];
+    expect = invariant(State::inv_paused_stays_paused);
+}
+
+// 4. Unbounded SMT induction proof over ALL MAX_SWITCHES >= 1
+model unbounded_pipeline_mode_proof {
+    const BUG_ALLOW_MODE_DESYNC = false;
+    const BUG_ALLOW_WRONG_PALETTE = false;
+    const BUG_ALLOW_UNPAUSED_SWITCH = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_ledger_worker_mode_synced,
+        State::inv_palette_matches_mode,
+        State::inv_paused_stays_paused,
+        State::inv_switch_epoch_bounded,
+    ];
+    step_properties = [State::monotonic_switch_epoch];
+    deadlock = false;
+}

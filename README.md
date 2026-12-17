@@ -355,8 +355,8 @@ sinter --version                         Print version
 | `--ranked-compaction` | off | Opt-in stateless Ranked Recall Compaction: pins negative/invariant rules verbatim, enforces denied targets in `ToolCallGuard`, recalls relevant older turns via BM25 + optional dense cosine & Qwen4 QSA salience, and aligns `cache_control` ahead of recalled slices |
 | `--ranked-compaction-judge` | off | Enable Stage-2 GPU `yes`/`no` logprob rescoring (shortlisted to top 12 candidates) during `--ranked-compaction` (implies `--ranked-compaction`) |
 | `--compact-at <n>` | ~85% of `--max-seq` | Token threshold triggering `--ranked-compaction` |
-| `--judge-model <repo>` | off | Dedicated Dense sidecar model (Metal 4 & CUDA) for `/v1/score` and Stage-2 compaction judging (e.g. `Qwen/Qwen3-Reranker-0.6B`) |
-| `--embed-model <repo>` | off | Dedicated Dense sidecar model (Metal 4 & CUDA) for `/v1/embeddings` and hybrid semantic compaction recall (e.g. `Qwen/Qwen3-Embedding-0.6B`) |
+| `--judge-model <repo>` | off | Dedicated 4-bit MLX Dense sidecar model (Metal 4 & CUDA) for `/v1/score` and Stage-2 compaction judging (e.g. `mlx-community/Qwen3-Reranker-0.6B-4bit`) |
+| `--embed-model <repo>` | off | Dedicated 4-bit MLX Dense sidecar model (Metal 4 & CUDA) for `/v1/embeddings` and hybrid semantic compaction recall (e.g. `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ`) |
 | `--no-speculative` | off | Disable all speculative decoding (`B = 1` persistent only) |
 | `--moe-budget <n>` | `0` (exact) | Optional MoE-Spec max unique experts/layer during verification |
 | `--moe-3bit` | off | Opt-in 3-bit MoE weight compression |

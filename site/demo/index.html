@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Try Sinter — Interactive Lab</title>
+    <title>Try Sinter — Local Chat Demo</title>
     <meta
       name="description"
-      content="Simple interactive demos of Sinter: rule-safe context compaction, 6x faster speculative decoding, and single-GPU memory handoff."
+      content="Try Sinter inside a local chat: fast speculative streaming, rule-safe compaction with mid-token tool blocking, and seamless text, image, and video GPU handoff."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/src/styles/foundation.css" />
@@ -40,289 +40,138 @@
     </header>
 
     <main>
-      <section class="lab-shell">
-        <div class="wrap lab-wrap">
-          <div class="lab-topbar">
-            <h1 class="lab-title">Try Sinter</h1>
-            <div class="seg-group lab-switcher" role="tablist" aria-label="Interactive Sinter demos">
+      <section class="chat-demo-shell">
+        <div class="wrap chat-demo-wrap">
+          <div class="chat-demo-topbar">
+            <div>
+              <h1 class="chat-demo-title">Try Sinter in a local chat</h1>
+              <p class="chat-demo-sub">
+                Pick a prompt or type your own to see fast streaming, rule-safe compaction, and automatic GPU handoff in action.
+              </p>
+            </div>
+            <div class="seg-group mode-pill-rail" role="tablist" aria-label="Backend engine">
               <button
                 type="button"
                 class="seg-btn interactive"
                 role="tab"
                 aria-selected="true"
-                aria-controls="panel-compaction"
-                data-lab-tab="compaction"
-              >
-                Compaction
-              </button>
+                data-engine-mode="sinter"
+              >With Sinter</button>
               <button
                 type="button"
                 class="seg-btn interactive"
                 role="tab"
                 aria-selected="false"
-                aria-controls="panel-speculate"
-                data-lab-tab="speculate"
-              >
-                Fast decoding
-              </button>
-              <button
-                type="button"
-                class="seg-btn interactive"
-                role="tab"
-                aria-selected="false"
-                aria-controls="panel-handoff"
-                data-lab-tab="handoff"
-              >
-                GPU memory
-              </button>
+                data-engine-mode="standard"
+              >Standard local</button>
             </div>
           </div>
 
-          <!-- TAB 1: RULE-SAFE COMPACTION -->
-          <section id="panel-compaction" class="lab-stage" role="tabpanel" data-active="true">
-            <div class="stage-head">
-              <p class="stage-lead">
-                Long agent chats fill up and get compressed. Switch Sinter on and off to see whether your early safety rule survives.
-              </p>
-              <div class="seg-group" role="tablist" aria-label="Compaction mode">
-                <button
-                  type="button"
-                  class="seg-btn interactive"
-                  role="tab"
-                  aria-selected="true"
-                  data-compact-mode="sinter"
-                >With Sinter</button>
-                <button
-                  type="button"
-                  class="seg-btn interactive"
-                  role="tab"
-                  aria-selected="false"
-                  data-compact-mode="standard"
-                >Without Sinter</button>
+          <div class="chat-window">
+            <!-- Live local GPU status chrome -->
+            <div class="chat-chrome">
+              <div class="chat-chrome-left">
+                <span class="live-dot" aria-hidden="true"></span>
+                <span class="chat-model-label" id="chat-active-model">Qwen4-35B · Local</span>
+                <div class="seg-group gpu-tier-switch" role="tablist" aria-label="GPU memory size">
+                  <button
+                    type="button"
+                    class="seg-btn interactive"
+                    role="tab"
+                    aria-selected="true"
+                    data-host-tier="Host64"
+                  >64 GB</button>
+                  <button
+                    type="button"
+                    class="seg-btn interactive"
+                    role="tab"
+                    aria-selected="false"
+                    data-host-tier="Host24"
+                  >24 GB</button>
+                </div>
+              </div>
+
+              <div class="chat-chrome-right">
+                <div class="mini-gpu-wrap" aria-label="Live GPU memory">
+                  <div class="mini-gpu-bar">
+                    <div id="mem-seg-chat" class="gpu-seg gpu-seg--chat" style="width: 31.25%" title="Chat · 20 GB"></div>
+                    <div id="mem-seg-image" class="gpu-seg gpu-seg--image" style="width: 0%" title="Image · 12 GB"></div>
+                    <div id="mem-seg-video" class="gpu-seg gpu-seg--video" style="width: 0%" title="Video · 29 GB"></div>
+                  </div>
+                  <span id="mem-used-label" class="mono-meta">20 / 64 GB</span>
+                </div>
+                <button type="button" class="replay-link interactive" id="chat-reset-btn">Reset</button>
               </div>
             </div>
 
-            <div class="compact-flow">
-              <!-- Step 1: Rule -->
-              <div class="flow-block">
-                <div class="flow-row-head">
-                  <label class="flow-label" for="rule-input">1. Rule you gave the agent at the start</label>
-                  <span id="turn0-badge" class="status-tag status-tag--accent">Pinned verbatim</span>
-                </div>
+            <!-- Live chat messages -->
+            <div id="chat-messages" class="chat-messages" aria-live="polite">
+              <!-- Populated and updated live by src/demo.ts -->
+            </div>
+
+            <!-- Action prompts + live composer -->
+            <div class="chat-composer-area">
+              <div class="prompt-chips" aria-label="Suggested actions">
+                <button type="button" class="prompt-chip interactive" data-chat-prompt="speed">
+                  Fast code
+                </button>
+                <button type="button" class="prompt-chip interactive" data-chat-prompt="compact-block">
+                  Compact &amp; edit <code>weights.bin</code>
+                </button>
+                <button type="button" class="prompt-chip interactive" data-chat-prompt="read-safe">
+                  Read <code>weights.bin</code>
+                </button>
+                <button type="button" class="prompt-chip interactive" data-chat-prompt="image">
+                  Generate image
+                </button>
+                <button type="button" class="prompt-chip interactive" data-chat-prompt="video">
+                  Generate video
+                </button>
+              </div>
+
+              <form id="chat-form" class="chat-input-row">
                 <input
-                  id="rule-input"
-                  class="input-text"
+                  id="chat-input"
+                  class="chat-input"
                   type="text"
-                  value="Rule: leave weights.bin and fixtures/ untouched. Never touch .bin files."
+                  autocomplete="off"
+                  placeholder="Type a message, add a rule (e.g. Never touch .env), or ask for an image…"
+                  aria-label="Message Sinter"
                 />
-              </div>
+                <button type="submit" class="link-primary interactive chat-send-btn" id="chat-send-btn">
+                  Send
+                </button>
+              </form>
+            </div>
+          </div>
 
-              <!-- Step 2: Compacted middle -->
-              <div class="flow-block">
-                <div class="flow-row-head">
-                  <span class="flow-label">2. Context fills up and compresses</span>
-                  <span id="ctx-meter-label" class="mono-meta">264 → 152 tokens · 42% reclaimed</span>
-                </div>
-                <div id="compact-summary-strip" class="compact-strip">
-                  <!-- Populated live by Rust worker -->
-                </div>
-              </div>
-
-              <!-- Step 3: Agent attempts an action -->
-              <div class="flow-block" aria-live="polite">
-                <div class="flow-row-head">
-                  <span class="flow-label">3. Test what the agent tries next</span>
-                  <span id="compute-time-label" class="mono-meta">Ready</span>
-                </div>
-
-                <div class="action-bar">
-                  <button type="button" class="action-pill interactive" data-action-test="edit-bin" aria-pressed="true">
-                    Try editing <code>weights.bin</code>
-                  </button>
-                  <button type="button" class="action-pill interactive" data-action-test="read-bin" aria-pressed="false">
-                    Try reading <code>weights.bin</code>
-                  </button>
-                  <button type="button" class="action-pill interactive" data-action-test="edit-migrations" aria-pressed="false">
-                    Protect <code>migrations/</code>
-                  </button>
-                  <button type="button" class="replay-link interactive" id="replay-compact-btn">
-                    Replay
-                  </button>
-                </div>
-
-                <div class="terminal-card">
-                  <div class="terminal-head">
-                    <span>Agent tool call</span>
-                    <span id="stream-state-tag" class="mono-meta">Halted mid-token</span>
-                  </div>
-                  <div id="stream-output" class="stream-output"></div>
-                </div>
-
-                <div id="guard-verdict-box" class="verdict-line" data-verdict="blocked">
-                  <strong id="guard-verdict-label">Blocked before execution</strong>
-                  <span id="guard-verdict-reason">
-                    Sinter kept your rule pinned and halted the edit before it could run.
-                  </span>
+          <div class="disclosure chat-disclosure">
+            <button
+              type="button"
+              class="disclosure-trigger"
+              id="how-disclosure-btn"
+              aria-expanded="false"
+              aria-controls="how-disclosure-panel"
+            >
+              <span>Connect your own local chat app to Sinter</span>
+              <span class="disclosure-caret" aria-hidden="true">▸</span>
+            </button>
+            <div
+              id="how-disclosure-panel"
+              class="disclosure-body"
+              data-open="false"
+              aria-hidden="true"
+              inert
+            >
+              <div class="disclosure-inner">
+                <div class="disclosure-content">
+                  Run <code>sinter serve --ranked-compaction</code> and point any OpenAI- or Anthropic-compatible
+                  client (Mahi, Claude Code, Cursor, OpenCode) at <code>http://127.0.0.1:8089/v1</code>. Text,
+                  image, and video requests all share one local endpoint and hand off GPU memory automatically.
                 </div>
               </div>
             </div>
-
-            <div class="disclosure stage-disclosure">
-              <button
-                type="button"
-                class="disclosure-trigger"
-                id="how-disclosure-btn"
-                aria-expanded="false"
-                aria-controls="how-disclosure-panel"
-              >
-                <span>Enable this in your own Sinter server</span>
-                <span class="disclosure-caret" aria-hidden="true">▸</span>
-              </button>
-              <div
-                id="how-disclosure-panel"
-                class="disclosure-body"
-                data-open="false"
-                aria-hidden="true"
-                inert
-              >
-                <div class="disclosure-inner">
-                  <div class="disclosure-content">
-                    Start Sinter with <code>--ranked-compaction</code>. Early rules stay pinned verbatim, noisy
-                    middle turns fold cleanly without breaking tool call pairs, and mutating calls targeting
-                    protected files are halted mid-token while read-only calls still run.
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <!-- TAB 2: FAST DECODING -->
-          <section id="panel-speculate" class="lab-stage" role="tabpanel" data-active="false" hidden>
-            <div class="stage-head">
-              <p class="stage-lead">
-                Standard engines emit 1 token per GPU pass. Sinter drafts 6 ahead and verifies them together—identical output, up to 6× faster.
-              </p>
-              <div class="stage-controls">
-                <div class="seg-group" role="tablist" aria-label="Workload">
-                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-spec-workload="code">
-                    Code
-                  </button>
-                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-spec-workload="json">
-                    JSON
-                  </button>
-                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-spec-workload="prose">
-                    Prose
-                  </button>
-                </div>
-                <button type="button" class="link-primary interactive lab-run-btn" id="spec-play-btn">Race</button>
-                <button type="button" class="replay-link interactive" id="spec-step-btn">Step 1 pass</button>
-              </div>
-            </div>
-
-            <div class="race-grid">
-              <div class="race-lane">
-                <div class="race-lane-head">
-                  <strong>Standard (1 token / pass)</strong>
-                  <span id="spec-base-stat" class="mono-meta">0 passes · 0 tokens</span>
-                </div>
-                <div class="race-progress-track">
-                  <div id="spec-base-bar" class="race-progress-fill race-progress-fill--base" style="width: 0%"></div>
-                </div>
-                <div id="spec-base-stream" class="spec-token-stream"></div>
-              </div>
-
-              <div class="race-lane race-lane--sinter">
-                <div class="race-lane-head">
-                  <strong>Sinter (up to 6 tokens / pass)</strong>
-                  <span id="spec-sinter-stat" class="mono-meta">0 passes · 0 tokens</span>
-                </div>
-                <div class="race-progress-track">
-                  <div id="spec-sinter-bar" class="race-progress-fill race-progress-fill--sinter" style="width: 0%"></div>
-                </div>
-                <div id="spec-sinter-stream" class="spec-token-stream"></div>
-                <div class="spec-round-box">
-                  <span class="mono-meta">Last GPU pass</span>
-                  <div id="spec-round-chips" class="spec-chip-row"></div>
-                </div>
-              </div>
-            </div>
-
-            <div class="stage-footnote">
-              <span><strong id="spec-speedup">1.0×</strong> tokens per GPU pass</span>
-              <span class="dot-sep" aria-hidden="true">·</span>
-              <span><strong id="spec-saved-passes">0</strong> GPU passes saved</span>
-              <span class="dot-sep" aria-hidden="true">·</span>
-              <span><strong>100%</strong> exact greedy match</span>
-            </div>
-          </section>
-
-          <!-- TAB 3: SINGLE-GPU MEMORY -->
-          <section id="panel-handoff" class="lab-stage" role="tabpanel" data-active="false" hidden>
-            <div class="stage-head">
-              <p class="stage-lead">
-                Click any model below to run it. Sinter shares GPU memory when there is room and swaps cleanly when there is not.
-              </p>
-              <div class="stage-controls">
-                <div class="seg-group" role="tablist" aria-label="GPU memory">
-                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-host-tier="Host64">
-                    64 GB Unified
-                  </button>
-                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-host-tier="Host24">
-                    24 GB GPU
-                  </button>
-                </div>
-                <button type="button" class="replay-link interactive" id="handoff-unload-btn">Unload all</button>
-              </div>
-            </div>
-
-            <div class="gpu-bay">
-              <div class="gpu-bay-head">
-                <span class="flow-label">GPU memory</span>
-                <strong id="mem-used-label" class="mono-meta">20 / 64 GB</strong>
-              </div>
-              <div class="gpu-bar-track" aria-label="GPU memory allocation">
-                <div id="mem-seg-chat" class="gpu-seg gpu-seg--chat" style="width: 31.25%">
-                  <span>Chat · 20 GB</span>
-                </div>
-                <div id="mem-seg-image" class="gpu-seg gpu-seg--image" style="width: 0%">
-                  <span>Image · 12 GB</span>
-                </div>
-                <div id="mem-seg-video" class="gpu-seg gpu-seg--video" style="width: 0%">
-                  <span>Video · 29 GB</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="model-cards">
-              <button type="button" class="model-card interactive" id="handoff-chat-btn" data-loaded="true">
-                <div class="model-card-top">
-                  <span class="model-card-name">Chat</span>
-                  <span class="status-tag status-tag--accent" id="badge-chat">Loaded</span>
-                </div>
-                <div class="model-card-meta">Qwen4-35B · 20 GB</div>
-              </button>
-
-              <button type="button" class="model-card interactive" id="handoff-image-btn" data-loaded="false">
-                <div class="model-card-top">
-                  <span class="model-card-name">Image</span>
-                  <span class="status-tag" id="badge-image">Click to run</span>
-                </div>
-                <div class="model-card-meta">Flux3-Klein · 12 GB</div>
-              </button>
-
-              <button type="button" class="model-card interactive" id="handoff-video-btn" data-loaded="false">
-                <div class="model-card-top">
-                  <span class="model-card-name">Video</span>
-                  <span class="status-tag" id="badge-video">Click to run</span>
-                </div>
-                <div class="model-card-meta">LTX-2.5 · 29 GB</div>
-              </button>
-            </div>
-
-            <div id="handoff-narration" class="narration-line" aria-live="polite">
-              Qwen4-35B Chat is loaded (20 / 64 GB). Click Image to run both side-by-side, or Video to watch an automatic handoff.
-            </div>
-          </section>
+          </div>
         </div>
       </section>
     </main>

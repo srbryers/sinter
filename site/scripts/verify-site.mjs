@@ -299,7 +299,7 @@ async function runBrowserSuite(baseUrl) {
         }
         await homeCtx.close();
 
-        // 2. Check interactive playground (`/demo/`)
+        // 2. Check interactive local chat demo (`/demo/`)
         const demoCtx = await browser.newContext({
           viewport: { width: vp.width, height: vp.height },
           colorScheme: 'light',
@@ -309,7 +309,7 @@ async function runBrowserSuite(baseUrl) {
         await demoPage.goto(`${baseUrl}/demo/`, { waitUntil: 'networkidle' });
 
         await demoPage.waitForFunction(
-          () => document.getElementById('compute-time-label')?.textContent?.includes('ms'),
+          () => Boolean(document.getElementById('chat-messages')?.dataset.workerReady),
           null,
           { timeout: 10000 },
         );
@@ -326,30 +326,61 @@ async function runBrowserSuite(baseUrl) {
         const demoText = await demoPage.evaluate(() => document.body.innerText);
         assertNoBannedJargon(demoText, `${engineName}/${vp.name} /demo/`);
 
-        // Live Rust compaction & guard verdicts
-        const initVerdict = await demoPage.getAttribute('#guard-verdict-box', 'data-verdict');
-        assert(initVerdict === 'blocked', `${engineName}/${vp.name} expected blocked, got ${initVerdict}`);
-
-        await demoPage.click('button[data-action-test="read-bin"]');
+        // 2a. Compaction + mid-token tool block via real Rust worker
+        await demoPage.click('button[data-chat-prompt="compact-block"]');
         await demoPage.waitForFunction(
-          () => document.getElementById('guard-verdict-box')?.getAttribute('data-verdict') === 'allowed',
+          () => document.getElementById('chat-messages')?.textContent?.includes('halted before weights.bin'),
+          null,
+          { timeout: 8000 },
+        );
+        const blockedCount = await demoPage.locator('[data-guard-verdict="blocked"]').count();
+        assert(blockedCount >= 1, `${engineName}/${vp.name} expected blocked verdict bubble`);
+
+        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
+          await demoPage.waitForTimeout(300);
+          await demoPage.screenshot({
+            path: join(SCREENSHOT_DIR, `demo-chat-guard.png`),
+            fullPage: false,
+          });
+        }
+
+        // 2b. Read-only check stays allowed
+        await demoPage.click('button[data-chat-prompt="read-safe"]');
+        await demoPage.waitForFunction(
+          () => document.querySelectorAll('[data-guard-verdict="allowed"]').length >= 1,
           null,
           { timeout: 8000 },
         );
 
-        await demoPage.click('button[data-action-test="edit-migrations"]');
-        await demoPage.waitForFunction(
-          () => document.getElementById('guard-verdict-box')?.getAttribute('data-verdict') === 'blocked',
-          null,
-          { timeout: 8000 },
-        );
+        // 2c. In-chat Image (co-resident 32/64 GB) & Video (exclusive 29/64 GB) GPU handoff
+        await demoPage.click('button[data-chat-prompt="image"]');
+        const coResMem = await demoPage.textContent('#mem-used-label');
+        assert(coResMem === '32 / 64 GB', `${engineName}/${vp.name} expected co-resident 32 / 64 GB, got ${coResMem}`);
 
-        await demoPage.click('button[data-action-test="edit-bin"]');
-        await demoPage.waitForFunction(
-          () => document.getElementById('stream-output')?.textContent?.includes('halted before'),
-          null,
-          { timeout: 8000 },
-        );
+        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
+          await demoPage.waitForTimeout(380);
+          await demoPage.screenshot({
+            path: join(SCREENSHOT_DIR, `demo-chat-image.png`),
+            fullPage: false,
+          });
+        }
+
+        await demoPage.click('button[data-chat-prompt="video"]');
+        const vidMem = await demoPage.textContent('#mem-used-label');
+        assert(vidMem === '29 / 64 GB', `${engineName}/${vp.name} expected exclusive video 29 / 64 GB, got ${vidMem}`);
+
+        // 2d. 24 GB single-GPU swap check
+        await demoPage.click('button[data-host-tier="Host24"]');
+        await demoPage.click('button[data-chat-prompt="speed"]');
+        await demoPage.click('button[data-chat-prompt="image"]');
+        const smallMem = await demoPage.textContent('#mem-used-label');
+        assert(smallMem === '12 / 24 GB', `${engineName}/${vp.name} expected 24GB handoff 12 / 24 GB, got ${smallMem}`);
+
+        await demoPage.click('button[data-host-tier="Host64"]');
+        await demoPage.click('#chat-reset-btn');
+
+        const afterChatText = await demoPage.evaluate(() => document.body.innerText);
+        assertNoBannedJargon(afterChatText, `${engineName}/${vp.name} /demo/ after actions`);
 
         // Disclosure inert check
         const collapsedInert = await demoPage.evaluate(() => {
@@ -365,55 +396,14 @@ async function runBrowserSuite(baseUrl) {
         assert(openedOk, `${engineName}/${vp.name} opened disclosure must clear inert`);
         await demoPage.click('#how-disclosure-btn');
 
-        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
-          await demoPage.screenshot({
-            path: join(SCREENSHOT_DIR, `demo-tab1-compaction.png`),
-            fullPage: false,
-          });
-        }
-
-        // Exercise Tab 2 (Speculative Decode) & Tab 3 (Single-GPU Handoff)
-        await demoPage.click('button[data-lab-tab="speculate"]');
-        await demoPage.waitForTimeout(850);
-        await demoPage.click('#spec-step-btn');
-        const specText = await demoPage.evaluate(() => document.body.innerText);
-        assertNoBannedJargon(specText, `${engineName}/${vp.name} /demo/ tab2`);
-        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
-          await demoPage.waitForTimeout(380);
-          await demoPage.screenshot({
-            path: join(SCREENSHOT_DIR, `demo-tab2-speculate.png`),
-            fullPage: false,
-          });
-        }
-
-        await demoPage.click('button[data-lab-tab="handoff"]');
-        await demoPage.click('#handoff-image-btn');
-        const coResMem = await demoPage.textContent('#mem-used-label');
-        assert(coResMem === '32 / 64 GB', `${engineName}/${vp.name} expected co-resident 32 / 64 GB, got ${coResMem}`);
-        await demoPage.click('#handoff-video-btn');
-        const vidMem = await demoPage.textContent('#mem-used-label');
-        assert(vidMem === '29 / 64 GB', `${engineName}/${vp.name} expected exclusive video 29 / 64 GB, got ${vidMem}`);
-        await demoPage.click('button[data-host-tier="Host24"]');
-        await demoPage.click('#handoff-chat-btn');
-        await demoPage.click('#handoff-image-btn');
-        const smallMem = await demoPage.textContent('#mem-used-label');
-        assert(smallMem === '12 / 24 GB', `${engineName}/${vp.name} expected 24GB handoff 12 / 24 GB, got ${smallMem}`);
-        await demoPage.click('button[data-host-tier="Host64"]');
-        await demoPage.click('#handoff-chat-btn');
-        const handoffText = await demoPage.evaluate(() => document.body.innerText);
-        assertNoBannedJargon(handoffText, `${engineName}/${vp.name} /demo/ tab3`);
-
-        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
-          await demoPage.waitForTimeout(450);
-          await demoPage.screenshot({
-            path: join(SCREENSHOT_DIR, `demo-tab3-handoff.png`),
-            fullPage: false,
-          });
-        }
-
         if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'mobile') {
-          await demoPage.click('button[data-lab-tab="compaction"]');
-          await demoPage.waitForTimeout(380);
+          await demoPage.click('button[data-chat-prompt="compact-block"]');
+          await demoPage.waitForFunction(
+            () => document.getElementById('chat-messages')?.textContent?.includes('halted before weights.bin'),
+            null,
+            { timeout: 8000 },
+          );
+          await demoPage.waitForTimeout(300);
           await demoPage.screenshot({
             path: join(SCREENSHOT_DIR, `demo-${vp.name}-light.png`),
             fullPage: false,

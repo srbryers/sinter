@@ -2,7 +2,7 @@
 
 **Pure Rust + hand-fused persistent GPU megakernel LLM inference engine for Apple Silicon (Metal 4) and NVIDIA GPUs (CUDA).**
 
-[![Release](https://img.shields.io/badge/release-v0.33.0-blue)](https://github.com/srbryers/sinter/releases)
+[![Release](https://img.shields.io/badge/release-v0.34.0-blue)](https://github.com/srbryers/sinter/releases)
 [![CI](https://github.com/srbryers/sinter/actions/workflows/ci.yml/badge.svg)](https://github.com/srbryers/sinter/actions/workflows/ci.yml)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204-black)](https://developer.apple.com/metal/)
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA-CUDA%20sm__75%2B-76B900)](https://developer.nvidia.com/cuda-zone)
@@ -289,7 +289,7 @@ for chunk in stream:
 | **Cline / Roo Code** | API Provider: `OpenAI Compatible`, Base URL: `http://127.0.0.1:8089/v1`, API Key: `sinter` |
 | **Open WebUI** | OpenAI API URL: `http://127.0.0.1:8089/v1` (or `http://host.docker.internal:8089/v1` in Docker with `--host 0.0.0.0`) |
 
-**HTTP Endpoints:** `GET /health` (`503` while loading, `200` when ready), `GET /v1/models` (includes live capability metadata), `POST /v1/responses` (OpenAI Responses API with streaming SSE lifecycle, `reasoning.effort`, tools, and `text.format` JSON schema), `POST /v1/chat/completions` (supports `reasoning_effort`), `POST /v1/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/score` (prefix-cached single-pass `yes`/`no` GPU relevance scorer, zero generated tokens), `POST /v1/compact` (stateless constraint-pinning + Ranked Recall prompt compactor aligned on `cache_control` breakpoints), `POST /v1/warmup`, `POST /v1/unload`.
+**HTTP Endpoints:** `GET /health` (`503` while loading, `200` when ready), `GET /v1/models` (includes live capability metadata), `POST /v1/responses` (OpenAI Responses API with streaming SSE lifecycle, `reasoning.effort`, tools, and `text.format` JSON schema), `POST /v1/chat/completions` (supports `reasoning_effort`), `POST /v1/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/score` (packed tree-masked prefix-shared `yes`/`no` GPU scorer on Dense + GPU-blit rewind on Qwen4, or dedicated `--judge-model` sidecar), `POST /v1/compact` (stateless constraint-pinning + Ranked Recall prompt compactor aligned on `cache_control` breakpoints), `POST /v1/embeddings` (OpenAI-compatible normalized Dense embeddings on main Dense model or `--embed-model` sidecar), `POST /v1/warmup`, `POST /v1/unload`.
 
 ---
 
@@ -300,7 +300,7 @@ for chunk in stream:
 - **Apple9 Memory & SRAM Layout:** Packs 4-bit MLX weights into contiguous `StorageModePrivate` blocks (and native 8-bit blocks for `Q8_0`), pads 64-element activation groups to 68 elements to eliminate 32-way threadgroup SRAM bank conflicts, and leaves WindowServer headroom across 7-core laptops through 80-core Ultra workstations.
 - **Adaptive Speculative Decoding:** Combines zero-cost prompt-lookup n-gram drafting, single-command-buffer fused commit+draft **DFlash2** block diffusion (`B = 2..8`, emitting the first target token immediately on TTFT before asynchronous draft commit), official **MTP** 2-branch trees (`RootSplit` / `Depth1Split`) with hardware indirect-dispatch early stop, and EcoSpec online expert-overlap feedback.
 - **Continuous Batching, Chunked Prefill Interleaving & CoW Paged KV:** Serves up to `8` concurrent streams in a single GPU weight-read pass (`--max-batch 1..8`), backed by 256-token `Arc`-shared Copy-on-Write paged KV tables, multi-slot batched DFlash2 for `S = 2..3`, chunk-interleaved prefill across Metal 4 and CUDA (cutting concurrent decode max pause **17x** on M3 Ultra during 9.4K prefill and keeping L4 decode `max_gap` at **11.4 ms** during 4.3K prefill), and zero-overhead solo fast paths when 1 stream is active.
-- **Zero-Allocation Grammar Guard, Ranked Recall Compaction & Agent Reliability:** Enforces `response_format: json_schema` and typed streaming `<tool_call>` grammars with O(1) free-string validation, XML entity decoding, hard `thinking_budget` caps with a universal post-think EOS guard, OpenAI `presence_penalty`, interruptible chunked prefill, instant SSE client-disconnect abort, stateless prefix-cached `yes`/`no` GPU scoring (`POST /v1/score`), and opt-in Ranked Recall Compaction (`POST /v1/compact` + `--ranked-compaction` pinning verbatim constraints and aligning recalled slices after `cache_control` breakpoints).
+- **Zero-Allocation Grammar Guard, Ranked Recall Compaction & Agent Reliability:** Enforces `response_format: json_schema`, typed streaming `<tool_call>` grammars with O(1) free-string validation, and compaction-derived denied-target guards (`leave .bin untouched` -> token-level blocking on mutating tool calls), XML entity decoding, hard `thinking_budget` caps with a universal post-think EOS guard, OpenAI `presence_penalty`, interruptible chunked prefill, instant SSE client-disconnect abort, tree-masked batched `yes`/`no` GPU scoring (`POST /v1/score`), normalized Dense embeddings (`POST /v1/embeddings`), dedicated `--judge-model` / `--embed-model` sidecars, Qwen4 QSA attention salience readout, and opt-in Ranked Recall Compaction (`POST /v1/compact` + `--ranked-compaction`).
 - **Load-Time Weight Transforms:** Fuses PEFT 2D linear + 3D MoE LoRAs and runs surgical Metal 4 refusal-direction abliteration at load time with `0.00 ms` runtime overhead.
 
 ---
@@ -352,9 +352,11 @@ sinter --version                         Print version
 | `--system-prompt <text>` | off | Default system prompt when omitted by client |
 | `--dflash-full-head` | off | Use full 248K DFlash2 draft head instead of 65K + 512 supplement |
 | `--prefix-cache-max-gb <n>` | `8` | Max disk budget for persistent prefix cache snapshots |
-| `--ranked-compaction` | off | Opt-in stateless Ranked Recall Compaction: pins negative/invariant rules verbatim, recalls relevant older turns via pure-Rust BM25, and aligns `cache_control` ahead of recalled slices |
-| `--ranked-compaction-judge` | off | Enable Stage-2 single-pass GPU `yes`/`no` logprob rescoring during `--ranked-compaction` (implies `--ranked-compaction`) |
+| `--ranked-compaction` | off | Opt-in stateless Ranked Recall Compaction: pins negative/invariant rules verbatim, enforces denied targets in `ToolCallGuard`, recalls relevant older turns via BM25 + optional dense cosine & Qwen4 QSA salience, and aligns `cache_control` ahead of recalled slices |
+| `--ranked-compaction-judge` | off | Enable Stage-2 GPU `yes`/`no` logprob rescoring (shortlisted to top 12 candidates) during `--ranked-compaction` (implies `--ranked-compaction`) |
 | `--compact-at <n>` | ~85% of `--max-seq` | Token threshold triggering `--ranked-compaction` |
+| `--judge-model <repo>` | off | Dedicated Dense sidecar model (Metal 4 & CUDA) for `/v1/score` and Stage-2 compaction judging (e.g. `Qwen/Qwen3-Reranker-0.6B`) |
+| `--embed-model <repo>` | off | Dedicated Dense sidecar model (Metal 4 & CUDA) for `/v1/embeddings` and hybrid semantic compaction recall (e.g. `Qwen/Qwen3-Embedding-0.6B`) |
 | `--no-speculative` | off | Disable all speculative decoding (`B = 1` persistent only) |
 | `--moe-budget <n>` | `0` (exact) | Optional MoE-Spec max unique experts/layer during verification |
 | `--moe-3bit` | off | Opt-in 3-bit MoE weight compression |

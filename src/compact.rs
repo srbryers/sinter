@@ -12,7 +12,10 @@
 //! - Stage 2 (optional GPU judge): runs a single shared-prefix prefill pass per candidate
 //!   on the loaded LLM, reading `logit("yes") - logit("no")` with zero generated tokens.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,11 @@ const DEFAULT_RECALL_TOP_K: usize = 6;
 const DEFAULT_FOLD_STRIDE: usize = 8;
 const MAX_SCORE_DOC_CHARS: usize = 12_000;
 const MAX_PINNED_CONSTRAINTS: usize = 16;
+/// Maximum folded candidates forwarded to Stage 2 GPU yes/no judge after Stage 1 shortlisting.
+pub const MAX_GPU_RESCORE_CANDIDATES: usize = 12;
+const COMPACT_CACHE_MAX_MSGS: usize = 2048;
+const COMPACT_CACHE_MAX_PROMPTS: usize = 256;
+const COMPACT_CACHE_MAX_EMBEDS: usize = 1024;
 
 /// Runtime configuration for opt-in transparent `--ranked-compaction`.
 #[derive(Debug, Clone)]
@@ -224,6 +232,482 @@ pub struct ScoreJob {
     pub reply_tx: tokio::sync::oneshot::Sender<Result<(Vec<f32>, usize), String>>,
 }
 
+/// Internal job sent to a Dense GPU worker to extract L2-normalized hidden-state embeddings.
+pub struct EmbedJob {
+    pub inputs: Vec<Vec<u32>>,
+    pub reply_tx: tokio::sync::oneshot::Sender<Result<Vec<Vec<f32>>, String>>,
+}
+
+/// Packed tree-masked batch (`prefix_len = 0`) allowing multiple independent sequences to be
+/// embedded in a single GPU forward pass without cross-attention leakage.
+pub struct PackedTreeEmbedBatch {
+    pub tokens: Vec<u32>,
+    pub rope_pos: Vec<u32>,
+    pub kv_pos: Vec<u32>,
+    pub branch_start: Vec<u32>,
+    pub endpoints: Vec<(usize, usize)>,
+}
+
+/// Greedily pack embedding inputs `<= max_chunk` into isolated multi-branch batches (`prefix_len = 0`),
+/// returning `(packed_batches, oversized_indices)` with zero duplicated engine packing logic.
+pub fn pack_embed_batches(
+    inputs: &[Vec<u32>],
+    max_chunk: usize,
+) -> (Vec<PackedTreeEmbedBatch>, Vec<usize>) {
+    let cap = max_chunk.max(1);
+    let mut batches = Vec::new();
+    let mut oversized = Vec::new();
+    let mut cur_toks = Vec::new();
+    let mut cur_rope = Vec::new();
+    let mut cur_kv = Vec::new();
+    let mut cur_bstart = Vec::new();
+    let mut cur_endpoints = Vec::new();
+
+    for (orig_idx, seq) in inputs.iter().enumerate() {
+        if seq.len() > cap {
+            oversized.push(orig_idx);
+            continue;
+        }
+        if !cur_toks.is_empty() && cur_toks.len() + seq.len() > cap {
+            batches.push(PackedTreeEmbedBatch {
+                tokens: std::mem::take(&mut cur_toks),
+                rope_pos: std::mem::take(&mut cur_rope),
+                kv_pos: std::mem::take(&mut cur_kv),
+                branch_start: std::mem::take(&mut cur_bstart),
+                endpoints: std::mem::take(&mut cur_endpoints),
+            });
+        }
+        let branch_start = cur_toks.len() as u32;
+        for (k, &tok) in seq.iter().enumerate() {
+            let slot = cur_toks.len() as u32;
+            cur_toks.push(tok);
+            cur_rope.push(k as u32);
+            cur_kv.push(slot);
+            cur_bstart.push(branch_start);
+        }
+        cur_endpoints.push((orig_idx, cur_toks.len() - 1));
+    }
+    if !cur_toks.is_empty() {
+        batches.push(PackedTreeEmbedBatch {
+            tokens: cur_toks,
+            rope_pos: cur_rope,
+            kv_pos: cur_kv,
+            branch_start: cur_bstart,
+            endpoints: cur_endpoints,
+        });
+    }
+    (batches, oversized)
+}
+
+/// Request routed to a dedicated `--judge-model` Dense sidecar worker (uses the sidecar's own tokenizer).
+pub struct SidecarScoreJob {
+    pub query: String,
+    pub question: Option<String>,
+    pub documents: Vec<(String, String)>,
+    pub reply_tx: tokio::sync::oneshot::Sender<
+        Result<(Vec<ScoreResultItem>, usize, usize), (StatusCode, String)>,
+    >,
+}
+
+/// Commands accepted by a dedicated `--judge-model` / `--embed-model` Dense sidecar thread.
+pub enum SidecarCmd {
+    Score(SidecarScoreJob),
+    Embed(EmbedJob),
+}
+
+/// Cloneable HTTP handle to a dedicated Dense sidecar worker thread.
+#[derive(Clone)]
+pub struct DenseSidecarClient {
+    pub tx: std::sync::mpsc::Sender<SidecarCmd>,
+    pub tokenizer: Arc<QwenTokenizer>,
+    pub model_id: String,
+}
+
+impl DenseSidecarClient {
+    pub fn send_embed(&self, job: EmbedJob) -> Result<(), String> {
+        self.tx
+            .send(SidecarCmd::Embed(job))
+            .map_err(|_| "Embed sidecar worker stopped".to_string())
+    }
+}
+
+/// Execute `POST /v1/score` against a dedicated Dense sidecar judge worker.
+pub async fn execute_score_with_sidecar(
+    sidecar: &DenseSidecarClient,
+    req: ScoreHttpRequest,
+) -> (StatusCode, Value) {
+    let model = req.model.unwrap_or_else(|| sidecar.model_id.clone());
+    let docs: Vec<(String, String)> = req
+        .documents
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| d.into_pair(i))
+        .collect();
+    let n_docs = docs.len();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if sidecar
+        .tx
+        .send(SidecarCmd::Score(SidecarScoreJob {
+            query: req.query,
+            question: req.question,
+            documents: docs,
+            reply_tx,
+        }))
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"message": "Judge sidecar worker stopped"}}),
+        );
+    }
+    match reply_rx.await {
+        Ok(Ok((mut results, prompt_tokens, cached_tokens))) => {
+            results.sort_by(|a, b| {
+                b.relevance_score
+                    .partial_cmp(&a.relevance_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            if let Some(top_n) = req.top_n {
+                results.truncate(top_n);
+            }
+            (
+                StatusCode::OK,
+                serde_json::to_value(ScoreHttpResponse {
+                    model,
+                    results,
+                    usage: ScoreUsageStats {
+                        prompt_tokens,
+                        cached_tokens,
+                        documents_scored: n_docs,
+                    },
+                })
+                .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
+            )
+        }
+        Ok(Err((status, msg))) => (status, json!({"error": {"message": msg}})),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"message": "Judge sidecar worker dropped reply"}}),
+        ),
+    }
+}
+
+/// Compute/fetch cached dense cosine similarities `[0.0, 1.0]` between `query` and each folded doc.
+pub async fn compute_hybrid_embed_scores<F>(
+    embed_model_id: &str,
+    tok: &QwenTokenizer,
+    query: &str,
+    docs: &[String],
+    send_embed: F,
+) -> Option<Vec<f32>>
+where
+    F: FnOnce(EmbedJob) -> Result<(), String>,
+{
+    if docs.is_empty() || query.trim().is_empty() {
+        return None;
+    }
+    let cache = CompactMemoryCache::global();
+    let q_clip = clip_chars(query.trim(), 1500);
+    let q_key = CompactMemoryCache::doc_embedding_key(embed_model_id, &q_clip);
+    let mut cached_q = cache.get_embedding(q_key);
+    let mut doc_embs: Vec<Option<Vec<f32>>> = docs
+        .iter()
+        .map(|d| cache.get_embedding(CompactMemoryCache::doc_embedding_key(embed_model_id, d)))
+        .collect();
+
+    let mut missing_texts: Vec<(Option<usize>, u64, String)> = Vec::new();
+    if cached_q.is_none() {
+        missing_texts.push((None, q_key, q_clip));
+    }
+    for (i, d) in docs.iter().enumerate() {
+        if doc_embs[i].is_none() {
+            let k = CompactMemoryCache::doc_embedding_key(embed_model_id, d);
+            missing_texts.push((Some(i), k, d.clone()));
+        }
+    }
+
+    if !missing_texts.is_empty() {
+        let mut inputs = Vec::with_capacity(missing_texts.len());
+        for (_, _, txt) in &missing_texts {
+            match tok.encode(&clip_chars(txt, 2000)) {
+                Ok(ids) if !ids.is_empty() => inputs.push(ids),
+                _ => return None,
+            }
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if send_embed(EmbedJob { inputs, reply_tx }).is_err() {
+            return None;
+        }
+        let vecs = reply_rx.await.ok()?.ok()?;
+        for ((slot, key, _), mut v) in missing_texts.into_iter().zip(vecs) {
+            normalize_l2_in_place(&mut v);
+            cache.insert_embedding(key, v.clone());
+            match slot {
+                None => cached_q = Some(v),
+                Some(idx) => doc_embs[idx] = Some(v),
+            }
+        }
+    }
+
+    let qv = cached_q?;
+    let scores = doc_embs
+        .into_iter()
+        .map(|opt| match opt {
+            Some(dv) => ((cosine_similarity(&qv, &dv) + 1.0) * 0.5).clamp(0.0, 1.0),
+            None => 0.0,
+        })
+        .collect();
+    Some(scores)
+}
+
+/// OpenAI-compatible input payload for `POST /v1/embeddings`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    SingleText(String),
+    TextList(Vec<String>),
+    TokenArray(Vec<u32>),
+    TokenBatch(Vec<Vec<u32>>),
+}
+
+/// Request body for `POST /v1/embeddings`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingHttpRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub input: EmbeddingInput,
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+}
+
+/// Single embedding vector record inside `POST /v1/embeddings` response.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingDatum {
+    pub object: &'static str,
+    pub index: usize,
+    pub embedding: Vec<f32>,
+}
+
+/// Token count statistics returned by `POST /v1/embeddings`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingUsage {
+    pub prompt_tokens: usize,
+    pub total_tokens: usize,
+}
+
+/// Response body for `POST /v1/embeddings`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingHttpResponse {
+    pub object: &'static str,
+    pub data: Vec<EmbeddingDatum>,
+    pub model: String,
+    pub usage: EmbeddingUsage,
+}
+
+/// Normalize a dense embedding vector in-place to unit L2 length.
+pub fn normalize_l2_in_place(v: &mut [f32]) {
+    let mut sq = 0.0f64;
+    for &x in v.iter() {
+        if x.is_finite() {
+            sq += (x as f64) * (x as f64);
+        }
+    }
+    let norm = sq.sqrt();
+    if norm > 1e-12 {
+        let inv = (1.0 / norm) as f32;
+        for x in v.iter_mut() {
+            *x = if x.is_finite() { *x * inv } else { 0.0 };
+        }
+    } else {
+        for x in v.iter_mut() {
+            *x = 0.0;
+        }
+    }
+}
+
+/// Cosine similarity between two embedding vectors (`[-1.0, 1.0]`).
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let x = a[i] as f64;
+        let y = b[i] as f64;
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = (na * nb).sqrt();
+    if denom <= 1e-12 {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0) as f32
+    }
+}
+
+#[derive(Default)]
+struct CompactCacheInner {
+    msg_tokens: HashMap<u64, usize>,
+    prompt_tokens: HashMap<u64, usize>,
+    embeddings: HashMap<u64, Vec<f32>>,
+}
+
+/// Bounded in-memory cache eliminating redundant per-turn tokenization and embedding passes
+/// across compaction checks and shrink loops.
+pub struct CompactMemoryCache {
+    inner: Mutex<CompactCacheInner>,
+}
+
+impl CompactMemoryCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(CompactCacheInner::default()),
+        }
+    }
+
+    pub fn global() -> &'static Self {
+        static CACHE: OnceLock<CompactMemoryCache> = OnceLock::new();
+        CACHE.get_or_init(CompactMemoryCache::new)
+    }
+
+    fn hash_str_slice(h: &mut DefaultHasher, s: &str) {
+        s.len().hash(h);
+        s.hash(h);
+    }
+
+    fn hash_message(h: &mut DefaultHasher, m: &ChatMessage) {
+        Self::hash_str_slice(h, &m.role);
+        match &m.content {
+            Some(v) => v.to_string().hash(h),
+            None => 0u8.hash(h),
+        }
+        if let Some(rc) = &m.reasoning_content {
+            Self::hash_str_slice(h, rc);
+        }
+        if let Some(tc) = &m.tool_calls {
+            tc.len().hash(h);
+            for c in tc {
+                c.to_string().hash(h);
+            }
+        }
+    }
+
+    fn prompt_key(
+        chat_format: ChatFormat,
+        messages: &[ChatMessage],
+        tools: Option<&[Value]>,
+    ) -> u64 {
+        let mut h = DefaultHasher::new();
+        format_tag(chat_format).hash(&mut h);
+        messages.len().hash(&mut h);
+        for m in messages {
+            Self::hash_message(&mut h, m);
+        }
+        if let Some(ts) = tools {
+            ts.len().hash(&mut h);
+            for t in ts {
+                t.to_string().hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    fn message_key(chat_format: ChatFormat, msg: &ChatMessage) -> u64 {
+        let mut h = DefaultHasher::new();
+        format_tag(chat_format).hash(&mut h);
+        Self::hash_message(&mut h, msg);
+        h.finish()
+    }
+
+    pub fn doc_embedding_key(model_id: &str, text: &str) -> u64 {
+        let mut h = DefaultHasher::new();
+        Self::hash_str_slice(&mut h, model_id);
+        Self::hash_str_slice(&mut h, text);
+        h.finish()
+    }
+
+    pub fn cached_message_tokens(
+        &self,
+        chat_format: ChatFormat,
+        tok: &QwenTokenizer,
+        msg: &ChatMessage,
+    ) -> usize {
+        let key = Self::message_key(chat_format, msg);
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(&n) = guard.msg_tokens.get(&key) {
+                return n;
+            }
+        }
+        let txt = render_message_text(msg);
+        let tok_count = tok
+            .encode_no_special(&txt)
+            .map(|ids| ids.len() + 6)
+            .unwrap_or_else(|_| txt.len().div_ceil(4) + 6);
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.msg_tokens.len() >= COMPACT_CACHE_MAX_MSGS {
+                guard.msg_tokens.clear();
+            }
+            guard.msg_tokens.insert(key, tok_count);
+        }
+        tok_count
+    }
+
+    pub fn cached_prompt_tokens(
+        &self,
+        chat_format: ChatFormat,
+        tok: &QwenTokenizer,
+        messages: &[ChatMessage],
+        tools: Option<&[Value]>,
+    ) -> usize {
+        let key = Self::prompt_key(chat_format, messages, tools);
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(&n) = guard.prompt_tokens.get(&key) {
+                return n;
+            }
+        }
+        let exact = estimate_prompt_tokens(chat_format, tok, messages, tools);
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.prompt_tokens.len() >= COMPACT_CACHE_MAX_PROMPTS {
+                guard.prompt_tokens.clear();
+            }
+            guard.prompt_tokens.insert(key, exact);
+        }
+        exact
+    }
+
+    pub fn get_embedding(&self, key: u64) -> Option<Vec<f32>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.embeddings.get(&key).cloned())
+    }
+
+    pub fn insert_embedding(&self, key: u64, emb: Vec<f32>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.embeddings.len() >= COMPACT_CACHE_MAX_EMBEDS {
+                guard.embeddings.clear();
+            }
+            guard.embeddings.insert(key, emb);
+        }
+    }
+}
+
+impl Default for CompactMemoryCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn format_tag(chat_format: ChatFormat) -> u8 {
+    match chat_format {
+        ChatFormat::QwenChatMl => 1,
+        ChatFormat::Llama3 => 2,
+        ChatFormat::Tulu => 3,
+    }
+}
+
 /// Request body for `POST /v1/compact`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactHttpRequest {
@@ -263,6 +747,8 @@ pub struct CompactHttpResponse {
     pub compacted: bool,
     pub messages: Vec<ChatMessage>,
     pub pinned_constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_targets: Vec<String>,
     pub recalled_indices: Vec<usize>,
     pub stats: CompactStats,
 }
@@ -278,6 +764,7 @@ pub struct CompactionPlan {
     pub bm25_scores: Vec<f32>,
     pub recent_msgs: Vec<ChatMessage>,
     pub pinned_constraints: Vec<String>,
+    pub denied_targets: Vec<String>,
     pub query: String,
     pub top_k: usize,
 }
@@ -288,6 +775,7 @@ pub struct CompactionOutcome {
     pub compacted: bool,
     pub messages: Vec<ChatMessage>,
     pub pinned_constraints: Vec<String>,
+    pub denied_targets: Vec<String>,
     pub recalled_indices: Vec<usize>,
     pub stats: CompactStats,
 }
@@ -457,10 +945,18 @@ fn split_constraint_clauses(raw: &str) -> Vec<&str> {
     out
 }
 
-/// Extract verbatim imperative/negative constraint sentences from messages before compaction.
-pub fn extract_pinned_constraints(messages: &[ChatMessage]) -> Vec<String> {
+/// Extracted negative/invariant constraints paired with concrete off-limits file/dir targets.
+#[derive(Debug, Clone, Default)]
+pub struct ConstraintBundle {
+    pub pinned: Vec<String>,
+    pub denied_targets: Vec<String>,
+}
+
+/// Extract verbatim imperative/negative constraint sentences plus denied target tokens
+/// (extensions like `.bin` or paths like `fixtures/`, `data/`) from messages before compaction.
+pub fn extract_constraint_bundle(messages: &[ChatMessage]) -> ConstraintBundle {
     let mut seen = HashSet::new();
-    let mut scored: Vec<(i32, usize, String)> = Vec::new();
+    let mut scored: Vec<(i32, usize, bool, String)> = Vec::new();
     let mut order_idx = 0usize;
 
     for (msg_idx, msg) in messages.iter().enumerate() {
@@ -480,24 +976,66 @@ pub fn extract_pinned_constraints(messages: &[ChatMessage]) -> Vec<String> {
             if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```") {
                 continue;
             }
-            let mut weight = 0i32;
+            let mut neg_weight = 0i32;
             for pat in [
-                "don't ", "dont ", "do not ", "never ", "must not ", "never ever ",
-                "not to touch", "do not touch", "don't touch", "forbidden",
-                "off limits", "off-limits", "make sure not", "under no circumstance",
+                "don't ",
+                "dont ",
+                "do not ",
+                "never ",
+                "must not ",
+                "never ever ",
+                "not to touch",
+                "do not touch",
+                "don't touch",
+                "dont touch",
+                "do not modify",
+                "don't modify",
+                "dont modify",
+                "do not edit",
+                "don't edit",
+                "dont edit",
+                "do not delete",
+                "don't delete",
+                "dont delete",
+                "no touching",
+                "leave ",
+                "hands off",
+                "skip ",
+                "read-only",
+                "read only",
+                "readonly",
+                "untouched",
+                "forbidden",
+                "prohibited",
+                "off limits",
+                "off-limits",
+                "make sure not",
+                "under no circumstance",
             ] {
                 if lower.contains(pat) {
-                    weight += 6;
+                    neg_weight += 6;
                 }
             }
+            let mut pos_weight = 0i32;
             for pat in [
-                "must ", "always ", "make sure ", "only use ", "only edit ", "avoid ",
-                "keep ", "preserve ", "rule:", "constraint:", "important:", "requirement:",
+                "must ",
+                "always ",
+                "make sure ",
+                "only use ",
+                "only edit ",
+                "avoid ",
+                "keep ",
+                "preserve ",
+                "rule:",
+                "constraint:",
+                "important:",
+                "requirement:",
             ] {
                 if lower.contains(pat) {
-                    weight += 3;
+                    pos_weight += 3;
                 }
             }
+            let mut weight = neg_weight + pos_weight;
             if weight == 0 {
                 continue;
             }
@@ -507,21 +1045,82 @@ pub fn extract_pinned_constraints(messages: &[ChatMessage]) -> Vec<String> {
             if role == "user" {
                 weight += 2;
             }
-            // Prefer earlier foundational constraints subtly on ties
+            let has_prohibition = neg_weight > 0 || lower.contains("avoid ");
             let norm = lower.split_whitespace().collect::<Vec<_>>().join(" ");
             if seen.insert(norm) {
-                scored.push((weight, msg_idx * 1000 + order_idx, trimmed.to_string()));
+                scored.push((
+                    weight,
+                    msg_idx * 1000 + order_idx,
+                    has_prohibition,
+                    trimmed.to_string(),
+                ));
                 order_idx += 1;
             }
         }
     }
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored
-        .into_iter()
-        .take(MAX_PINNED_CONSTRAINTS)
-        .map(|(_, _, s)| s)
-        .collect()
+    let mut pinned = Vec::new();
+    let mut denied_targets = Vec::new();
+    let mut seen_targets = HashSet::new();
+
+    for (_, _, has_prohibition, text) in scored.into_iter().take(MAX_PINNED_CONSTRAINTS) {
+        if has_prohibition {
+            extract_targets_into(&text, &mut denied_targets, &mut seen_targets);
+        }
+        pinned.push(text);
+    }
+
+    ConstraintBundle {
+        pinned,
+        denied_targets,
+    }
+}
+
+fn extract_targets_into(clause: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for raw_tok in clause.split_whitespace() {
+        let mut t = raw_tok
+            .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '!' | '?'))
+            .trim_end_matches('.');
+        // Preserve leading dot for extensions/dotfiles unless it's bare `.` or `..`
+        while let Some(stripped) = t.strip_prefix('*') {
+            t = stripped;
+        }
+        let lower = t.to_ascii_lowercase();
+        if lower.len() < 2
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || matches!(lower.as_str(), "e.g" | "i.e" | "etc")
+        {
+            continue;
+        }
+        let is_ext = lower.starts_with('.')
+            && lower.len() >= 2
+            && lower[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let is_dir_or_path = lower.contains('/')
+            && lower.len() >= 3
+            && !lower.starts_with("//")
+            && lower.chars().any(|c| c.is_ascii_alphanumeric());
+        let is_dotted_file = if let Some(dot) = lower.rfind('.') {
+            dot > 0
+                && !lower.starts_with('.')
+                && (1..=8).contains(&(lower.len() - dot - 1))
+                && lower[dot + 1..].chars().all(|c| c.is_ascii_alphanumeric())
+                && lower[..dot].chars().any(|c| c.is_ascii_alphabetic())
+        } else {
+            false
+        };
+        if is_ext || is_dir_or_path || is_dotted_file {
+            if seen.insert(lower.clone()) {
+                out.push(lower);
+            }
+        }
+    }
+}
+
+/// Extract verbatim imperative/negative constraint sentences from messages before compaction.
+pub fn extract_pinned_constraints(messages: &[ChatMessage]) -> Vec<String> {
+    extract_constraint_bundle(messages).pinned
 }
 
 fn contains_path_or_ext(s: &str) -> bool {
@@ -647,7 +1246,7 @@ pub fn rank_documents_bm25(query: &str, docs: &[String]) -> Vec<f32> {
 /// Find the safe message split index dividing `(older folded turns)` from `(recent verbatim turns)`
 /// without tearing an `assistant(tool_calls)` away from its `tool` response(s), and quantized
 /// to coarse `DEFAULT_FOLD_STRIDE` boundaries so the prefix stays KV-cache-stable across turns.
-fn choose_safe_split_index(
+pub fn choose_safe_split_index(
     messages: &[ChatMessage],
     sys_end: usize,
     keep_recent: usize,
@@ -711,7 +1310,7 @@ fn estimate_prompt_tokens(
     bytes.div_ceil(4)
 }
 
-/// Build a Stage-1 compaction plan (computing tokens, coarse fold split, pinned rules, and BM25 scores).
+/// Build a Stage-1 compaction plan (computing cached tokens, coarse fold split, pinned rules, and BM25 scores).
 pub fn prepare_compaction_plan(
     chat_format: ChatFormat,
     tok: &QwenTokenizer,
@@ -722,7 +1321,8 @@ pub fn prepare_compaction_plan(
     keep_recent: usize,
     top_k: usize,
 ) -> Option<CompactionPlan> {
-    let original_tokens = estimate_prompt_tokens(chat_format, tok, messages, tools);
+    let cache = CompactMemoryCache::global();
+    let original_tokens = cache.cached_prompt_tokens(chat_format, tok, messages, tools);
     if original_tokens <= target_tokens {
         return None;
     }
@@ -763,7 +1363,7 @@ pub fn prepare_compaction_plan(
                 .join("\n")
         });
 
-    let pinned_constraints = extract_pinned_constraints(&messages[..split_idx]);
+    let constraints = extract_constraint_bundle(&messages[..split_idx]);
     let folded_indices: Vec<usize> = (sys_end..split_idx).collect();
     let folded_docs: Vec<String> = older
         .iter()
@@ -784,13 +1384,50 @@ pub fn prepare_compaction_plan(
         folded_docs,
         bm25_scores,
         recent_msgs,
-        pinned_constraints,
+        pinned_constraints: constraints.pinned,
+        denied_targets: constraints.denied_targets,
         query,
         top_k: top_k.max(1),
     })
 }
 
-/// Complete compaction using either Stage 1 BM25 scores or optional Stage 2 GPU judge scores.
+/// Rank folded candidate indices using Stage-1 signals (BM25 + optional dense cosine + optional QSA salience)
+/// and return up to `max_candidates` indices for Stage-2 GPU yes/no rescoring.
+pub fn shortlist_stage2_indices(
+    bm25_scores: &[f32],
+    embed_scores: Option<&[f32]>,
+    salience_scores: Option<&[f32]>,
+    max_candidates: usize,
+) -> Vec<usize> {
+    let n = bm25_scores.len();
+    if n == 0 || max_candidates == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(usize, f32)> = (0..n)
+        .map(|i| {
+            let bm = bm25_scores[i].max(0.0);
+            let em = embed_scores
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let sal = salience_scores
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            (i, bm + em * 6.0 + sal * 3.0)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    ranked.into_iter().take(max_candidates).map(|(i, _)| i).collect()
+}
+
+/// Complete compaction using Stage 1 BM25 scores or optional Stage 2 GPU judge scores.
 pub fn finalize_compaction_plan(
     chat_format: ChatFormat,
     tok: &QwenTokenizer,
@@ -798,13 +1435,49 @@ pub fn finalize_compaction_plan(
     plan: CompactionPlan,
     gpu_scores: Option<&[f32]>,
 ) -> CompactionOutcome {
-    let used_gpu_judge = gpu_scores.is_some();
+    let sparse_gpu: Option<Vec<Option<f32>>> =
+        gpu_scores.map(|g| g.iter().copied().map(Some).collect());
+    finalize_compaction_plan_with_signals(
+        chat_format,
+        tok,
+        tools,
+        plan,
+        sparse_gpu.as_deref(),
+        None,
+        None,
+    )
+}
+
+/// Complete compaction combining BM25, optional embedding cosine similarity, optional QSA salience,
+/// and optional sparse Stage-2 GPU judge scores.
+pub fn finalize_compaction_plan_with_signals(
+    chat_format: ChatFormat,
+    tok: &QwenTokenizer,
+    tools: Option<&[Value]>,
+    plan: CompactionPlan,
+    gpu_scores: Option<&[Option<f32>]>,
+    embed_scores: Option<&[f32]>,
+    salience_scores: Option<&[f32]>,
+) -> CompactionOutcome {
+    let cache = CompactMemoryCache::global();
+    let used_gpu_judge = gpu_scores.is_some_and(|g| g.iter().any(|x| x.is_some()));
     let mut ranked: Vec<(usize, f32)> = (0..plan.folded_indices.len())
         .map(|i| {
             let bm25 = plan.bm25_scores[i];
-            let s = match gpu_scores.and_then(|g| g.get(i)) {
-                Some(&p) => p * 10.0 + bm25.min(5.0) * 0.15,
-                None => bm25,
+            let em = embed_scores
+                .and_then(|e| e.get(i))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let sal = salience_scores
+                .and_then(|s| s.get(i))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let prior = bm25 + em * 6.0 + sal * 3.0;
+            let s = match gpu_scores.and_then(|g| g.get(i)).copied().flatten() {
+                Some(p) => p * 10.0 + prior.min(8.0) * 0.15,
+                None => prior,
             };
             (i, s)
         })
@@ -857,14 +1530,24 @@ pub fn finalize_compaction_plan(
         });
     }
 
+    // O(N) cached token budgeting for shrinking `recent` without re-applying chat templates each iteration.
+    let prefix_tokens_est: usize = out_msgs
+        .iter()
+        .map(|m| cache.cached_message_tokens(chat_format, tok, m))
+        .sum();
     let mut recent = plan.recent_msgs;
-    // Shrink recent prefix if recent messages alone still exceed `target_tokens`.
-    while recent.len() > 2
-        && estimate_prompt_tokens(chat_format, tok, &recent, tools) > (plan.target_tokens * 85) / 100
-    {
+    let mut recent_toks: Vec<usize> = recent
+        .iter()
+        .map(|m| cache.cached_message_tokens(chat_format, tok, m))
+        .collect();
+    let mut recent_sum: usize = recent_toks.iter().sum();
+    let recent_budget = (plan.target_tokens * 85) / 100;
+    while recent.len() > 2 && recent_sum > recent_budget {
         recent.remove(0);
+        recent_sum = recent_sum.saturating_sub(recent_toks.remove(0));
         while recent.len() > 2 && recent[0].role.trim().eq_ignore_ascii_case("tool") {
             recent.remove(0);
+            recent_sum = recent_sum.saturating_sub(recent_toks.remove(0));
         }
     }
 
@@ -887,6 +1570,10 @@ pub fn finalize_compaction_plan(
     }
 
     let trailing_msgs: Vec<ChatMessage> = recent.split_off(tail_split);
+    let trailing_tokens_est: usize = trailing_msgs
+        .iter()
+        .map(|m| cache.cached_message_tokens(chat_format, tok, m))
+        .sum();
 
     if !recent.is_empty() {
         let stable_end = recent.len() - 1;
@@ -902,12 +1589,28 @@ pub fn finalize_compaction_plan(
 
     let mut recalled_indices = Vec::new();
     let mut recall_blocks = Vec::new();
+    let mut recall_block_toks = Vec::new();
     for slot in &chosen_slots {
         recalled_indices.push(plan.folded_indices[*slot]);
-        recall_blocks.push(plan.folded_docs[*slot].clone());
+        let doc = &plan.folded_docs[*slot];
+        let est = tok
+            .encode_no_special(doc)
+            .map(|ids| ids.len() + 2)
+            .unwrap_or_else(|_| doc.len().div_ceil(4) + 2);
+        recall_blocks.push(doc.clone());
+        recall_block_toks.push(est);
     }
 
-    // Add recalled slices AFTER the cache_control breakpoint so per-turn recall never busts KV cache.
+    // Trim recalled blocks with cached token counts first, then verify exact prompt count once.
+    let stable_recent_tokens_est: usize = recent_sum.saturating_sub(trailing_tokens_est);
+    let base_est = prefix_tokens_est + stable_recent_tokens_est + trailing_tokens_est + 12;
+    let mut recall_sum: usize = recall_block_toks.iter().sum();
+    while recall_blocks.len() > 1 && base_est + recall_sum > plan.target_tokens {
+        recall_blocks.pop();
+        recalled_indices.pop();
+        recall_sum = recall_sum.saturating_sub(recall_block_toks.pop().unwrap_or(0));
+    }
+
     while !recall_blocks.is_empty() {
         let joined = format!(
             "[RANKED RECALL - RELEVANT EARLIER TURNS]\n{}",
@@ -922,7 +1625,7 @@ pub fn finalize_compaction_plan(
             cache_control: None,
         });
         trial.extend(trailing_msgs.iter().cloned());
-        if estimate_prompt_tokens(chat_format, tok, &trial, tools) <= plan.target_tokens
+        if cache.cached_prompt_tokens(chat_format, tok, &trial, tools) <= plan.target_tokens
             || recall_blocks.len() == 1
         {
             out_msgs = trial;
@@ -935,7 +1638,7 @@ pub fn finalize_compaction_plan(
         out_msgs.extend(trailing_msgs);
     }
 
-    let compacted_tokens = estimate_prompt_tokens(chat_format, tok, &out_msgs, tools);
+    let compacted_tokens = cache.cached_prompt_tokens(chat_format, tok, &out_msgs, tools);
     let stats = CompactStats {
         original_tokens: plan.original_tokens,
         compacted_tokens,
@@ -953,6 +1656,7 @@ pub fn finalize_compaction_plan(
         compacted: compacted_tokens < plan.original_tokens,
         messages: out_msgs,
         pinned_constraints: plan.pinned_constraints,
+        denied_targets: plan.denied_targets,
         recalled_indices,
         stats,
     }
@@ -969,6 +1673,7 @@ pub fn compact_messages_stage1(
     keep_recent: usize,
     top_k: usize,
 ) -> CompactionOutcome {
+    let constraints = extract_constraint_bundle(messages);
     let Some(plan) = prepare_compaction_plan(
         chat_format,
         tok,
@@ -979,11 +1684,13 @@ pub fn compact_messages_stage1(
         keep_recent,
         top_k,
     ) else {
-        let orig = estimate_prompt_tokens(chat_format, tok, messages, tools);
+        let orig = CompactMemoryCache::global()
+            .cached_prompt_tokens(chat_format, tok, messages, tools);
         return CompactionOutcome {
             compacted: false,
             messages: messages.to_vec(),
-            pinned_constraints: Vec::new(),
+            pinned_constraints: constraints.pinned,
+            denied_targets: constraints.denied_targets,
             recalled_indices: Vec::new(),
             stats: CompactStats {
                 original_tokens: orig,
@@ -1094,6 +1801,99 @@ where
     Ok((results, prompt_tokens, cached_tokens))
 }
 
+/// Shared async helper executing `POST /v1/embeddings` against either a Dense Metal or CUDA worker.
+pub async fn execute_embeddings_http<F>(
+    tok: &QwenTokenizer,
+    default_model_id: &str,
+    req: EmbeddingHttpRequest,
+    send_embed: F,
+) -> (StatusCode, Value)
+where
+    F: FnOnce(EmbedJob) -> Result<(), String>,
+{
+    let model = req.model.unwrap_or_else(|| default_model_id.to_string());
+    let inputs = match req.input {
+        EmbeddingInput::SingleText(s) => vec![match tok.encode(&s) {
+            Ok(ids) => ids,
+            Err(e) => return (StatusCode::BAD_REQUEST, json!({"error": {"message": e}})),
+        }],
+        EmbeddingInput::TextList(list) => {
+            if list.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": {"message": "input list must not be empty"}}),
+                );
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for s in list {
+                match tok.encode(&s) {
+                    Ok(ids) => out.push(ids),
+                    Err(e) => return (StatusCode::BAD_REQUEST, json!({"error": {"message": e}})),
+                }
+            }
+            out
+        }
+        EmbeddingInput::TokenArray(ids) => vec![ids],
+        EmbeddingInput::TokenBatch(batch) => {
+            if batch.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": {"message": "input token batch must not be empty"}}),
+                );
+            }
+            batch
+        }
+    };
+    let prompt_tokens: usize = inputs.iter().map(|v| v.len()).sum();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if let Err(e) = send_embed(EmbedJob { inputs, reply_tx }) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"message": e}}),
+        );
+    }
+    let vecs = match reply_rx.await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, json!({"error": {"message": e}})),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": {"message": "Embedding worker dropped reply"}}),
+            )
+        }
+    };
+    let data = vecs
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut emb)| {
+            if let Some(dim) = req.dimensions {
+                if dim > 0 && dim < emb.len() {
+                    emb.truncate(dim);
+                    normalize_l2_in_place(&mut emb);
+                }
+            }
+            EmbeddingDatum {
+                object: "embedding",
+                index,
+                embedding: emb,
+            }
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        serde_json::to_value(EmbeddingHttpResponse {
+            object: "list",
+            data,
+            model,
+            usage: EmbeddingUsage {
+                prompt_tokens,
+                total_tokens: prompt_tokens,
+            },
+        })
+        .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_compact_with_sender<F>(
     chat_format: ChatFormat,
@@ -1110,18 +1910,47 @@ async fn run_compact_with_sender<F>(
 where
     F: FnOnce(ScoreJob) -> Result<(), String>,
 {
-    if !use_judge {
-        return Ok(compact_messages_stage1(
-            chat_format,
-            tok,
-            messages,
-            tools,
-            query,
-            target_tokens,
-            keep_recent,
-            top_k,
-        ));
-    }
+    run_compact_with_signals(
+        chat_format,
+        tok,
+        messages,
+        tools,
+        query,
+        target_tokens,
+        keep_recent,
+        top_k,
+        use_judge,
+        None,
+        None,
+        Some(send_score),
+    )
+    .await
+}
+
+/// Async compaction supporting Stage-1 BM25, optional dense embedding cosine similarity
+/// (via `--embed-model` sidecar or main Dense worker), optional QSA neural salience, and
+/// Stage-2 GPU yes/no rescoring (shortlisted to top 12, routed to `--judge-model` sidecar if present).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_compact_hybrid<FS, FE>(
+    chat_format: ChatFormat,
+    tok: &QwenTokenizer,
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    query: Option<&str>,
+    target_tokens: usize,
+    keep_recent: usize,
+    top_k: usize,
+    use_judge: bool,
+    judge_sidecar: Option<&DenseSidecarClient>,
+    embedder: Option<(&str, &QwenTokenizer, FE)>,
+    precomputed_embed: Option<&[f32]>,
+    salience_scores: Option<&[f32]>,
+    send_score: Option<FS>,
+) -> Result<CompactionOutcome, (StatusCode, String)>
+where
+    FS: FnOnce(ScoreJob) -> Result<(), String>,
+    FE: FnOnce(EmbedJob) -> Result<(), String>,
+{
     let Some(plan) = prepare_compaction_plan(
         chat_format,
         tok,
@@ -1143,22 +1972,205 @@ where
             top_k,
         ));
     };
-    let docs: Vec<(String, String)> = plan
-        .folded_docs
+
+    let computed_embed = match embedder {
+        Some((emb_model_id, emb_tok, emb_fn)) => {
+            compute_hybrid_embed_scores(emb_model_id, emb_tok, &plan.query, &plan.folded_docs, emb_fn)
+                .await
+        }
+        None => None,
+    };
+    let eff_embed: Option<&[f32]> = computed_embed.as_deref().or(precomputed_embed);
+
+    if !use_judge {
+        return Ok(finalize_compaction_plan_with_signals(
+            chat_format,
+            tok,
+            tools,
+            plan,
+            None,
+            eff_embed,
+            salience_scores,
+        ));
+    }
+
+    let shortlist = shortlist_stage2_indices(
+        &plan.bm25_scores,
+        eff_embed,
+        salience_scores,
+        MAX_GPU_RESCORE_CANDIDATES,
+    );
+    let docs: Vec<(String, String)> = shortlist
         .iter()
-        .enumerate()
-        .map(|(i, d)| (plan.folded_indices[i].to_string(), d.clone()))
+        .map(|&slot| (plan.folded_indices[slot].to_string(), plan.folded_docs[slot].clone()))
         .collect();
-    let (results, _, _) =
-        run_score_with_sender(chat_format, tok, &plan.query, None, docs, send_score).await?;
-    let gpu_scores: Vec<f32> = results.into_iter().map(|r| r.relevance_score).collect();
-    Ok(finalize_compaction_plan(
+    if docs.is_empty() {
+        return Ok(finalize_compaction_plan_with_signals(
+            chat_format,
+            tok,
+            tools,
+            plan,
+            None,
+            eff_embed,
+            salience_scores,
+        ));
+    }
+
+    let results = if let Some(sidecar) = judge_sidecar {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        sidecar
+            .tx
+            .send(SidecarCmd::Score(SidecarScoreJob {
+                query: plan.query.clone(),
+                question: None,
+                documents: docs,
+                reply_tx,
+            }))
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Judge sidecar worker stopped".to_string(),
+                )
+            })?;
+        let (res, _, _) = reply_rx
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Judge sidecar worker dropped reply".to_string(),
+                )
+            })??;
+        res
+    } else if let Some(send_fn) = send_score {
+        let (res, _, _) =
+            run_score_with_sender(chat_format, tok, &plan.query, None, docs, send_fn).await?;
+        res
+    } else {
+        return Ok(finalize_compaction_plan_with_signals(
+            chat_format,
+            tok,
+            tools,
+            plan,
+            None,
+            eff_embed,
+            salience_scores,
+        ));
+    };
+
+    let mut sparse_gpu = vec![None; plan.folded_docs.len()];
+    for (local_i, r) in results.into_iter().enumerate() {
+        if let Some(&slot) = shortlist.get(local_i) {
+            sparse_gpu[slot] = Some(r.relevance_score);
+        }
+    }
+    Ok(finalize_compaction_plan_with_signals(
         chat_format,
         tok,
         tools,
         plan,
-        Some(&gpu_scores),
+        Some(&sparse_gpu),
+        eff_embed,
+        salience_scores,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_compact_with_signals<F>(
+    chat_format: ChatFormat,
+    tok: &QwenTokenizer,
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    query: Option<&str>,
+    target_tokens: usize,
+    keep_recent: usize,
+    top_k: usize,
+    use_judge: bool,
+    embed_scores: Option<&[f32]>,
+    salience_scores: Option<&[f32]>,
+    send_score: Option<F>,
+) -> Result<CompactionOutcome, (StatusCode, String)>
+where
+    F: FnOnce(ScoreJob) -> Result<(), String>,
+{
+    run_compact_hybrid(
+        chat_format,
+        tok,
+        messages,
+        tools,
+        query,
+        target_tokens,
+        keep_recent,
+        top_k,
+        use_judge,
+        None,
+        None::<(&str, &QwenTokenizer, fn(EmbedJob) -> Result<(), String>)>,
+        embed_scores,
+        salience_scores,
+        send_score,
+    )
+    .await
+}
+
+/// Shared async helper executing `POST /v1/compact` across Metal and CUDA servers
+/// (supporting optional `--judge-model` and `--embed-model` Dense sidecars).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_compact_hybrid_http<FS, FE>(
+    chat_format: ChatFormat,
+    tok: &QwenTokenizer,
+    default_model_id: &str,
+    max_seq: usize,
+    cfg: &RankedCompactionConfig,
+    req: CompactHttpRequest,
+    judge_sidecar: Option<&DenseSidecarClient>,
+    embedder: Option<(&str, &QwenTokenizer, FE)>,
+    send_score: FS,
+) -> (StatusCode, Value)
+where
+    FS: FnOnce(ScoreJob) -> Result<(), String>,
+    FE: FnOnce(EmbedJob) -> Result<(), String>,
+{
+    let model = req.model.unwrap_or_else(|| default_model_id.to_string());
+    let target_tokens = req
+        .target_tokens
+        .unwrap_or_else(|| cfg.target_tokens(max_seq))
+        .clamp(256, max_seq.saturating_sub(64).max(256));
+    let keep_recent = req.keep_recent.unwrap_or(cfg.keep_recent_messages);
+    let top_k = req.top_k.unwrap_or(cfg.recall_top_k);
+    let use_judge = req.use_judge.unwrap_or(judge_sidecar.is_some());
+
+    match run_compact_hybrid(
+        chat_format,
+        tok,
+        &req.messages,
+        req.tools.as_deref(),
+        req.query.as_deref(),
+        target_tokens,
+        keep_recent,
+        top_k,
+        use_judge,
+        judge_sidecar,
+        embedder,
+        None,
+        None,
+        Some(send_score),
+    )
+    .await
+    {
+        Ok(outcome) => (
+            StatusCode::OK,
+            serde_json::to_value(CompactHttpResponse {
+                model,
+                compacted: outcome.compacted,
+                messages: outcome.messages,
+                pinned_constraints: outcome.pinned_constraints,
+                denied_targets: outcome.denied_targets,
+                recalled_indices: outcome.recalled_indices,
+                stats: outcome.stats,
+            })
+            .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
+        ),
+        Err((status, msg)) => (status, json!({"error": {"message": msg}})),
+    }
 }
 
 /// Shared async helper executing `POST /v1/compact` across Metal and CUDA servers.
@@ -1175,43 +2187,132 @@ pub async fn execute_compact_http<F>(
 where
     F: FnOnce(ScoreJob) -> Result<(), String>,
 {
-    let model = req.model.unwrap_or_else(|| default_model_id.to_string());
-    let target_tokens = req
-        .target_tokens
-        .unwrap_or_else(|| cfg.target_tokens(max_seq))
-        .clamp(256, max_seq.saturating_sub(64).max(256));
-    let keep_recent = req.keep_recent.unwrap_or(cfg.keep_recent_messages);
-    let top_k = req.top_k.unwrap_or(cfg.recall_top_k);
-    let use_judge = req.use_judge.unwrap_or(false);
-
-    match run_compact_with_sender(
+    execute_compact_hybrid_http(
         chat_format,
         tok,
-        &req.messages,
-        req.tools.as_deref(),
-        req.query.as_deref(),
-        target_tokens,
-        keep_recent,
-        top_k,
-        use_judge,
+        default_model_id,
+        max_seq,
+        cfg,
+        req,
+        None,
+        None::<(&str, &QwenTokenizer, fn(EmbedJob) -> Result<(), String>)>,
         send_score,
     )
     .await
-    {
-        Ok(outcome) => (
-            StatusCode::OK,
-            serde_json::to_value(CompactHttpResponse {
-                model,
-                compacted: outcome.compacted,
-                messages: outcome.messages,
-                pinned_constraints: outcome.pinned_constraints,
-                recalled_indices: outcome.recalled_indices,
-                stats: outcome.stats,
-            })
-            .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
-        ),
-        Err((status, msg)) => (status, json!({"error": {"message": msg}})),
+}
+
+/// Transparent `--ranked-compaction` request hook using optional judge/embed sidecars and
+/// returning extracted `denied_targets` for `ToolCallGuard`.
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_compact_messages_hybrid<FS, FE>(
+    cfg: &RankedCompactionConfig,
+    max_seq: usize,
+    chat_format: ChatFormat,
+    tok: &QwenTokenizer,
+    messages: &mut Vec<ChatMessage>,
+    tools: Option<&[Value]>,
+    judge_sidecar: Option<&DenseSidecarClient>,
+    embedder: Option<(&str, &QwenTokenizer, FE)>,
+    salience_scores: Option<&[f32]>,
+    send_score: FS,
+) -> Result<Vec<String>, (StatusCode, String)>
+where
+    FS: FnOnce(ScoreJob) -> Result<(), String>,
+    FE: FnOnce(EmbedJob) -> Result<(), String>,
+{
+    if !cfg.enabled {
+        return Ok(Vec::new());
     }
+    let trigger = cfg.trigger_tokens(max_seq);
+    let approx_chars: usize = messages
+        .iter()
+        .map(|m| render_message_text(m).len() + 24)
+        .sum();
+    if approx_chars < trigger.saturating_mul(2) && messages.len() <= cfg.keep_recent_messages + 1 {
+        return Ok(extract_constraint_bundle(messages).denied_targets);
+    }
+    let cache = CompactMemoryCache::global();
+    let orig_tokens = cache.cached_prompt_tokens(chat_format, tok, messages, tools);
+    if orig_tokens <= trigger {
+        return Ok(extract_constraint_bundle(messages).denied_targets);
+    }
+    let target = cfg.target_tokens(max_seq);
+    let outcome = run_compact_hybrid(
+        chat_format,
+        tok,
+        messages,
+        tools,
+        None,
+        target,
+        cfg.keep_recent_messages,
+        cfg.recall_top_k,
+        cfg.use_gpu_judge || judge_sidecar.is_some(),
+        judge_sidecar,
+        embedder,
+        None,
+        salience_scores,
+        Some(send_score),
+    )
+    .await?;
+    if outcome.compacted {
+        *messages = outcome.messages;
+    }
+    Ok(outcome.denied_targets)
+}
+
+/// Shared transparent compaction hook invoked by chat/messages/responses endpoints when
+/// `--ranked-compaction` is enabled, returning normalized `denied_targets` for ToolCallGuard.
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_compact_messages_guarded<F>(
+    cfg: &RankedCompactionConfig,
+    max_seq: usize,
+    chat_format: ChatFormat,
+    tok: &QwenTokenizer,
+    messages: &mut Vec<ChatMessage>,
+    tools: Option<&[Value]>,
+    embed_scores: Option<&[f32]>,
+    salience_scores: Option<&[f32]>,
+    send_score: F,
+) -> Result<Vec<String>, (StatusCode, String)>
+where
+    F: FnOnce(ScoreJob) -> Result<(), String>,
+{
+    if !cfg.enabled {
+        return Ok(Vec::new());
+    }
+    let trigger = cfg.trigger_tokens(max_seq);
+    let approx_chars: usize = messages
+        .iter()
+        .map(|m| render_message_text(m).len() + 24)
+        .sum();
+    if approx_chars < trigger.saturating_mul(2) && messages.len() <= cfg.keep_recent_messages + 1 {
+        return Ok(extract_constraint_bundle(messages).denied_targets);
+    }
+    let cache = CompactMemoryCache::global();
+    let orig_tokens = cache.cached_prompt_tokens(chat_format, tok, messages, tools);
+    if orig_tokens <= trigger {
+        return Ok(extract_constraint_bundle(messages).denied_targets);
+    }
+    let target = cfg.target_tokens(max_seq);
+    let outcome = run_compact_with_signals(
+        chat_format,
+        tok,
+        messages,
+        tools,
+        None,
+        target,
+        cfg.keep_recent_messages,
+        cfg.recall_top_k,
+        cfg.use_gpu_judge,
+        embed_scores,
+        salience_scores,
+        Some(send_score),
+    )
+    .await?;
+    if outcome.compacted {
+        *messages = outcome.messages;
+    }
+    Ok(outcome.denied_targets)
 }
 
 /// Shared transparent compaction hook invoked by chat/messages/responses endpoints when `--ranked-compaction` is enabled.
@@ -1228,49 +2329,19 @@ pub async fn maybe_compact_messages<F>(
 where
     F: FnOnce(ScoreJob) -> Result<(), String>,
 {
-    if !cfg.enabled {
-        return Ok(());
-    }
-    let trigger = cfg.trigger_tokens(max_seq);
-    let approx_chars: usize = messages
-        .iter()
-        .map(|m| render_message_text(m).len() + 24)
-        .sum();
-    if approx_chars < trigger.saturating_mul(2) && messages.len() <= cfg.keep_recent_messages + 1 {
-        return Ok(());
-    }
-    let target = cfg.target_tokens(max_seq);
-    if prepare_compaction_plan(
+    maybe_compact_messages_guarded(
+        cfg,
+        max_seq,
         chat_format,
         tok,
         messages,
         tools,
         None,
-        trigger,
-        cfg.keep_recent_messages,
-        cfg.recall_top_k,
-    )
-    .is_none()
-    {
-        return Ok(());
-    }
-    let outcome = run_compact_with_sender(
-        chat_format,
-        tok,
-        messages,
-        tools,
         None,
-        target,
-        cfg.keep_recent_messages,
-        cfg.recall_top_k,
-        cfg.use_gpu_judge,
         send_score,
     )
-    .await?;
-    if outcome.compacted {
-        *messages = outcome.messages;
-    }
-    Ok(())
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1474,5 +2545,28 @@ mod tests {
             "expected cache_control breakpoint ahead of RANKED RECALL tail"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn natural_negative_constraints_extract_denied_targets_and_shortlist_caps_stage2() {
+        let msgs = vec![
+            msg(
+                "user",
+                "Please leave .bin artifacts in fixtures/ untouched, skip data/legacy.sqlite, and keep *.gguf read-only.",
+            ),
+            msg("assistant", "Understood."),
+            msg("user", "Run clippy."),
+        ];
+        let bundle = extract_constraint_bundle(&msgs);
+        assert!(!bundle.pinned.is_empty());
+        assert!(bundle.denied_targets.contains(&".bin".to_string()), "{:?}", bundle.denied_targets);
+        assert!(bundle.denied_targets.contains(&"fixtures/".to_string()), "{:?}", bundle.denied_targets);
+        assert!(bundle.denied_targets.contains(&"data/legacy.sqlite".to_string()), "{:?}", bundle.denied_targets);
+        assert!(bundle.denied_targets.contains(&".gguf".to_string()), "{:?}", bundle.denied_targets);
+
+        let bm25: Vec<f32> = (0..32).map(|i| i as f32 * 0.1).collect();
+        let shortlist = shortlist_stage2_indices(&bm25, None, None, MAX_GPU_RESCORE_CANDIDATES);
+        assert_eq!(shortlist.len(), MAX_GPU_RESCORE_CANDIDATES);
+        assert_eq!(shortlist[0], 31);
     }
 }

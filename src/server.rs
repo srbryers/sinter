@@ -17,8 +17,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::compact::{
-    execute_compact_http, execute_score_http, maybe_compact_messages, score_yes_no_logits,
-    CompactHttpRequest, RankedCompactionConfig, ScoreHttpRequest, ScoreJob, YesNoTokenIds,
+    build_score_token_batch, choose_safe_split_index, execute_compact_hybrid_http,
+    execute_embeddings_http, execute_score_http, execute_score_with_sidecar,
+    maybe_compact_messages_hybrid, score_yes_no_logits, CompactHttpRequest, CompactMemoryCache,
+    DenseSidecarClient, EmbedJob, EmbeddingHttpRequest, RankedCompactionConfig, ScoreHttpRequest,
+    ScoreJob, ScoreResultItem, SidecarCmd, YesNoTokenIds,
 };
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
@@ -510,6 +513,10 @@ pub struct ServerConfig {
     pub prefix_cache_max_gb: u64,
     pub device_profile: Option<crate::device::DeviceProfile>,
     pub ranked_compaction: RankedCompactionConfig,
+    pub judge_model_dir: Option<PathBuf>,
+    pub judge_model_id: Option<String>,
+    pub embed_model_dir: Option<PathBuf>,
+    pub embed_model_id: Option<String>,
 }
 
 struct StatusMetrics {
@@ -547,6 +554,9 @@ struct AppState {
     pub kv_q4: bool,
     max_seq: usize,
     ranked_compaction: RankedCompactionConfig,
+    main_is_dense: bool,
+    judge_sidecar: Option<DenseSidecarClient>,
+    embed_sidecar: Option<DenseSidecarClient>,
     device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -571,6 +581,11 @@ struct GenerateJob {
 enum WorkerCmd {
     Generate(GenerateJob),
     Score(ScoreJob),
+    Embed(EmbedJob),
+    QsaSalience {
+        spans: Vec<(usize, usize)>,
+        reply_tx: oneshot::Sender<Option<Vec<f32>>>,
+    },
     Unload(oneshot::Sender<u64>),
     Warmup(oneshot::Sender<Result<(bool, u64), String>>),
 }
@@ -3328,6 +3343,7 @@ fn spawn_gpu_worker(
             let mut prefilling: VecDeque<PendingPrefillSlot> = VecDeque::with_capacity(max_batch);
             let mut pending_jobs: VecDeque<GenerateJob> = VecDeque::new();
             let mut pending_scores: VecDeque<ScoreJob> = VecDeque::new();
+            let mut pending_embeds: VecDeque<EmbedJob> = VecDeque::new();
             let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
             let mut pending_warmups: Vec<oneshot::Sender<Result<(bool, u64), String>>> = Vec::new();
             let mut rx_disconnected = false;
@@ -3358,6 +3374,7 @@ fn spawn_gpu_worker(
                     && prefilling.is_empty()
                     && pending_jobs.is_empty()
                     && pending_scores.is_empty()
+                    && pending_embeds.is_empty()
                 {
                     if !pending_unloads.is_empty() {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
@@ -3416,6 +3433,17 @@ fn spawn_gpu_worker(
                         Ok(WorkerCmd::Score(sjob)) => {
                             pending_scores.push_back(sjob);
                         }
+                        Ok(WorkerCmd::Embed(ejob)) => {
+                            pending_embeds.push_back(ejob);
+                        }
+                        Ok(WorkerCmd::QsaSalience { spans, reply_tx }) => {
+                            let res = match engine.as_ref() {
+                                Some(SinterEngine::Qwen4(q4)) => q4.extract_qsa_salience(&spans),
+                                _ => None,
+                            };
+                            let _ = reply_tx.send(res);
+                            continue;
+                        }
                         Err(std_mpsc::RecvTimeoutError::Timeout) => {
                             if cfg.idle_unload_secs > 0
                                 && engine.is_some()
@@ -3442,6 +3470,14 @@ fn spawn_gpu_worker(
                     match rx.try_recv() {
                         Ok(WorkerCmd::Generate(job)) => pending_jobs.push_back(job),
                         Ok(WorkerCmd::Score(sjob)) => pending_scores.push_back(sjob),
+                        Ok(WorkerCmd::Embed(ejob)) => pending_embeds.push_back(ejob),
+                        Ok(WorkerCmd::QsaSalience { spans, reply_tx }) => {
+                            let res = match engine.as_ref() {
+                                Some(SinterEngine::Qwen4(q4)) => q4.extract_qsa_salience(&spans),
+                                _ => None,
+                            };
+                            let _ = reply_tx.send(res);
+                        }
                         Ok(WorkerCmd::Unload(reply)) => pending_unloads.push(reply),
                         Ok(WorkerCmd::Warmup(reply)) => {
                             if engine.is_some() {
@@ -3473,6 +3509,11 @@ fn spawn_gpu_worker(
                         let Some(slot_id) = pick_free_slot(&active, &prefilling, max_batch) else {
                             break;
                         };
+                        let spare_slot = (0..max_batch.max(2).min(QWEN4_MAX_BATCH_SLOTS)).find(|&sid| {
+                            sid != slot_id
+                                && !active.iter().any(|s| s.slot_id == sid)
+                                && !prefilling.iter().any(|p| p.slot_id == sid)
+                        });
                         let Some(sjob) = pending_scores.pop_front() else {
                             break;
                         };
@@ -3483,6 +3524,7 @@ fn spawn_gpu_worker(
                         let eng = engine.as_mut().unwrap();
                         let res = execute_metal_score_job(
                             slot_id,
+                            spare_slot,
                             &sjob,
                             eng,
                             &mut prefix_cache,
@@ -3490,6 +3532,29 @@ fn spawn_gpu_worker(
                             &metrics,
                         );
                         let _ = sjob.reply_tx.send(res);
+                    }
+
+                    // Execute queued `/v1/embeddings` jobs on Dense engines when no active decode uses slot 0.
+                    while !pending_embeds.is_empty()
+                        && active.is_empty()
+                        && prefilling.is_empty()
+                    {
+                        let Some(ejob) = pending_embeds.pop_front() else {
+                            break;
+                        };
+                        if let Err(e) = load_model(&mut engine, &metrics) {
+                            let _ = ejob.reply_tx.send(Err(e));
+                            continue;
+                        }
+                        let eng = engine.as_mut().unwrap();
+                        let res = match eng {
+                            SinterEngine::Dense(de) => de.embed_tokens_batch(&ejob.inputs),
+                            _ => Err(
+                                "Embeddings require a Dense model or `--embed-model <repo>` sidecar"
+                                    .to_string(),
+                            ),
+                        };
+                        let _ = ejob.reply_tx.send(res);
                     }
 
                     // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0)
@@ -4202,8 +4267,159 @@ async fn handle_unload(State(st): State<AppState>) -> Response {
     }
 }
 
+fn spawn_metal_dense_sidecar(
+    model_dir: PathBuf,
+    model_id: String,
+    max_seq: usize,
+) -> Result<DenseSidecarClient, String> {
+    let tok = Arc::new(QwenTokenizer::load(&model_dir)?);
+    let chat_format = detect_chat_format(&model_dir);
+    let yn_opt = YesNoTokenIds::from_tokenizer(&tok).ok();
+    let (tx, rx) = std_mpsc::channel::<SidecarCmd>();
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), String>>(1);
+    let thread_tok = Arc::clone(&tok);
+    let thread_dir = model_dir.clone();
+    std::thread::Builder::new()
+        .name("sinter-metal-sidecar".into())
+        .spawn(move || {
+            let mut engine = match DenseEngine::load(&thread_dir, max_seq.min(8192)) {
+                Ok(e) => {
+                    let _ = ready_tx.send(Ok(()));
+                    e
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok(cmd) = rx.recv() {
+                objc2::rc::autoreleasepool(|_| match cmd {
+                    SidecarCmd::Score(sjob) => {
+                        let Some(ref yn) = yn_opt else {
+                            let _ = sjob.reply_tx.send(Err((
+                                StatusCode::BAD_REQUEST,
+                                "Sidecar tokenizer lacks single-token yes/no IDs".to_string(),
+                            )));
+                            return;
+                        };
+                        let doc_ids: Vec<String> =
+                            sjob.documents.iter().map(|(id, _)| id.clone()).collect();
+                        let batch = match build_score_token_batch(
+                            chat_format,
+                            &thread_tok,
+                            &sjob.query,
+                            sjob.question.as_deref(),
+                            sjob.documents,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = sjob.reply_tx.send(Err((StatusCode::BAD_REQUEST, e)));
+                                return;
+                            }
+                        };
+                        let suffix_refs: Vec<&[u32]> = batch
+                            .candidates
+                            .iter()
+                            .map(|c| c.suffix_tokens.as_slice())
+                            .collect();
+                        let res = engine
+                            .score_tree_candidates(
+                                &batch.shared_prefix,
+                                &suffix_refs,
+                                &yn.yes_ids,
+                                &yn.no_ids,
+                            )
+                            .map(|(scores, cached)| {
+                                let items = doc_ids
+                                    .into_iter()
+                                    .zip(scores)
+                                    .enumerate()
+                                    .map(|(index, (id, relevance_score))| ScoreResultItem {
+                                        index,
+                                        id,
+                                        relevance_score,
+                                    })
+                                    .collect();
+                                (items, batch.total_prompt_tokens, cached)
+                            })
+                            .map_err(|e| (StatusCode::BAD_REQUEST, e));
+                        let _ = sjob.reply_tx.send(res);
+                    }
+                    SidecarCmd::Embed(ejob) => {
+                        let _ = ejob.reply_tx.send(engine.embed_tokens_batch(&ejob.inputs));
+                    }
+                });
+            }
+        })
+        .map_err(|e| format!("Failed spawning Dense sidecar thread: {e}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("Dense sidecar thread exited during initialization".to_string()),
+    }
+    eprintln!(
+        "[sinter] Loaded Dense sidecar `{model_id}` from {}",
+        model_dir.display()
+    );
+    Ok(DenseSidecarClient {
+        tx,
+        tokenizer: tok,
+        model_id,
+    })
+}
+
+fn load_prefix_into_metal_slot(
+    target_slot: usize,
+    shared_prefix: &[u32],
+    eng: &mut SinterEngine,
+    prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
+    metrics: &StatusMetrics,
+) -> Result<(Option<Arc<StateSnapshot>>, usize), String> {
+    let prefix_len = shared_prefix.len();
+    if prefix_len == 0 {
+        eng.reset_slot(target_slot)?;
+        return Ok((None, 0));
+    }
+    let mut best_idx: Option<usize> = None;
+    let mut best_len = 0usize;
+    for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+        if snap.vision_hash() == 0
+            && snap.tokens.len() <= prefix_len
+            && snap.tokens.len() > best_len
+            && shared_prefix.starts_with(&snap.tokens)
+        {
+            best_len = snap.tokens.len();
+            best_idx = Some(idx);
+        }
+    }
+    if let Some(idx) = best_idx {
+        let (snap, pinned) = prefix_cache.remove(idx).unwrap();
+        if best_len == prefix_len {
+            eng.restore_slot(target_slot, &snap)?;
+            prefix_cache.push_back((Arc::clone(&snap), pinned));
+            return Ok((Some(snap), prefix_len));
+        }
+        eng.restore_slot(target_slot, &snap)?;
+        prefix_cache.push_back((snap, pinned));
+        eng.prefill_tokens_slot(target_slot, &shared_prefix[best_len..], false)?;
+        let snap_full = Arc::new(eng.snapshot_slot(target_slot, shared_prefix.to_vec())?);
+        if prefix_len >= 64 {
+            push_prefix_snapshot(prefix_cache, Arc::clone(&snap_full), false, metrics);
+        }
+        return Ok((Some(snap_full), best_len));
+    }
+    eng.reset_slot(target_slot)?;
+    eng.prefill_tokens_slot(target_slot, shared_prefix, false)?;
+    let snap_full = Arc::new(eng.snapshot_slot(target_slot, shared_prefix.to_vec())?);
+    if prefix_len >= 64 {
+        push_prefix_snapshot(prefix_cache, Arc::clone(&snap_full), false, metrics);
+    }
+    Ok((Some(snap_full), 0))
+}
+
 fn execute_metal_score_job(
     slot_id: usize,
+    spare_slot: Option<usize>,
     job: &ScoreJob,
     eng: &mut SinterEngine,
     prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
@@ -4230,49 +4446,61 @@ fn execute_metal_score_job(
         }
     }
 
-    let mut cached_tokens = 0usize;
-    let mut prefix_snap: Option<Arc<StateSnapshot>> = None;
-    if prefix_len > 0 {
-        let mut best_idx: Option<usize> = None;
-        let mut best_len = 0usize;
-        for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
-            if snap.vision_hash() == 0
-                && snap.tokens.len() <= prefix_len
-                && snap.tokens.len() > best_len
-                && job.shared_prefix.starts_with(&snap.tokens)
-            {
-                best_len = snap.tokens.len();
-                best_idx = Some(idx);
-            }
-        }
-        if let Some(idx) = best_idx {
-            let (snap, pinned) = prefix_cache.remove(idx).unwrap();
-            if best_len == prefix_len {
-                prefix_snap = Some(Arc::clone(&snap));
-                prefix_cache.push_back((snap, pinned));
-                cached_tokens = prefix_len;
-            } else {
-                eng.restore_slot(slot_id, &snap)?;
-                prefix_cache.push_back((snap, pinned));
-                eng.prefill_tokens_slot(slot_id, &job.shared_prefix[best_len..], false)?;
-                let snap_full = Arc::new(eng.snapshot_slot(slot_id, job.shared_prefix.clone())?);
-                if prefix_len >= 64 {
-                    push_prefix_snapshot(prefix_cache, Arc::clone(&snap_full), false, metrics);
+    // Fast path 1: Dense models score ALL candidates in packed tree-masked batch + subset Yes/No head.
+    if matches!(eng, SinterEngine::Dense(_)) {
+        let (_snap, base_cached) =
+            load_prefix_into_metal_slot(slot_id, &job.shared_prefix, eng, prefix_cache, metrics)?;
+        let suffix_refs: Vec<&[u32]> = job
+            .candidates
+            .iter()
+            .map(|c| c.suffix_tokens.as_slice())
+            .collect();
+        let SinterEngine::Dense(de) = eng else {
+            unreachable!();
+        };
+        let scores = de.score_tree_candidates_slot(
+            slot_id,
+            prefix_len,
+            &suffix_refs,
+            &yn.yes_ids,
+            &yn.no_ids,
+        )?;
+        let extra_cached = prefix_len * job.candidates.len().saturating_sub(1);
+        return Ok((scores, base_cached + extra_cached));
+    }
+
+    // Fast path 2: Qwen4 models with a spare slot clone the prefix GPU->GPU via Metal blit
+    // instead of round-tripping 63 MB DeltaNet state through CPU RAM per candidate.
+    if matches!(eng, SinterEngine::Qwen4(_)) {
+        if let Some(ws) = spare_slot {
+            if ws != slot_id {
+                eng.ensure_slot(ws)?;
+                let (_snap, mut cached_tokens) =
+                    load_prefix_into_metal_slot(ws, &job.shared_prefix, eng, prefix_cache, metrics)?;
+                let SinterEngine::Qwen4(q4) = eng else {
+                    unreachable!();
+                };
+                let mut scores = Vec::with_capacity(job.candidates.len());
+                for (idx, cand) in job.candidates.iter().enumerate() {
+                    q4.copy_slot_gpu(ws, slot_id)?;
+                    if idx > 0 {
+                        cached_tokens += prefix_len;
+                    }
+                    q4.prefill_tokens_slot(slot_id, &cand.suffix_tokens, true)?;
+                    scores.push(score_yes_no_logits(
+                        q4.logits_slice(),
+                        &yn.yes_ids,
+                        &yn.no_ids,
+                    ));
                 }
-                prefix_snap = Some(snap_full);
-                cached_tokens = best_len;
+                return Ok((scores, cached_tokens));
             }
-        } else {
-            eng.reset_slot(slot_id)?;
-            eng.prefill_tokens_slot(slot_id, &job.shared_prefix, false)?;
-            let snap_full = Arc::new(eng.snapshot_slot(slot_id, job.shared_prefix.clone())?);
-            if prefix_len >= 64 {
-                push_prefix_snapshot(prefix_cache, Arc::clone(&snap_full), false, metrics);
-            }
-            prefix_snap = Some(snap_full);
         }
     }
 
+    // Standard fallback for Hybrid / StandardMoe (or Qwen4 with all slots busy)
+    let (prefix_snap, mut cached_tokens) =
+        load_prefix_into_metal_slot(slot_id, &job.shared_prefix, eng, prefix_cache, metrics)?;
     let mut scores = Vec::with_capacity(job.candidates.len());
     for (idx, cand) in job.candidates.iter().enumerate() {
         if let Some(ref snap) = prefix_snap {
@@ -4295,14 +4523,84 @@ async fn maybe_compact_request_messages(
     st: &AppState,
     messages: &mut Vec<ChatMessage>,
     tools: Option<&[Value]>,
-) -> Result<(), (StatusCode, String)> {
-    maybe_compact_messages(
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let embed_info = st.embed_sidecar.as_ref().map(|es| {
+        (
+            es.model_id.as_str(),
+            es.tokenizer.as_ref(),
+            es.tx.clone(),
+        )
+    });
+
+    let salience_scores = if st.ranked_compaction.enabled
+        && !st.main_is_dense
+        && messages.len() > st.ranked_compaction.keep_recent_messages + 1
+    {
+        let sys_end = messages
+            .iter()
+            .take_while(|m| {
+                matches!(
+                    m.role.trim().to_ascii_lowercase().as_str(),
+                    "system" | "developer"
+                )
+            })
+            .count();
+        let eff_keep = st
+            .ranked_compaction
+            .keep_recent_messages
+            .max(2)
+            .min(messages.len().saturating_sub(sys_end));
+        let split_idx = choose_safe_split_index(messages, sys_end, eff_keep);
+        if split_idx > sys_end {
+            let cache = CompactMemoryCache::global();
+            let mut cursor = 0usize;
+            let mut folded_spans = Vec::with_capacity(split_idx - sys_end);
+            for (idx, m) in messages[..split_idx].iter().enumerate() {
+                let len = cache.cached_message_tokens(st.chat_format, &st.tokenizer, m);
+                if idx >= sys_end {
+                    folded_spans.push((cursor, cursor + len));
+                }
+                cursor += len;
+            }
+            let (tx, rx) = oneshot::channel();
+            if st
+                .worker_tx
+                .send(WorkerCmd::QsaSalience {
+                    spans: folded_spans,
+                    reply_tx: tx,
+                })
+                .is_ok()
+            {
+                rx.await.ok().flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    maybe_compact_messages_hybrid(
         &st.ranked_compaction,
         st.max_seq,
         st.chat_format,
         &st.tokenizer,
         messages,
         tools,
+        st.judge_sidecar.as_ref(),
+        embed_info.as_ref().map(|(id, tok, tx)| {
+            (
+                *id,
+                *tok,
+                |ejob| {
+                    tx.send(SidecarCmd::Embed(ejob))
+                        .map_err(|_| "Embed sidecar worker unavailable".to_string())
+                },
+            )
+        }),
+        salience_scores.as_deref(),
         |sjob| {
             st.worker_tx
                 .send(WorkerCmd::Score(sjob))
@@ -4316,12 +4614,20 @@ async fn handle_score(
     State(st): State<AppState>,
     Json(req): Json<ScoreHttpRequest>,
 ) -> Response {
-    let (status, body) = execute_score_http(st.chat_format, &st.tokenizer, &st.model_id, req, |sjob| {
-        st.worker_tx
-            .send(WorkerCmd::Score(sjob))
-            .map_err(|_| "GPU worker unavailable".to_string())
-    })
-    .await;
+    let explicit_main = req
+        .model
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(&st.model_id));
+    let (status, body) = if let (Some(sidecar), false) = (&st.judge_sidecar, explicit_main) {
+        execute_score_with_sidecar(sidecar, req).await
+    } else {
+        execute_score_http(st.chat_format, &st.tokenizer, &st.model_id, req, |sjob| {
+            st.worker_tx
+                .send(WorkerCmd::Score(sjob))
+                .map_err(|_| "GPU worker unavailable".to_string())
+        })
+        .await
+    };
     (status, Json(body)).into_response()
 }
 
@@ -4329,13 +4635,32 @@ async fn handle_compact(
     State(st): State<AppState>,
     Json(req): Json<CompactHttpRequest>,
 ) -> Response {
-    let (status, body) = execute_compact_http(
+    let embed_info = st.embed_sidecar.as_ref().map(|es| {
+        (
+            es.model_id.as_str(),
+            es.tokenizer.as_ref(),
+            es.tx.clone(),
+        )
+    });
+
+    let (status, body) = execute_compact_hybrid_http(
         st.chat_format,
         &st.tokenizer,
         &st.model_id,
         st.max_seq,
         &st.ranked_compaction,
         req,
+        st.judge_sidecar.as_ref(),
+        embed_info.as_ref().map(|(id, tok, tx)| {
+            (
+                *id,
+                *tok,
+                |ejob| {
+                    tx.send(SidecarCmd::Embed(ejob))
+                        .map_err(|_| "Embed sidecar worker unavailable".to_string())
+                },
+            )
+        }),
         |sjob| {
             st.worker_tx
                 .send(WorkerCmd::Score(sjob))
@@ -4343,6 +4668,28 @@ async fn handle_compact(
         },
     )
     .await;
+    (status, Json(body)).into_response()
+}
+
+async fn handle_embeddings(
+    State(st): State<AppState>,
+    Json(req): Json<EmbeddingHttpRequest>,
+) -> Response {
+    let explicit_main = req
+        .model
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(&st.model_id));
+    let (status, body) = if let (Some(es), false) = (&st.embed_sidecar, explicit_main) {
+        execute_embeddings_http(&es.tokenizer, &es.model_id, req, |ejob| es.send_embed(ejob))
+            .await
+    } else {
+        execute_embeddings_http(&st.tokenizer, &st.model_id, req, |ejob| {
+            st.worker_tx
+                .send(WorkerCmd::Embed(ejob))
+                .map_err(|_| "GPU worker unavailable".to_string())
+        })
+        .await
+    };
     (status, Json(body)).into_response()
 }
 
@@ -4390,11 +4737,13 @@ async fn handle_chat_completions(
             );
         }
     }
-    if let Err((status, msg)) =
-        maybe_compact_request_messages(&st, &mut messages, req.tools.as_deref()).await
-    {
-        return (status, Json(json!({"error": {"message": msg}}))).into_response();
-    }
+    let denied_targets =
+        match maybe_compact_request_messages(&st, &mut messages, req.tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+            }
+        };
     let last_is_assistant = messages.last().is_some_and(|m| m.role == "assistant");
     let continue_final_message = req.continue_final_message.unwrap_or(last_is_assistant);
 
@@ -4494,7 +4843,11 @@ async fn handle_chat_completions(
         .response_format
         .as_ref()
         .and_then(JsonSchemaGuard::from_response_format);
-    let tool_guard = req.tools.as_deref().and_then(ToolCallGuard::from_tools);
+    let tool_guard = req
+        .tools
+        .as_deref()
+        .and_then(ToolCallGuard::from_tools)
+        .map(|g| g.with_denied_targets(denied_targets));
 
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = req
@@ -5068,6 +5421,27 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let kv_q4 = cfg.kv_q4;
     let max_seq = cfg.max_seq;
     let ranked_compaction = cfg.ranked_compaction.clone();
+    let main_is_dense = matches!(detect_model_family(&cfg.model_dir), Ok(ModelFamily::Dense(_)));
+    let judge_sidecar = if let Some(ref jdir) = cfg.judge_model_dir {
+        let jid = cfg
+            .judge_model_id
+            .clone()
+            .unwrap_or_else(|| jdir.display().to_string());
+        Some(spawn_metal_dense_sidecar(jdir.clone(), jid, max_seq)?)
+    } else {
+        None
+    };
+    let embed_sidecar = match (&cfg.embed_model_dir, &cfg.judge_model_dir, &judge_sidecar) {
+        (Some(edir), Some(jdir), Some(jclient)) if edir == jdir => Some(jclient.clone()),
+        (Some(edir), _, _) => {
+            let eid = cfg
+                .embed_model_id
+                .clone()
+                .unwrap_or_else(|| edir.display().to_string());
+            Some(spawn_metal_dense_sidecar(edir.clone(), eid, max_seq)?)
+        }
+        (None, _, _) => None,
+    };
     let device_profile = cfg.device_profile.clone();
     let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
 
@@ -5088,6 +5462,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         kv_q4,
         max_seq,
         ranked_compaction,
+        main_is_dense,
+        judge_sidecar,
+        embed_sidecar,
         device_profile,
         tokenizer,
         worker_tx,
@@ -5112,6 +5489,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
             .route("/v1/score", post(handle_score))
             .route("/v1/compact", post(handle_compact))
+            .route("/v1/embeddings", post(handle_embeddings))
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);
 
@@ -6227,15 +6605,17 @@ async fn handle_anthropic_count_tokens(
         }
     }
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
-    if let Err((status, msg)) =
-        maybe_compact_request_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await
-    {
-        return (
-            status,
-            Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
-        )
-            .into_response();
-    }
+    let _denied_targets =
+        match maybe_compact_request_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (
+                    status,
+                    Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
+                )
+                    .into_response();
+            }
+        };
     let continue_final_message = chat_msgs.last().is_some_and(|m| m.role == "assistant");
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
@@ -6291,15 +6671,17 @@ async fn handle_anthropic_messages(
         }
     }
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
-    if let Err((status, msg)) =
-        maybe_compact_request_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await
-    {
-        return (
-            status,
-            Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
-        )
-            .into_response();
-    }
+    let denied_targets =
+        match maybe_compact_request_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (
+                    status,
+                    Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
+                )
+                    .into_response();
+            }
+        };
     let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = openai_tools
         .as_deref()
@@ -6425,7 +6807,10 @@ async fn handle_anthropic_messages(
         thinking_budget,
         speculative: req.speculative.unwrap_or(st.default_speculative),
         schema_guard: None,
-        tool_guard: openai_tools.as_deref().and_then(ToolCallGuard::from_tools),
+        tool_guard: openai_tools
+            .as_deref()
+            .and_then(ToolCallGuard::from_tools)
+            .map(|g| g.with_denied_targets(denied_targets)),
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
@@ -7139,11 +7524,13 @@ async fn handle_openai_responses(
         .unwrap_or(false);
 
     let openai_tools = normalize_responses_tools(req.tools.as_deref());
-    if let Err((status, msg)) =
-        maybe_compact_request_messages(&st, &mut messages, openai_tools.as_deref()).await
-    {
-        return (status, Json(json!({"error": {"message": msg}}))).into_response();
-    }
+    let denied_targets =
+        match maybe_compact_request_messages(&st, &mut messages, openai_tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+            }
+        };
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
         preserve_thinking,
@@ -7240,7 +7627,10 @@ async fn handle_openai_responses(
     let schema_guard = response_format
         .as_ref()
         .and_then(JsonSchemaGuard::from_response_format);
-    let tool_guard = openai_tools.as_deref().and_then(ToolCallGuard::from_tools);
+    let tool_guard = openai_tools
+        .as_deref()
+        .and_then(ToolCallGuard::from_tools)
+        .map(|g| g.with_denied_targets(denied_targets));
     let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = openai_tools
         .as_deref()

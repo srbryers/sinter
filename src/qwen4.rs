@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLComputePipelineState};
+use objc2_metal::{MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputePipelineState};
 use serde_json::Value;
 
 use crate::config::Qwen4Config;
@@ -3937,6 +3937,53 @@ pub struct Qwen4Engine {
     pub vision: Option<crate::vision::Qwen4VisionEncoder>,
     rope_pos_delta: i32,
     layer_limit_override: Option<u32>,
+    last_qsa_prefill_groups: usize,
+    last_qsa_prefill_pos: u32,
+    last_qsa_decode_pos: u32,
+}
+
+/// Aggregate QSA top-512 attention-selected 4-token block IDs into per-turn `[0.0, 1.0]` salience scores.
+pub fn accumulate_qsa_salience_blocks(
+    qsa_blocks: &[u32],
+    num_groups: usize,
+    seq_len: usize,
+    compress_ratio: usize,
+    turn_spans: &[(usize, usize)],
+) -> Vec<f32> {
+    if turn_spans.is_empty() || num_groups == 0 || seq_len == 0 {
+        return vec![0.0; turn_spans.len()];
+    }
+    let ratio = compress_ratio.max(1);
+    let max_blk = seq_len / ratio;
+    let mut hits = vec![0.0f32; turn_spans.len()];
+    let avail_groups = num_groups.min(qsa_blocks.len() / 512);
+
+    for g in 0..avail_groups {
+        let base = g * 512;
+        for &blk_id in &qsa_blocks[base..base + 512] {
+            let b = blk_id as usize;
+            if b >= max_blk {
+                continue;
+            }
+            let b_start = b * ratio;
+            let b_end = b_start + ratio;
+            for (ti, &(ts, te)) in turn_spans.iter().enumerate() {
+                let ov_start = b_start.max(ts);
+                let ov_end = b_end.min(te);
+                if ov_end > ov_start {
+                    hits[ti] += (ov_end - ov_start) as f32 / (te - ts).max(1) as f32;
+                }
+            }
+        }
+    }
+
+    let max_hit = hits.iter().copied().fold(0.0f32, f32::max);
+    if max_hit > 1e-6 {
+        for h in &mut hits {
+            *h /= max_hit;
+        }
+    }
+    hits
 }
 
 impl Qwen4Engine {
@@ -4657,6 +4704,9 @@ impl Qwen4Engine {
             vision: None,
             rope_pos_delta: 0,
             layer_limit_override: None,
+            last_qsa_prefill_groups: 0,
+            last_qsa_prefill_pos: 0,
+            last_qsa_decode_pos: 0,
         };
         eng.reset_state();
         // Start non-blocking background sequential page-cache warmer for 12 GB PLE tables (~2s on NVMe, 0 wired GPU RAM!)
@@ -5056,6 +5106,9 @@ impl Qwen4Engine {
         self.pos = 0;
         self.rope_pos_delta = 0;
         self.in_thinking = false;
+        self.last_qsa_prefill_groups = 0;
+        self.last_qsa_prefill_pos = 0;
+        self.last_qsa_decode_pos = 0;
         if let Some(ref lrt) = self.loop_rt {
             unsafe {
                 std::ptr::write_bytes(lrt.echolock_state.contents().as_ptr() as *mut u8, 0, 64);
@@ -5784,6 +5837,9 @@ impl Qwen4Engine {
 
         let pos_before = self.pos;
         self.pos += 1;
+        if pos_before >= 3072 && self.num_exec_full > 0 {
+            self.last_qsa_decode_pos = self.pos;
+        }
         if let Some(ref mut df) = self.dflash2 {
             df.commit(&mut self.ctx, &self.sc.df_taps, 1, pos_before)?;
         }
@@ -6856,6 +6912,10 @@ impl Qwen4Engine {
             self.ctx.submit_and_wait4(&cb)?;
         }
         self.pos += b as u32;
+        if use_qsa_prefill && self.num_exec_full > 0 {
+            self.last_qsa_prefill_groups = qsa_num_groups.min(qsa_sub_groups);
+            self.last_qsa_prefill_pos = self.pos;
+        }
 
         if !df_committed_inline {
             if let Some(ref mut df) = self.dflash2 {
@@ -7759,6 +7819,288 @@ impl Qwen4Engine {
         }
         self.mtp = saved_mtp;
         Ok(())
+    }
+
+    fn copy_between_slot0_and_extra(&mut self, extra_slot: usize, slot0_is_src: bool) -> Result<(), String> {
+        let extra = self.extra_slots[extra_slot - 1]
+            .as_mut()
+            .ok_or_else(|| format!("Slot {extra_slot} not initialized"))?;
+
+        let src_pos = if slot0_is_src { self.pos as usize } else { extra.pos as usize };
+        let full_pages = src_pos / QWEN4_KV_PAGE_TOKENS;
+        let tail_len = src_pos % QWEN4_KV_PAGE_TOKENS;
+        let max_p = self.kv_max_pages;
+        let page_bytes = self.kv_page_bytes;
+        let mut allocated_new = false;
+
+        // Share immutable complete 256-token KV/indexer pages via CoW Arc::clone, and allocate
+        // one private destination tail page per layer when needed.
+        if slot0_is_src {
+            extra.pos = self.pos;
+            extra.in_thinking = self.in_thinking;
+            if let Some(ref pr) = self.ple_reader {
+                extra.ple_history = pr.history.clone();
+            }
+            for fi in 0..self.idx_pages.len() {
+                while let Some(ip) = extra.idx_pages[fi].pop() {
+                    Self::recycle_kv_page(&mut self.idx_page_pool, ip);
+                }
+                buf_slice_mut::<u64>(&extra.idx_raw_k_caches[fi], max_p).fill(0);
+                buf_slice_mut::<u64>(&extra.idx_blk_k_caches[fi], max_p).fill(0);
+                let n_full = full_pages.min(self.idx_pages[fi].len()).min(max_p);
+                for p_idx in 0..n_full {
+                    let ip = Arc::clone(&self.idx_pages[fi][p_idx]);
+                    buf_slice_mut::<u64>(&extra.idx_raw_k_caches[fi], max_p)[p_idx] = ip.gpuAddress();
+                    buf_slice_mut::<u64>(&extra.idx_blk_k_caches[fi], max_p)[p_idx] =
+                        ip.gpuAddress() + QWEN4_IDX_RAW_PAGE_BYTES as u64;
+                    extra.idx_pages[fi].push(ip);
+                }
+                if (tail_len > 0 || n_full == 0) && n_full < max_p {
+                    let ti = Self::alloc_or_pop_kv_page(
+                        &mut self.ctx,
+                        &mut self.idx_page_pool,
+                        QWEN4_IDX_PAGE_BYTES,
+                        &mut allocated_new,
+                    )?;
+                    buf_slice_mut::<u64>(&extra.idx_raw_k_caches[fi], max_p)[n_full] = ti.gpuAddress();
+                    buf_slice_mut::<u64>(&extra.idx_blk_k_caches[fi], max_p)[n_full] =
+                        ti.gpuAddress() + QWEN4_IDX_RAW_PAGE_BYTES as u64;
+                    extra.idx_pages[fi].push(ti);
+                }
+            }
+            for fi in 0..self.kv_k_pages.len() {
+                while let Some(kp) = extra.kv_k_pages[fi].pop() {
+                    Self::recycle_kv_page(&mut self.kv_page_pool, kp);
+                }
+                while let Some(vp) = extra.kv_v_pages[fi].pop() {
+                    Self::recycle_kv_page(&mut self.kv_page_pool, vp);
+                }
+                buf_slice_mut::<u64>(&extra.kv_k_caches[fi], max_p).fill(0);
+                buf_slice_mut::<u64>(&extra.kv_v_caches[fi], max_p).fill(0);
+                let n_full = full_pages
+                    .min(self.kv_k_pages[fi].len())
+                    .min(self.kv_v_pages[fi].len())
+                    .min(max_p);
+                for p_idx in 0..n_full {
+                    let kp = Arc::clone(&self.kv_k_pages[fi][p_idx]);
+                    let vp = Arc::clone(&self.kv_v_pages[fi][p_idx]);
+                    buf_slice_mut::<u64>(&extra.kv_k_caches[fi], max_p)[p_idx] = kp.gpuAddress();
+                    buf_slice_mut::<u64>(&extra.kv_v_caches[fi], max_p)[p_idx] = vp.gpuAddress();
+                    extra.kv_k_pages[fi].push(kp);
+                    extra.kv_v_pages[fi].push(vp);
+                }
+                if (tail_len > 0 || n_full == 0) && n_full < max_p {
+                    let tk = Self::alloc_or_pop_kv_page(
+                        &mut self.ctx,
+                        &mut self.kv_page_pool,
+                        page_bytes,
+                        &mut allocated_new,
+                    )?;
+                    let tv = Self::alloc_or_pop_kv_page(
+                        &mut self.ctx,
+                        &mut self.kv_page_pool,
+                        page_bytes,
+                        &mut allocated_new,
+                    )?;
+                    buf_slice_mut::<u64>(&extra.kv_k_caches[fi], max_p)[n_full] = tk.gpuAddress();
+                    buf_slice_mut::<u64>(&extra.kv_v_caches[fi], max_p)[n_full] = tv.gpuAddress();
+                    extra.kv_k_pages[fi].push(tk);
+                    extra.kv_v_pages[fi].push(tv);
+                }
+            }
+        } else {
+            self.pos = extra.pos;
+            self.in_thinking = extra.in_thinking;
+            if let Some(ref mut pr) = self.ple_reader {
+                pr.history = extra.ple_history.clone();
+            }
+            for fi in 0..self.idx_pages.len() {
+                while let Some(ip) = self.idx_pages[fi].pop() {
+                    Self::recycle_kv_page(&mut self.idx_page_pool, ip);
+                }
+                buf_slice_mut::<u64>(&self.idx_raw_k_caches[fi], max_p).fill(0);
+                buf_slice_mut::<u64>(&self.idx_blk_k_caches[fi], max_p).fill(0);
+                let n_full = full_pages.min(extra.idx_pages[fi].len()).min(max_p);
+                for p_idx in 0..n_full {
+                    let ip = Arc::clone(&extra.idx_pages[fi][p_idx]);
+                    buf_slice_mut::<u64>(&self.idx_raw_k_caches[fi], max_p)[p_idx] = ip.gpuAddress();
+                    buf_slice_mut::<u64>(&self.idx_blk_k_caches[fi], max_p)[p_idx] =
+                        ip.gpuAddress() + QWEN4_IDX_RAW_PAGE_BYTES as u64;
+                    self.idx_pages[fi].push(ip);
+                }
+                if (tail_len > 0 || n_full == 0) && n_full < max_p {
+                    let ti = Self::alloc_or_pop_kv_page(
+                        &mut self.ctx,
+                        &mut self.idx_page_pool,
+                        QWEN4_IDX_PAGE_BYTES,
+                        &mut allocated_new,
+                    )?;
+                    buf_slice_mut::<u64>(&self.idx_raw_k_caches[fi], max_p)[n_full] = ti.gpuAddress();
+                    buf_slice_mut::<u64>(&self.idx_blk_k_caches[fi], max_p)[n_full] =
+                        ti.gpuAddress() + QWEN4_IDX_RAW_PAGE_BYTES as u64;
+                    self.idx_pages[fi].push(ti);
+                }
+            }
+            for fi in 0..self.kv_k_pages.len() {
+                while let Some(kp) = self.kv_k_pages[fi].pop() {
+                    Self::recycle_kv_page(&mut self.kv_page_pool, kp);
+                }
+                while let Some(vp) = self.kv_v_pages[fi].pop() {
+                    Self::recycle_kv_page(&mut self.kv_page_pool, vp);
+                }
+                buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p).fill(0);
+                buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p).fill(0);
+                let n_full = full_pages
+                    .min(extra.kv_k_pages[fi].len())
+                    .min(extra.kv_v_pages[fi].len())
+                    .min(max_p);
+                for p_idx in 0..n_full {
+                    let kp = Arc::clone(&extra.kv_k_pages[fi][p_idx]);
+                    let vp = Arc::clone(&extra.kv_v_pages[fi][p_idx]);
+                    buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[p_idx] = kp.gpuAddress();
+                    buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[p_idx] = vp.gpuAddress();
+                    self.kv_k_pages[fi].push(kp);
+                    self.kv_v_pages[fi].push(vp);
+                }
+                if (tail_len > 0 || n_full == 0) && n_full < max_p {
+                    let tk = Self::alloc_or_pop_kv_page(
+                        &mut self.ctx,
+                        &mut self.kv_page_pool,
+                        page_bytes,
+                        &mut allocated_new,
+                    )?;
+                    let tv = Self::alloc_or_pop_kv_page(
+                        &mut self.ctx,
+                        &mut self.kv_page_pool,
+                        page_bytes,
+                        &mut allocated_new,
+                    )?;
+                    buf_slice_mut::<u64>(&self.kv_k_caches[fi], max_p)[n_full] = tk.gpuAddress();
+                    buf_slice_mut::<u64>(&self.kv_v_caches[fi], max_p)[n_full] = tv.gpuAddress();
+                    self.kv_k_pages[fi].push(tk);
+                    self.kv_v_pages[fi].push(tv);
+                }
+            }
+        }
+        if allocated_new {
+            self.ctx.commit_residency();
+        }
+
+        // Single GPU-to-GPU Metal Blit CommandEncoder copies DeltaNet + PLE + partial tail pages
+        // directly in unified/GPU memory with zero CPU heap allocation.
+        let extra_ro = self.extra_slots[extra_slot - 1].as_ref().unwrap();
+        let cb = self.ctx.new_command_buffer3()?;
+        let blit = cb.blitCommandEncoder().ok_or("Qwen4 slot blit encoder failed")?;
+        let copy_buf = |src: &Retained<ProtocolObject<dyn MTLBuffer>>,
+                        dst: &Retained<ProtocolObject<dyn MTLBuffer>>| {
+            let n = src.length().min(dst.length());
+            if n > 0 {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(src, 0, dst, 0, n);
+                }
+            }
+        };
+        for i in 0..self.dn_conv_states.len() {
+            let (s, d) = if slot0_is_src {
+                (&self.dn_conv_states[i], &extra_ro.dn_conv_states[i])
+            } else {
+                (&extra_ro.dn_conv_states[i], &self.dn_conv_states[i])
+            };
+            copy_buf(s, d);
+        }
+        for i in 0..self.dn_rec_states.len() {
+            let (s, d) = if slot0_is_src {
+                (&self.dn_rec_states[i], &extra_ro.dn_rec_states[i])
+            } else {
+                (&extra_ro.dn_rec_states[i], &self.dn_rec_states[i])
+            };
+            copy_buf(s, d);
+        }
+        if slot0_is_src {
+            copy_buf(&self.ple_conv_state, &extra_ro.ple_conv_state);
+        } else {
+            copy_buf(&extra_ro.ple_conv_state, &self.ple_conv_state);
+        }
+        if tail_len > 0 {
+            for fi in 0..self.idx_pages.len() {
+                if let (Some(sp), Some(dp)) = (
+                    if slot0_is_src { self.idx_pages[fi].get(full_pages) } else { extra_ro.idx_pages[fi].get(full_pages) },
+                    if slot0_is_src { extra_ro.idx_pages[fi].get(full_pages) } else { self.idx_pages[fi].get(full_pages) },
+                ) {
+                    copy_buf(sp, dp);
+                }
+            }
+            for fi in 0..self.kv_k_pages.len() {
+                if let (Some(sk), Some(dk), Some(sv), Some(dv)) = (
+                    if slot0_is_src { self.kv_k_pages[fi].get(full_pages) } else { extra_ro.kv_k_pages[fi].get(full_pages) },
+                    if slot0_is_src { extra_ro.kv_k_pages[fi].get(full_pages) } else { self.kv_k_pages[fi].get(full_pages) },
+                    if slot0_is_src { self.kv_v_pages[fi].get(full_pages) } else { extra_ro.kv_v_pages[fi].get(full_pages) },
+                    if slot0_is_src { extra_ro.kv_v_pages[fi].get(full_pages) } else { self.kv_v_pages[fi].get(full_pages) },
+                ) {
+                    copy_buf(sk, dk);
+                    copy_buf(sv, dv);
+                }
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Ok(())
+    }
+
+    /// Fast GPU-to-GPU blit copy of all DeltaNet + PLE + KV state between active slots,
+    /// eliminating the 63 MB CPU `snapshot_slot`/`restore_slot` round-trip during candidate scoring.
+    pub fn copy_slot_gpu(&mut self, src_slot: usize, dst_slot: usize) -> Result<(), String> {
+        if src_slot == dst_slot {
+            return Ok(());
+        }
+        self.ensure_slot(src_slot)?;
+        self.ensure_slot(dst_slot)?;
+        match (src_slot, dst_slot) {
+            (0, d) => self.copy_between_slot0_and_extra(d, true),
+            (s, 0) => self.copy_between_slot0_and_extra(s, false),
+            (s, d) => {
+                self.swap_extra_slot(s);
+                let res = self.copy_between_slot0_and_extra(d, true);
+                self.swap_extra_slot(s);
+                res
+            }
+        }
+    }
+
+    /// Read normalized `[0.0, 1.0]` QSA Full-Attention salience scores per token span from the most
+    /// recent long-context (`pos >= 3072`) QSA top-512 block selection.
+    pub fn extract_qsa_salience(&self, turn_spans: &[(usize, usize)]) -> Option<Vec<f32>> {
+        if turn_spans.is_empty() || self.num_exec_full == 0 {
+            return None;
+        }
+        let ratio = self.cfg.indexer_compress_ratio.max(1);
+        if self.last_qsa_decode_pos >= 3072 && self.last_qsa_decode_pos >= self.last_qsa_prefill_pos {
+            let blocks = buf_slice::<u32>(&self.sc.qsa_blocks, 512);
+            return Some(accumulate_qsa_salience_blocks(
+                blocks,
+                1,
+                self.last_qsa_decode_pos as usize,
+                ratio,
+                turn_spans,
+            ));
+        }
+        if self.last_qsa_prefill_pos >= 3072 && self.last_qsa_prefill_groups > 0 {
+            let cap_u32 = self.pf.qsa_blocks.length() / 4;
+            let groups = self.last_qsa_prefill_groups.min(cap_u32 / 512);
+            if groups == 0 {
+                return None;
+            }
+            let blocks = buf_slice::<u32>(&self.pf.qsa_blocks, groups * 512);
+            return Some(accumulate_qsa_salience_blocks(
+                blocks,
+                groups,
+                self.last_qsa_prefill_pos as usize,
+                ratio,
+                turn_spans,
+            ));
+        }
+        None
     }
 
     pub fn snapshot_slot(&mut self, slot: usize, tokens: Vec<u32>) -> Result<StateSnapshot, String> {
@@ -13310,5 +13652,21 @@ mod tests {
         assert!(detect_fold_one_from_hc_norm(&[-0.06, -0.02, -0.10, -0.06]));
         assert!(!detect_fold_one_from_hc_norm(&[0.94, 0.98, 0.90, 0.94]));
         assert!(!detect_fold_one_from_hc_norm(&[]));
+    }
+
+    #[test]
+    fn qsa_salience_blocks_rank_attended_turns_above_ignored_turns() {
+        // 512 QSA block slots: block 100 (tokens 400..404) & block 101 (tokens 404..408) heavily selected;
+        // turn 0 = [0..200), turn 1 = [400..440), turn 2 = [800..900) -> turn 1 should score 1.0, others 0.0.
+        let mut qsa_blocks = vec![u32::MAX; 512];
+        qsa_blocks[0] = 100;
+        qsa_blocks[1] = 101;
+        qsa_blocks[2] = 102;
+        let spans = [(0, 200), (400, 440), (800, 900)];
+        let sal = accumulate_qsa_salience_blocks(&qsa_blocks, 1, 4096, 4, &spans);
+        assert_eq!(sal.len(), 3);
+        assert!((sal[1] - 1.0).abs() < 1e-5, "expected turn 1 peak salience, got {sal:?}");
+        assert_eq!(sal[0], 0.0);
+        assert_eq!(sal[2], 0.0);
     }
 }

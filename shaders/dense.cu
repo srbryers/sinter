@@ -1312,4 +1312,287 @@ __global__ void dense_lm_head_cooperative(
     grid.sync();
 }
 
+// ============================================================================
+// Packed Tree-Masked Scoring Kernels (Subset LM Head + Prefix-Shared Tree Attn)
+// ============================================================================
+__global__ void prefill_qk_norm_rope_kv_tree(
+    DenseLayerDesc ld,
+    DenseModelDesc model,
+    float* __restrict__ q_buf,
+    float* __restrict__ k_buf,
+    const float* __restrict__ v_buf,
+    unsigned int num_tokens,
+    const unsigned int* __restrict__ tree_rope_pos,
+    const unsigned int* __restrict__ tree_kv_pos
+) {
+    unsigned int t = blockIdx.y;
+    unsigned int h = blockIdx.x;
+    unsigned int lane = threadIdx.x;
+    if (t >= num_tokens || h >= NUM_Q_HEADS + NUM_KV_HEADS) return;
+
+    unsigned int pos_rope = tree_rope_pos[t];
+    unsigned int pos_kv   = tree_kv_pos[t];
+    unsigned int q_dim = NUM_Q_HEADS * HEAD_DIM;
+    unsigned int kv_dim = NUM_KV_HEADS * HEAD_DIM;
+    const float* cos_row = model.rope_cos + (size_t)pos_rope * ROTARY_HALF;
+    const float* sin_row = model.rope_sin + (size_t)pos_rope * ROTARY_HALF;
+
+    bool is_q = (h < NUM_Q_HEADS);
+    unsigned int h_idx = is_q ? h : (h - NUM_Q_HEADS);
+    float* vec = is_q ? (q_buf + (size_t)t * q_dim + h_idx * HEAD_DIM)
+                      : (k_buf + (size_t)t * kv_dim + h_idx * HEAD_DIM);
+    const float* norm_w = is_q ? ld.q_norm : ld.k_norm;
+
+    if (norm_w != nullptr) {
+        float sq = 0.0f;
+        for (unsigned int d = lane; d < HEAD_DIM; d += 32) {
+            float val = vec[d];
+            sq += val * val;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sq += __shfl_down_sync(0xffffffffU, sq, off);
+        }
+        float inv = rsqrtf(__shfl_sync(0xffffffffU, sq, 0) / (float)HEAD_DIM + RMS_EPS);
+        for (unsigned int d = lane; d < HEAD_DIM; d += 32) {
+            vec[d] = vec[d] * inv * norm_w[d];
+        }
+    }
+    for (unsigned int d = lane; d < ROTARY_HALF; d += 32) {
+        float c = cos_row[d];
+        float s = sin_row[d];
+        float v0 = vec[d];
+        float v1 = vec[d + ROTARY_HALF];
+        vec[d] = v0 * c - v1 * s;
+        vec[d + ROTARY_HALF] = v1 * c + v0 * s;
+    }
+    if (!is_q) {
+        half* k_dst = ld.k_cache + (size_t)pos_kv * kv_dim + h_idx * HEAD_DIM;
+        half* v_dst = ld.v_cache + (size_t)pos_kv * kv_dim + h_idx * HEAD_DIM;
+        const float* v_src = v_buf + (size_t)t * kv_dim + h_idx * HEAD_DIM;
+        for (unsigned int d = lane; d < HEAD_DIM; d += 32) {
+            k_dst[d] = __float2half(vec[d]);
+            v_dst[d] = __float2half(v_src[d]);
+        }
+    }
+}
+
+__global__ void prefill_gqa_causal_attn_tree(
+    DenseLayerDesc ld,
+    const float* __restrict__ q_buf,
+    float* __restrict__ attn_out,
+    unsigned int num_tokens,
+    unsigned int prefix_len,
+    const unsigned int* __restrict__ tree_kv_pos,
+    const unsigned int* __restrict__ tree_branch_start
+) {
+    extern __shared__ half kv_smem[];
+    half* sK = kv_smem;
+    half* sV = kv_smem + 32 * HEAD_DIM;
+
+    const unsigned int kvh = blockIdx.x;
+    const unsigned int q_tile_base = blockIdx.y * 16;
+    const unsigned int total_q = num_tokens * GQA_RATIO;
+    if (kvh >= NUM_KV_HEADS || q_tile_base >= total_q) return;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31;
+    const unsigned int warp_in_blk = tid >> 5;
+    const unsigned int q_dim = NUM_Q_HEADS * HEAD_DIM;
+    const unsigned int kv_dim = NUM_KV_HEADS * HEAD_DIM;
+    const float attn_scale = rsqrtf((float)HEAD_DIM);
+    const unsigned int elems_per_lane = HEAD_DIM / 32;
+    const unsigned int lane_base = lane * elems_per_lane;
+
+    const unsigned int q0_idx = q_tile_base + warp_in_blk * 2 + 0;
+    const unsigned int q1_idx = q_tile_base + warp_in_blk * 2 + 1;
+    const bool q0_valid = q0_idx < total_q;
+    const bool q1_valid = q1_idx < total_q;
+
+    const unsigned int tok0 = q0_valid ? (q0_idx / GQA_RATIO) : 0;
+    const unsigned int qh0  = q0_valid ? (kvh * GQA_RATIO + (q0_idx % GQA_RATIO)) : 0;
+    const unsigned int tok1 = q1_valid ? (q1_idx / GQA_RATIO) : 0;
+    const unsigned int qh1  = q1_valid ? (kvh * GQA_RATIO + (q1_idx % GQA_RATIO)) : 0;
+
+    const unsigned int bstart0 = q0_valid ? tree_branch_start[tok0] : 0;
+    const unsigned int kvpos0  = q0_valid ? tree_kv_pos[tok0] : 0;
+    const unsigned int bstart1 = q1_valid ? tree_branch_start[tok1] : 0;
+    const unsigned int kvpos1  = q1_valid ? tree_kv_pos[tok1] : 0;
+
+    float q_reg0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float q_reg1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (q0_valid) {
+        const float* qp = q_buf + (size_t)tok0 * q_dim + qh0 * HEAD_DIM + lane_base;
+        #pragma unroll
+        for (unsigned int di = 0; di < elems_per_lane; ++di) q_reg0[di] = qp[di] * attn_scale;
+    }
+    if (q1_valid) {
+        const float* qp = q_buf + (size_t)tok1 * q_dim + qh1 * HEAD_DIM + lane_base;
+        #pragma unroll
+        for (unsigned int di = 0; di < elems_per_lane; ++di) q_reg1[di] = qp[di] * attn_scale;
+    }
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float o0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m1 = -1e30f, l1 = 0.0f;
+    float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    unsigned int max_q_idx = q_tile_base + 15;
+    if (max_q_idx >= total_q) max_q_idx = total_q - 1;
+    unsigned int tok_first = q_tile_base / GQA_RATIO;
+    unsigned int tok_last  = max_q_idx / GQA_RATIO;
+    unsigned int min_branch = tree_branch_start[tok_first];
+    unsigned int max_kv_end = tree_kv_pos[tok_first] + 1;
+    for (unsigned int t = tok_first + 1; t <= tok_last; ++t) {
+        unsigned int bs = tree_branch_start[t];
+        unsigned int ke = tree_kv_pos[t] + 1;
+        if (bs < min_branch) min_branch = bs;
+        if (ke > max_kv_end) max_kv_end = ke;
+    }
+
+    const unsigned int u2_per_head = HEAD_DIM >> 2;
+    uint2* sK_u2 = reinterpret_cast<uint2*>(sK);
+    uint2* sV_u2 = reinterpret_cast<uint2*>(sV);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        unsigned int range_lo = (pass == 0) ? 0U : min_branch;
+        unsigned int range_hi = (pass == 0) ? prefix_len : max_kv_end;
+        for (unsigned int kv_base = range_lo; kv_base < range_hi; kv_base += 32) {
+            unsigned int tile_len = range_hi - kv_base;
+            if (tile_len > 32) tile_len = 32;
+
+            unsigned int total_u2 = tile_len * u2_per_head;
+            for (unsigned int idx = tid; idx < total_u2; idx += blockDim.x) {
+                unsigned int ki = idx / u2_per_head;
+                unsigned int di = idx % u2_per_head;
+                size_t off = (size_t)(kv_base + ki) * kv_dim + kvh * HEAD_DIM + di * 4;
+                sK_u2[idx] = __ldg(reinterpret_cast<const uint2*>(ld.k_cache + off));
+                sV_u2[idx] = __ldg(reinterpret_cast<const uint2*>(ld.v_cache + off));
+            }
+            __syncthreads();
+
+            for (unsigned int ki = 0; ki < tile_len; ++ki) {
+                unsigned int kv_pos = kv_base + ki;
+                bool do0 = q0_valid && ((pass == 0) || (kv_pos >= bstart0 && kv_pos <= kvpos0));
+                bool do1 = q1_valid && ((pass == 0) || (kv_pos >= bstart1 && kv_pos <= kvpos1));
+                if (!do0 && !do1) continue;
+
+                float k_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float v_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (elems_per_lane == 4) {
+                    uint2 kv = sK_u2[ki * u2_per_head + lane];
+                    float2 k0 = __half22float2(*reinterpret_cast<const half2*>(&kv.x));
+                    float2 k1 = __half22float2(*reinterpret_cast<const half2*>(&kv.y));
+                    k_val[0] = k0.x; k_val[1] = k0.y; k_val[2] = k1.x; k_val[3] = k1.y;
+                    uint2 vv = sV_u2[ki * u2_per_head + lane];
+                    float2 v0 = __half22float2(*reinterpret_cast<const half2*>(&vv.x));
+                    float2 v1 = __half22float2(*reinterpret_cast<const half2*>(&vv.y));
+                    v_val[0] = v0.x; v_val[1] = v0.y; v_val[2] = v1.x; v_val[3] = v1.y;
+                } else {
+                    const half* kp = sK + ki * HEAD_DIM + lane_base;
+                    const half* vp = sV + ki * HEAD_DIM + lane_base;
+                    #pragma unroll
+                    for (unsigned int di = 0; di < elems_per_lane; ++di) {
+                        k_val[di] = __half2float(kp[di]);
+                        v_val[di] = __half2float(vp[di]);
+                    }
+                }
+
+                if (do0) {
+                    float sc0 = 0.0f;
+                    #pragma unroll
+                    for (unsigned int di = 0; di < elems_per_lane; ++di) sc0 = fmaf(q_reg0[di], k_val[di], sc0);
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) sc0 += __shfl_down_sync(0xffffffffU, sc0, off);
+                    sc0 = __shfl_sync(0xffffffffU, sc0, 0);
+                    float m_new = fmaxf(m0, sc0);
+                    float alpha = expf(m0 - m_new);
+                    float p = expf(sc0 - m_new);
+                    l0 = l0 * alpha + p;
+                    #pragma unroll
+                    for (unsigned int di = 0; di < elems_per_lane; ++di) o0[di] = fmaf(p, v_val[di], o0[di] * alpha);
+                    m0 = m_new;
+                }
+                if (do1) {
+                    float sc1 = 0.0f;
+                    #pragma unroll
+                    for (unsigned int di = 0; di < elems_per_lane; ++di) sc1 = fmaf(q_reg1[di], k_val[di], sc1);
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) sc1 += __shfl_down_sync(0xffffffffU, sc1, off);
+                    sc1 = __shfl_sync(0xffffffffU, sc1, 0);
+                    float m_new = fmaxf(m1, sc1);
+                    float alpha = expf(m1 - m_new);
+                    float p = expf(sc1 - m_new);
+                    l1 = l1 * alpha + p;
+                    #pragma unroll
+                    for (unsigned int di = 0; di < elems_per_lane; ++di) o1[di] = fmaf(p, v_val[di], o1[di] * alpha);
+                    m1 = m_new;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (q0_valid) {
+        float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        float* dst = attn_out + (size_t)tok0 * q_dim + qh0 * HEAD_DIM + lane_base;
+        #pragma unroll
+        for (unsigned int di = 0; di < elems_per_lane; ++di) dst[di] = o0[di] * inv0;
+    }
+    if (q1_valid) {
+        float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        float* dst = attn_out + (size_t)tok1 * q_dim + qh1 * HEAD_DIM + lane_base;
+        #pragma unroll
+        for (unsigned int di = 0; di < elems_per_lane; ++di) dst[di] = o1[di] * inv1;
+    }
+}
+
+// Compute final norm on candidate endpoint tokens and dot ONLY `K_vocab` requested rows (yes/no).
+// Grid: (M_cands, 1, 1), Block: (256, 1, 1)
+__global__ void dense_lm_subset_batch(
+    DenseModelDesc model,
+    const float* __restrict__ x_in_all,
+    const unsigned int* __restrict__ tok_indices,
+    const unsigned int* __restrict__ vocab_ids,
+    float* __restrict__ out_logits,
+    unsigned int m_cands,
+    unsigned int k_vocab
+) {
+    extern __shared__ float smem[];
+    float* red = smem;
+    float* x_norm_smem = smem + 32;
+    // Reuse padded vector buffer cleanly; H_pad slots in x_norm_smem.
+    unsigned int c = blockIdx.x;
+    if (c >= m_cands) return;
+    unsigned int b = tok_indices[c];
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31;
+    unsigned int warp_in_blk = tid >> 5;
+    unsigned int warps_per_blk = blockDim.x >> 5;
+    const float* x_row = x_in_all + (size_t)b * HIDDEN_SIZE;
+
+    // Step 1: RMSNorm x_row directly into shared memory (`out_norm_tmp` isn't needed if model is f16,
+    // or compute into `red[0..]`? Wait: `pack_f32_to_smem_padded` reads from global/smem.
+    // Even simpler: compute RMSNorm inv factor into red[0], write normalized values into `svec`,
+    // then in-place pack if Q4? No, `out_logits` caller can pre-run `prefill_rmsnorm_batch` into
+    // `pf_x_norm` so `x_in_all` IS already final-normed `pf_x_norm`!)
+    if (model.lm_head_f16 != nullptr) {
+        for (unsigned int i = tid; i < HIDDEN_SIZE; i += blockDim.x) x_norm_smem[i] = x_row[i];
+    } else {
+        pack_f32_to_smem_padded(x_row, x_norm_smem, HIDDEN_SIZE);
+    }
+    __syncthreads();
+
+    for (unsigned int k = warp_in_blk; k < k_vocab; k += warps_per_blk) {
+        unsigned int r = vocab_ids[k];
+        float v = (model.lm_head_f16 != nullptr)
+            ? f16_row_dot_smem(model.lm_head_f16, x_norm_smem, r, HIDDEN_SIZE, lane)
+            : q4_row_dot_smem_fp32(model.lm_head_q4.w_u4, model.lm_head_q4.sb, x_norm_smem, r, HIDDEN_SIZE, lane);
+        if (lane == 0) {
+            out_logits[(size_t)c * k_vocab + k] = v;
+        }
+    }
+    (void)red;
+}
+
 } // extern "C"

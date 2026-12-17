@@ -777,11 +777,100 @@ pub struct ToolSpec {
 #[derive(Debug, Clone)]
 pub struct ToolCallGuard {
     tools: Arc<BTreeMap<String, ToolSpec>>,
+    denied_targets: Arc<Vec<String>>,
     active_buf: String,
     inside_call: bool,
     /// True when `active_buf` is currently inside an unclosed free-form string/any
     /// `<parameter=...>` value (enables O(1) zero-allocation fast-path validation).
     in_free_string_param: bool,
+}
+
+/// Returns true if a tool name performs mutating file/shell operations that must respect
+/// compaction-pinned negative constraints (`denied_targets`).
+pub fn is_mutating_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let short = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        short,
+        "write"
+            | "write_file"
+            | "writefile"
+            | "create_file"
+            | "edit"
+            | "edit_file"
+            | "editfile"
+            | "replace_file_content"
+            | "multi_edit"
+            | "multiedit"
+            | "multi_replace_file_content"
+            | "patch"
+            | "apply_patch"
+            | "delete"
+            | "delete_file"
+            | "rm"
+            | "remove"
+            | "remove_file"
+            | "unlink"
+            | "mv"
+            | "move_file"
+            | "rename"
+            | "bash"
+            | "run_command"
+            | "shell"
+            | "exec"
+            | "terminal"
+    ) || short.contains("write")
+        || short.contains("edit")
+        || short.contains("delete")
+        || short.contains("remove")
+        || short.contains("patch")
+}
+
+/// Check if a candidate parameter/argument text references any normalized denied target
+/// (e.g. `.bin`, `data/weights.bin`, `fixtures/`).
+pub fn find_denied_target_match<'a>(text: &str, denied_targets: &'a [String]) -> Option<&'a str> {
+    if denied_targets.is_empty() || text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    for target in denied_targets {
+        let t = target.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('.') {
+            // Extension or dotfile check: require non-alphanumeric boundary (or end-of-string)
+            // after the extension so `.bin` matches `foo.bin`, `foo.bin"`, `foo.bin/` cleanly
+            // without false positives on `.binary_config` unless it's a prefix boundary.
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(&t) {
+                let end_idx = search_from + rel + t.len();
+                let next_ok = match lower.as_bytes().get(end_idx) {
+                    None => true,
+                    Some(&b) => !b.is_ascii_alphanumeric(),
+                };
+                if next_ok {
+                    return Some(target.as_str());
+                }
+                search_from += rel + 1;
+            }
+        } else if lower.contains(&t) {
+            return Some(target.as_str());
+        }
+    }
+    None
+}
+
+/// Post-parse safety check for completed JSON/XML tool calls on mutating tools.
+pub fn check_parsed_tool_call_denied(
+    fn_name: &str,
+    args_json: &str,
+    denied_targets: &[String],
+) -> Option<String> {
+    if denied_targets.is_empty() || !is_mutating_tool_name(fn_name) {
+        return None;
+    }
+    find_denied_target_match(args_json, denied_targets).map(|m| m.to_string())
 }
 
 impl ToolCallGuard {
@@ -821,11 +910,25 @@ impl ToolCallGuard {
         } else {
             Some(Self {
                 tools: Arc::new(tools),
+                denied_targets: Arc::new(Vec::new()),
                 active_buf: String::new(),
                 inside_call: false,
                 in_free_string_param: false,
             })
         }
+    }
+
+    /// Attach compaction-derived denied file extensions/paths so mutating tool calls
+    /// are guarded token-by-token against touching off-limits targets.
+    pub fn with_denied_targets(mut self, targets: Vec<String>) -> Self {
+        let cleaned: Vec<String> = targets
+            .into_iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| t.len() >= 2)
+            .collect();
+        self.denied_targets = Arc::new(cleaned);
+        self.refresh_free_string_state();
+        self
     }
 
     pub fn is_inside_tool_call(&self) -> bool {
@@ -872,7 +975,8 @@ impl ToolCallGuard {
             Some(SchemaNode::String { enum_vals }) => enum_vals.is_none(),
             _ => false,
         };
-        self.in_free_string_param = is_free;
+        let needs_denied_check = !self.denied_targets.is_empty() && is_mutating_tool_name(fn_name);
+        self.in_free_string_param = is_free && !needs_denied_check;
     }
 
     /// True if the last <= 12 bytes of `active_buf` contain an unclosed `<` that could
@@ -972,6 +1076,7 @@ impl ToolCallGuard {
         let Some(spec) = self.tools.get(fn_name) else {
             return false;
         };
+        let enforce_denied = !self.denied_targets.is_empty() && is_mutating_tool_name(fn_name);
         let rest = &after_fn[gt + 1..];
         let mut seen_params: BTreeSet<String> = BTreeSet::new();
         let mut cursor = rest;
@@ -995,6 +1100,10 @@ impl ToolCallGuard {
             let val_rest = &after_p[pgt + 1..];
             if let Some(pend) = val_rest.find("</parameter>") {
                 let raw_val = val_rest[..pend].trim();
+                if enforce_denied && find_denied_target_match(raw_val, &self.denied_targets).is_some()
+                {
+                    return false;
+                }
                 if let Some(p_schema) = spec.params.get(pname) {
                     match p_schema {
                         SchemaNode::Integer => {
@@ -1020,6 +1129,10 @@ impl ToolCallGuard {
             } else {
                 // Inside parameter value: reject premature closing tags and garbled `</parameter...`
                 if val_rest.contains("</function>") || val_rest.contains("</tool_call>") {
+                    return false;
+                }
+                if enforce_denied && find_denied_target_match(val_rest, &self.denied_targets).is_some()
+                {
                     return false;
                 }
                 if let Some(pidx) = val_rest.rfind("</parameter") {
@@ -1443,5 +1556,60 @@ mod tests {
         assert!(tg_prem.can_accept_inside("</function>\n"));
         tg_prem.feed("</function>\n");
         assert!(tg_prem.can_accept_inside("</tool_call>"));
+    }
+
+    #[test]
+    fn tool_call_guard_blocks_denied_targets_on_mutating_tools_only() {
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "target": {"type": "string"}},
+                        "required": ["path", "target"]
+                    }
+                }
+            }),
+        ];
+        let denied = vec![".bin".to_string(), "fixtures/".to_string()];
+
+        // Read-only tools are still allowed to inspect denied targets!
+        let mut tg_read = ToolCallGuard::from_tools(&tools)
+            .unwrap()
+            .with_denied_targets(denied.clone());
+        tg_read.feed("<tool_call>\n<function=read_file>\n<parameter=path>\nfixtures/weights");
+        assert!(tg_read.can_accept_inside(".bin"));
+
+        // Mutating tools reject tokens mentioning `.bin` or `fixtures/`
+        let mut tg_edit = ToolCallGuard::from_tools(&tools)
+            .unwrap()
+            .with_denied_targets(denied.clone());
+        tg_edit.feed("<tool_call>\n<function=edit_file>\n<parameter=path>\n");
+        assert!(!tg_edit.can_accept_inside("fixtures/"));
+        assert!(tg_edit.can_accept_inside("src/main.rs"));
+        tg_edit.feed("weights");
+        assert!(!tg_edit.can_accept_inside(".bin"));
+
+        assert_eq!(
+            check_parsed_tool_call_denied("bash", "{\"cmd\":\"rm -f model.bin\"}", &denied),
+            Some(".bin".to_string())
+        );
+        assert_eq!(
+            check_parsed_tool_call_denied("read_file", "{\"path\":\"model.bin\"}", &denied),
+            None
+        );
     }
 }

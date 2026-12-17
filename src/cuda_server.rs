@@ -32,8 +32,11 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::compact::{
-    execute_compact_http, execute_score_http, maybe_compact_messages, score_yes_no_logits,
-    CompactHttpRequest, RankedCompactionConfig, ScoreHttpRequest, ScoreJob, YesNoTokenIds,
+    build_score_token_batch, execute_compact_hybrid_http, execute_embeddings_http,
+    execute_score_http, execute_score_with_sidecar, maybe_compact_messages_hybrid,
+    score_yes_no_logits, CompactHttpRequest, DenseSidecarClient, EmbedJob, EmbeddingHttpRequest,
+    RankedCompactionConfig, ScoreHttpRequest, ScoreJob, ScoreResultItem, SidecarCmd,
+    YesNoTokenIds,
 };
 
 use crate::config::{ModelFamily, detect_model_family};
@@ -126,6 +129,7 @@ struct CudaGenJob {
     enable_thinking: bool,
     has_tools: bool,
     tools: Option<Vec<Value>>,
+    denied_targets: Vec<String>,
     sampling: SamplingParams,
     event_tx: mpsc::UnboundedSender<CudaStreamEvent>,
 }
@@ -133,16 +137,20 @@ struct CudaGenJob {
 enum CudaWorkerCmd {
     Generate(CudaGenJob),
     Score(ScoreJob),
+    Embed(EmbedJob),
 }
 
 struct CudaServerState {
     model_id: String,
     device: CudaDeviceSummary,
     is_qwen4: bool,
+    main_is_dense: bool,
     max_seq: usize,
     max_batch: usize,
     dflash_enabled: bool,
     ranked_compaction: RankedCompactionConfig,
+    judge_sidecar: Option<DenseSidecarClient>,
+    embed_sidecar: Option<DenseSidecarClient>,
     tokenizer: Arc<QwenTokenizer>,
     chat_format: ChatFormat,
     default_thinking: bool,
@@ -299,7 +307,11 @@ fn begin_cuda_job_into_slot(
     }
 
     let eos_ids = eng.eos_ids().to_vec();
-    let tool_guard = job.tools.as_deref().and_then(ToolCallGuard::from_tools);
+    let tool_guard = job
+        .tools
+        .as_deref()
+        .and_then(ToolCallGuard::from_tools)
+        .map(|g| g.with_denied_targets(job.denied_targets.clone()));
     let (cached_len, df_restored_ok) =
         match restore_best_slot(eng, dflash, slot_id, prefix_cache, &job.prompt_tokens) {
             Ok(v) => v,
@@ -600,25 +612,22 @@ fn execute_cuda_score_job(
     let mut cached_tokens = 0usize;
     match eng {
         CudaEngine::Dense(de) => {
-            let prefix_snap = if prefix_len > 0 {
+            if prefix_len > 0 {
                 let _ = de.forward_tokens(&job.shared_prefix, 0, false)?;
-                Some(de.snapshot_kv(&job.shared_prefix)?)
-            } else {
-                None
-            };
-            let mut scores = Vec::with_capacity(job.candidates.len());
-            for (idx, cand) in job.candidates.iter().enumerate() {
-                if let Some(ref snap) = prefix_snap {
-                    if idx > 0 {
-                        de.restore_kv_prefix(snap, prefix_len)?;
-                        cached_tokens += prefix_len;
-                    }
-                }
-                let _ = de.forward_tokens(&cand.suffix_tokens, prefix_len, true)?;
-                let logits = de.read_logits()?;
-                scores.push(score_yes_no_logits(&logits, &yn.yes_ids, &yn.no_ids));
             }
-            Ok((scores, cached_tokens))
+            let suffix_refs: Vec<&[u32]> = job
+                .candidates
+                .iter()
+                .map(|c| c.suffix_tokens.as_slice())
+                .collect();
+            let scores = de.score_tree_candidates_loaded(
+                prefix_len,
+                &suffix_refs,
+                &yn.yes_ids,
+                &yn.no_ids,
+            )?;
+            let shared_saved = prefix_len * job.candidates.len().saturating_sub(1);
+            Ok((scores, shared_saved))
         }
         CudaEngine::Qwen4(q4) => {
             q4.set_df_tap_layers(None);
@@ -694,6 +703,7 @@ fn run_cuda_gpu_worker(
     let mut active: Vec<ActiveCudaSlot> = Vec::with_capacity(max_batch);
     let mut prefilling: VecDeque<PendingCudaPrefill> = VecDeque::with_capacity(max_batch);
     let mut pending_scores: VecDeque<ScoreJob> = VecDeque::new();
+    let mut pending_embeds: VecDeque<EmbedJob> = VecDeque::new();
     let mut df_valid_slot0 = false;
     let mut df_ctrl = match &mut eng {
         CudaEngine::Qwen4(q4) => {
@@ -732,12 +742,32 @@ fn run_cuda_gpu_worker(
             let _ = sjob.reply_tx.send(res);
         }
 
+        // Run any queued `/v1/embeddings` jobs when idle on Dense models.
+        while !pending_embeds.is_empty() && active.is_empty() && prefilling.is_empty() {
+            let ejob = pending_embeds.pop_front().unwrap();
+            let res = match &mut eng {
+                CudaEngine::Dense(de) => de.embed_tokens_batch(&ejob.inputs),
+                CudaEngine::Qwen4(_) => Err(
+                    "Embeddings require a Dense model or `--embed-model <repo>` sidecar".to_string(),
+                ),
+            };
+            let _ = ejob.reply_tx.send(res);
+        }
+
         // 1. If completely idle, block until at least one job arrives.
-        if active.is_empty() && prefilling.is_empty() && pending_scores.is_empty() {
+        if active.is_empty()
+            && prefilling.is_empty()
+            && pending_scores.is_empty()
+            && pending_embeds.is_empty()
+        {
             let Ok(cmd) = job_rx.recv() else { break };
             match cmd {
                 CudaWorkerCmd::Score(sjob) => {
                     pending_scores.push_back(sjob);
+                    continue;
+                }
+                CudaWorkerCmd::Embed(ejob) => {
+                    pending_embeds.push_back(ejob);
                     continue;
                 }
                 CudaWorkerCmd::Generate(job) => match begin_cuda_job_into_slot(
@@ -767,6 +797,9 @@ fn run_cuda_gpu_worker(
             match job_rx.try_recv() {
                 Ok(CudaWorkerCmd::Score(sjob)) => {
                     pending_scores.push_back(sjob);
+                }
+                Ok(CudaWorkerCmd::Embed(ejob)) => {
+                    pending_embeds.push_back(ejob);
                 }
                 Ok(CudaWorkerCmd::Generate(job)) => {
                     let free_slot = (0..max_batch)
@@ -1785,6 +1818,7 @@ fn submit_cuda_job(
     max_tokens: usize,
     enable_thinking: bool,
     tools: Option<Vec<Value>>,
+    denied_targets: Vec<String>,
     sampling: SamplingParams,
 ) -> Result<mpsc::UnboundedReceiver<CudaStreamEvent>, String> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -1796,6 +1830,7 @@ fn submit_cuda_job(
             enable_thinking,
             has_tools,
             tools,
+            denied_targets,
             sampling,
             event_tx,
         }))
@@ -1807,14 +1842,34 @@ async fn maybe_compact_cuda_messages(
     st: &CudaServerState,
     messages: &mut Vec<ChatMessage>,
     tools: Option<&[Value]>,
-) -> Result<(), (StatusCode, String)> {
-    maybe_compact_messages(
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let embed_info = st.embed_sidecar.as_ref().map(|es| {
+        (
+            es.model_id.as_str(),
+            es.tokenizer.as_ref(),
+            es.tx.clone(),
+        )
+    });
+
+    maybe_compact_messages_hybrid(
         &st.ranked_compaction,
         st.max_seq,
         st.chat_format,
         &st.tokenizer,
         messages,
         tools,
+        st.judge_sidecar.as_ref(),
+        embed_info.as_ref().map(|(id, tok, tx)| {
+            (
+                *id,
+                *tok,
+                |ejob| {
+                    tx.send(SidecarCmd::Embed(ejob))
+                        .map_err(|_| "Embed sidecar stopped".to_string())
+                },
+            )
+        }),
+        None,
         |sjob| {
             st.job_tx
                 .send(CudaWorkerCmd::Score(sjob))
@@ -1828,12 +1883,20 @@ async fn handle_cuda_score(
     State(st): State<Arc<CudaServerState>>,
     Json(req): Json<ScoreHttpRequest>,
 ) -> Response {
-    let (status, body) = execute_score_http(st.chat_format, &st.tokenizer, &st.model_id, req, |sjob| {
-        st.job_tx
-            .send(CudaWorkerCmd::Score(sjob))
-            .map_err(|_| "CUDA GPU worker stopped".to_string())
-    })
-    .await;
+    let explicit_main = req
+        .model
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(&st.model_id));
+    let (status, body) = if let (Some(sidecar), false) = (&st.judge_sidecar, explicit_main) {
+        execute_score_with_sidecar(sidecar, req).await
+    } else {
+        execute_score_http(st.chat_format, &st.tokenizer, &st.model_id, req, |sjob| {
+            st.job_tx
+                .send(CudaWorkerCmd::Score(sjob))
+                .map_err(|_| "CUDA GPU worker stopped".to_string())
+        })
+        .await
+    };
     (status, Json(body)).into_response()
 }
 
@@ -1841,13 +1904,32 @@ async fn handle_cuda_compact(
     State(st): State<Arc<CudaServerState>>,
     Json(req): Json<CompactHttpRequest>,
 ) -> Response {
-    let (status, body) = execute_compact_http(
+    let embed_info = st.embed_sidecar.as_ref().map(|es| {
+        (
+            es.model_id.as_str(),
+            es.tokenizer.as_ref(),
+            es.tx.clone(),
+        )
+    });
+
+    let (status, body) = execute_compact_hybrid_http(
         st.chat_format,
         &st.tokenizer,
         &st.model_id,
         st.max_seq,
         &st.ranked_compaction,
         req,
+        st.judge_sidecar.as_ref(),
+        embed_info.as_ref().map(|(id, tok, tx)| {
+            (
+                *id,
+                *tok,
+                |ejob| {
+                    tx.send(SidecarCmd::Embed(ejob))
+                        .map_err(|_| "Embed sidecar stopped".to_string())
+                },
+            )
+        }),
         |sjob| {
             st.job_tx
                 .send(CudaWorkerCmd::Score(sjob))
@@ -1855,6 +1937,28 @@ async fn handle_cuda_compact(
         },
     )
     .await;
+    (status, Json(body)).into_response()
+}
+
+async fn handle_cuda_embeddings(
+    State(st): State<Arc<CudaServerState>>,
+    Json(req): Json<EmbeddingHttpRequest>,
+) -> Response {
+    let explicit_main = req
+        .model
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(&st.model_id));
+    let (status, body) = if let (Some(es), false) = (&st.embed_sidecar, explicit_main) {
+        execute_embeddings_http(&es.tokenizer, &es.model_id, req, |ejob| es.send_embed(ejob))
+            .await
+    } else {
+        execute_embeddings_http(&st.tokenizer, &st.model_id, req, |ejob| {
+            st.job_tx
+                .send(CudaWorkerCmd::Embed(ejob))
+                .map_err(|_| "CUDA GPU worker stopped".to_string())
+        })
+        .await
+    };
     (status, Json(body)).into_response()
 }
 
@@ -1888,11 +1992,13 @@ async fn handle_chat_completions(
         continue_final_message: false,
     };
     let mut req_messages = req.messages.clone();
-    if let Err((status, msg)) =
-        maybe_compact_cuda_messages(&st, &mut req_messages, req.tools.as_deref()).await
-    {
-        return (status, Json(json!({"error": {"message": msg}}))).into_response();
-    }
+    let denied_targets =
+        match maybe_compact_cuda_messages(&st, &mut req_messages, req.tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+            }
+        };
     let prompt_text = match apply_chat_template(
         st.chat_format,
         &req_messages,
@@ -1928,6 +2034,7 @@ async fn handle_chat_completions(
         max_tokens,
         enable_thinking,
         tools_vec.clone(),
+        denied_targets,
         SamplingParams {
             temperature: temp,
             top_p,
@@ -2121,15 +2228,17 @@ async fn handle_anthropic_count_tokens(
     let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref(), st.default_thinking);
     let mut chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
-    if let Err((status, msg)) =
-        maybe_compact_cuda_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await
-    {
-        return (
-            status,
-            Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
-        )
-            .into_response();
-    }
+    let _denied_targets =
+        match maybe_compact_cuda_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (
+                    status,
+                    Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
+                )
+                    .into_response();
+            }
+        };
     let continue_final = chat_msgs.last().is_some_and(|m| m.role == "assistant");
     let tpl_opts = ChatTemplateOptions {
         enable_thinking,
@@ -2177,15 +2286,17 @@ async fn handle_anthropic_messages(
     let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref(), st.default_thinking);
     let mut chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
     let openai_tools = req.tools.as_deref().map(convert_anthropic_tools);
-    if let Err((status, msg)) =
-        maybe_compact_cuda_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await
-    {
-        return (
-            status,
-            Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
-        )
-            .into_response();
-    }
+    let denied_targets =
+        match maybe_compact_cuda_messages(&st, &mut chat_msgs, openai_tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (
+                    status,
+                    Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})),
+                )
+                    .into_response();
+            }
+        };
     let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = openai_tools
         .as_deref()
@@ -2242,6 +2353,7 @@ async fn handle_anthropic_messages(
         max_tokens,
         enable_thinking,
         openai_tools,
+        denied_targets,
         SamplingParams {
             temperature: temp,
             top_p,
@@ -2489,11 +2601,13 @@ async fn handle_openai_responses(
     });
     let enable_thinking = resolve_enable_thinking(eff, None, st.default_thinking);
     let openai_tools = convert_responses_tools(req.tools.as_deref());
-    if let Err((status, msg)) =
-        maybe_compact_cuda_messages(&st, &mut messages, openai_tools.as_deref()).await
-    {
-        return (status, Json(json!({"error": {"message": msg}}))).into_response();
-    }
+    let denied_targets =
+        match maybe_compact_cuda_messages(&st, &mut messages, openai_tools.as_deref()).await {
+            Ok(d) => d,
+            Err((status, msg)) => {
+                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+            }
+        };
     let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = openai_tools
         .as_deref()
@@ -2531,6 +2645,7 @@ async fn handle_openai_responses(
         max_tokens,
         enable_thinking,
         openai_tools,
+        denied_targets,
         SamplingParams {
             temperature: temp,
             top_p,
@@ -3055,6 +3170,91 @@ fn parse_cuda_tool_calls(
 // ============================================================================
 // Server Entrypoint & Benchmarks
 // ============================================================================
+fn spawn_cuda_dense_sidecar(
+    model_dir: PathBuf,
+    model_id: String,
+    max_seq: usize,
+) -> Result<DenseSidecarClient, String> {
+    let tok = Arc::new(QwenTokenizer::load(&model_dir)?);
+    let chat_format = detect_chat_format(&model_dir);
+    let mut engine = DenseCudaEngine::load(&model_dir, max_seq.min(8192))?;
+    let yn_opt = YesNoTokenIds::from_tokenizer(&tok).ok();
+    let (tx, rx) = std_mpsc::channel::<SidecarCmd>();
+    let thread_tok = Arc::clone(&tok);
+    std::thread::Builder::new()
+        .name("sinter-cuda-sidecar".into())
+        .spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    SidecarCmd::Score(sjob) => {
+                        let Some(ref yn) = yn_opt else {
+                            let _ = sjob.reply_tx.send(Err((
+                                StatusCode::BAD_REQUEST,
+                                "Sidecar tokenizer lacks single-token yes/no IDs".to_string(),
+                            )));
+                            continue;
+                        };
+                        let doc_ids: Vec<String> =
+                            sjob.documents.iter().map(|(id, _)| id.clone()).collect();
+                        let batch = match build_score_token_batch(
+                            chat_format,
+                            &thread_tok,
+                            &sjob.query,
+                            sjob.question.as_deref(),
+                            sjob.documents,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = sjob.reply_tx.send(Err((StatusCode::BAD_REQUEST, e)));
+                                continue;
+                            }
+                        };
+                        let suffix_refs: Vec<&[u32]> = batch
+                            .candidates
+                            .iter()
+                            .map(|c| c.suffix_tokens.as_slice())
+                            .collect();
+                        let res = engine
+                            .score_tree_candidates(
+                                &batch.shared_prefix,
+                                &suffix_refs,
+                                &yn.yes_ids,
+                                &yn.no_ids,
+                            )
+                            .map(|(scores, cached)| {
+                                let items = doc_ids
+                                    .into_iter()
+                                    .zip(scores)
+                                    .enumerate()
+                                    .map(|(index, (id, relevance_score))| ScoreResultItem {
+                                        index,
+                                        id,
+                                        relevance_score,
+                                    })
+                                    .collect();
+                                (items, batch.total_prompt_tokens, cached)
+                            })
+                            .map_err(|e| (StatusCode::BAD_REQUEST, e));
+                        let _ = sjob.reply_tx.send(res);
+                    }
+                    SidecarCmd::Embed(ejob) => {
+                        let _ = ejob.reply_tx.send(engine.embed_tokens_batch(&ejob.inputs));
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("spawn CUDA sidecar thread: {e}"))?;
+    eprintln!(
+        "[sinter-cuda] Loaded Dense sidecar `{model_id}` from {}",
+        model_dir.display()
+    );
+    Ok(DenseSidecarClient {
+        tx,
+        tokenizer: tok,
+        model_id,
+    })
+}
+
 pub fn run_cuda_server(
     model_path: PathBuf,
     model_id: String,
@@ -3064,6 +3264,10 @@ pub fn run_cuda_server(
     dflash_path: Option<PathBuf>,
     max_batch_opt: Option<usize>,
     ranked_compaction: RankedCompactionConfig,
+    judge_model_dir: Option<PathBuf>,
+    judge_model_id: Option<String>,
+    embed_model_dir: Option<PathBuf>,
+    embed_model_id: Option<String>,
 ) -> Result<(), String> {
     let tokenizer = Arc::new(QwenTokenizer::load(&model_path)?);
     let chat_format = detect_chat_format(&model_path);
@@ -3071,6 +3275,7 @@ pub fn run_cuda_server(
     let mut engine = CudaEngine::load(&model_path, max_seq)?;
     let device = engine.device_summary().clone();
     let is_qwen4 = engine.is_qwen4();
+    let main_is_dense = !is_qwen4;
 
     let dflash = match (&mut engine, dflash_path) {
         (CudaEngine::Qwen4(q4), Some(df_dir)) => {
@@ -3099,6 +3304,25 @@ pub fn run_cuda_server(
         1
     };
 
+    let judge_sidecar = if let Some(ref jdir) = judge_model_dir {
+        let jid = judge_model_id
+            .clone()
+            .unwrap_or_else(|| jdir.display().to_string());
+        Some(spawn_cuda_dense_sidecar(jdir.clone(), jid, max_seq)?)
+    } else {
+        None
+    };
+    let embed_sidecar = match (&embed_model_dir, &judge_model_dir, &judge_sidecar) {
+        (Some(edir), Some(jdir), Some(jclient)) if edir == jdir => Some(jclient.clone()),
+        (Some(edir), _, _) => {
+            let eid = embed_model_id
+                .clone()
+                .unwrap_or_else(|| edir.display().to_string());
+            Some(spawn_cuda_dense_sidecar(edir.clone(), eid, max_seq)?)
+        }
+        (None, _, _) => None,
+    };
+
     let (job_tx, job_rx) = std_mpsc::channel::<CudaWorkerCmd>();
     let worker_tok = Arc::clone(&tokenizer);
     std::thread::Builder::new()
@@ -3110,10 +3334,13 @@ pub fn run_cuda_server(
         model_id: model_id.clone(),
         device: device.clone(),
         is_qwen4,
+        main_is_dense,
         max_seq,
         max_batch,
         dflash_enabled,
         ranked_compaction,
+        judge_sidecar,
+        embed_sidecar,
         tokenizer,
         chat_format,
         default_thinking,
@@ -3135,6 +3362,7 @@ pub fn run_cuda_server(
             .route("/v1/responses", post(handle_openai_responses))
             .route("/v1/score", post(handle_cuda_score))
             .route("/v1/compact", post(handle_cuda_compact))
+            .route("/v1/embeddings", post(handle_cuda_embeddings))
             .with_state(state);
 
         let addr = format!("{host}:{port}");

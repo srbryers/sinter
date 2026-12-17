@@ -66,6 +66,22 @@ fn parse_ranked_compaction_flags(args: &[String]) -> compact::RankedCompactionCo
     cfg
 }
 
+fn resolve_optional_model_flag(args: &[String], flag: &str) -> (Option<std::path::PathBuf>, Option<String>) {
+    let Some(spec) = flag_val(args, flag) else {
+        return (None, None);
+    };
+    let p = std::path::PathBuf::from(&spec);
+    let path = if p.exists() {
+        p
+    } else {
+        download::resolve_or_download_model(&spec).unwrap_or_else(|e| {
+            eprintln!("Error resolving {flag} `{spec}`: {e}");
+            std::process::exit(1);
+        })
+    };
+    (Some(path), Some(spec))
+}
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -180,7 +196,22 @@ fn main() {
             }
         });
         let ranked_compaction = parse_ranked_compaction_flags(&args);
-        if let Err(e) = cuda_server::run_cuda_server(model_path, model_id, host, port, max_seq, dflash_path, max_batch, ranked_compaction) {
+        let (judge_model_dir, judge_model_id) = resolve_optional_model_flag(&args, "--judge-model");
+        let (embed_model_dir, embed_model_id) = resolve_optional_model_flag(&args, "--embed-model");
+        if let Err(e) = cuda_server::run_cuda_server(
+            model_path,
+            model_id,
+            host,
+            port,
+            max_seq,
+            dflash_path,
+            max_batch,
+            ranked_compaction,
+            judge_model_dir,
+            judge_model_id,
+            embed_model_dir,
+            embed_model_id,
+        ) {
             eprintln!("sinter serve (CUDA) failed: {e}");
             std::process::exit(1);
         }
@@ -443,6 +474,8 @@ fn print_usage() {
          \t--ranked-compaction      Opt-in stateless Ranked Recall Compaction (pins constraints, BM25 recalls across /v1/chat/completions, /v1/messages, /v1/responses)\n\
          \t--ranked-compaction-judge Also run Stage-2 GPU yes/no logprob rescoring during --ranked-compaction (implies --ranked-compaction)\n\
          \t--compact-at <n>         Token threshold triggering --ranked-compaction (default: ~85% of --max-seq)\n\
+         \t--judge-model <repo>     Dedicated Dense sidecar model for /v1/score and Stage-2 compaction judging (e.g. Qwen/Qwen3-Reranker-0.6B)\n\
+         \t--embed-model <repo>     Dedicated Dense sidecar model for /v1/embeddings and hybrid recall (e.g. Qwen/Qwen3-Embedding-0.6B)\n\
          \t--lazy                   Defer weight load until first request\n\
          \t--no-mtp                 Disable MTP neural drafter\n\
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
@@ -920,6 +953,8 @@ fn main() {
             })
         };
         let ranked_compaction = parse_ranked_compaction_flags(&args);
+        let (judge_model_dir, judge_model_id) = resolve_optional_model_flag(&args, "--judge-model");
+        let (embed_model_dir, embed_model_id) = resolve_optional_model_flag(&args, "--embed-model");
         let cfg = server::ServerConfig {
             host,
             port,
@@ -952,6 +987,10 @@ fn main() {
             prefix_cache_max_gb,
             device_profile,
             ranked_compaction,
+            judge_model_dir,
+            judge_model_id,
+            embed_model_dir,
+            embed_model_id,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");

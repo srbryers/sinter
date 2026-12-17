@@ -377,6 +377,9 @@ pub struct DenseCudaEngine {
     fn_prefill_attn: CudaFunction,
     fn_prefill_swiglu: CudaFunction,
     fn_lm_head: CudaFunction,
+    fn_prefill_qk_rope_tree: CudaFunction,
+    fn_prefill_attn_tree: CudaFunction,
+    fn_lm_subset_batch: CudaFunction,
     _weight_bufs: Vec<CudaBuffer>,
     k_caches: Vec<CudaBuffer>,
     v_caches: Vec<CudaBuffer>,
@@ -397,6 +400,12 @@ pub struct DenseCudaEngine {
     tok_id_buf: CudaBuffer,
     logits_buf: CudaBuffer,
     out_tok_buf: CudaBuffer,
+    pf_tree_rope_pos: CudaBuffer,
+    pf_tree_kv_pos: CudaBuffer,
+    pf_tree_branch_start: CudaBuffer,
+    pf_subset_tok_idx: CudaBuffer,
+    pf_subset_vocab_ids: CudaBuffer,
+    pf_subset_logits: CudaBuffer,
 }
 
 impl DenseCudaEngine {
@@ -470,6 +479,9 @@ impl DenseCudaEngine {
         let fn_prefill_attn = module.function("prefill_gqa_causal_attn_batch")?;
         let fn_prefill_swiglu = module.function("prefill_swiglu_batch")?;
         let fn_lm_head = module.function("dense_lm_head_cooperative")?;
+        let fn_prefill_qk_rope_tree = module.function("prefill_qk_norm_rope_kv_tree")?;
+        let fn_prefill_attn_tree = module.function("prefill_gqa_causal_attn_tree")?;
+        let fn_lm_subset_batch = module.function("dense_lm_subset_batch")?;
 
         let max_blk_per_sm = fn_forward.max_active_blocks_per_sm(256, smem_bytes as usize)?;
         let num_coop_blocks = (ctx.summary.sm_count as u32 * max_blk_per_sm).min(216).max(1);
@@ -730,6 +742,12 @@ impl DenseCudaEngine {
         let logits_buf = ctx.alloc_zeros(cfg.vocab_size * 4)?;
         let out_tok_buf = ctx.alloc_zeros(4)?;
         let tok_id_buf = ctx.alloc_zeros(max_seq * 4)?;
+        let pf_tree_rope_pos = ctx.alloc_zeros(PREFILL_CHUNK * 4)?;
+        let pf_tree_kv_pos = ctx.alloc_zeros(PREFILL_CHUNK * 4)?;
+        let pf_tree_branch_start = ctx.alloc_zeros(PREFILL_CHUNK * 4)?;
+        let pf_subset_tok_idx = ctx.alloc_zeros(PREFILL_CHUNK * 4)?;
+        let pf_subset_vocab_ids = ctx.alloc_zeros(256 * 4)?;
+        let pf_subset_logits = ctx.alloc_zeros(PREFILL_CHUNK * 256 * 4)?;
 
         let scratch = DenseScratch {
             x_cur,
@@ -780,6 +798,9 @@ impl DenseCudaEngine {
             fn_prefill_attn,
             fn_prefill_swiglu,
             fn_lm_head,
+            fn_prefill_qk_rope_tree,
+            fn_prefill_attn_tree,
+            fn_lm_subset_batch,
             _weight_bufs: weight_bufs,
             k_caches,
             v_caches,
@@ -799,6 +820,12 @@ impl DenseCudaEngine {
             tok_id_buf,
             logits_buf,
             out_tok_buf,
+            pf_tree_rope_pos,
+            pf_tree_kv_pos,
+            pf_tree_branch_start,
+            pf_subset_tok_idx,
+            pf_subset_vocab_ids,
+            pf_subset_logits,
         })
     }
 
@@ -807,6 +834,16 @@ impl DenseCudaEngine {
         tokens: &[u32],
         start_pos: usize,
         compute_logits: bool,
+    ) -> Result<u32, String> {
+        self.forward_prefill_core(tokens, start_pos, if compute_logits { 1 } else { 0 }, None)
+    }
+
+    fn forward_prefill_core(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        head_mode: u32,
+        tree_cfg: Option<(usize, &[u32], &[u32], &[u32], &[u32], &[u32])>,
     ) -> Result<u32, String> {
         self.ctx.make_current()?;
         let q_dim = (self.cfg.num_attention_heads * self.cfg.head_dim) as u32;
@@ -848,6 +885,19 @@ impl DenseCudaEngine {
 
         let mut offset = 0usize;
         let mut last_chunk_len = 0usize;
+        let tree_prefix_len = tree_cfg.as_ref().map(|t| t.0).unwrap_or(start_pos) as u32;
+        if let Some((_, rope_pos, kv_pos, branch_start, tok_idx, vocab_ids)) = &tree_cfg {
+            if tokens.len() > PREFILL_CHUNK {
+                return Err(format!("CUDA tree chunk len {} exceeds PREFILL_CHUNK={PREFILL_CHUNK}", tokens.len()));
+            }
+            self.pf_tree_rope_pos.copy_from_slice(rope_pos)?;
+            self.pf_tree_kv_pos.copy_from_slice(kv_pos)?;
+            self.pf_tree_branch_start.copy_from_slice(branch_start)?;
+            if !tok_idx.is_empty() && !vocab_ids.is_empty() {
+                self.pf_subset_tok_idx.copy_from_slice(tok_idx)?;
+                self.pf_subset_vocab_ids.copy_from_slice(vocab_ids)?;
+            }
+        }
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
             let chunk_toks = &tokens[offset..offset + chunk_len];
@@ -894,7 +944,29 @@ impl DenseCudaEngine {
                 launch_q4(&self.ctx, self.fn_prefill_q4_gemm, ld.v_proj, self.pf_x_norm.ptr, ld.v_bias, self.pf_v.ptr, t_u32, kv_dim, h_dim, 0)?;
 
                 // 3. Q/K norm + RoPE + KV cache write
-                {
+                if tree_cfg.is_some() {
+                    let mut ld_c = ld;
+                    let mut model = self.model_desc;
+                    let (mut pq, mut pk, mut pv, mut nt, mut prp, mut pkv) = (
+                        self.pf_q.ptr,
+                        self.pf_k.ptr,
+                        self.pf_v.ptr,
+                        t_u32,
+                        self.pf_tree_rope_pos.ptr,
+                        self.pf_tree_kv_pos.ptr,
+                    );
+                    let mut params = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut model as *mut _ as *mut c_void,
+                        &mut pq as *mut _ as *mut c_void,
+                        &mut pk as *mut _ as *mut c_void,
+                        &mut pv as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                        &mut prp as *mut _ as *mut c_void,
+                        &mut pkv as *mut _ as *mut c_void,
+                    ];
+                    unsafe { self.fn_prefill_qk_rope_tree.launch(&self.ctx, (num_heads_total, t_u32, 1), (32, 1, 1), 0, &mut params)? };
+                } else {
                     let mut ld_c = ld;
                     let mut model = self.model_desc;
                     let (mut pq, mut pk, mut pv, mut nt, mut sp) = (self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, t_u32, chunk_pos);
@@ -910,8 +982,40 @@ impl DenseCudaEngine {
                     unsafe { self.fn_prefill_qk_rope.launch(&self.ctx, (num_heads_total, t_u32, 1), (32, 1, 1), 0, &mut params)? };
                 }
 
-                // 4. Causal GQA attention
-                {
+                // 4. Causal / Tree GQA attention
+                if tree_cfg.is_some() {
+                    let mut ld_c = ld;
+                    let (mut pq, mut po, mut nt, mut plen, mut pkv, mut pbs) = (
+                        self.pf_q.ptr,
+                        self.pf_attn_out.ptr,
+                        t_u32,
+                        tree_prefix_len,
+                        self.pf_tree_kv_pos.ptr,
+                        self.pf_tree_branch_start.ptr,
+                    );
+                    let mut params = [
+                        &mut ld_c as *mut _ as *mut c_void,
+                        &mut pq as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                        &mut plen as *mut _ as *mut c_void,
+                        &mut pkv as *mut _ as *mut c_void,
+                        &mut pbs as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        self.fn_prefill_attn_tree.launch(
+                            &self.ctx,
+                            (
+                                self.cfg.num_key_value_heads as u32,
+                                (t_u32 * gqa_ratio + 15) / 16,
+                                1,
+                            ),
+                            (256, 1, 1),
+                            attn_smem_bytes,
+                            &mut params,
+                        )?;
+                    }
+                } else {
                     let mut ld_c = ld;
                     let (mut pq, mut po, mut nt, mut sp) = (self.pf_q.ptr, self.pf_attn_out.ptr, t_u32, chunk_pos);
                     let mut params = [
@@ -972,7 +1076,7 @@ impl DenseCudaEngine {
             offset += chunk_len;
         }
 
-        if compute_logits {
+        if head_mode == 1 {
             let last_hidden_ptr = self.pf_x_cur.ptr + ((last_chunk_len - 1) * self.cfg.hidden_size * 4) as u64;
             let mut model = self.model_desc;
             let mut sc = self.scratch;
@@ -994,6 +1098,71 @@ impl DenseCudaEngine {
             self.ctx.synchronize()?;
             let out: Vec<u32> = self.out_tok_buf.copy_to_vec(1)?;
             Ok(out[0])
+        } else if head_mode == 3 {
+            // Final RMSNorm over last chunk into pf_x_norm (raw FP32 embeddings); skip LM head.
+            let (mut px_in, mut pw, mut px_out, mut nt) = (
+                self.pf_x_cur.ptr,
+                self.model_desc.final_norm,
+                self.pf_x_norm.ptr,
+                last_chunk_len as u32,
+            );
+            let mut params = [
+                &mut px_in as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut px_out as *mut _ as *mut c_void,
+                &mut nt as *mut _ as *mut c_void,
+            ];
+            unsafe { self.fn_prefill_rmsnorm.launch(&self.ctx, (last_chunk_len as u32, 1, 1), (256, 1, 1), 0, &mut params)? };
+            self.ctx.synchronize()?;
+            Ok(0)
+        } else if head_mode == 4 {
+            if let Some((_, _, _, _, tok_idx, vocab_ids)) = &tree_cfg {
+                if !tok_idx.is_empty() && !vocab_ids.is_empty() {
+                    let (mut px_in, mut pw, mut px_out, mut nt) = (
+                        self.pf_x_cur.ptr,
+                        self.model_desc.final_norm,
+                        self.pf_x_norm.ptr,
+                        last_chunk_len as u32,
+                    );
+                    let mut norm_params = [
+                        &mut px_in as *mut _ as *mut c_void,
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut px_out as *mut _ as *mut c_void,
+                        &mut nt as *mut _ as *mut c_void,
+                    ];
+                    unsafe { self.fn_prefill_rmsnorm.launch(&self.ctx, (last_chunk_len as u32, 1, 1), (256, 1, 1), 0, &mut norm_params)? };
+
+                    let mut model = self.model_desc;
+                    let (mut pxn, mut ptidx, mut pvids, mut pout, mut mc, mut kv) = (
+                        self.pf_x_norm.ptr,
+                        self.pf_subset_tok_idx.ptr,
+                        self.pf_subset_vocab_ids.ptr,
+                        self.pf_subset_logits.ptr,
+                        tok_idx.len() as u32,
+                        vocab_ids.len() as u32,
+                    );
+                    let mut sub_params = [
+                        &mut model as *mut _ as *mut c_void,
+                        &mut pxn as *mut _ as *mut c_void,
+                        &mut ptidx as *mut _ as *mut c_void,
+                        &mut pvids as *mut _ as *mut c_void,
+                        &mut pout as *mut _ as *mut c_void,
+                        &mut mc as *mut _ as *mut c_void,
+                        &mut kv as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        self.fn_lm_subset_batch.launch(
+                            &self.ctx,
+                            (tok_idx.len() as u32, 1, 1),
+                            (256, 1, 1),
+                            self.smem_bytes,
+                            &mut sub_params,
+                        )?;
+                    }
+                }
+            }
+            self.ctx.synchronize()?;
+            Ok(0)
         } else {
             self.ctx.synchronize()?;
             Ok(0)
@@ -1083,6 +1252,231 @@ impl DenseCudaEngine {
             self.v_caches[l].copy_from_slice(&snap.v_layers[l][..elems])?;
         }
         Ok(())
+    }
+
+    /// Compute an L2-normalized last-token hidden-state embedding without running `lm_head`.
+    pub fn embed_tokens(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("embed_tokens called with empty token slice".to_string());
+        }
+        if tokens.len() > self.max_seq {
+            return Err(format!(
+                "embed_tokens length {} exceeds max_seq {}",
+                tokens.len(),
+                self.max_seq
+            ));
+        }
+        self.forward_prefill_core(tokens, 0, 3, None)?;
+        let last_chunk_len = ((tokens.len() - 1) % PREFILL_CHUNK) + 1;
+        let h = self.cfg.hidden_size;
+        let all: Vec<f32> = self.pf_x_norm.copy_to_vec(last_chunk_len * h)?;
+        let mut out = all[(last_chunk_len - 1) * h..last_chunk_len * h].to_vec();
+        crate::compact::normalize_l2_in_place(&mut out);
+        Ok(out)
+    }
+
+    /// Extract L2-normalized embeddings for multiple token sequences in packed multi-branch batches
+    /// (`prefix_len = 0` tree mask), amortizing weight reads across all short inputs in one dispatch.
+    pub fn embed_tokens_batch(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>, String> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (i, seq) in inputs.iter().enumerate() {
+            if seq.is_empty() {
+                return Err(format!("embed_tokens_batch input {i} must not be empty"));
+            }
+            if seq.len() > self.max_seq {
+                return Err(format!(
+                    "embed_tokens_batch input {i} len {} exceeds max_seq {}",
+                    seq.len(),
+                    self.max_seq
+                ));
+            }
+        }
+        let pack_cap = self.max_seq.min(PREFILL_CHUNK);
+        let (batches, oversized) = crate::compact::pack_embed_batches(inputs, pack_cap);
+        let h = self.cfg.hidden_size;
+        let mut results = vec![Vec::new(); inputs.len()];
+
+        for batch in batches {
+            if batch.endpoints.len() == 1 {
+                let (orig_idx, _) = batch.endpoints[0];
+                results[orig_idx] = self.embed_tokens(&inputs[orig_idx])?;
+                continue;
+            }
+            self.forward_prefill_core(
+                &batch.tokens,
+                0,
+                3,
+                Some((
+                    0,
+                    &batch.rope_pos,
+                    &batch.kv_pos,
+                    &batch.branch_start,
+                    &[],
+                    &[],
+                )),
+            )?;
+            let all: Vec<f32> = self.pf_x_norm.copy_to_vec(batch.tokens.len() * h)?;
+            for (orig_idx, end_tok) in batch.endpoints {
+                let mut v = all[end_tok * h..(end_tok + 1) * h].to_vec();
+                crate::compact::normalize_l2_in_place(&mut v);
+                results[orig_idx] = v;
+            }
+        }
+        for idx in oversized {
+            results[idx] = self.embed_tokens(&inputs[idx])?;
+        }
+        Ok(results)
+    }
+
+    /// Score multiple candidate suffixes sharing an already-loaded `[0..prefix_len)` KV prefix
+    /// using packed tree-masked attention and a subset `yes/no` LM head.
+    pub fn score_tree_candidates_loaded(
+        &mut self,
+        prefix_len: usize,
+        suffixes: &[&[u32]],
+        yes_ids: &[u32],
+        no_ids: &[u32],
+    ) -> Result<Vec<f32>, String> {
+        if suffixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if yes_ids.is_empty() || no_ids.is_empty() {
+            return Err("yes_ids and no_ids must be non-empty".to_string());
+        }
+        let vocab_subset: Vec<u32> = yes_ids.iter().chain(no_ids.iter()).copied().collect();
+        let k_vocab = vocab_subset.len();
+        if k_vocab > 256 {
+            return Err(format!("vocab subset {k_vocab} exceeds max 256"));
+        }
+        let local_yes: Vec<u32> = (0..yes_ids.len() as u32).collect();
+        let local_no: Vec<u32> = (yes_ids.len() as u32..k_vocab as u32).collect();
+        let pack_cap = self.max_seq.saturating_sub(prefix_len).min(PREFILL_CHUNK);
+        if pack_cap == 0 {
+            return Err(format!(
+                "No remaining KV capacity after prefix_len={prefix_len} (max_seq={})",
+                self.max_seq
+            ));
+        }
+
+        let mut scores = vec![0.0f32; suffixes.len()];
+        let mut i = 0usize;
+        while i < suffixes.len() {
+            if suffixes[i].is_empty() {
+                return Err(format!("Score suffix {i} must not be empty"));
+            }
+            if suffixes[i].len() > pack_cap {
+                let cand = suffixes[i];
+                if prefix_len + cand.len() > self.max_seq {
+                    return Err(format!(
+                        "Score candidate {i} total len {} exceeds max_seq {}",
+                        prefix_len + cand.len(),
+                        self.max_seq
+                    ));
+                }
+                let chunks: Vec<&[u32]> = cand.chunks(PREFILL_CHUNK).collect();
+                let mut offset = 0usize;
+                for (ci, chunk) in chunks.iter().enumerate() {
+                    let is_last = ci + 1 == chunks.len();
+                    let mut rope_pos = Vec::with_capacity(chunk.len());
+                    let mut kv_pos = Vec::with_capacity(chunk.len());
+                    let mut branch_start = Vec::with_capacity(chunk.len());
+                    for k in 0..chunk.len() {
+                        let p = (prefix_len + offset + k) as u32;
+                        rope_pos.push(p);
+                        kv_pos.push(p);
+                        branch_start.push(prefix_len as u32);
+                    }
+                    let tok_idx = if is_last {
+                        vec![(chunk.len() - 1) as u32]
+                    } else {
+                        Vec::new()
+                    };
+                    self.forward_prefill_core(
+                        chunk,
+                        prefix_len + offset,
+                        if is_last { 4 } else { 0 },
+                        Some((
+                            prefix_len,
+                            &rope_pos,
+                            &kv_pos,
+                            &branch_start,
+                            &tok_idx,
+                            &vocab_subset,
+                        )),
+                    )?;
+                    offset += chunk.len();
+                }
+                let sub_logits: Vec<f32> = self.pf_subset_logits.copy_to_vec(k_vocab)?;
+                scores[i] = crate::compact::score_yes_no_logits(&sub_logits, &local_yes, &local_no);
+                i += 1;
+                continue;
+            }
+
+            let mut pack_toks: Vec<u32> = Vec::with_capacity(pack_cap);
+            let mut rope_pos: Vec<u32> = Vec::with_capacity(pack_cap);
+            let mut kv_pos: Vec<u32> = Vec::with_capacity(pack_cap);
+            let mut branch_start: Vec<u32> = Vec::with_capacity(pack_cap);
+            let mut tok_idx: Vec<u32> = Vec::new();
+            let mut pack_cand_indices: Vec<usize> = Vec::new();
+
+            while i < suffixes.len()
+                && !suffixes[i].is_empty()
+                && pack_toks.len() + suffixes[i].len() <= pack_cap
+            {
+                let cand = suffixes[i];
+                let b_kv_start = (prefix_len + pack_toks.len()) as u32;
+                for (k, &tok) in cand.iter().enumerate() {
+                    let kv_slot = (prefix_len + pack_toks.len()) as u32;
+                    pack_toks.push(tok);
+                    rope_pos.push((prefix_len + k) as u32);
+                    kv_pos.push(kv_slot);
+                    branch_start.push(b_kv_start);
+                }
+                tok_idx.push((pack_toks.len() - 1) as u32);
+                pack_cand_indices.push(i);
+                i += 1;
+            }
+
+            self.forward_prefill_core(
+                &pack_toks,
+                prefix_len,
+                4,
+                Some((
+                    prefix_len,
+                    &rope_pos,
+                    &kv_pos,
+                    &branch_start,
+                    &tok_idx,
+                    &vocab_subset,
+                )),
+            )?;
+            let n_packed = pack_cand_indices.len();
+            let sub_logits: Vec<f32> = self.pf_subset_logits.copy_to_vec(n_packed * k_vocab)?;
+            for (local_m, &orig_idx) in pack_cand_indices.iter().enumerate() {
+                let slice = &sub_logits[local_m * k_vocab..(local_m + 1) * k_vocab];
+                scores[orig_idx] =
+                    crate::compact::score_yes_no_logits(slice, &local_yes, &local_no);
+            }
+        }
+        Ok(scores)
+    }
+
+    /// Freshly prefill `prefix_tokens` (if non-empty) and score all candidates in a packed tree pass.
+    pub fn score_tree_candidates(
+        &mut self,
+        prefix_tokens: &[u32],
+        suffixes: &[&[u32]],
+        yes_ids: &[u32],
+        no_ids: &[u32],
+    ) -> Result<(Vec<f32>, usize), String> {
+        if !prefix_tokens.is_empty() {
+            self.forward_tokens(prefix_tokens, 0, false)?;
+        }
+        let scores =
+            self.score_tree_candidates_loaded(prefix_tokens.len(), suffixes, yes_ids, no_ids)?;
+        Ok((scores, 0))
     }
 }
 

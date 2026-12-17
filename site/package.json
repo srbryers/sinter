@@ -8,7 +8,7 @@
     "dev": "vite --port 9960 --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 9960 --host 127.0.0.1",
-    "verify:formal": "spock test specs/ && spock prove specs/canvas_lifecycle_and_scroll.spock --model unbounded_canvas_lifecycle_proof && spock prove specs/worker_rpc_queue.spock --model unbounded_worker_rpc_queue_proof && spock prove specs/pipeline_mode.spock --model unbounded_pipeline_mode_proof && (cd formal/lean && lake build)",
+    "verify:formal": "spock test specs/ && spock prove specs/canvas_lifecycle_and_scroll.spock --model unbounded_canvas_lifecycle_proof && spock prove specs/worker_rpc_queue.spock --model unbounded_worker_rpc_queue_proof && spock prove specs/pipeline_mode.spock --model unbounded_pipeline_mode_proof && spock prove specs/gpu_handoff_lab.spock --model safety && (cd formal/lean && lake build)",
     "verify:site": "node scripts/verify-site.mjs",
     "verify:site:canfail": "node scripts/verify-site.mjs --canfail",
     "verify": "npm run verify:formal && npm run build && npm run verify:site"

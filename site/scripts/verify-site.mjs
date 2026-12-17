@@ -183,6 +183,7 @@ async function runBrowserSuite(baseUrl) {
   let capturedWorkerTrace = [];
   let capturedCanvasTrace = [];
   let capturedPipelineModeTrace = [];
+  let capturedHandoffTrace = [];
   const results = [];
 
   if (SCREENSHOT_DIR) mkdirSync(SCREENSHOT_DIR, { recursive: true });
@@ -228,28 +229,6 @@ async function runBrowserSuite(baseUrl) {
         });
         assert(brokenImgs.length === 0, `${engineName}/${vp.name} broken images: ${JSON.stringify(brokenImgs)}`);
 
-        if (SCREENSHOT_DIR && engineName === 'chromium') {
-          await homePage.screenshot({
-            path: join(SCREENSHOT_DIR, `home-${vp.name}-light.png`),
-            fullPage: false,
-          });
-          if (vp.name === 'desktop') {
-            await homePage.screenshot({
-              path: join(SCREENSHOT_DIR, `home-desktop-full.png`),
-              fullPage: true,
-            });
-          }
-          if (vp.name === 'mobile') {
-            await homePage.click('#theme-toggle');
-            await homePage.waitForTimeout(180);
-            await homePage.screenshot({
-              path: join(SCREENSHOT_DIR, `home-${vp.name}-dark.png`),
-              fullPage: false,
-            });
-            await homePage.click('#theme-toggle');
-          }
-        }
-
         if (engineName === 'chromium' && vp.name === 'desktop') {
           // Verify wheel over canvas scrolls cleanly & canvas pauses on offscreen / hidden / reduced motion
           await homePage.mouse.move(500, 520);
@@ -294,6 +273,30 @@ async function runBrowserSuite(baseUrl) {
         const homeLong = await homePage.evaluate(() => (window.__longTasks ?? []).filter((t) => t.duration > 50));
         assert(homeLong.length === 0, `${engineName}/${vp.name} / long tasks > 50ms: ${JSON.stringify(homeLong)}`);
         assert(homeErrors.length === 0, `${engineName}/${vp.name} / errors: ${homeErrors.join('; ')}`);
+
+        if (SCREENSHOT_DIR && engineName === 'chromium') {
+          await homePage.evaluate(() => window.scrollTo(0, 0));
+          await homePage.waitForTimeout(120);
+          await homePage.screenshot({
+            path: join(SCREENSHOT_DIR, `home-${vp.name}-light.png`),
+            fullPage: false,
+          });
+          if (vp.name === 'desktop') {
+            await homePage.screenshot({
+              path: join(SCREENSHOT_DIR, `home-desktop-full.png`),
+              fullPage: true,
+            });
+          }
+          if (vp.name === 'mobile') {
+            await homePage.click('#theme-toggle');
+            await homePage.waitForTimeout(180);
+            await homePage.screenshot({
+              path: join(SCREENSHOT_DIR, `home-${vp.name}-dark.png`),
+              fullPage: false,
+            });
+            await homePage.click('#theme-toggle');
+          }
+        }
         await homeCtx.close();
 
         // 2. Check interactive playground (`/demo/`)
@@ -354,7 +357,52 @@ async function runBrowserSuite(baseUrl) {
         });
         assert(openedOk, `${engineName}/${vp.name} opened disclosure must clear inert`);
 
+        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
+          await demoPage.screenshot({
+            path: join(SCREENSHOT_DIR, `demo-tab1-compaction.png`),
+            fullPage: false,
+          });
+        }
+
+        // Exercise Tab 2 (Speculative Decode) & Tab 3 (Single-GPU Handoff)
+        await demoPage.click('button[data-lab-tab="speculate"]');
+        await demoPage.click('#spec-step-btn');
+        await demoPage.click('#spec-step-btn');
+        const specText = await demoPage.evaluate(() => document.body.innerText);
+        assertNoBannedJargon(specText, `${engineName}/${vp.name} /demo/ tab2`);
+        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
+          await demoPage.screenshot({
+            path: join(SCREENSHOT_DIR, `demo-tab2-speculate.png`),
+            fullPage: false,
+          });
+        }
+
+        await demoPage.click('button[data-lab-tab="handoff"]');
+        await demoPage.click('#handoff-image-btn');
+        const coResMem = await demoPage.textContent('#mem-used-label');
+        assert(coResMem === '32 / 64 GB', `${engineName}/${vp.name} expected co-resident 32 / 64 GB, got ${coResMem}`);
+        await demoPage.click('#handoff-video-btn');
+        const vidMem = await demoPage.textContent('#mem-used-label');
+        assert(vidMem === '29 / 64 GB', `${engineName}/${vp.name} expected exclusive video 29 / 64 GB, got ${vidMem}`);
+        await demoPage.click('button[data-host-tier="Host24"]');
+        await demoPage.click('#handoff-chat-btn');
+        await demoPage.click('#handoff-image-btn');
+        const smallMem = await demoPage.textContent('#mem-used-label');
+        assert(smallMem === '12 / 24 GB', `${engineName}/${vp.name} expected 24GB handoff 12 / 24 GB, got ${smallMem}`);
+        await demoPage.click('button[data-host-tier="Host64"]');
+        await demoPage.click('#handoff-chat-btn');
+        const handoffText = await demoPage.evaluate(() => document.body.innerText);
+        assertNoBannedJargon(handoffText, `${engineName}/${vp.name} /demo/ tab3`);
+
+        if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
+          await demoPage.screenshot({
+            path: join(SCREENSHOT_DIR, `demo-tab3-handoff.png`),
+            fullPage: false,
+          });
+        }
+
         if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'mobile') {
+          await demoPage.click('button[data-lab-tab="compaction"]');
           await demoPage.screenshot({
             path: join(SCREENSHOT_DIR, `demo-${vp.name}-light.png`),
             fullPage: false,
@@ -367,6 +415,9 @@ async function runBrowserSuite(baseUrl) {
           });
           capturedWorkerTrace = await demoPage.evaluate(
             () => window.__sinterSpockTraces?.workerRpc() ?? [],
+          );
+          capturedHandoffTrace = await demoPage.evaluate(
+            () => window.__sinterSpockTraces?.gpuHandoff() ?? [],
           );
         }
 
@@ -382,7 +433,7 @@ async function runBrowserSuite(baseUrl) {
     }
   }
 
-  return { results, capturedWorkerTrace, capturedCanvasTrace, capturedPipelineModeTrace };
+  return { results, capturedWorkerTrace, capturedCanvasTrace, capturedPipelineModeTrace, capturedHandoffTrace };
 }
 
 async function main() {
@@ -391,7 +442,7 @@ async function main() {
 
   const { server, url } = await startStaticServer();
   try {
-    const { results, capturedWorkerTrace, capturedCanvasTrace, capturedPipelineModeTrace } =
+    const { results, capturedWorkerTrace, capturedCanvasTrace, capturedPipelineModeTrace, capturedHandoffTrace } =
       await runBrowserSuite(url);
     for (const r of results) console.log(`✓ ${r}`);
 
@@ -401,6 +452,7 @@ async function main() {
       capturedPipelineModeTrace.length >= 4,
       `PipelineMode trace too short: ${capturedPipelineModeTrace.length}`,
     );
+    assert(capturedHandoffTrace.length >= 6, `Handoff trace too short: ${capturedHandoffTrace.length}`);
 
     const wTraceOut = verify_trace(
       'specs/worker_rpc_queue.spock',
@@ -425,6 +477,14 @@ async function main() {
       false,
     );
     console.log(`✓ live spock trace (pipeline_mode, ${capturedPipelineModeTrace.length} events): ${pTraceOut.split('\n')[0]}`);
+
+    const hTraceOut = verify_trace(
+      'specs/gpu_handoff_lab.spock',
+      'safety',
+      capturedHandoffTrace,
+      false,
+    );
+    console.log(`✓ live spock trace (gpu_handoff_lab, ${capturedHandoffTrace.length} events): ${hTraceOut.split('\n')[0]}`);
 
     if (CANFAIL) {
       let jargonRejected = false;
@@ -462,6 +522,17 @@ async function main() {
       ];
       const pFail = verify_trace('specs/pipeline_mode.spock', 'trace_runtime', badPipelineTrace, true);
       console.log(`✓ canfail pipeline_mode trace mutation: ${pFail}`);
+
+      const badHandoffTrace = [
+        capturedHandoffTrace[0],
+        {
+          action: 'run_video',
+          args: [],
+          state: { host: 'Host64', chat_loaded: true, image_loaded: false, video_loaded: true },
+        },
+      ];
+      const hFail = verify_trace('specs/gpu_handoff_lab.spock', 'safety', badHandoffTrace, true);
+      console.log(`✓ canfail gpu_handoff_lab trace mutation: ${hFail}`);
     }
   } finally {
     server.close();

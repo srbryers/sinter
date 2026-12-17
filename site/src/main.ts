@@ -9,6 +9,7 @@ declare global {
       workerRpc?: () => readonly unknown[];
       canvasLifecycle?: () => readonly unknown[];
       pipelineMode?: () => readonly unknown[];
+      gpuHandoff?: () => readonly unknown[];
     };
     __sinterCanvasCtrl?: PipelineCanvasController;
   }

@@ -517,6 +517,7 @@ pub struct ServerConfig {
     pub judge_model_id: Option<String>,
     pub embed_model_dir: Option<PathBuf>,
     pub embed_model_id: Option<String>,
+    pub media_backend: Option<crate::media::MediaBackendConfig>,
 }
 
 struct StatusMetrics {
@@ -557,6 +558,9 @@ struct AppState {
     main_is_dense: bool,
     judge_sidecar: Option<DenseSidecarClient>,
     embed_sidecar: Option<DenseSidecarClient>,
+    media_backend: Option<crate::media::MediaBackendConfig>,
+    media_gpu_lock: Arc<tokio::sync::Mutex<()>>,
+    media_models_cache: Arc<tokio::sync::RwLock<(Option<Instant>, Vec<crate::media::MediaModelInfo>)>>,
     device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -587,6 +591,10 @@ enum WorkerCmd {
         reply_tx: oneshot::Sender<Option<Vec<f32>>>,
     },
     Unload(oneshot::Sender<u64>),
+    HoldGpu {
+        unloaded: oneshot::Sender<u64>,
+        release: oneshot::Receiver<()>,
+    },
     Warmup(oneshot::Sender<Result<(bool, u64), String>>),
 }
 
@@ -3350,6 +3358,14 @@ fn spawn_gpu_worker(
                     unsafe {
                         let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
                     }
+                    // Metal 4 releases shared MTLBuffer backing pages asynchronously after
+                    // residency teardown; wait briefly and purge libmalloc magazines again so
+                    // MALLOC_REALLOC/MALLOC_LARGE empty pools return cleanly to the OS before
+                    // handing unified memory to diffusion/video backends.
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    unsafe {
+                        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                    }
                     metrics.loaded.store(false, Ordering::Relaxed);
                     metrics.vision_loaded.store(false, Ordering::Relaxed);
                     metrics.weight_bytes.store(0, Ordering::Relaxed);
@@ -3372,6 +3388,7 @@ fn spawn_gpu_worker(
             let mut pending_scores: VecDeque<ScoreJob> = VecDeque::new();
             let mut pending_embeds: VecDeque<EmbedJob> = VecDeque::new();
             let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
+            let mut pending_gpu_holds: VecDeque<(oneshot::Sender<u64>, oneshot::Receiver<()>)> = VecDeque::new();
             let mut pending_warmups: Vec<oneshot::Sender<Result<(bool, u64), String>>> = Vec::new();
             let mut rx_disconnected = false;
 
@@ -3410,6 +3427,15 @@ fn spawn_gpu_worker(
                             deliver_reply(reply, rss, "control");
                         }
                     }
+                    if let Some((unloaded_tx, release_rx)) = pending_gpu_holds.pop_front() {
+                        unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                        let rss = current_phys_footprint_bytes();
+                        deliver_reply(unloaded_tx, rss, "media_handoff");
+                        if release_rx.blocking_recv().is_err() {
+                            // Media handler dropped guard (completed or aborted); resume worker.
+                        }
+                        continue;
+                    }
                     if !pending_warmups.is_empty() {
                         let already_loaded = engine.is_some();
                         let t0 = Instant::now();
@@ -3436,6 +3462,14 @@ fn spawn_gpu_worker(
                         Ok(WorkerCmd::Unload(reply)) => {
                             unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                             deliver_reply(reply, current_phys_footprint_bytes(), "control");
+                            continue;
+                        }
+                        Ok(WorkerCmd::HoldGpu { unloaded, release }) => {
+                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                            deliver_reply(unloaded, current_phys_footprint_bytes(), "media_handoff");
+                            if release.blocking_recv().is_err() {
+                                // Media handler dropped guard; resume worker.
+                            }
                             continue;
                         }
                         Ok(WorkerCmd::Warmup(reply)) => {
@@ -3506,6 +3540,9 @@ fn spawn_gpu_worker(
                             deliver_reply(reply_tx, res, "salience");
                         }
                         Ok(WorkerCmd::Unload(reply)) => pending_unloads.push(reply),
+                        Ok(WorkerCmd::HoldGpu { unloaded, release }) => {
+                            pending_gpu_holds.push_back((unloaded, release));
+                        }
                         Ok(WorkerCmd::Warmup(reply)) => {
                             if engine.is_some() {
                                 deliver_reply(reply, Ok((true, 0u64)), "control");
@@ -4214,6 +4251,33 @@ fn build_models_response_with_device(
     })
 }
 
+async fn resolve_media_models_cached(st: &AppState) -> Vec<crate::media::MediaModelInfo> {
+    let Some(ref cfg) = st.media_backend else {
+        return Vec::new();
+    };
+    {
+        let guard = st.media_models_cache.read().await;
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return guard.1.clone();
+            }
+        }
+    }
+    let models = crate::media::discover_media_models(cfg).await;
+    let mut guard = st.media_models_cache.write().await;
+    *guard = (Some(Instant::now()), models.clone());
+    models
+}
+
+async fn handle_media_models(State(st): State<AppState>) -> Json<Value> {
+    let models = resolve_media_models_cached(&st).await;
+    Json(json!({
+        "object": "list",
+        "supports_media_handoff": st.media_backend.is_some(),
+        "data": models,
+    }))
+}
+
 async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     let max_batch = st.metrics.max_batch;
     let loaded = st.metrics.loaded.load(Ordering::Relaxed);
@@ -4223,7 +4287,7 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     } else {
         MetalBackend::Metal4
     };
-    Json(build_models_response_with_device(
+    let mut body = build_models_response_with_device(
         &st.model_id,
         max_batch,
         loaded,
@@ -4234,7 +4298,15 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         st.kv_int8,
         st.kv_q4,
         st.ui_friendly,
-    ))
+    );
+    if st.media_backend.is_some() {
+        let media_models = resolve_media_models_cached(&st).await;
+        if let Some(sinter_obj) = body.pointer_mut("/data/0/sinter").and_then(Value::as_object_mut) {
+            sinter_obj.insert("supports_media_handoff".to_string(), Value::Bool(true));
+            sinter_obj.insert("media_models".to_string(), json!(media_models));
+        }
+    }
+    Json(body)
 }
 
 async fn handle_warmup(State(st): State<AppState>) -> Response {
@@ -4291,6 +4363,123 @@ async fn handle_unload(State(st): State<AppState>) -> Response {
         }))
         .into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Unload failed"}))).into_response(),
+    }
+}
+
+struct GpuHoldGuard {
+    release_tx: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for GpuHoldGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            if tx.send(()).is_err() {
+                eprintln!("[sinter/media] GPU worker receiver dropped before handoff release");
+            }
+        }
+    }
+}
+
+async fn acquire_gpu_handoff(st: &AppState) -> Result<(GpuHoldGuard, u64), Response> {
+    let (unloaded_tx, unloaded_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    if st
+        .worker_tx
+        .send(WorkerCmd::HoldGpu {
+            unloaded: unloaded_tx,
+            release: release_rx,
+        })
+        .is_err()
+    {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "GPU worker unavailable"})),
+        )
+            .into_response());
+    }
+    let guard = GpuHoldGuard {
+        release_tx: Some(release_tx),
+    };
+    match unloaded_rx.await {
+        Ok(rss) => Ok((guard, rss)),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "GPU handoff unload failed"})),
+        )
+            .into_response()),
+    }
+}
+
+async fn handle_images_generations(
+    State(st): State<AppState>,
+    Json(req): Json<crate::media::ImageGenRequest>,
+) -> Response {
+    let Some(ref media_cfg) = st.media_backend else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)"})),
+        )
+            .into_response();
+    };
+    let _media_lock = st.media_gpu_lock.lock().await;
+    // On high-memory Apple Silicon hosts (>= 64 GiB unified RAM), Qwen4 (~28 GB) and
+    // image models (FLUX.3 Klein ~10 GB, Qwen-Image 2.1 ~16 GB) fit comfortably
+    // co-resident with 45+ GiB headroom, avoiding a ~15-20s unload/reload penalty on
+    // every still image. Heavy video models still trigger full GPU handoff.
+    let phys_ram_gb = crate::device::detect_physical_ram_gb(0);
+    let _hold_guard = if phys_ram_gb >= 64 {
+        eprintln!(
+            "[sinter/media] Running image generation co-resident with Qwen4 ({} GiB unified RAM)",
+            phys_ram_gb
+        );
+        None
+    } else {
+        let (guard, unloaded_rss) = match acquire_gpu_handoff(&st).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        eprintln!(
+            "[sinter/media] Handed GPU to {} for image generation (sinter phys={:.2} GB)",
+            media_cfg.base_url,
+            unloaded_rss as f64 / 1e9
+        );
+        Some(guard)
+    };
+    match crate::media::run_image_generation(media_cfg, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+async fn handle_videos_generations(
+    State(st): State<AppState>,
+    Json(req): Json<crate::media::VideoGenRequest>,
+) -> Response {
+    let Some(ref media_cfg) = st.media_backend else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)"})),
+        )
+            .into_response();
+    };
+    let _media_lock = st.media_gpu_lock.lock().await;
+    let (_hold_guard, unloaded_rss) = match acquire_gpu_handoff(&st).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    eprintln!(
+        "[sinter/media] Handed GPU to {} for video generation (sinter phys={:.2} GB)",
+        media_cfg.base_url,
+        unloaded_rss as f64 / 1e9
+    );
+    let res = crate::media::run_video_generation(media_cfg, req).await;
+    // Release heavy video weights (~37-47 GB) on sd-server before returning the GPU
+    // to Sinter so reloading Qwen4 + co-resident image models never exceeds the
+    // Apple Silicon wired GPU working-set limit (~78 GB on 96 GB hosts).
+    crate::media::unload_media_models(media_cfg).await;
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
     }
 }
 
@@ -5470,6 +5659,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         (None, _, _) => None,
     };
     let device_profile = cfg.device_profile.clone();
+    let media_backend = cfg.media_backend.clone();
     let worker_tx = spawn_gpu_worker(cfg, tokenizer.clone(), metrics.clone());
 
     let state = AppState {
@@ -5492,6 +5682,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         main_is_dense,
         judge_sidecar,
         embed_sidecar,
+        media_backend,
+        media_gpu_lock: Arc::new(tokio::sync::Mutex::new(())),
+        media_models_cache: Arc::new(tokio::sync::RwLock::new((None, Vec::new()))),
         device_profile,
         tokenizer,
         worker_tx,
@@ -5517,6 +5710,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/score", post(handle_score))
             .route("/v1/compact", post(handle_compact))
             .route("/v1/embeddings", post(handle_embeddings))
+            .route("/v1/images/generations", post(handle_images_generations))
+            .route("/v1/videos/generations", post(handle_videos_generations))
+            .route("/v1/media/models", get(handle_media_models))
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);
 

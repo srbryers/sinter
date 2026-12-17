@@ -35,6 +35,8 @@ mod moe;
 #[cfg(target_os = "macos")]
 mod mtp;
 #[cfg(target_os = "macos")]
+mod nemochonk;
+#[cfg(target_os = "macos")]
 mod qwen4;
 #[cfg(target_os = "macos")]
 mod qwen4_mtp;
@@ -43,6 +45,7 @@ mod schema_guard;
 #[cfg(target_os = "macos")]
 mod server;
 mod speculate;
+mod tekken;
 mod tokenizer;
 #[cfg(target_os = "macos")]
 mod vision;
@@ -692,6 +695,7 @@ fn main() {
                         config::ModelFamily::Qwen4Moe(c) => println!("Config: {}", c.summary_line()),
                         config::ModelFamily::StandardMoe(c) => println!("Config: {}", c.summary_line()),
                         config::ModelFamily::Dense(c) => println!("Config: {}", c.summary_line()),
+                        config::ModelFamily::NemoChonk(c) => println!("Config: {}", c.summary()),
                     }
                 }
             }
@@ -973,6 +977,32 @@ fn main() {
                 .unwrap_or_else(|| PathBuf::from("/Volumes/Vault/media/generated"));
             media::MediaBackendConfig { base_url, out_dir }
         });
+        let mut alt_models: Vec<server::AltModelSpec> = Vec::new();
+        for w in args.windows(2) {
+            if w[0] == "--alt-model" {
+                let raw = w[1].trim();
+                let (alt_id, alt_spec) = if let Some((id, spec)) = raw.split_once('=') {
+                    (id.trim().to_string(), spec.trim().to_string())
+                } else {
+                    (raw.to_string(), raw.to_string())
+                };
+                let alt_dir = {
+                    let p = PathBuf::from(&alt_spec);
+                    if p.exists() {
+                        p
+                    } else {
+                        download::resolve_or_download_model(&alt_spec).unwrap_or_else(|e| {
+                            eprintln!("Error resolving --alt-model `{alt_spec}`: {e}");
+                            std::process::exit(1);
+                        })
+                    }
+                };
+                alt_models.push(server::AltModelSpec {
+                    model_id: alt_id,
+                    model_dir: alt_dir,
+                });
+            }
+        }
         let cfg = server::ServerConfig {
             host,
             port,
@@ -1010,6 +1040,7 @@ fn main() {
             embed_model_dir,
             embed_model_id,
             media_backend,
+            alt_models,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");
@@ -1024,6 +1055,91 @@ fn main() {
     let mode_bench_auto = args.iter().any(|a| a == "--bench-autoresearch");
     let mode_bench_dense = args.iter().any(|a| a == "--bench-dense");
     let mode_bench_moe = args.iter().any(|a| a == "--bench-moe");
+    let mode_bench_nemochonk = args.iter().any(|a| a == "--bench-nemochonk");
+
+    if mode_bench_nemochonk {
+        let (model_dir, model_id) = resolve_model_dir(&args, true);
+        let max_seq: usize = flag_val(&args, "--max-seq")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let gen_len: usize = flag_val(&args, "--gen")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let use_chat = args.iter().any(|a| a == "--chat");
+        let enable_thinking = args.iter().any(|a| a == "--thinking");
+        let raw_prompt = flag_val(&args, "--prompt")
+            .unwrap_or_else(|| "Write a concise Python function to check if a number is prime, and explain its time complexity.".to_string());
+        let tok = tokenizer::QwenTokenizer::load(&model_dir).expect("load tokenizer");
+        let prompt_text = if use_chat {
+            let msgs = vec![tokenizer::ChatMessage {
+                role: "user".to_string(),
+                content: Some(serde_json::Value::String(raw_prompt)),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            }];
+            let opts = tokenizer::ChatTemplateOptions {
+                enable_thinking,
+                preserve_thinking: false,
+                add_generation_prompt: true,
+                continue_final_message: false,
+            };
+            tokenizer::apply_chat_template(
+                tokenizer::detect_chat_format(&model_dir),
+                &msgs,
+                None,
+                &opts,
+            )
+            .expect("apply chat template")
+        } else {
+            raw_prompt
+        };
+        let prompt_ids = tok.encode(&prompt_text).expect("encode prompt");
+        let mut engine = nemochonk::NemoChonkEngine::load(&model_dir, max_seq)
+            .unwrap_or_else(|e| {
+                eprintln!("NemoChonkEngine::load failed: {e}");
+                std::process::exit(1);
+            });
+        println!(
+            "Model={} | Backend: {} | {} | weights={:.2} GB ({:.2}s) | prompt_toks={}",
+            model_id,
+            engine.ctx.backend.display_label(),
+            engine.cfg.summary(),
+            engine.total_weight_bytes as f64 / 1e9,
+            engine.load_seconds,
+            prompt_ids.len(),
+        );
+        let t_pp = std::time::Instant::now();
+        let (first_tok, _) = engine
+            .prefill_tokens_slot(0, &prompt_ids, true)
+            .expect("prefill");
+        let pp_secs = t_pp.elapsed().as_secs_f64();
+        let mut out_ids = vec![first_tok];
+        let mut cur = first_tok;
+        let t_dec = std::time::Instant::now();
+        for _ in 1..gen_len {
+            if engine.cfg.eos_token_ids.contains(&cur) {
+                break;
+            }
+            let (nxt, _) = engine.step_decode(cur).expect("step_decode");
+            out_ids.push(nxt);
+            cur = nxt;
+        }
+        let dec_secs = t_dec.elapsed().as_secs_f64();
+        let dec_toks = out_ids.len().saturating_sub(1).max(1);
+        let decoded = tok.decode(&out_ids, false).unwrap_or_default();
+        println!("--- OUTPUT ({} tokens) ---\n{}\n--- END ---", out_ids.len(), decoded);
+        println!(
+            "Prefill: {} tok in {:.2}s ({:.1} tok/s) | Decode: {} tok in {:.2}s ({:.2} tok/s)",
+            prompt_ids.len(),
+            pp_secs,
+            prompt_ids.len() as f64 / pp_secs.max(1e-6),
+            dec_toks,
+            dec_secs,
+            dec_toks as f64 / dec_secs.max(1e-6),
+        );
+        return;
+    }
 
     if mode_bench_moe {
         let (model_dir, model_id) = resolve_model_dir(&args, true);

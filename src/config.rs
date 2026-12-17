@@ -9,6 +9,276 @@ pub enum ModelFamily {
     Qwen4Moe(Qwen4Config),
     StandardMoe(StandardMoeConfig),
     Dense(DenseConfig),
+    NemoChonk(NemoChonkConfig),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NemoChonkMixer {
+    Gdp,
+    SparseMqa,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NemoChonkFfn {
+    None,
+    Dense,
+    ShortcutMoe,
+}
+
+#[derive(Debug, Clone)]
+pub struct NemoChonkBlockSpec {
+    #[allow(dead_code)]
+    pub block_idx: usize,
+    pub mixer_sublayer: usize,
+    pub ffn_sublayer: Option<usize>,
+    pub mixer: NemoChonkMixer,
+    pub ffn: NemoChonkFfn,
+    pub has_indexer: bool,
+    pub gdp_idx: Option<usize>,
+    pub attn_idx: Option<usize>,
+}
+
+/// Runtime configuration for Mistral 5 / NemoChonk hybrid GDP + DSA Sparse-MQA + Shortcut Latent MXFP4 MoE models.
+#[derive(Debug, Clone)]
+pub struct NemoChonkConfig {
+    #[allow(dead_code)]
+    pub model_type: String,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub dense_intermediate_size: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    #[allow(dead_code)]
+    pub max_position_embeddings: usize,
+    pub eos_token_ids: Vec<u32>,
+    pub num_residual_streams: usize,
+    pub wide_residual_max_forget: f32,
+    pub clamped_relu2_scale: f32,
+    // GDP (Gated Delta Product)
+    pub gdp_num_qk_heads: usize,
+    pub gdp_num_v_heads: usize,
+    pub gdp_qk_head_dim: usize,
+    pub gdp_v_head_dim: usize,
+    pub gdp_conv_kernel: usize,
+    pub gdp_num_householder: usize,
+    // DSA sparse indexer
+    pub dsa_topk: usize,
+    pub dsa_n_heads: usize,
+    pub dsa_head_dim: usize,
+    pub dsa_norm_eps: f32,
+    // Latent Shortcut MoE (MXFP4 routed experts + BF16 shared expert)
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub routed_scale: f32,
+    pub expert_hidden_dim: usize,
+    pub expert_latent_dim: usize,
+    pub blocks: Vec<NemoChonkBlockSpec>,
+    pub num_gdp_layers: usize,
+    pub num_attn_layers: usize,
+}
+
+impl NemoChonkConfig {
+    pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
+        let params_path = model_dir.join("params.json");
+        let text = std::fs::read_to_string(&params_path)
+            .map_err(|e| format!("Failed reading {}: {e}", params_path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid {}: {e}", params_path.display()))?;
+
+        let hidden_size = read_usize(&root, "dim", None)?;
+        let vocab_size = read_usize(&root, "vocab_size", Some(262_144))?;
+        let dense_intermediate_size = read_usize(&root, "hidden_dim", Some(hidden_size * 4))?;
+        let num_heads = read_usize(&root, "n_heads", Some(16))?;
+        let num_kv_heads = read_usize(&root, "n_kv_heads", Some(1))?;
+        let head_dim = read_usize(&root, "head_dim", Some(256))?;
+        let rms_norm_eps = root
+            .get("norm_eps")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1e-5) as f32;
+        let max_position_embeddings = read_usize(&root, "max_position_embeddings", Some(1_048_576))?;
+        let clamped_relu2_scale = root
+            .get("squared_relu_tanh_clamp_scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(16.0) as f32;
+
+        let wide_res = root
+            .get("residual")
+            .and_then(|r| r.get("wide_residual"))
+            .unwrap_or(&Value::Null);
+        let num_residual_streams = wide_res
+            .get("num_residuals")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3) as usize;
+        let wide_residual_max_forget = wide_res
+            .get("retention")
+            .and_then(|r| r.get("max_forget"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.1) as f32;
+
+        let gdp = root.get("gdp").unwrap_or(&Value::Null);
+        let gdp_num_qk_heads = gdp.get("n_qk_heads").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+        let gdp_num_v_heads = gdp.get("n_v_heads").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+        let gdp_qk_head_dim = gdp.get("qk_head_dim").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
+        let gdp_v_head_dim = gdp.get("v_head_dim").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
+        let gdp_conv_kernel = gdp.get("conv_kernel_size").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+        let gdp_num_householder = gdp.get("num_householder").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+
+        let dsa = root.get("dsa").unwrap_or(&Value::Null);
+        let dsa_topk = dsa.get("topk").and_then(|v| v.as_u64()).unwrap_or(2048) as usize;
+        let dsa_n_heads = dsa.get("n_heads").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+        let dsa_head_dim = dsa.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
+        let dsa_norm_eps = dsa.get("norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32;
+        let dsa_sharing: Vec<&str> = dsa
+            .get("sharing")
+            .and_then(|v| v.as_str())
+            .map(|s| s.split(',').map(str::trim).collect())
+            .unwrap_or_default();
+
+        let moe = root.get("moe").unwrap_or(&Value::Null);
+        let num_experts = moe.get("num_experts").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+        let top_k = moe.get("num_experts_per_tok").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+        let routed_scale = moe.get("routed_scale").and_then(|v| v.as_f64()).unwrap_or(3.16) as f32;
+        let expert_hidden_dim = moe.get("expert_hidden_dim").and_then(|v| v.as_u64()).unwrap_or(4096) as usize;
+        let expert_latent_dim = moe.get("expert_latent_dim").and_then(|v| v.as_u64()).unwrap_or(768) as usize;
+
+        let pattern = root
+            .get("hybrid_layer_pattern")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "params.json missing hybrid_layer_pattern".to_string())?;
+
+        let mut blocks: Vec<NemoChonkBlockSpec> = Vec::new();
+        let mut num_gdp_layers = 0usize;
+        let mut num_attn_layers = 0usize;
+
+        for (sub_idx, ch) in pattern.chars().enumerate() {
+            match ch {
+                'M' | '*' => {
+                    let is_gdp = ch == 'M';
+                    let gdp_idx = if is_gdp {
+                        let i = num_gdp_layers;
+                        num_gdp_layers += 1;
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    let attn_idx = if !is_gdp {
+                        let i = num_attn_layers;
+                        num_attn_layers += 1;
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    let has_indexer = !is_gdp
+                        && dsa_sharing
+                            .get(sub_idx)
+                            .copied()
+                            .unwrap_or("full")
+                            == "full";
+                    blocks.push(NemoChonkBlockSpec {
+                        block_idx: blocks.len(),
+                        mixer_sublayer: sub_idx,
+                        ffn_sublayer: None,
+                        mixer: if is_gdp {
+                            NemoChonkMixer::Gdp
+                        } else {
+                            NemoChonkMixer::SparseMqa
+                        },
+                        ffn: NemoChonkFfn::None,
+                        has_indexer,
+                        gdp_idx,
+                        attn_idx,
+                    });
+                }
+                '-' | 'E' => {
+                    let last = blocks.last_mut().ok_or_else(|| {
+                        format!("Invalid hybrid_layer_pattern: FFN '{ch}' at {sub_idx} without preceding mixer")
+                    })?;
+                    if last.ffn != NemoChonkFfn::None {
+                        return Err(format!(
+                            "Invalid hybrid_layer_pattern: consecutive FFN '{ch}' at {sub_idx}"
+                        ));
+                    }
+                    if ch == '-' {
+                        last.ffn = NemoChonkFfn::Dense;
+                        last.ffn_sublayer = Some(sub_idx);
+                    } else {
+                        last.ffn = NemoChonkFfn::ShortcutMoe;
+                        // In consolidated Mistral 5 checkpoints, Shortcut MoE weights live under the mixer's sublayer index.
+                        last.ffn_sublayer = Some(last.mixer_sublayer);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported symbol '{other}' in hybrid_layer_pattern at index {sub_idx}"
+                    ));
+                }
+            }
+        }
+
+        // Tekken v15 EOS = </s> (token ID 2)
+        let eos_token_ids = vec![2u32];
+
+        Ok(Self {
+            model_type: "nemochonk".to_string(),
+            vocab_size,
+            hidden_size,
+            dense_intermediate_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rms_norm_eps,
+            max_position_embeddings,
+            eos_token_ids,
+            num_residual_streams,
+            wide_residual_max_forget,
+            clamped_relu2_scale,
+            gdp_num_qk_heads,
+            gdp_num_v_heads,
+            gdp_qk_head_dim,
+            gdp_v_head_dim,
+            gdp_conv_kernel,
+            gdp_num_householder,
+            dsa_topk,
+            dsa_n_heads,
+            dsa_head_dim,
+            dsa_norm_eps,
+            num_experts,
+            top_k,
+            routed_scale,
+            expert_hidden_dim,
+            expert_latent_dim,
+            blocks,
+            num_gdp_layers,
+            num_attn_layers,
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        let moe_layers = self
+            .blocks
+            .iter()
+            .filter(|b| b.ffn == NemoChonkFfn::ShortcutMoe)
+            .count();
+        let dense_layers = self
+            .blocks
+            .iter()
+            .filter(|b| b.ffn == NemoChonkFfn::Dense)
+            .count();
+        format!(
+            "nemochonk (Mistral 5 WideRes×{} + GDP×{} + SparseMQA×{} + LatentMoE×{} [E={} top-{} MXFP4] + Dense×{}) | H={} V={}",
+            self.num_residual_streams,
+            self.num_gdp_layers,
+            self.num_attn_layers,
+            moe_layers,
+            self.num_experts,
+            self.top_k,
+            dense_layers,
+            self.hidden_size,
+            self.vocab_size
+        )
+    }
 }
 
 /// Llama 3 smooth wavelength RoPE scaling parameters.
@@ -47,6 +317,16 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
     if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
         let gf = crate::gguf::GgufFile::open(&gguf_path)?;
         return gf.detect_model_family();
+    }
+    let params_path = model_dir.join("params.json");
+    if params_path.exists() {
+        if let Ok(text) = std::fs::read_to_string(&params_path) {
+            if let Ok(root) = serde_json::from_str::<Value>(&text) {
+                if root.get("hybrid_layer_pattern").is_some() && root.get("gdp").is_some() {
+                    return Ok(ModelFamily::NemoChonk(NemoChonkConfig::from_dir(model_dir)?));
+                }
+            }
+        }
     }
     let cfg_path = model_dir.join("config.json");
     let text = std::fs::read_to_string(&cfg_path)

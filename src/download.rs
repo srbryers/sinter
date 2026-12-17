@@ -18,10 +18,16 @@ pub fn hf_hub_dir() -> Option<PathBuf> {
 }
 
 fn dir_has_weights(dir: &Path) -> bool {
-    if !dir.join("config.json").is_file() && !dir.join("adapter_config.json").is_file() {
+    if !dir.join("config.json").is_file()
+        && !dir.join("params.json").is_file()
+        && !dir.join("adapter_config.json").is_file()
+    {
         return false;
     }
-    if dir.join("model.safetensors").is_file() || dir.join("model.safetensors.index.json").is_file() {
+    if dir.join("model.safetensors").is_file()
+        || dir.join("model.safetensors.index.json").is_file()
+        || dir.join("consolidated.safetensors.index.json").is_file()
+    {
         return true;
     }
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -88,9 +94,12 @@ fn should_download_file(name: &str) -> bool {
     }
     name.ends_with(".safetensors")
         || name == "model.safetensors.index.json"
+        || name == "consolidated.safetensors.index.json"
         || name == "config.json"
+        || name == "params.json"
         || name == "adapter_config.json"
         || name == "tokenizer.json"
+        || name == "tekken.json"
         || name == "tokenizer_config.json"
         || name == "generation_config.json"
         || name == "chat_template.jinja"

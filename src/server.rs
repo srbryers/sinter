@@ -28,6 +28,7 @@ use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
 use crate::metal4::{detect_preferred_backend, Metal4Context, MetalBackend};
 use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
+use crate::nemochonk::{NemoChonkEngine, NEMOCHONK_MAX_BATCH_SLOTS, NEMOCHONK_MAX_SPEC_B};
 use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::schema_guard::{JsonSchemaGuard, ToolCallGuard};
@@ -42,6 +43,7 @@ enum SinterEngine {
     Qwen4(Qwen4Engine),
     StandardMoe(MoeEngine),
     Dense(DenseEngine),
+    NemoChonk(NemoChonkEngine),
 }
 
 impl SinterEngine {
@@ -51,6 +53,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.max_seq,
             SinterEngine::StandardMoe(e) => e.max_seq,
             SinterEngine::Dense(e) => e.max_seq,
+            SinterEngine::NemoChonk(e) => e.max_seq,
         }
     }
 
@@ -60,6 +63,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.pos,
             SinterEngine::StandardMoe(e) => e.pos,
             SinterEngine::Dense(e) => e.pos,
+            SinterEngine::NemoChonk(e) => e.pos,
         }
     }
 
@@ -69,6 +73,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => &e.cfg.eos_token_ids,
             SinterEngine::StandardMoe(e) => &e.cfg.eos_token_ids,
             SinterEngine::Dense(e) => &e.cfg.eos_token_ids,
+            SinterEngine::NemoChonk(e) => &e.cfg.eos_token_ids,
         }
     }
 
@@ -78,6 +83,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.cfg.vocab_size,
             SinterEngine::StandardMoe(e) => e.cfg.vocab_size,
             SinterEngine::Dense(e) => e.cfg.vocab_size,
+            SinterEngine::NemoChonk(e) => e.cfg.vocab_size,
         }
     }
 
@@ -87,6 +93,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.cfg.top_k,
             SinterEngine::StandardMoe(e) => e.cfg.top_k,
             SinterEngine::Dense(_) => 8,
+            SinterEngine::NemoChonk(e) => e.cfg.top_k,
         }
     }
 
@@ -96,6 +103,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(_) => QWEN4_MAX_SPEC_B - 1,
             SinterEngine::StandardMoe(_) => MOE_MAX_SPEC_B - 1,
             SinterEngine::Dense(_) => DENSE_MAX_SPEC_B - 1,
+            SinterEngine::NemoChonk(_) => NEMOCHONK_MAX_SPEC_B - 1,
         }
     }
 
@@ -103,7 +111,7 @@ impl SinterEngine {
         match self {
             SinterEngine::Hybrid(e) => e.mtp.is_some(),
             SinterEngine::Qwen4(e) => e.mtp.is_some() || e.dflash2.is_some(),
-            SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) => false,
+            SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) | SinterEngine::NemoChonk(_) => false,
         }
     }
 
@@ -113,6 +121,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.ensure_slot(slot),
             SinterEngine::StandardMoe(e) => e.ensure_slot(slot),
             SinterEngine::Dense(e) => e.ensure_slot(slot),
+            SinterEngine::NemoChonk(e) => e.ensure_slot(slot),
         }
     }
 
@@ -122,6 +131,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.slot_pos(slot),
             SinterEngine::StandardMoe(e) => e.slot_pos(slot),
             SinterEngine::Dense(e) => e.slot_pos(slot),
+            SinterEngine::NemoChonk(e) => e.slot_pos(slot),
         }
     }
 
@@ -139,6 +149,7 @@ impl SinterEngine {
                 e.reset_slot(slot);
                 Ok(())
             }
+            SinterEngine::NemoChonk(e) => e.reset_slot(slot),
         }
     }
 
@@ -148,6 +159,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.snapshot_slot(slot, tokens),
             SinterEngine::StandardMoe(e) => Ok(e.snapshot_slot(slot, tokens)),
             SinterEngine::Dense(e) => Ok(e.snapshot_slot(slot, tokens)),
+            SinterEngine::NemoChonk(e) => e.snapshot_slot(slot, tokens),
         }
     }
 
@@ -157,6 +169,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.restore_slot(slot, snap),
             SinterEngine::StandardMoe(e) => e.restore_slot(slot, snap),
             SinterEngine::Dense(e) => e.restore_slot(slot, snap),
+            SinterEngine::NemoChonk(e) => e.restore_slot(slot, snap),
         }
     }
 
@@ -171,6 +184,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
             SinterEngine::StandardMoe(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
             SinterEngine::Dense(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
+            SinterEngine::NemoChonk(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
         }
     }
 
@@ -180,6 +194,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.step_decode_multi_slot(active),
             SinterEngine::StandardMoe(e) => e.step_decode_multi_slot(active),
             SinterEngine::Dense(e) => e.step_decode_multi_slot(active),
+            SinterEngine::NemoChonk(e) => e.step_decode_multi_slot(active),
         }
     }
 
@@ -189,6 +204,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.batch_logits_slice(b_idx),
             SinterEngine::StandardMoe(e) => e.batch_logits_slice(b_idx),
             SinterEngine::Dense(e) => e.batch_logits_slice(b_idx),
+            SinterEngine::NemoChonk(e) => e.batch_logits_slice(b_idx),
         }
     }
 
@@ -198,6 +214,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.step_decode(token_id),
             SinterEngine::StandardMoe(e) => e.step_decode(token_id),
             SinterEngine::Dense(e) => e.step_decode(token_id),
+            SinterEngine::NemoChonk(e) => e.step_decode(token_id),
         }
     }
 
@@ -207,6 +224,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.logits_slice(),
             SinterEngine::StandardMoe(e) => e.logits_slice(),
             SinterEngine::Dense(e) => e.logits_slice(),
+            SinterEngine::NemoChonk(e) => e.logits_slice(),
         }
     }
 
@@ -216,6 +234,7 @@ impl SinterEngine {
             SinterEngine::Qwen4(e) => e.spec_logits_row(b_idx),
             SinterEngine::StandardMoe(e) => e.spec_logits_slice(b_idx),
             SinterEngine::Dense(e) => e.spec_logits_slice(b_idx),
+            SinterEngine::NemoChonk(e) => e.spec_logits_slice(b_idx),
         }
     }
 
@@ -227,6 +246,7 @@ impl SinterEngine {
                 .map(|(ids, vals)| ids.into_iter().zip(vals).collect()),
             SinterEngine::StandardMoe(e) => e.verify_spec_batch(batch),
             SinterEngine::Dense(e) => e.verify_spec_batch(batch),
+            SinterEngine::NemoChonk(e) => e.verify_spec_batch(batch),
         }
     }
 
@@ -245,6 +265,10 @@ impl SinterEngine {
                 Ok(())
             }
             SinterEngine::Dense(e) => {
+                e.commit_spec_batch(path_slots.len());
+                Ok(())
+            }
+            SinterEngine::NemoChonk(e) => {
                 e.commit_spec_batch(path_slots.len());
                 Ok(())
             }
@@ -284,6 +308,10 @@ impl SinterEngine {
                     "dense|{}|kv_int8={}|kv_q4={}|max_seq={}",
                     model_id, e.cfg.kv_int8, e.cfg.kv_q4, e.max_seq
                 ),
+                0,
+            ),
+            SinterEngine::NemoChonk(e) => (
+                format!("nemochonk|{}|max_seq={}", model_id, e.max_seq),
                 0,
             ),
         }
@@ -3319,6 +3347,16 @@ fn spawn_gpu_worker(
                             let pt = eng.ctx.persistent_tgs;
                             (SinterEngine::Dense(eng), wb, dev, bk, gc, pt, 0)
                         }
+                        ModelFamily::NemoChonk(_) => {
+                            let eng = NemoChonkEngine::load(&cfg.model_dir, cfg.max_seq)?;
+                            eprintln!("[sinter] Model config: {}", eng.cfg.summary());
+                            let wb = eng.total_weight_bytes;
+                            let dev = eng.ctx.summary().name;
+                            let bk = eng.ctx.backend;
+                            let gc = eng.ctx.gpu_cores;
+                            let pt = eng.ctx.persistent_tgs;
+                            (SinterEngine::NemoChonk(eng), wb, dev, bk, gc, pt, 0)
+                        }
                     };
                     metrics.metal3_backend.store(backend.is_metal3(), Ordering::Relaxed);
                     eprintln!(
@@ -4986,7 +5024,7 @@ async fn handle_chat_completions(
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
     };
-    let started_in_thinking = if st.chat_format != ChatFormat::QwenChatMl {
+    let started_in_thinking = if !matches!(st.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
         false
     } else if continue_final_message && last_is_assistant {
         let last_txt = messages
@@ -4994,7 +5032,8 @@ async fn handle_chat_completions(
             .and_then(|m| m.content.as_ref())
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        last_txt.contains("<think>") && !last_txt.contains("</think>")
+        (last_txt.contains("<think>") && !last_txt.contains("</think>"))
+            || (last_txt.contains("[THINK]") && !last_txt.contains("[/THINK]"))
     } else {
         enable_thinking
     };
@@ -5587,6 +5626,7 @@ pub fn max_supported_batch_for_dir(model_dir: &std::path::Path) -> usize {
         Ok(ModelFamily::Qwen4Moe(_)) => QWEN4_MAX_BATCH_SLOTS,
         Ok(ModelFamily::StandardMoe(_)) => MOE_MAX_BATCH_SLOTS,
         Ok(ModelFamily::Dense(_)) => DENSE_MAX_BATCH_SLOTS,
+        Ok(ModelFamily::NemoChonk(_)) => NEMOCHONK_MAX_BATCH_SLOTS,
         Ok(ModelFamily::HybridMoe(_)) => QWEN36_MAX_BATCH_SLOTS,
         Err(_) => QWEN36_MAX_BATCH_SLOTS,
     }
@@ -6953,7 +6993,7 @@ async fn handle_anthropic_messages(
         }
     };
     let input_tok_count = prompt_tokens.len();
-    let started_in_thinking = if st.chat_format != ChatFormat::QwenChatMl {
+    let started_in_thinking = if !matches!(st.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
         false
     } else if last_is_assistant {
         let last_txt = chat_msgs
@@ -6961,7 +7001,8 @@ async fn handle_anthropic_messages(
             .and_then(|m| m.content.as_ref())
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        last_txt.contains("<think>") && !last_txt.contains("</think>")
+        (last_txt.contains("<think>") && !last_txt.contains("</think>"))
+            || (last_txt.contains("[THINK]") && !last_txt.contains("[/THINK]"))
     } else {
         enable_thinking
     };
@@ -7795,7 +7836,7 @@ async fn handle_openai_responses(
         }
     };
 
-    let started_in_thinking = st.chat_format == ChatFormat::QwenChatMl && enable_thinking;
+    let started_in_thinking = matches!(st.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) && enable_thinking;
     let cache_breakpoints = compute_cache_breakpoints(
         st.chat_format,
         &st.tokenizer,

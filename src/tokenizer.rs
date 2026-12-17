@@ -123,6 +123,7 @@ pub enum ChatFormat {
     QwenChatMl,
     Llama3,
     Tulu,
+    MistralTekken,
 }
 
 pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
@@ -130,6 +131,9 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
         if let Ok(gf) = crate::gguf::GgufFile::open(&gguf_path) {
             return gf.detect_chat_format();
         }
+    }
+    if model_dir.join("tekken.json").exists() {
+        return ChatFormat::MistralTekken;
     }
     let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) else {
         return ChatFormat::QwenChatMl;
@@ -140,14 +144,18 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
     match val.get("model_type").and_then(|v| v.as_str()) {
         Some("llama") => ChatFormat::Llama3,
         Some("olmoe") => ChatFormat::Tulu,
+        Some("mistral_large5") | Some("nemochonk") => ChatFormat::MistralTekken,
         _ => ChatFormat::QwenChatMl,
     }
 }
 
 /// Detect whether the checkpoint's chat template enables `<think>` reasoning by default.
 /// Returns `false` for Llama 3 and non-thinking Qwen3-Coder / Qwen3-Next checkpoints whose
-/// template does not contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6 models.
+/// template does not contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6 and Mistral 5 models.
 pub fn detect_thinking_default(model_dir: &Path, chat_format: ChatFormat) -> bool {
+    if chat_format == ChatFormat::MistralTekken {
+        return true;
+    }
     if chat_format != ChatFormat::QwenChatMl {
         return false;
     }
@@ -381,6 +389,89 @@ pub fn apply_tulu_chat_template(
     Ok(out)
 }
 
+pub fn apply_mistral_tekken_chat_template(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+    let normalized = normalize_chat_messages(messages);
+    let messages = normalized.as_slice();
+    let mut out = String::with_capacity(1024);
+    out.push_str("<s>");
+
+    let effort = if opts.enable_thinking { "high" } else { "low" };
+    out.push_str("[MODEL_SETTINGS]{\"reasoning_effort\":\"");
+    out.push_str(effort);
+    out.push_str("\"}[/MODEL_SETTINGS]");
+
+    let mut start_idx = 0usize;
+    if messages[0].role == "system" {
+        let sys = render_content(&messages[0].content);
+        if !sys.trim().is_empty() {
+            out.push_str("[SYSTEM_PROMPT]");
+            out.push_str(sys.trim());
+            out.push_str("[/SYSTEM_PROMPT]");
+        }
+        start_idx = 1;
+    }
+
+    if let Some(tool_list) = tools {
+        if !tool_list.is_empty() {
+            out.push_str("[AVAILABLE_TOOLS]");
+            out.push_str(&serde_json::to_string(tool_list).unwrap_or_else(|_| "[]".into()));
+            out.push_str("[/AVAILABLE_TOOLS]");
+        }
+    }
+
+    let last_idx = messages.len() - 1;
+    let continuing_assistant =
+        opts.continue_final_message && messages[last_idx].role == "assistant";
+
+    for (i, msg) in messages.iter().enumerate().skip(start_idx) {
+        let content = render_content(&msg.content);
+        match msg.role.as_str() {
+            "user" => {
+                out.push_str("[INST]");
+                out.push_str(content.trim());
+                out.push_str("[/INST]");
+            }
+            "assistant" => {
+                if let Some(ref rc) = msg.reasoning_content {
+                    if opts.preserve_thinking && !rc.trim().is_empty() {
+                        out.push_str("[THINK]");
+                        out.push_str(rc.trim());
+                        out.push_str("[/THINK]");
+                    }
+                }
+                if continuing_assistant && i == last_idx {
+                    out.push_str(&content);
+                } else {
+                    out.push_str(content.trim());
+                    out.push_str("</s>");
+                }
+            }
+            "tool" => {
+                out.push_str("[TOOL_RESULTS]");
+                out.push_str(content.trim());
+                out.push_str("[/TOOL_RESULTS]");
+            }
+            _ => {
+                out.push_str("[INST]");
+                out.push_str(content.trim());
+                out.push_str("[/INST]");
+            }
+        }
+    }
+
+    if opts.add_generation_prompt && !continuing_assistant && opts.enable_thinking {
+        out.push_str("[THINK]");
+    }
+    Ok(out)
+}
+
 pub fn apply_chat_template(
     format: ChatFormat,
     messages: &[ChatMessage],
@@ -391,6 +482,7 @@ pub fn apply_chat_template(
         ChatFormat::QwenChatMl => apply_qwen36_chat_template(messages, tools, opts),
         ChatFormat::Llama3 => apply_llama3_chat_template(messages, opts),
         ChatFormat::Tulu => apply_tulu_chat_template(messages, opts),
+        ChatFormat::MistralTekken => apply_mistral_tekken_chat_template(messages, tools, opts),
     }
 }
 
@@ -573,8 +665,14 @@ pub fn apply_qwen36_chat_template(
     Ok(out)
 }
 
+enum InnerTokenizer {
+    Hf(Tokenizer),
+    Tekken(crate::tekken::TekkenBpe),
+}
+
 pub struct QwenTokenizer {
-    inner: Tokenizer,
+    inner: InnerTokenizer,
+    think_start_id: Option<u32>,
     think_end_id: Option<u32>,
     tool_call_start_id: Option<u32>,
     tool_call_end_id: Option<u32>,
@@ -582,11 +680,27 @@ pub struct QwenTokenizer {
 
 impl QwenTokenizer {
     fn from_inner(inner: Tokenizer) -> Self {
+        let think_start_id = inner.token_to_id("<think>");
         let think_end_id = inner.token_to_id("</think>");
         let tool_call_start_id = inner.token_to_id("<tool_call>");
         let tool_call_end_id = inner.token_to_id("</tool_call>");
         Self {
-            inner,
+            inner: InnerTokenizer::Hf(inner),
+            think_start_id,
+            think_end_id,
+            tool_call_start_id,
+            tool_call_end_id,
+        }
+    }
+
+    fn from_tekken(tekken: crate::tekken::TekkenBpe) -> Self {
+        let think_start_id = tekken.token_to_id("[THINK]");
+        let think_end_id = tekken.token_to_id("[/THINK]");
+        let tool_call_start_id = tekken.token_to_id("[TOOL_CALLS]");
+        let tool_call_end_id = None;
+        Self {
+            inner: InnerTokenizer::Tekken(tekken),
+            think_start_id,
             think_end_id,
             tool_call_start_id,
             tool_call_end_id,
@@ -598,6 +712,11 @@ impl QwenTokenizer {
             let gf = crate::gguf::GgufFile::open(&gguf_path)?;
             let inner = gf.build_tokenizer()?;
             return Ok(Self::from_inner(inner));
+        }
+        let tekken_path = model_dir.join("tekken.json");
+        if tekken_path.exists() {
+            let tk = crate::tekken::TekkenBpe::from_file(&tekken_path)?;
+            return Ok(Self::from_tekken(tk));
         }
         let path = model_dir.join("tokenizer.json");
         let inner = Tokenizer::from_file(&path)
@@ -624,29 +743,39 @@ impl QwenTokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
-        let enc = self
-            .inner
-            .encode(text, true)
-            .map_err(Self::format_encode_err)?;
-        Ok(enc.get_ids().to_vec())
+        match &self.inner {
+            InnerTokenizer::Hf(t) => {
+                let enc = t.encode(text, true).map_err(Self::format_encode_err)?;
+                Ok(enc.get_ids().to_vec())
+            }
+            InnerTokenizer::Tekken(tk) => tk.encode(text, true),
+        }
     }
 
     pub fn encode_no_special(&self, text: &str) -> Result<Vec<u32>, String> {
-        let enc = self
-            .inner
-            .encode(text, false)
-            .map_err(Self::format_encode_err)?;
-        Ok(enc.get_ids().to_vec())
+        match &self.inner {
+            InnerTokenizer::Hf(t) => {
+                let enc = t.encode(text, false).map_err(Self::format_encode_err)?;
+                Ok(enc.get_ids().to_vec())
+            }
+            InnerTokenizer::Tekken(tk) => tk.encode(text, false),
+        }
     }
 
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, String> {
-        self.inner
-            .decode(ids, skip_special_tokens)
-            .map_err(|e| format!("Tokenizer decode failed: {e}"))
+        match &self.inner {
+            InnerTokenizer::Hf(t) => t
+                .decode(ids, skip_special_tokens)
+                .map_err(|e| format!("Tokenizer decode failed: {e}")),
+            InnerTokenizer::Tekken(tk) => tk.decode(ids, skip_special_tokens),
+        }
     }
 
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.inner.token_to_id(token)
+        match &self.inner {
+            InnerTokenizer::Hf(t) => t.token_to_id(token),
+            InnerTokenizer::Tekken(tk) => tk.token_to_id(token),
+        }
     }
 }
 
@@ -689,6 +818,13 @@ impl StreamTextSplitter {
 
     /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
+        if tok.think_start_id == Some(id) {
+            if !self.in_thinking {
+                self.in_thinking = true;
+                self.skip_leading_newlines = false;
+            }
+            return (String::new(), String::new());
+        }
         if tok.think_end_id == Some(id) {
             if self.in_thinking {
                 let reason_tail = std::mem::take(&mut self.pending_close_check);

@@ -1051,6 +1051,7 @@ version = "0.34.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "fancy-regex",
  "image",
  "objc2",
  "objc2-foundation",

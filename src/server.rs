@@ -3358,6 +3358,14 @@ fn spawn_gpu_worker(
                     unsafe {
                         let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
                     }
+                    // Metal 4 releases shared MTLBuffer backing pages asynchronously after
+                    // residency teardown; wait briefly and purge libmalloc magazines again so
+                    // MALLOC_REALLOC/MALLOC_LARGE empty pools return cleanly to the OS before
+                    // handing unified memory to diffusion/video backends.
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    unsafe {
+                        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                    }
                     metrics.loaded.store(false, Ordering::Relaxed);
                     metrics.vision_loaded.store(false, Ordering::Relaxed);
                     metrics.weight_bytes.store(0, Ordering::Relaxed);

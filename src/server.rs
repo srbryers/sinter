@@ -9242,6 +9242,7 @@ mod models_api_tests {
             active_requests: AtomicUsize::new(0),
             max_batch: 2,
             idle_unload_secs: 0,
+            active_model_idx: AtomicUsize::new(0),
         };
         let mut cache: VecDeque<(Arc<StateSnapshot>, bool)> = VecDeque::new();
         for i in 0..(PREFIX_CACHE_SLOTS + 6) {

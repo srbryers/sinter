@@ -910,7 +910,10 @@ pub fn render_message_text(msg: &ChatMessage) -> String {
                     if !out.is_empty() {
                         out.push('\n');
                     }
-                    out.push_str(&format!("tool:{name} {args}"));
+                    out.push_str("tool:");
+                    out.push_str(name);
+                    out.push(' ');
+                    out.push_str(&args);
                 }
             }
         }
@@ -2568,5 +2571,51 @@ mod tests {
         let shortlist = shortlist_stage2_indices(&bm25, None, None, MAX_GPU_RESCORE_CANDIDATES);
         assert_eq!(shortlist.len(), MAX_GPU_RESCORE_CANDIDATES);
         assert_eq!(shortlist[0], 31);
+    }
+
+    #[test]
+    fn spock_witness_ranked_compaction() {
+        // spock_witness binding for `specs/sinter_ranked_compaction.spock`
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_ranked_compaction.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        // Verify trigger > target budget monotonicity (`inv_topk_and_budget`).
+        let cfg = RankedCompactionConfig::default();
+        let trigger = cfg.trigger_tokens(32_768);
+        let target = cfg.target_tokens(32_768);
+        assert!(target > 0 && target < trigger && trigger <= 32_768);
+
+        // Verify Yes/No judge scoring stays strictly in [0.0, 1.0] (`inv_salience_bounds`).
+        let logits = [0.2f32, 4.5, -3.0, 1.0];
+        let p = score_yes_no_logits(&logits, &[1], &[2]);
+        assert!((0.0..=1.0).contains(&p) && p > 0.99);
+
+        // Verify shortlist respects top-K cap and monotonic salience ordering.
+        let bm25 = [0.1f32, 0.2, 0.3, 0.4];
+        let salience = [0.0f32, 0.95, 0.1, 0.2];
+        let ranked = shortlist_stage2_indices(&bm25, None, Some(&salience), 2);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0], 1, "high salience candidate must rank first");
+
+        // Verify safe split never splits an assistant(tool_calls) -> tool pair (`inv_tool_pairs_intact`).
+        let msgs = vec![
+            msg("system", "Always preserve constraints."),
+            msg("user", "Earlier context"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: None,
+                reasoning_content: None,
+                tool_calls: Some(vec![serde_json::json!({"function": {"name": "read", "arguments": "{}"}})]),
+                cache_control: None,
+            },
+            msg("tool", "file contents"),
+            msg("user", "Final question"),
+        ];
+        let split = choose_safe_split_index(&msgs, 1, 2);
+        assert!(
+            !msgs[split].role.eq_ignore_ascii_case("tool"),
+            "split index {split} must not land on a dangling tool message"
+        );
     }
 }

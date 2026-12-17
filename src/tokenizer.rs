@@ -617,11 +617,17 @@ impl QwenTokenizer {
         self.tool_call_end_id
     }
 
+    #[cold]
+    #[inline(never)]
+    fn format_encode_err(e: impl std::fmt::Display) -> String {
+        format!("Tokenizer encode failed: {e}")
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         let enc = self
             .inner
             .encode(text, true)
-            .map_err(|e| format!("Tokenizer encode failed: {e}"))?;
+            .map_err(Self::format_encode_err)?;
         Ok(enc.get_ids().to_vec())
     }
 
@@ -629,7 +635,7 @@ impl QwenTokenizer {
         let enc = self
             .inner
             .encode(text, false)
-            .map_err(|e| format!("Tokenizer encode failed: {e}"))?;
+            .map_err(Self::format_encode_err)?;
         Ok(enc.get_ids().to_vec())
     }
 

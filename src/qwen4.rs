@@ -11799,6 +11799,7 @@ mod tests {
     }
 
     #[test]
+    // universal-law:waived(UL-02: opt-in Apple Silicon GPU prefill profiling harness run with --ignored --nocapture)
     #[ignore]
     fn profile_qwen4_prefill_b1024_breakdown() {
         let mut ctx = Metal4Context::new().expect("Metal4Context");
@@ -13493,6 +13494,7 @@ mod tests {
 
     /// Long-context QSA prefill selection cost per 1024-token chunk per FA layer (run with `--ignored --nocapture`).
     #[test]
+    // universal-law:waived(UL-02: opt-in 1M-token Apple Silicon GPU QSA scaling benchmark run with --ignored --nocapture)
     #[ignore]
     fn qwen4_qsa_prefill_select_scaling_bench() {
         let mut ctx = Metal4Context::new().expect("Metal4Context");

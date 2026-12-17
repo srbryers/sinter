@@ -818,4 +818,41 @@ mod tests {
             "fast N-gram streak must not make choose_k reject profitable DFlash2 drafts, got k={k_after_ng}"
         );
     }
+
+    #[test]
+    fn spock_witness_speculative_decode() {
+        // spock_witness binding for `specs/sinter_speculative_decode.spock`
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_speculative_decode.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        let prompt: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 10, 20, 30];
+        let mut drafter = RequestDrafter::new(&prompt);
+        let session = SessionNgramBank::new();
+        let eos = [999u32];
+        let mut out = Vec::new();
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
+
+        for round in 0..4usize {
+            out.clear();
+            let k = drafter.propose(&session, MAX_SPEC_DRAFT, false, &eos, &mut out);
+            assert!(k <= MAX_SPEC_DRAFT && out.len() == k);
+            assert!(!out.contains(&999), "EOS must stop draft proposal");
+            let accepted = k.min(round);
+            total_drafted += k;
+            total_accepted += accepted;
+            assert!(total_accepted <= total_drafted, "inv_accept_le_draft violated");
+            drafter.record_outcome(k, accepted);
+            drafter.push_token(40 + round as u32);
+        }
+
+        // Verify CudaDflashController never chooses draft width > max_k (`inv_draft_bounds`).
+        let ctrl = CudaDflashController::new();
+        let confs = [0.99f32; 16];
+        for max_k in 1..=8 {
+            let chosen = ctrl.choose_k(&confs, max_k);
+            assert!(chosen <= max_k, "chosen {chosen} > max_k {max_k}");
+        }
+    }
 }

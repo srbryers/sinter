@@ -10,6 +10,38 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  architecture-laws:
+    name: Architectural Integrity Laws & Formal Specs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Self-test Sinter Laws gate (clean baseline + negative controls)
+        run: node scripts/sinter-laws-gate.mjs --self-test
+
+      - name: Enforce Sinter Architectural Integrity Laws (SL-01..SL-10)
+        run: node scripts/sinter-laws-gate.mjs --strict
+
+      - name: Run Spock bounded, can-fail & unbounded SMT proofs (when spock is installed)
+        run: |
+          if command -v spock >/dev/null 2>&1; then
+            spock test specs/
+            spock prove specs/sinter_server_batch_and_slots.spock --model unbounded_server_batch_slots_proof
+            spock prove specs/sinter_prefix_cache_lifecycle.spock --model unbounded_prefix_cache_lifecycle_proof
+            spock prove specs/sinter_ranked_compaction.spock --model unbounded_ranked_compaction_proof
+            spock prove specs/sinter_speculative_decode.spock --model unbounded_speculative_decode_proof
+            spock prove specs/sinter_architecture_integrity.spock --model unbounded_sinter_architecture_integrity_proof
+          else
+            echo "spock CLI not installed on runner; skipping live Spock verification (static rigor & witness bindings verified by sinter-laws-gate.mjs)."
+          fi
+
   build-and-test:
     name: macOS Apple Silicon (build + unit tests)
     runs-on: macos-15
@@ -34,6 +66,8 @@ jobs:
         run: |
           cargo test -- --test-threads=1 \
             abliterate::tests:: \
+            architecture_integrity_tests:: \
+            compact:: \
             device::tests:: \
             download::tests:: \
             lora::tests:: \

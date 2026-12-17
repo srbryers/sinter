@@ -1,0 +1,266 @@
+// Formal specification of Sinter's continuous-batching GPU worker slot lifecycle,
+// sequence-length bounds, and idle-unload safety (`src/server.rs`, `src/cuda_server.rs`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// 1. Active + prefilling slots never exceed `MAX_BATCH` and never underflow below 0.
+// 2. Active decode KV positions never exceed `MAX_SEQ`.
+// 3. GPU weights stay loaded whenever any slot is active or prefilling.
+// 4. Idle-unload never evicts GPU weights while work is active or prefilling.
+// 5. Four can-fail bug controls prove each defect violates its invariant immediately.
+
+const MAX_BATCH: Int;
+const MAX_SEQ: Int;
+const MAX_PENDING: Int;
+const IDLE_UNLOAD_TICKS: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_ALLOW_OVER_BATCH: Bool;
+const BUG_ALLOW_SEQ_OVERFLOW: Bool;
+const BUG_ALLOW_UNLOAD_WHILE_BUSY: Bool;
+const BUG_ALLOW_DUPLICATE_SLOT_RELEASE: Bool;
+
+fn valid_config() -> Bool {
+    MAX_BATCH >= 1
+        && MAX_BATCH <= 16
+        && MAX_SEQ >= 2
+        && MAX_SEQ <= 1048576
+        && MAX_PENDING >= 1
+        && MAX_PENDING <= 32
+        && IDLE_UNLOAD_TICKS >= 1
+        && IDLE_UNLOAD_TICKS <= 3600
+}
+
+struct State {
+    model_loaded: Bool,
+    active_slots: Int,
+    prefilling_slots: Int,
+    pending_jobs: Int,
+    max_slot_pos: Int,
+    idle_ticks: Int,
+    unload_while_busy_count: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            model_loaded: true,
+            active_slots: 0,
+            prefilling_slots: 0,
+            pending_jobs: 0,
+            max_slot_pos: 0,
+            idle_ticks: 0,
+            unload_while_busy_count: 0,
+        }
+    }
+
+    action enqueue_request(self) -> State {
+        require self.pending_jobs < MAX_PENDING;
+        State {
+            ..self,
+            pending_jobs: self.pending_jobs + 1,
+            idle_ticks: 0,
+        }
+    }
+
+    action reload_on_demand(self) -> State {
+        require !self.model_loaded && self.pending_jobs > 0;
+        State {
+            ..self,
+            model_loaded: true,
+            idle_ticks: 0,
+        }
+    }
+
+    action admit_prefill(self) -> State {
+        require self.model_loaded && self.pending_jobs > 0;
+        require BUG_ALLOW_OVER_BATCH || self.active_slots + self.prefilling_slots < MAX_BATCH;
+        State {
+            ..self,
+            pending_jobs: self.pending_jobs - 1,
+            prefilling_slots: self.prefilling_slots + 1,
+            idle_ticks: 0,
+        }
+    }
+
+    action finish_prefill_to_decode(self) -> State {
+        require self.model_loaded && self.prefilling_slots > 0;
+        let next_pos = if self.max_slot_pos == 0 { 1 } else { self.max_slot_pos };
+        State {
+            ..self,
+            prefilling_slots: self.prefilling_slots - 1,
+            active_slots: self.active_slots + 1,
+            max_slot_pos: next_pos,
+            idle_ticks: 0,
+        }
+    }
+
+    action step_decode(self) -> State {
+        require self.model_loaded && self.active_slots > 0;
+        require BUG_ALLOW_SEQ_OVERFLOW || self.max_slot_pos < MAX_SEQ;
+        State {
+            ..self,
+            max_slot_pos: self.max_slot_pos + 1,
+            idle_ticks: 0,
+        }
+    }
+
+    action finish_slot(self) -> State {
+        require BUG_ALLOW_DUPLICATE_SLOT_RELEASE || self.active_slots > 0;
+        let next_active = self.active_slots - 1;
+        let next_pos = if next_active <= 0 && self.prefilling_slots == 0 {
+            0
+        } else {
+            self.max_slot_pos
+        };
+        State {
+            ..self,
+            active_slots: next_active,
+            max_slot_pos: next_pos,
+        }
+    }
+
+    action idle_tick(self) -> State {
+        require self.model_loaded
+            && self.active_slots == 0
+            && self.prefilling_slots == 0
+            && self.pending_jobs == 0
+            && self.idle_ticks < IDLE_UNLOAD_TICKS;
+        State {
+            ..self,
+            idle_ticks: self.idle_ticks + 1,
+        }
+    }
+
+    action idle_unload(self) -> State {
+        require self.model_loaded;
+        require BUG_ALLOW_UNLOAD_WHILE_BUSY
+            || (self.active_slots == 0
+                && self.prefilling_slots == 0
+                && self.pending_jobs == 0
+                && self.idle_ticks >= IDLE_UNLOAD_TICKS);
+        let was_busy = self.active_slots > 0 || self.prefilling_slots > 0;
+        State {
+            ..self,
+            model_loaded: false,
+            idle_ticks: 0,
+            unload_while_busy_count: if was_busy {
+                self.unload_while_busy_count + 1
+            } else {
+                self.unload_while_busy_count
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.enqueue_request(),
+            self.reload_on_demand(),
+            self.admit_prefill(),
+            self.finish_prefill_to_decode(),
+            self.step_decode(),
+            self.finish_slot(),
+            self.idle_tick(),
+            self.idle_unload(),
+        }
+    }
+
+    // Core batching, KV-slot, and idle-unload invariants (inductive)
+    fn inv_batch_capacity(self) -> Bool {
+        self.active_slots >= 0
+            && self.prefilling_slots >= 0
+            && self.active_slots + self.prefilling_slots <= MAX_BATCH
+    }
+
+    fn inv_pending_bounded(self) -> Bool {
+        self.pending_jobs >= 0 && self.pending_jobs <= MAX_PENDING
+    }
+
+    fn inv_seq_bounds(self) -> Bool {
+        self.max_slot_pos >= 0 && self.max_slot_pos <= MAX_SEQ
+    }
+
+    fn inv_loaded_when_busy(self) -> Bool {
+        !(self.active_slots > 0 || self.prefilling_slots > 0) || self.model_loaded
+    }
+
+    fn inv_no_unload_while_busy(self) -> Bool {
+        self.unload_while_busy_count == 0
+    }
+
+    fn inv_idle_ticks_bounded(self) -> Bool {
+        self.idle_ticks >= 0 && self.idle_ticks <= IDLE_UNLOAD_TICKS
+    }
+}
+
+// 1. Bounded exhaustive model
+model server_batch_slots_bounded {
+    const MAX_BATCH = 2;
+    const MAX_SEQ = 3;
+    const MAX_PENDING = 2;
+    const IDLE_UNLOAD_TICKS = 2;
+    const BUG_ALLOW_OVER_BATCH = false;
+    const BUG_ALLOW_SEQ_OVERFLOW = false;
+    const BUG_ALLOW_UNLOAD_WHILE_BUSY = false;
+    const BUG_ALLOW_DUPLICATE_SLOT_RELEASE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_batch_capacity,
+        State::inv_pending_bounded,
+        State::inv_seq_bounds,
+        State::inv_loaded_when_busy,
+        State::inv_no_unload_while_busy,
+        State::inv_idle_ticks_bounded,
+    ];
+    deadlock = false;
+}
+
+// 2. Can-fail bug controls
+model bug_over_batch {
+    ..server_batch_slots_bounded;
+    const BUG_ALLOW_OVER_BATCH = true;
+    invariants = [State::inv_batch_capacity];
+    expect = invariant(State::inv_batch_capacity);
+}
+
+model bug_seq_overflow {
+    ..server_batch_slots_bounded;
+    const BUG_ALLOW_SEQ_OVERFLOW = true;
+    invariants = [State::inv_seq_bounds];
+    expect = invariant(State::inv_seq_bounds);
+}
+
+model bug_unload_while_busy {
+    ..server_batch_slots_bounded;
+    const BUG_ALLOW_UNLOAD_WHILE_BUSY = true;
+    invariants = [State::inv_no_unload_while_busy];
+    expect = invariant(State::inv_no_unload_while_busy);
+}
+
+model bug_duplicate_slot_release {
+    ..server_batch_slots_bounded;
+    const BUG_ALLOW_DUPLICATE_SLOT_RELEASE = true;
+    invariants = [State::inv_batch_capacity];
+    expect = invariant(State::inv_batch_capacity);
+}
+
+// 3. Unbounded SMT induction proof (holds for ALL valid batch/seq/idle configs)
+model unbounded_server_batch_slots_proof {
+    const BUG_ALLOW_OVER_BATCH = false;
+    const BUG_ALLOW_SEQ_OVERFLOW = false;
+    const BUG_ALLOW_UNLOAD_WHILE_BUSY = false;
+    const BUG_ALLOW_DUPLICATE_SLOT_RELEASE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_batch_capacity,
+        State::inv_pending_bounded,
+        State::inv_seq_bounds,
+        State::inv_loaded_when_busy,
+        State::inv_no_unload_while_busy,
+        State::inv_idle_ticks_bounded,
+    ];
+    deadlock = false;
+}

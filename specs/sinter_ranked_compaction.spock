@@ -1,0 +1,250 @@
+// Formal specification of Sinter's ranked-recall context compaction, salience
+// clamping, token-budget monotonicity, and system/tail/tool-pair preservation
+// (`src/compact.rs`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// 1. All leading system messages and verbatim pinned constraints are preserved.
+// 2. Trailing `assistant(tool_calls) -> tool` pairs are never split by `[RANKED RECALL]`.
+// 3. Recalled slices never exceed `TOP_K` and compacted tokens never exceed `TARGET_BUDGET`.
+// 4. Clamped salience/embedding/judge scores remain within `[0, 10000]` basis points.
+// 5. Recent tail retains at least `MIN_RECENT` turns (2 in production).
+// 6. Five can-fail bug controls prove each defect violates its invariant immediately.
+
+const TARGET_BUDGET: Int;
+const TOP_K: Int;
+const SYSTEM_COUNT: Int;
+const PINNED_COUNT: Int;
+const MIN_RECENT: Int;
+const INIT_RECENT: Int;
+const MAX_SCORE_BP: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_ALLOW_DROP_SYSTEM: Bool;
+const BUG_ALLOW_DROP_PINNED: Bool;
+const BUG_ALLOW_SPLIT_TOOL_PAIR: Bool;
+const BUG_ALLOW_EXCEED_BUDGET_OR_TOPK: Bool;
+const BUG_ALLOW_SCORE_OUT_OF_RANGE: Bool;
+
+fn valid_config() -> Bool {
+    TARGET_BUDGET >= 4
+        && TARGET_BUDGET <= 262144
+        && TOP_K >= 1
+        && TOP_K <= 64
+        && SYSTEM_COUNT >= 1
+        && SYSTEM_COUNT <= 8
+        && PINNED_COUNT >= 0
+        && PINNED_COUNT <= 16
+        && MIN_RECENT >= 2
+        && MIN_RECENT <= 8
+        && INIT_RECENT >= MIN_RECENT
+        && INIT_RECENT <= 64
+        && MAX_SCORE_BP == 10000
+}
+
+struct State {
+    system_preserved: Int,
+    pinned_preserved: Int,
+    recalled_count: Int,
+    recent_count: Int,
+    compacted_tokens: Int,
+    split_tool_pairs: Int,
+    last_score_bp: Int,
+    score_out_of_range: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            system_preserved: SYSTEM_COUNT,
+            pinned_preserved: PINNED_COUNT,
+            recalled_count: 0,
+            recent_count: INIT_RECENT,
+            compacted_tokens: 1,
+            split_tool_pairs: 0,
+            last_score_bp: 0,
+            score_out_of_range: 0,
+        }
+    }
+
+    action score_candidate(self) -> State {
+        let next_score = if BUG_ALLOW_SCORE_OUT_OF_RANGE {
+            MAX_SCORE_BP + 500
+        } else if self.last_score_bp + 2500 <= MAX_SCORE_BP {
+            self.last_score_bp + 2500
+        } else {
+            MAX_SCORE_BP
+        };
+        State {
+            ..self,
+            last_score_bp: next_score,
+            score_out_of_range: if next_score < 0 || next_score > MAX_SCORE_BP {
+                self.score_out_of_range + 1
+            } else {
+                self.score_out_of_range
+            },
+        }
+    }
+
+    action select_recalled_slice(self) -> State {
+        require BUG_ALLOW_EXCEED_BUDGET_OR_TOPK
+            || (self.recalled_count < TOP_K && self.compacted_tokens < TARGET_BUDGET);
+        State {
+            ..self,
+            recalled_count: self.recalled_count + 1,
+            compacted_tokens: self.compacted_tokens + 1,
+        }
+    }
+
+    action shrink_recent_window(self) -> State {
+        require self.recent_count > MIN_RECENT;
+        State {
+            ..self,
+            recent_count: self.recent_count - 1,
+            system_preserved: if BUG_ALLOW_DROP_SYSTEM && self.system_preserved > 0 {
+                self.system_preserved - 1
+            } else {
+                self.system_preserved
+            },
+            pinned_preserved: if BUG_ALLOW_DROP_PINNED && self.pinned_preserved > 0 {
+                self.pinned_preserved - 1
+            } else {
+                self.pinned_preserved
+            },
+        }
+    }
+
+    action inject_recall_before_tail(self) -> State {
+        require self.recalled_count > 0;
+        State {
+            ..self,
+            split_tool_pairs: if BUG_ALLOW_SPLIT_TOOL_PAIR {
+                self.split_tool_pairs + 1
+            } else {
+                self.split_tool_pairs
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.score_candidate(),
+            self.select_recalled_slice(),
+            self.shrink_recent_window(),
+            self.inject_recall_before_tail(),
+        }
+    }
+
+    fn inv_system_preserved(self) -> Bool {
+        self.system_preserved == SYSTEM_COUNT
+    }
+
+    fn inv_pinned_preserved(self) -> Bool {
+        self.pinned_preserved == PINNED_COUNT
+    }
+
+    fn inv_tool_pairs_intact(self) -> Bool {
+        self.split_tool_pairs == 0
+    }
+
+    fn inv_topk_and_budget(self) -> Bool {
+        self.recalled_count >= 0
+            && self.recalled_count <= TOP_K
+            && self.compacted_tokens >= 1
+            && self.compacted_tokens <= TARGET_BUDGET
+    }
+
+    fn inv_salience_bounds(self) -> Bool {
+        self.score_out_of_range == 0
+            && self.last_score_bp >= 0
+            && self.last_score_bp <= MAX_SCORE_BP
+    }
+
+    fn inv_recent_tail_preserved(self) -> Bool {
+        self.recent_count >= MIN_RECENT && self.recent_count <= INIT_RECENT
+    }
+}
+
+// 1. Bounded exhaustive model
+model ranked_compaction_bounded {
+    const TARGET_BUDGET = 4;
+    const TOP_K = 2;
+    const SYSTEM_COUNT = 1;
+    const PINNED_COUNT = 1;
+    const MIN_RECENT = 2;
+    const INIT_RECENT = 4;
+    const MAX_SCORE_BP = 10000;
+    const BUG_ALLOW_DROP_SYSTEM = false;
+    const BUG_ALLOW_DROP_PINNED = false;
+    const BUG_ALLOW_SPLIT_TOOL_PAIR = false;
+    const BUG_ALLOW_EXCEED_BUDGET_OR_TOPK = false;
+    const BUG_ALLOW_SCORE_OUT_OF_RANGE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_system_preserved,
+        State::inv_pinned_preserved,
+        State::inv_tool_pairs_intact,
+        State::inv_topk_and_budget,
+        State::inv_salience_bounds,
+        State::inv_recent_tail_preserved,
+    ];
+    deadlock = false;
+}
+
+// 2. Can-fail bug controls
+model bug_drop_system {
+    ..ranked_compaction_bounded;
+    const BUG_ALLOW_DROP_SYSTEM = true;
+    invariants = [State::inv_system_preserved];
+    expect = invariant(State::inv_system_preserved);
+}
+
+model bug_drop_pinned {
+    ..ranked_compaction_bounded;
+    const BUG_ALLOW_DROP_PINNED = true;
+    invariants = [State::inv_pinned_preserved];
+    expect = invariant(State::inv_pinned_preserved);
+}
+
+model bug_split_tool_pair {
+    ..ranked_compaction_bounded;
+    const BUG_ALLOW_SPLIT_TOOL_PAIR = true;
+    invariants = [State::inv_tool_pairs_intact];
+    expect = invariant(State::inv_tool_pairs_intact);
+}
+
+model bug_exceed_budget_or_topk {
+    ..ranked_compaction_bounded;
+    const BUG_ALLOW_EXCEED_BUDGET_OR_TOPK = true;
+    invariants = [State::inv_topk_and_budget];
+    expect = invariant(State::inv_topk_and_budget);
+}
+
+model bug_score_out_of_range {
+    ..ranked_compaction_bounded;
+    const BUG_ALLOW_SCORE_OUT_OF_RANGE = true;
+    invariants = [State::inv_salience_bounds];
+    expect = invariant(State::inv_salience_bounds);
+}
+
+// 3. Unbounded SMT induction proof
+model unbounded_ranked_compaction_proof {
+    const BUG_ALLOW_DROP_SYSTEM = false;
+    const BUG_ALLOW_DROP_PINNED = false;
+    const BUG_ALLOW_SPLIT_TOOL_PAIR = false;
+    const BUG_ALLOW_EXCEED_BUDGET_OR_TOPK = false;
+    const BUG_ALLOW_SCORE_OUT_OF_RANGE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_system_preserved,
+        State::inv_pinned_preserved,
+        State::inv_tool_pairs_intact,
+        State::inv_topk_and_budget,
+        State::inv_salience_bounds,
+        State::inv_recent_tail_preserved,
+    ];
+    deadlock = false;
+}

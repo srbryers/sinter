@@ -368,7 +368,7 @@
                   and blocks mutating calls targeting protected paths before the tokens are emitted.
                 </p>
                 <p>
-                  <a class="link-quiet" href="/demo/">Try the interactive compaction playground →</a>
+                  <a class="link-quiet" href="/demo/">Try it in a live local chat →</a>
                 </p>
               </div>
             </div>
@@ -382,9 +382,9 @@
             <div>
               <h2>Drop-in for your existing tools</h2>
               <p class="section-lead">
-                Point Claude Code, Cursor, Cline, Open WebUI, or custom scripts at
-                <code>127.0.0.1:8089</code>. Add lightweight <code>--judge-model</code> and
-                <code>--embed-model</code> sidecars, or generate images and video on the same host.
+                Pair Sinter with <a class="inline-link" href="https://mahi.showerthoughts.dev" target="_blank" rel="noopener">Mahi</a>
+                for a native Mac, iPhone, and web workspace—or point Claude Code, Cursor, Cline, or custom scripts at
+                <code>127.0.0.1:8089</code>.
               </p>
             </div>
           </div>
@@ -392,7 +392,10 @@
           <div class="code-box" aria-label="Client configuration snippets">
             <div class="bar-top">
               <div class="seg-group" role="tablist" aria-label="Client setup">
-                <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-client-tab="claude">
+                <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-client-tab="mahi">
+                  Mahi
+                </button>
+                <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-client-tab="claude">
                   Claude Code
                 </button>
                 <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-client-tab="media">
@@ -407,9 +410,22 @@
               </div>
               <button type="button" class="copy-btn interactive" id="client-copy-btn">Copy</button>
             </div>
-            <pre class="code-pre" id="client-code">ANTHROPIC_BASE_URL=http://127.0.0.1:8089 \
-ANTHROPIC_API_KEY=sinter \
-claude --model unsloth/Qwen4-35B-A3B-MLX-4bit</pre>
+            <pre class="code-pre" id="client-code"># 1. Start Sinter locally on port 8089
+sinter serve unsloth/Qwen4-35B-A3B-MLX-4bit \
+  --dflash RadixArk/Qwen4-35B-A3B-Dflash2 --ranked-compaction --kv-int8 --port 8089
+
+# 2. Open Mahi (Mac, iPhone, or Web) — detects local Sinter automatically
+# https://mahi.showerthoughts.dev</pre>
+          </div>
+
+          <div class="companion-card">
+            <div class="companion-copy">
+              <strong>Want a native chat app built for Sinter?</strong>
+              <span>Mahi pairs your local Sinter server with synced Mac, iPhone, and web workspaces, tool approvals, and image/video generation.</span>
+            </div>
+            <a class="link-primary interactive companion-cta" href="https://mahi.showerthoughts.dev" target="_blank" rel="noopener">
+              Get Mahi ↗
+            </a>
           </div>
         </div>
       </section>
@@ -420,6 +436,7 @@ claude --model unsloth/Qwen4-35B-A3B-MLX-4bit</pre>
         <span>sinter v0.34.0 · Apache-2.0 · Sebastian Bryers</span>
         <div class="footer-links">
           <a href="https://showerthoughts.dev" rel="noopener">Shower Thoughts</a>
+          <a href="https://mahi.showerthoughts.dev" target="_blank" rel="noopener">Mahi</a>
           <a href="https://showerthoughts.dev/writing/sinter-rust-metal-inference/" rel="noopener">Build Log</a>
           <a href="/demo/">Playground</a>
           <a href="https://github.com/srbryers/sinter" target="_blank" rel="noopener">GitHub</a>

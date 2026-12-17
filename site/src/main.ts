@@ -22,6 +22,12 @@ const INSTALL_COMMANDS: Record<string, string> = {
 };
 
 const CLIENT_SNIPPETS: Record<string, string> = {
+  mahi: `# 1. Start Sinter locally on port 8089
+sinter serve unsloth/Qwen4-35B-A3B-MLX-4bit \\
+  --dflash RadixArk/Qwen4-35B-A3B-Dflash2 --ranked-compaction --kv-int8 --port 8089
+
+# 2. Open Mahi (Mac, iPhone, or Web) — detects local Sinter automatically
+# https://mahi.showerthoughts.dev`,
   claude: `ANTHROPIC_BASE_URL=http://127.0.0.1:8089 \\
 ANTHROPIC_API_KEY=sinter \\
 claude --model unsloth/Qwen4-35B-A3B-MLX-4bit`,

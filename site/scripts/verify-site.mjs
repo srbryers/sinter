@@ -330,16 +330,23 @@ async function runBrowserSuite(baseUrl) {
         const initVerdict = await demoPage.getAttribute('#guard-verdict-box', 'data-verdict');
         assert(initVerdict === 'blocked', `${engineName}/${vp.name} expected blocked, got ${initVerdict}`);
 
-        await demoPage.click('button[data-preset="readonly"]');
+        await demoPage.click('button[data-action-test="read-bin"]');
         await demoPage.waitForFunction(
           () => document.getElementById('guard-verdict-box')?.getAttribute('data-verdict') === 'allowed',
           null,
           { timeout: 8000 },
         );
 
-        await demoPage.click('button[data-preset="migrations"]');
+        await demoPage.click('button[data-action-test="edit-migrations"]');
         await demoPage.waitForFunction(
           () => document.getElementById('guard-verdict-box')?.getAttribute('data-verdict') === 'blocked',
+          null,
+          { timeout: 8000 },
+        );
+
+        await demoPage.click('button[data-action-test="edit-bin"]');
+        await demoPage.waitForFunction(
+          () => document.getElementById('stream-output')?.textContent?.includes('halted before'),
           null,
           { timeout: 8000 },
         );
@@ -356,6 +363,7 @@ async function runBrowserSuite(baseUrl) {
           return Boolean(p && !p.hasAttribute('inert') && p.getAttribute('aria-hidden') === 'false');
         });
         assert(openedOk, `${engineName}/${vp.name} opened disclosure must clear inert`);
+        await demoPage.click('#how-disclosure-btn');
 
         if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
           await demoPage.screenshot({
@@ -366,11 +374,12 @@ async function runBrowserSuite(baseUrl) {
 
         // Exercise Tab 2 (Speculative Decode) & Tab 3 (Single-GPU Handoff)
         await demoPage.click('button[data-lab-tab="speculate"]');
-        await demoPage.click('#spec-step-btn');
+        await demoPage.waitForTimeout(850);
         await demoPage.click('#spec-step-btn');
         const specText = await demoPage.evaluate(() => document.body.innerText);
         assertNoBannedJargon(specText, `${engineName}/${vp.name} /demo/ tab2`);
         if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
+          await demoPage.waitForTimeout(380);
           await demoPage.screenshot({
             path: join(SCREENSHOT_DIR, `demo-tab2-speculate.png`),
             fullPage: false,
@@ -395,6 +404,7 @@ async function runBrowserSuite(baseUrl) {
         assertNoBannedJargon(handoffText, `${engineName}/${vp.name} /demo/ tab3`);
 
         if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'desktop') {
+          await demoPage.waitForTimeout(450);
           await demoPage.screenshot({
             path: join(SCREENSHOT_DIR, `demo-tab3-handoff.png`),
             fullPage: false,
@@ -403,6 +413,7 @@ async function runBrowserSuite(baseUrl) {
 
         if (SCREENSHOT_DIR && engineName === 'chromium' && vp.name === 'mobile') {
           await demoPage.click('button[data-lab-tab="compaction"]');
+          await demoPage.waitForTimeout(380);
           await demoPage.screenshot({
             path: join(SCREENSHOT_DIR, `demo-${vp.name}-light.png`),
             fullPage: false,

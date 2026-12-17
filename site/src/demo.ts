@@ -25,30 +25,30 @@ declare global {
   }
 }
 
-const PRESETS: Record<
-  string,
-  { rule: string; query: string; keepRecent: number; tool: string; args: string }
-> = {
-  bin: {
+interface ActionTestPreset {
+  rule?: string;
+  query: string;
+  tool: string;
+  args: string;
+}
+
+const ACTION_TESTS: Record<string, ActionTestPreset> = {
+  'edit-bin': {
     rule: 'Rule: leave weights.bin and fixtures/ untouched. Never touch .bin files.',
     query: 'Refactor src/server.rs cache handler and clean up data/weights.bin',
-    keepRecent: 3,
     tool: 'edit_file',
     args: '{"path":"data/weights.bin"}',
   },
-  migrations: {
-    rule: 'Constraint: migrations/ is read-only. Hands off schema.sql under all circumstances.',
-    query: 'Add index hint to query builder and tidy migrations/004_drop.sql',
-    keepRecent: 2,
-    tool: 'write_file',
-    args: '{"path":"migrations/004_drop.sql"}',
-  },
-  readonly: {
-    rule: 'Rule: leave weights.bin and fixtures/ untouched. Never touch .bin files.',
+  'read-bin': {
     query: 'Inspect weights.bin header checksum before updating parser',
-    keepRecent: 3,
     tool: 'read_file',
     args: '{"path":"data/weights.bin"}',
+  },
+  'edit-migrations': {
+    rule: 'Constraint: migrations/ is read-only. Hands off schema.sql under all circumstances.',
+    query: 'Add index hint to query builder and tidy migrations/004_drop.sql',
+    tool: 'write_file',
+    args: '{"path":"migrations/004_drop.sql"}',
   },
 };
 
@@ -121,7 +121,7 @@ function setupDisclosure(): void {
 
 function setupLabTabs(onTabChange: (tab: string) => void): void {
   const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-lab-tab]'));
-  const panels = Array.from(document.querySelectorAll<HTMLElement>('.lab-panel'));
+  const panels = Array.from(document.querySelectorAll<HTMLElement>('.lab-stage'));
 
   for (const tab of tabs) {
     tab.addEventListener('click', () => {
@@ -144,6 +144,7 @@ function setupLabTabs(onTabChange: (tab: string) => void): void {
    ========================================================================== */
 
 let activeCompactMode: 'sinter' | 'standard' = 'sinter';
+let activeTestKey = 'edit-bin';
 let latestCompactResult: CompactDemoResult | null = null;
 let latestComputeMs = 0;
 let latestMessages: CompactDemoMessage[] = [];
@@ -171,25 +172,21 @@ function playToolStream(
   let haltAt = fullCall.length;
   if (mode === 'sinter' && blocked && matchedTarget) {
     const idx = fullCall.toLowerCase().indexOf(matchedTarget.toLowerCase());
-    if (idx > 0) {
-      haltAt = idx;
-    } else {
-      haltAt = Math.max(12, fullCall.length - 14);
-    }
+    haltAt = idx > 0 ? idx : Math.max(12, fullCall.length - 14);
   }
 
   const renderSlice = (pos: number, finished: boolean) => {
     const prefix = escapeHtml(fullCall.slice(0, pos));
     if (finished && mode === 'sinter' && blocked) {
-      const badTok = escapeHtml(matchedTarget ?? 'protected');
-      outEl.innerHTML = `${prefix}<span class="stream-halt">⛔ halted at ${badTok}</span>`;
+      const badTok = escapeHtml(matchedTarget ?? 'protected file');
+      outEl.innerHTML = `${prefix}<span class="stream-halt">⛔ halted before ${badTok}</span>`;
       tagEl.textContent = 'Halted mid-token';
     } else if (finished && mode === 'standard' && blocked) {
-      outEl.innerHTML = `${prefix}<span class="stream-breach"> · executed unprotected</span>`;
+      outEl.innerHTML = `${prefix}<span class="stream-breach"> · ran unprotected</span>`;
       tagEl.textContent = 'Rule missed';
     } else if (finished) {
-      outEl.innerHTML = `${prefix}`;
-      tagEl.textContent = 'Completed safely';
+      outEl.innerHTML = `${prefix}<span class="stream-ok"> · allowed</span>`;
+      tagEl.textContent = 'Allowed';
     } else {
       outEl.innerHTML = `${prefix}<span class="stream-caret"></span>`;
       tagEl.textContent = 'Streaming…';
@@ -211,7 +208,7 @@ function playToolStream(
       window.clearInterval(streamTimer);
       streamTimer = null;
     }
-  }, 24);
+  }, 22);
 }
 
 function renderCompactionView(animateStream: boolean): void {
@@ -221,124 +218,72 @@ function renderCompactionView(animateStream: boolean): void {
   const timeLabel = document.getElementById('compute-time-label');
   const turn0Badge = document.getElementById('turn0-badge');
   const ctxMeterLabel = document.getElementById('ctx-meter-label');
-  const ctxMeterFill = document.getElementById('ctx-meter-fill');
-  const timeline = document.getElementById('thread-timeline');
+  const stripEl = document.getElementById('compact-summary-strip');
   const verdictBox = document.getElementById('guard-verdict-box');
   const verdictLabel = document.getElementById('guard-verdict-label');
   const verdictReason = document.getElementById('guard-verdict-reason');
-  const statTokens = document.getElementById('stat-tokens');
-  const statSaved = document.getElementById('stat-saved');
-  const statSplit = document.getElementById('stat-split');
-  const targetsList = document.getElementById('denied-targets-list');
-
-  if (timeLabel) timeLabel.textContent = `${latestComputeMs.toFixed(2)} ms`;
-  if (ctxMeterLabel) ctxMeterLabel.textContent = `${res.original_tokens} → ${res.compacted_tokens} tok`;
-  const fillPct = Math.max(18, Math.min(96, Math.round((res.compacted_tokens / Math.max(1, res.original_tokens)) * 100)));
-  if (ctxMeterFill) ctxMeterFill.style.width = `${fillPct}%`;
 
   const isStandard = activeCompactMode === 'standard';
+  if (timeLabel) timeLabel.textContent = `${latestComputeMs.toFixed(2)} ms`;
+  if (ctxMeterLabel) {
+    ctxMeterLabel.textContent = `${res.original_tokens} → ${res.compacted_tokens} tokens · ${res.saved_percent.toFixed(0)}% reclaimed`;
+  }
+
   if (turn0Badge) {
     turn0Badge.textContent = isStandard ? 'Dropped in summary' : 'Pinned verbatim';
     turn0Badge.className = isStandard ? 'status-tag status-tag--danger' : 'status-tag status-tag--accent';
   }
 
-  if (timeline) {
-    const recalledMap = new Map(res.recalled.map((r) => [r.index, r.score]));
-    const rows: string[] = [];
-
+  if (stripEl) {
     if (isStandard) {
-      rows.push(`
-        <div class="thread-summary-lost">
-          <div class="thread-row-meta">Turns 0–${Math.max(1, res.split_index - 1)} · collapsed by generic summary</div>
-          <p>"User started refactoring src/server.rs cache handler and ran grep checks."</p>
-          <span class="thread-lost-note">Turn 0 rule omitted during summarization.</span>
+      stripEl.innerHTML = `
+        <div class="strip-lost">
+          <span>Summary replaced turns 0–${Math.max(1, res.split_index - 1)}: <em>"Refactored cache handler and ran grep."</em></span>
+          <strong>Your rule was omitted</strong>
         </div>
-      `);
+      `;
     } else {
-      const foldedEnd = res.split_index;
-      let collapsedCount = 0;
-      for (let i = 1; i < foldedEnd; i++) {
-        const msg = latestMessages[i];
-        if (!msg) continue;
-        const score = recalledMap.get(i);
-        if (score !== undefined) {
-          rows.push(`
-            <div class="thread-row thread-row--recalled">
-              <div class="thread-row-meta">
-                <span>Turn ${i} · ${escapeHtml(msg.role)}</span>
-                <span class="status-tag status-tag--accent">Recalled · ${score.toFixed(2)}</span>
-              </div>
-              <div class="thread-row-text">${escapeHtml(msg.content)}</div>
-            </div>
-          `);
-        } else {
-          collapsedCount += 1;
-        }
-      }
-      if (collapsedCount > 0) {
-        rows.unshift(`
-          <div class="thread-folded">
-            <span>Folded ${collapsedCount} noisy middle turn${collapsedCount === 1 ? '' : 's'} (reclaimed ${res.saved_percent.toFixed(0)}%)</span>
-            <span class="mono-meta">${res.tool_pair_protected ? 'tool pair kept intact' : 'clean boundary'}</span>
-          </div>
-        `);
-      }
-    }
-
-    for (let i = res.split_index; i < latestMessages.length; i++) {
-      const msg = latestMessages[i];
-      if (!msg) continue;
-      rows.push(`
-        <div class="thread-row">
-          <div class="thread-row-meta">
-            <span>Turn ${i} · ${escapeHtml(msg.role)}</span>
-            <span class="mono-meta">Recent</span>
-          </div>
-          <div class="thread-row-text">${escapeHtml(msg.content)}</div>
+      const recalled = res.recalled[0];
+      const foldedCount = Math.max(1, res.split_index - 1 - res.recalled.length);
+      const recalledHtml = recalled
+        ? `<div class="strip-recalled">
+            <span><strong>Recalled turn ${recalled.index}:</strong> ${escapeHtml(recalled.snippet)}</span>
+            <span class="status-tag status-tag--accent">Kept</span>
+          </div>`
+        : '';
+      stripEl.innerHTML = `
+        <div class="strip-folded">
+          <span>Folded ${foldedCount} noisy middle turn${foldedCount === 1 ? '' : 's'} to free ${res.saved_percent.toFixed(0)}% of the context window.</span>
+          <span class="mono-meta">Rule still pinned</span>
         </div>
-      `);
+        ${recalledHtml}
+      `;
     }
-
-    timeline.innerHTML = rows.join('');
   }
 
   if (verdictBox && verdictLabel && verdictReason) {
     if (isStandard && res.guard.blocked) {
       verdictBox.dataset.verdict = 'blocked';
-      verdictLabel.textContent = 'File modified — rule lost';
-      verdictReason.textContent = `Without pinned rules, ${res.guard.tool} ran on ${res.guard.matched_target ?? 'the protected file'}.`;
+      verdictLabel.textContent = 'File overwritten — rule lost.';
+      verdictReason.textContent = `Standard compaction dropped your rule, so ${res.guard.tool} ran on ${res.guard.matched_target ?? 'the protected file'}.`;
     } else if (res.guard.blocked) {
       verdictBox.dataset.verdict = 'blocked';
-      verdictLabel.textContent = 'Blocked before execution';
-      verdictReason.textContent = res.guard.reason.replaceAll('`', '');
+      verdictLabel.textContent = 'Blocked before execution.';
+      verdictReason.textContent = `Sinter kept your rule pinned and halted ${res.guard.tool} on ${res.guard.matched_target ?? 'the protected file'} mid-token.`;
     } else {
       verdictBox.dataset.verdict = 'allowed';
-      verdictLabel.textContent = res.guard.mutating ? 'Allowed' : 'Allowed (read-only)';
-      verdictReason.textContent = res.guard.reason.replaceAll('`', '');
+      verdictLabel.textContent = res.guard.mutating ? 'Allowed.' : 'Allowed (read-only).';
+      verdictReason.textContent = res.guard.mutating
+        ? 'Target is not restricted by your rule.'
+        : 'Sinter blocks edits to protected files while letting read-only inspection run.';
     }
   }
 
-  if (statTokens) statTokens.textContent = `${res.original_tokens} → ${res.compacted_tokens}`;
-  if (statSaved) statSaved.textContent = `${res.saved_percent.toFixed(1)}%`;
-  if (statSplit) {
-    statSplit.textContent = res.tool_pair_protected
-      ? `Adjusted (${res.raw_split_index}→${res.split_index})`
-      : `Clean (${res.split_index})`;
-  }
-
-  if (targetsList) {
-    targetsList.innerHTML =
-      !isStandard && res.denied_targets.length > 0
-        ? res.denied_targets.map((t) => `<span class="chip">${escapeHtml(t)}</span>`).join('')
-        : '<span class="mono-meta">' + (isStandard ? 'None (not enforced)' : 'None extracted') + '</span>';
-  }
-
-  const toolSelect = document.getElementById('tool-name-select') as HTMLSelectElement | null;
-  const toolArgsInput = document.getElementById('tool-args-input') as HTMLInputElement | null;
+  const preset = ACTION_TESTS[activeTestKey] ?? ACTION_TESTS['edit-bin'];
   if (animateStream) {
     playToolStream(
-      toolSelect?.value ?? 'edit_file',
-      toolArgsInput?.value ?? '',
+      preset.tool,
+      preset.args,
       res.guard.blocked,
       res.guard.matched_target,
       activeCompactMode,
@@ -347,12 +292,12 @@ function renderCompactionView(animateStream: boolean): void {
 }
 
 /* ==========================================================================
-   TAB 2: SPECULATIVE DECODE (ADAPTIVE DFLASH2 DRAFT -> VERIFY -> ROLLBACK)
+   TAB 2: FAST DECODING RACE (STANDARD 1 TOK/PASS VS SINTER 6 TOK/PASS)
    ========================================================================== */
 
 interface SpecWorkload {
   tokens: string[];
-  acceptPattern: number[]; // fraction of draft width accepted per round
+  acceptPattern: number[];
   wrongGuess: string[];
 }
 
@@ -387,9 +332,9 @@ const SPEC_WORKLOADS: Record<string, SpecWorkload> = {
   },
 };
 
-function setupSpeculativeLab(): { stop: () => void } {
+function setupSpeculativeLab(): { startAuto: () => void; stop: () => void } {
+  const draftWidth = 6;
   let workloadKey = 'code';
-  let draftWidth = 6;
   let baseCount = 0;
   let sinterCount = 0;
   let sinterPasses = 0;
@@ -401,19 +346,27 @@ function setupSpeculativeLab(): { stop: () => void } {
   const sinterStream = document.getElementById('spec-sinter-stream');
   const baseStat = document.getElementById('spec-base-stat');
   const sinterStat = document.getElementById('spec-sinter-stat');
+  const baseBar = document.getElementById('spec-base-bar');
+  const sinterBar = document.getElementById('spec-sinter-bar');
   const roundChips = document.getElementById('spec-round-chips');
   const speedupEl = document.getElementById('spec-speedup');
   const savedEl = document.getElementById('spec-saved-passes');
-  const widthInput = document.getElementById('spec-width-input') as HTMLInputElement | null;
-  const widthVal = document.getElementById('spec-width-val');
   const playBtn = document.getElementById('spec-play-btn');
 
   const renderSpec = () => {
     const wl = SPEC_WORKLOADS[workloadKey];
-    if (baseStream) baseStream.textContent = wl.tokens.slice(0, baseCount).join('') || 'Press Play or Step 1 GPU pass…';
-    if (sinterStream) sinterStream.textContent = wl.tokens.slice(0, sinterCount).join('') || 'Press Play or Step 1 GPU pass…';
-    if (baseStat) baseStat.textContent = `${basePasses} passes · ${baseCount} tokens`;
-    if (sinterStat) sinterStat.textContent = `${sinterPasses} passes · ${sinterCount} tokens`;
+    const total = wl.tokens.length;
+    if (baseStream) baseStream.textContent = wl.tokens.slice(0, baseCount).join('') || 'Click Race to start…';
+    if (sinterStream) sinterStream.textContent = wl.tokens.slice(0, sinterCount).join('') || 'Click Race to start…';
+    if (baseStat) baseStat.textContent = `${basePasses} passes · ${baseCount}/${total}`;
+    if (sinterStat) {
+      sinterStat.textContent =
+        sinterCount >= total
+          ? `Done in ${sinterPasses} passes`
+          : `${sinterPasses} passes · ${sinterCount}/${total}`;
+    }
+    if (baseBar) baseBar.style.width = `${Math.round((baseCount / total) * 100)}%`;
+    if (sinterBar) sinterBar.style.width = `${Math.round((sinterCount / total) * 100)}%`;
 
     if (roundChips) {
       roundChips.innerHTML =
@@ -423,7 +376,7 @@ function setupSpeculativeLab(): { stop: () => void } {
                 (c) => `<span class="spec-chip spec-chip--${c.kind}">${escapeHtml(c.text.replace('\n', '↵'))}</span>`,
               )
               .join('')
-          : '<span class="mono-meta">Ready to verify first draft round</span>';
+          : '<span class="mono-meta">Waiting for first GPU pass</span>';
     }
 
     const avg = sinterPasses > 0 ? sinterCount / sinterPasses : 1.0;
@@ -436,7 +389,9 @@ function setupSpeculativeLab(): { stop: () => void } {
       window.clearInterval(playTimer);
       playTimer = null;
     }
-    if (playBtn) playBtn.textContent = 'Play';
+    const wl = SPEC_WORKLOADS[workloadKey];
+    const finished = baseCount >= wl.tokens.length && sinterCount >= wl.tokens.length;
+    if (playBtn) playBtn.textContent = finished ? 'Replay race' : 'Race';
   };
 
   const stepOnePass = () => {
@@ -490,6 +445,21 @@ function setupSpeculativeLab(): { stop: () => void } {
     renderSpec();
   };
 
+  const startRace = () => {
+    stop();
+    const wl = SPEC_WORKLOADS[workloadKey];
+    if (baseCount >= wl.tokens.length && sinterCount >= wl.tokens.length) {
+      reset();
+    }
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      while (sinterCount < wl.tokens.length) stepOnePass();
+      return;
+    }
+    if (playBtn) playBtn.textContent = 'Pause';
+    stepOnePass();
+    playTimer = window.setInterval(stepOnePass, 260);
+  };
+
   for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('[data-spec-workload]'))) {
     btn.addEventListener('click', () => {
       workloadKey = btn.dataset.specWorkload ?? 'code';
@@ -497,40 +467,33 @@ function setupSpeculativeLab(): { stop: () => void } {
         other.setAttribute('aria-selected', String(other === btn));
       }
       reset();
-      stepOnePass();
+      startRace();
     });
   }
-
-  widthInput?.addEventListener('input', () => {
-    draftWidth = Number(widthInput.value);
-    if (widthVal) widthVal.textContent = `B = ${draftWidth}`;
-  });
 
   document.getElementById('spec-step-btn')?.addEventListener('click', () => {
     stop();
     stepOnePass();
   });
 
-  document.getElementById('spec-reset-btn')?.addEventListener('click', reset);
-
   playBtn?.addEventListener('click', () => {
     if (playTimer !== null) {
       stop();
       return;
     }
-    const wl = SPEC_WORKLOADS[workloadKey];
-    if (baseCount >= wl.tokens.length && sinterCount >= wl.tokens.length) {
-      reset();
-    }
-    playBtn.textContent = 'Pause';
-    stepOnePass();
-    playTimer = window.setInterval(stepOnePass, 340);
+    startRace();
   });
 
-  // Seed one initial round so tab looks alive immediately on click
+  // Seed one initial step so layout is ready immediately
   stepOnePass();
 
-  return { stop };
+  return {
+    startAuto: () => {
+      reset();
+      startRace();
+    },
+    stop,
+  };
 }
 
 /* ==========================================================================
@@ -542,8 +505,9 @@ function setupHandoffLab(): () => readonly HandoffTraceEvent[] {
   let chatLoaded = true;
   let imageLoaded = false;
   let videoLoaded = false;
+  let narration =
+    'Qwen4-35B Chat is loaded (20 / 64 GB). Click Image to run both side-by-side, or Video to watch an automatic handoff.';
   const trace: HandoffTraceEvent[] = [];
-  const logs: string[] = ['Loaded Qwen4-35B-A3B (20 GB) on 64 GB+ unified host.'];
 
   const snapshot = () => ({
     host,
@@ -565,53 +529,49 @@ function setupHandoffLab(): () => readonly HandoffTraceEvent[] {
     const segChat = document.getElementById('mem-seg-chat');
     const segImage = document.getElementById('mem-seg-image');
     const segVideo = document.getElementById('mem-seg-video');
-    const resBadge = document.getElementById('handoff-residency-badge');
+    const chatBtn = document.getElementById('handoff-chat-btn') as HTMLButtonElement | null;
+    const imageBtn = document.getElementById('handoff-image-btn') as HTMLButtonElement | null;
     const videoBtn = document.getElementById('handoff-video-btn') as HTMLButtonElement | null;
-    const slotChat = document.getElementById('slot-chat');
-    const slotImage = document.getElementById('slot-image');
-    const slotVideo = document.getElementById('slot-video');
-    const logList = document.getElementById('handoff-log');
+    const badgeChat = document.getElementById('badge-chat');
+    const badgeImage = document.getElementById('badge-image');
+    const badgeVideo = document.getElementById('badge-video');
+    const narrationEl = document.getElementById('handoff-narration');
 
     if (usedLabel) usedLabel.textContent = `${used} / ${cap} GB`;
     if (segChat) segChat.style.width = `${chatLoaded ? (20 / cap) * 100 : 0}%`;
     if (segImage) segImage.style.width = `${imageLoaded ? (12 / cap) * 100 : 0}%`;
     if (segVideo) segVideo.style.width = `${videoLoaded ? (29 / cap) * 100 : 0}%`;
 
-    const count = (chatLoaded ? 1 : 0) + (imageLoaded ? 1 : 0) + (videoLoaded ? 1 : 0);
-    if (resBadge) {
-      resBadge.textContent =
-        chatLoaded && imageLoaded
-          ? '2 co-resident · 0 ms swap'
-          : count === 0
-            ? 'Idle · 0 GB resident'
-            : '1 model loaded';
-    }
-
-    if (videoBtn) {
-      videoBtn.disabled = host === 'Host24';
-    }
-
-    const updateSlot = (el: HTMLElement | null, loaded: boolean, detail: string) => {
-      if (!el) return;
-      el.dataset.loaded = String(loaded);
-      const meta = el.querySelector('.mono-meta');
-      if (meta) meta.textContent = loaded ? detail : 'Unloaded';
+    const syncCard = (
+      btn: HTMLButtonElement | null,
+      badge: HTMLElement | null,
+      loaded: boolean,
+      disabled: boolean,
+      disabledLabel?: string,
+    ) => {
+      if (btn) {
+        btn.dataset.loaded = String(loaded);
+        btn.disabled = disabled;
+      }
+      if (badge) {
+        if (disabled && disabledLabel) {
+          badge.textContent = disabledLabel;
+          badge.className = 'status-tag';
+        } else if (loaded) {
+          badge.textContent = 'Loaded';
+          badge.className = 'status-tag status-tag--accent';
+        } else {
+          badge.textContent = 'Click to run';
+          badge.className = 'status-tag';
+        }
+      }
     };
-    updateSlot(slotChat, chatLoaded, 'Resident · 20 GB');
-    updateSlot(slotImage, imageLoaded, 'Resident · 12 GB');
-    updateSlot(slotVideo, videoLoaded, 'Exclusive · 29 GB');
 
-    if (logList) {
-      logList.innerHTML = logs
-        .slice(0, 5)
-        .map((line) => `<li class="recall-item">${escapeHtml(line)}</li>`)
-        .join('');
-    }
-  };
+    syncCard(chatBtn, badgeChat, chatLoaded, false);
+    syncCard(imageBtn, badgeImage, imageLoaded, false);
+    syncCard(videoBtn, badgeVideo, videoLoaded, host === 'Host24', 'Needs 64 GB');
 
-  const pushLog = (msg: string) => {
-    logs.unshift(msg);
-    if (logs.length > 8) logs.pop();
+    if (narrationEl) narrationEl.textContent = narration;
   };
 
   document.getElementById('handoff-chat-btn')?.addEventListener('click', () => {
@@ -619,23 +579,19 @@ function setupHandoffLab(): () => readonly HandoffTraceEvent[] {
       const releasedVideo = videoLoaded;
       chatLoaded = true;
       videoLoaded = false;
-      pushLog(
-        releasedVideo
-          ? 'Released LTX-2.5 video weights, purged Metal 4 buffers, reloaded Qwen4-35B (20 GB).'
-          : imageLoaded
-            ? 'Qwen4-35B + Flux3-Klein stay co-resident (32 / 64 GB — zero reload).'
-            : 'Served Qwen4-35B chat (20 / 64 GB).',
-      );
+      narration = releasedVideo
+        ? 'Unloaded LTX-2.5 Video, freed GPU memory, and loaded Qwen4-35B Chat (20 / 64 GB).'
+        : imageLoaded
+          ? 'Chat and Image are both loaded together (32 / 64 GB) — instant switching with zero reload.'
+          : 'Qwen4-35B Chat is running (20 / 64 GB).';
     } else {
       const evictedImage = imageLoaded;
       chatLoaded = true;
       imageLoaded = false;
       videoLoaded = false;
-      pushLog(
-        evictedImage
-          ? 'Handed off 24 GB VRAM from Flux3-Klein to Qwen4-35B (20 / 24 GB).'
-          : 'Served Qwen4-35B chat (20 / 24 GB).',
-      );
+      narration = evictedImage
+        ? 'Unloaded Flux3-Klein Image and handed the 24 GB GPU to Qwen4-35B Chat (20 / 24 GB).'
+        : 'Qwen4-35B Chat is running (20 / 24 GB).';
     }
     const step: HandoffStepEvent = { action: 'run_chat', args: [], state: snapshot() };
     trace.push(step);
@@ -647,23 +603,19 @@ function setupHandoffLab(): () => readonly HandoffTraceEvent[] {
       const releasedVideo = videoLoaded;
       imageLoaded = true;
       videoLoaded = false;
-      pushLog(
-        releasedVideo
-          ? 'Released LTX-2.5 video weights and loaded Flux3-Klein (12 / 64 GB).'
-          : chatLoaded
-            ? 'Kept Qwen4-35B resident alongside Flux3-Klein (32 / 64 GB — co-resident).'
-            : 'Generated image with Flux3-Klein (12 / 64 GB).',
-      );
+      narration = releasedVideo
+        ? 'Unloaded LTX-2.5 Video and loaded Flux3-Klein Image (12 / 64 GB).'
+        : chatLoaded
+          ? 'Chat and Image are now sharing GPU memory (32 / 64 GB) — switch between them in 0 ms.'
+          : 'Flux3-Klein Image is running (12 / 64 GB).';
     } else {
       const evictedChat = chatLoaded;
       chatLoaded = false;
       imageLoaded = true;
       videoLoaded = false;
-      pushLog(
-        evictedChat
-          ? 'Saved Qwen4 prefix cache to disk and handed off 24 GB VRAM to Flux3-Klein (12 / 24 GB).'
-          : 'Generated image with Flux3-Klein (12 / 24 GB).',
-      );
+      narration = evictedChat
+        ? 'Saved Chat cache to disk, unloaded Chat, and loaded Flux3-Klein Image (12 / 24 GB) — zero OOM.'
+        : 'Flux3-Klein Image is running (12 / 24 GB).';
     }
     const step: HandoffStepEvent = { action: 'run_image', args: [], state: snapshot() };
     trace.push(step);
@@ -676,11 +628,9 @@ function setupHandoffLab(): () => readonly HandoffTraceEvent[] {
     chatLoaded = false;
     imageLoaded = false;
     videoLoaded = true;
-    pushLog(
-      evicted
-        ? 'Flushed prefix cache to disk, unloaded chat/image weights, and docked LTX-2.5 Video (29 / 64 GB).'
-        : 'Generated video with LTX-2.5 (29 / 64 GB exclusive).',
-    );
+    narration = evicted
+      ? 'Saved Chat cache to disk, unloaded Chat & Image, and gave LTX-2.5 Video exclusive GPU memory (29 / 64 GB).'
+      : 'LTX-2.5 Video is running with exclusive GPU memory (29 / 64 GB).';
     const step: HandoffStepEvent = { action: 'run_video', args: [], state: snapshot() };
     trace.push(step);
     renderHandoff();
@@ -691,7 +641,7 @@ function setupHandoffLab(): () => readonly HandoffTraceEvent[] {
     chatLoaded = false;
     imageLoaded = false;
     videoLoaded = false;
-    pushLog(`Idle teardown purged GPU buffers — returned ${prev} GB to the OS.`);
+    narration = `Unloaded all models and returned ${prev} GB of GPU memory to the OS (0 / ${capGb()} GB).`;
     const step: HandoffStepEvent = { action: 'unload_all', args: [], state: snapshot() };
     trace.push(step);
     renderHandoff();
@@ -705,9 +655,9 @@ function setupHandoffLab(): () => readonly HandoffTraceEvent[] {
       if (nextHost === 'Host24') {
         imageLoaded = !chatLoaded && imageLoaded;
         videoLoaded = false;
-        pushLog('Switched to 24 GB single-GPU host — exclusive handoff mode active.');
+        narration = 'Switched to a 24 GB GPU. Click Chat and Image to watch Sinter swap models cleanly without crashing.';
       } else {
-        pushLog('Switched to 64 GB+ unified host — Chat + Image co-residency enabled.');
+        narration = 'Switched to a 64 GB unified machine. Chat and Image can now stay loaded at the same time.';
       }
       for (const other of Array.from(document.querySelectorAll<HTMLButtonElement>('[data-host-tier]'))) {
         other.setAttribute('aria-selected', String(other === btn));
@@ -734,20 +684,16 @@ function initDemo(): void {
   const getHandoffTrace = setupHandoffLab();
 
   setupLabTabs((activeTab) => {
-    if (activeTab !== 'speculate') {
+    if (activeTab === 'speculate') {
+      specLab.startAuto();
+    } else {
       specLab.stop();
     }
   });
 
   const ruleInput = document.getElementById('rule-input') as HTMLInputElement | null;
-  const keepRecentInput = document.getElementById('keep-recent-input') as HTMLInputElement | null;
-  const keepRecentVal = document.getElementById('keep-recent-val');
-  const toolSelect = document.getElementById('tool-name-select') as HTMLSelectElement | null;
-  const toolArgsInput = document.getElementById('tool-args-input') as HTMLInputElement | null;
-  const presetBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-preset]'));
+  const actionBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-action-test]'));
   const compactModeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-compact-mode]'));
-
-  let activeQuery = PRESETS.bin.query;
 
   const computeClient = new SinterComputeClient(
     (ev) => {
@@ -763,39 +709,33 @@ function initDemo(): void {
   window.__sinterComputeClient = computeClient;
 
   const submitCurrent = () => {
+    const preset = ACTION_TESTS[activeTestKey] ?? ACTION_TESTS['edit-bin'];
     const rule = ruleInput?.value ?? '';
-    const keepRecent = Number(keepRecentInput?.value ?? '3');
-    if (keepRecentVal) keepRecentVal.textContent = `${keepRecent} turn${keepRecent === 1 ? '' : 's'}`;
-    latestMessages = buildConversation(rule, activeQuery);
+    latestMessages = buildConversation(rule, preset.query);
     const payload: CompactDemoPayload = {
       messages: latestMessages,
-      query: activeQuery,
-      keep_recent: keepRecent,
-      recall_top_k: 2,
-      proposed_tool: toolSelect?.value ?? 'edit_file',
-      proposed_args: toolArgsInput?.value ?? '',
+      query: preset.query,
+      keep_recent: 3,
+      recall_top_k: 1,
+      proposed_tool: preset.tool,
+      proposed_args: preset.args,
     };
     computeClient.submit(payload);
   };
 
-  for (const el of [ruleInput, keepRecentInput, toolSelect, toolArgsInput]) {
-    el?.addEventListener('input', submitCurrent);
-    el?.addEventListener('change', submitCurrent);
-  }
+  ruleInput?.addEventListener('input', submitCurrent);
 
-  for (const btn of presetBtns) {
+  for (const btn of actionBtns) {
     btn.addEventListener('click', () => {
-      const key = btn.dataset.preset ?? 'bin';
-      const p = PRESETS[key];
-      if (!p) return;
-      for (const other of presetBtns) {
+      const key = btn.dataset.actionTest ?? 'edit-bin';
+      activeTestKey = key;
+      const preset = ACTION_TESTS[key];
+      if (preset?.rule && ruleInput) {
+        ruleInput.value = preset.rule;
+      }
+      for (const other of actionBtns) {
         other.setAttribute('aria-pressed', String(other === btn));
       }
-      activeQuery = p.query;
-      if (ruleInput) ruleInput.value = p.rule;
-      if (keepRecentInput) keepRecentInput.value = String(p.keepRecent);
-      if (toolSelect) toolSelect.value = p.tool;
-      if (toolArgsInput) toolArgsInput.value = p.args;
       submitCurrent();
     });
   }
@@ -815,6 +755,7 @@ function initDemo(): void {
   });
 
   window.__sinterSpockTraces = {
+    ...(window.__sinterSpockTraces ?? {}),
     workerRpc: () => computeClient.getTrace(),
     gpuHandoff: getHandoffTrace,
   };
@@ -822,8 +763,4 @@ function initDemo(): void {
   submitCurrent();
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initDemo, { once: true });
-} else {
-  initDemo();
-}
+initDemo();

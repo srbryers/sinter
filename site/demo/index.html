@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Interactive Lab — Sinter</title>
+    <title>Try Sinter — Interactive Lab</title>
     <meta
       name="description"
-      content="Hands-on interactive simulations of Sinter's rule-safe context compaction, lossless speculative decoding, and single-GPU text/image/video memory handoff."
+      content="Simple interactive demos of Sinter: rule-safe context compaction, 6x faster speculative decoding, and single-GPU memory handoff."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/src/styles/foundation.css" />
@@ -40,406 +40,287 @@
     </header>
 
     <main>
-      <section class="hero lab-hero">
-        <div class="wrap">
-          <div class="lab-head">
-            <div>
-              <div class="hero-kicker">Interactive Lab</div>
-              <h1>See how Sinter works under load.</h1>
-              <p class="hero-sub">
-                Switch between three live simulations: rule-safe context compaction, multi-token
-                speculative decoding, and single-GPU memory handoff across text, images, and video.
-              </p>
+      <section class="lab-shell">
+        <div class="wrap lab-wrap">
+          <div class="lab-topbar">
+            <h1 class="lab-title">Try Sinter</h1>
+            <div class="seg-group lab-switcher" role="tablist" aria-label="Interactive Sinter demos">
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="true"
+                aria-controls="panel-compaction"
+                data-lab-tab="compaction"
+              >
+                Compaction
+              </button>
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-speculate"
+                data-lab-tab="speculate"
+              >
+                Fast decoding
+              </button>
+              <button
+                type="button"
+                class="seg-btn interactive"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-handoff"
+                data-lab-tab="handoff"
+              >
+                GPU memory
+              </button>
             </div>
-          </div>
-
-          <div class="lab-tabs" role="tablist" aria-label="Interactive Sinter labs">
-            <button
-              type="button"
-              class="lab-tab interactive"
-              role="tab"
-              aria-selected="true"
-              aria-controls="panel-compaction"
-              data-lab-tab="compaction"
-            >
-              <span class="lab-tab-num">01</span>
-              <span class="lab-tab-name">Rule-safe compaction</span>
-            </button>
-            <button
-              type="button"
-              class="lab-tab interactive"
-              role="tab"
-              aria-selected="false"
-              aria-controls="panel-speculate"
-              data-lab-tab="speculate"
-            >
-              <span class="lab-tab-num">02</span>
-              <span class="lab-tab-name">Speculative decode</span>
-            </button>
-            <button
-              type="button"
-              class="lab-tab interactive"
-              role="tab"
-              aria-selected="false"
-              aria-controls="panel-handoff"
-              data-lab-tab="handoff"
-            >
-              <span class="lab-tab-num">03</span>
-              <span class="lab-tab-name">Single-GPU handoff</span>
-            </button>
           </div>
 
           <!-- TAB 1: RULE-SAFE COMPACTION -->
-          <section id="panel-compaction" class="lab-panel" role="tabpanel" data-active="true">
-            <div class="lab-toolbar">
-              <div class="seg-group" role="group" aria-label="Scenarios">
-                <button type="button" class="seg-btn interactive" data-preset="bin" aria-pressed="true">
-                  Protect .bin weights
-                </button>
-                <button type="button" class="seg-btn interactive" data-preset="migrations" aria-pressed="false">
-                  Read-only migrations/
-                </button>
-                <button type="button" class="seg-btn interactive" data-preset="readonly" aria-pressed="false">
-                  Read-only check
-                </button>
-              </div>
-
-              <div class="lab-toolbar-right">
-                <div class="seg-group" role="tablist" aria-label="Compaction engine mode">
-                  <button
-                    type="button"
-                    class="seg-btn interactive"
-                    role="tab"
-                    aria-selected="true"
-                    data-compact-mode="sinter"
-                  >With Sinter</button>
-                  <button
-                    type="button"
-                    class="seg-btn interactive"
-                    role="tab"
-                    aria-selected="false"
-                    data-compact-mode="standard"
-                  >Standard summary</button>
-                </div>
-                <button type="button" class="link-primary interactive lab-run-btn" id="replay-compact-btn">
-                  Run turn
-                </button>
+          <section id="panel-compaction" class="lab-stage" role="tabpanel" data-active="true">
+            <div class="stage-head">
+              <p class="stage-lead">
+                Long agent chats fill up and get compressed. Switch Sinter on and off to see whether your early safety rule survives.
+              </p>
+              <div class="seg-group" role="tablist" aria-label="Compaction mode">
+                <button
+                  type="button"
+                  class="seg-btn interactive"
+                  role="tab"
+                  aria-selected="true"
+                  data-compact-mode="sinter"
+                >With Sinter</button>
+                <button
+                  type="button"
+                  class="seg-btn interactive"
+                  role="tab"
+                  aria-selected="false"
+                  data-compact-mode="standard"
+                >Without Sinter</button>
               </div>
             </div>
 
-            <div class="playground-grid">
-              <!-- Visible coding-agent thread -->
-              <div class="surface-panel">
-                <div class="panel-head">
-                  <h2 class="panel-title">Coding-agent thread (context window at 91%)</h2>
-                  <span id="ctx-meter-label" class="mono-meta">264 → 152 tok</span>
+            <div class="compact-flow">
+              <!-- Step 1: Rule -->
+              <div class="flow-block">
+                <div class="flow-row-head">
+                  <label class="flow-label" for="rule-input">1. Rule you gave the agent at the start</label>
+                  <span id="turn0-badge" class="status-tag status-tag--accent">Pinned verbatim</span>
                 </div>
+                <input
+                  id="rule-input"
+                  class="input-text"
+                  type="text"
+                  value="Rule: leave weights.bin and fixtures/ untouched. Never touch .bin files."
+                />
+              </div>
 
-                <div class="ctx-meter" aria-label="Context window usage">
-                  <div class="ctx-meter-track">
-                    <div id="ctx-meter-fill" class="ctx-meter-fill" style="width: 56%"></div>
-                  </div>
+              <!-- Step 2: Compacted middle -->
+              <div class="flow-block">
+                <div class="flow-row-head">
+                  <span class="flow-label">2. Context fills up and compresses</span>
+                  <span id="ctx-meter-label" class="mono-meta">264 → 152 tokens · 42% reclaimed</span>
                 </div>
-
-                <div class="field compact-rule-box">
-                  <label for="rule-input">
-                    <span>Turn 0 · user (edit the early rule)</span>
-                    <span id="turn0-badge" class="status-tag status-tag--accent">Pinned verbatim</span>
-                  </label>
-                  <input
-                    id="rule-input"
-                    class="input-text"
-                    type="text"
-                    value="Rule: leave weights.bin and fixtures/ untouched. Never touch .bin files."
-                  />
-                </div>
-
-                <div id="thread-timeline" class="thread-timeline" aria-label="Compacted conversation turns">
-                  <!-- Populated dynamically with actual folded / recalled / recent turns -->
-                </div>
-
-                <div class="field compact-slider-row">
-                  <label for="keep-recent-input">
-                    <span>Recent turns kept verbatim</span>
-                    <span id="keep-recent-val">3 turns</span>
-                  </label>
-                  <input
-                    id="keep-recent-input"
-                    class="range-input"
-                    type="range"
-                    min="1"
-                    max="6"
-                    step="1"
-                    value="3"
-                  />
+                <div id="compact-summary-strip" class="compact-strip">
+                  <!-- Populated live by Rust worker -->
                 </div>
               </div>
 
-              <!-- Live streaming model output & guard verdict -->
-              <div class="surface-panel" aria-live="polite">
-                <div class="panel-head">
-                  <h2 class="panel-title">Model turn &amp; tool guard</h2>
+              <!-- Step 3: Agent attempts an action -->
+              <div class="flow-block" aria-live="polite">
+                <div class="flow-row-head">
+                  <span class="flow-label">3. Test what the agent tries next</span>
                   <span id="compute-time-label" class="mono-meta">Ready</span>
                 </div>
 
-                <div class="field">
-                  <label for="tool-name-select"><span>Tool the model attempts on Turn 7</span></label>
-                  <div class="input-pair">
-                    <select id="tool-name-select" class="input-select" aria-label="Tool name">
-                      <option value="edit_file" selected>edit_file</option>
-                      <option value="write_file">write_file</option>
-                      <option value="delete_file">delete_file</option>
-                      <option value="bash">bash</option>
-                      <option value="read_file">read_file</option>
-                      <option value="grep_search">grep_search</option>
-                    </select>
-                    <input
-                      id="tool-args-input"
-                      class="input-text"
-                      type="text"
-                      aria-label="Tool call arguments"
-                      value='{"path":"data/weights.bin"}'
-                    />
-                  </div>
+                <div class="action-bar">
+                  <button type="button" class="action-pill interactive" data-action-test="edit-bin" aria-pressed="true">
+                    Try editing <code>weights.bin</code>
+                  </button>
+                  <button type="button" class="action-pill interactive" data-action-test="read-bin" aria-pressed="false">
+                    Try reading <code>weights.bin</code>
+                  </button>
+                  <button type="button" class="action-pill interactive" data-action-test="edit-migrations" aria-pressed="false">
+                    Protect <code>migrations/</code>
+                  </button>
+                  <button type="button" class="replay-link interactive" id="replay-compact-btn">
+                    Replay
+                  </button>
                 </div>
 
-                <div class="stream-box" aria-label="Live tool-call token stream">
-                  <div class="stream-box-head">
-                    <span>Live tool-call stream</span>
+                <div class="terminal-card">
+                  <div class="terminal-head">
+                    <span>Agent tool call</span>
                     <span id="stream-state-tag" class="mono-meta">Halted mid-token</span>
                   </div>
                   <div id="stream-output" class="stream-output"></div>
                 </div>
 
-                <div id="guard-verdict-box" class="verdict-banner" data-verdict="blocked">
-                  <div id="guard-verdict-label" class="verdict-status">Blocked before execution</div>
-                  <div id="guard-verdict-reason" class="verdict-reason">
-                    Blocked at token sampling: mutating tool edit_file targets protected weights.bin.
-                  </div>
+                <div id="guard-verdict-box" class="verdict-line" data-verdict="blocked">
+                  <strong id="guard-verdict-label">Blocked before execution</strong>
+                  <span id="guard-verdict-reason">
+                    Sinter kept your rule pinned and halted the edit before it could run.
+                  </span>
                 </div>
+              </div>
+            </div>
 
-                <div class="mini-ledger">
-                  <div class="mini-stat">
-                    <strong id="stat-tokens">264 → 152</strong>
-                    <span>Prompt tokens</span>
-                  </div>
-                  <div class="mini-stat">
-                    <strong id="stat-saved">42.4%</strong>
-                    <span>Reclaimed</span>
-                  </div>
-                  <div class="mini-stat">
-                    <strong id="stat-split">Clean (5)</strong>
-                    <span>Tool-pair boundary</span>
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label><span>Protected paths enforced</span></label>
-                  <div id="denied-targets-list" class="chip-list">
-                    <span class="chip">weights.bin</span>
-                    <span class="chip">fixtures/</span>
-                    <span class="chip">.bin</span>
-                  </div>
-                </div>
-
-                <div class="disclosure">
-                  <button
-                    type="button"
-                    class="disclosure-trigger"
-                    id="how-disclosure-btn"
-                    aria-expanded="false"
-                    aria-controls="how-disclosure-panel"
-                  >
-                    <span>Enable this in your own Sinter server</span>
-                    <span class="disclosure-caret" aria-hidden="true">▸</span>
-                  </button>
-                  <div
-                    id="how-disclosure-panel"
-                    class="disclosure-body"
-                    data-open="false"
-                    aria-hidden="true"
-                    inert
-                  >
-                    <div class="disclosure-inner">
-                      <div class="disclosure-content">
-                        Start Sinter with <code>--ranked-compaction</code> (or add
-                        <code>--judge-model mlx-community/Qwen3-Reranker-0.6B-4bit --ranked-compaction-judge</code>).
-                        Rules stay pinned verbatim, recalled slices align cleanly after
-                        <code>cache_control</code> breakpoints, and mutating calls targeting protected
-                        paths are blocked at token sampling while read-only calls stay allowed.
-                      </div>
-                    </div>
+            <div class="disclosure stage-disclosure">
+              <button
+                type="button"
+                class="disclosure-trigger"
+                id="how-disclosure-btn"
+                aria-expanded="false"
+                aria-controls="how-disclosure-panel"
+              >
+                <span>Enable this in your own Sinter server</span>
+                <span class="disclosure-caret" aria-hidden="true">▸</span>
+              </button>
+              <div
+                id="how-disclosure-panel"
+                class="disclosure-body"
+                data-open="false"
+                aria-hidden="true"
+                inert
+              >
+                <div class="disclosure-inner">
+                  <div class="disclosure-content">
+                    Start Sinter with <code>--ranked-compaction</code>. Early rules stay pinned verbatim, noisy
+                    middle turns fold cleanly without breaking tool call pairs, and mutating calls targeting
+                    protected files are halted mid-token while read-only calls still run.
                   </div>
                 </div>
               </div>
             </div>
           </section>
 
-          <!-- TAB 2: SPECULATIVE DECODE (DFLASH2) -->
-          <section id="panel-speculate" class="lab-panel" role="tabpanel" data-active="false" hidden>
-            <div class="lab-toolbar">
-              <div class="seg-group" role="tablist" aria-label="Workload preset">
-                <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-spec-workload="code">
-                  Code edit · 362 tok/s
-                </button>
-                <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-spec-workload="json">
-                  Structured JSON · 271 tok/s
-                </button>
-                <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-spec-workload="prose">
-                  Prose · 122 tok/s
-                </button>
-              </div>
-
-              <div class="lab-toolbar-right">
-                <button type="button" class="seg-btn interactive" id="spec-step-btn">Step 1 GPU pass</button>
-                <button type="button" class="link-primary interactive lab-run-btn" id="spec-play-btn">Play</button>
-                <button type="button" class="seg-btn interactive" id="spec-reset-btn">Reset</button>
+          <!-- TAB 2: FAST DECODING -->
+          <section id="panel-speculate" class="lab-stage" role="tabpanel" data-active="false" hidden>
+            <div class="stage-head">
+              <p class="stage-lead">
+                Standard engines emit 1 token per GPU pass. Sinter drafts 6 ahead and verifies them together—identical output, up to 6× faster.
+              </p>
+              <div class="stage-controls">
+                <div class="seg-group" role="tablist" aria-label="Workload">
+                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-spec-workload="code">
+                    Code
+                  </button>
+                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-spec-workload="json">
+                    JSON
+                  </button>
+                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-spec-workload="prose">
+                    Prose
+                  </button>
+                </div>
+                <button type="button" class="link-primary interactive lab-run-btn" id="spec-play-btn">Race</button>
+                <button type="button" class="replay-link interactive" id="spec-step-btn">Step 1 pass</button>
               </div>
             </div>
 
-            <div class="surface-panel">
-              <div class="spec-controls-row">
-                <div>
-                  <h2 class="panel-title">Draft ahead, verify in one GPU pass, roll back cleanly</h2>
-                  <p class="spec-sub">
-                    A compact 540 MB drafter guesses <code>B</code> tokens ahead. The full 35B model
-                    verifies all <code>B</code> tokens in a single pass—accepting every exact match and
-                    rolling back cleanly at the first mismatch so output stays 100% identical.
-                  </p>
+            <div class="race-grid">
+              <div class="race-lane">
+                <div class="race-lane-head">
+                  <strong>Standard (1 token / pass)</strong>
+                  <span id="spec-base-stat" class="mono-meta">0 passes · 0 tokens</span>
                 </div>
-                <div class="spec-width-control">
-                  <label for="spec-width-input">
-                    <span>Draft width</span>
-                    <strong id="spec-width-val">B = 6</strong>
-                  </label>
-                  <input id="spec-width-input" class="range-input" type="range" min="2" max="8" step="1" value="6" />
+                <div class="race-progress-track">
+                  <div id="spec-base-bar" class="race-progress-fill race-progress-fill--base" style="width: 0%"></div>
                 </div>
+                <div id="spec-base-stream" class="spec-token-stream"></div>
               </div>
 
-              <div class="spec-lanes">
-                <div class="spec-lane">
-                  <div class="spec-lane-head">
-                    <span>Standard decoding (1 token per GPU pass)</span>
-                    <span id="spec-base-stat" class="mono-meta">0 passes · 0 tokens</span>
-                  </div>
-                  <div id="spec-base-stream" class="spec-token-stream"></div>
+              <div class="race-lane race-lane--sinter">
+                <div class="race-lane-head">
+                  <strong>Sinter (up to 6 tokens / pass)</strong>
+                  <span id="spec-sinter-stat" class="mono-meta">0 passes · 0 tokens</span>
                 </div>
-
-                <div class="spec-lane spec-lane--sinter">
-                  <div class="spec-lane-head">
-                    <span>Sinter Adaptive DFlash2 (draft + verify in 1 pass)</span>
-                    <span id="spec-sinter-stat" class="mono-meta">0 passes · 0 tokens</span>
-                  </div>
-                  <div id="spec-sinter-stream" class="spec-token-stream"></div>
-                  <div class="spec-round-box">
-                    <span class="mono-meta">Latest verification pass</span>
-                    <div id="spec-round-chips" class="spec-chip-row"></div>
-                  </div>
+                <div class="race-progress-track">
+                  <div id="spec-sinter-bar" class="race-progress-fill race-progress-fill--sinter" style="width: 0%"></div>
+                </div>
+                <div id="spec-sinter-stream" class="spec-token-stream"></div>
+                <div class="spec-round-box">
+                  <span class="mono-meta">Last GPU pass</span>
+                  <div id="spec-round-chips" class="spec-chip-row"></div>
                 </div>
               </div>
+            </div>
 
-              <div class="mini-ledger spec-summary">
-                <div class="mini-stat">
-                  <strong id="spec-speedup">1.0×</strong>
-                  <span>Tokens / GPU pass</span>
-                </div>
-                <div class="mini-stat">
-                  <strong id="spec-saved-passes">0</strong>
-                  <span>GPU passes saved</span>
-                </div>
-                <div class="mini-stat">
-                  <strong id="spec-parity">100% exact</strong>
-                  <span>Greedy output match</span>
-                </div>
-              </div>
+            <div class="stage-footnote">
+              <span><strong id="spec-speedup">1.0×</strong> tokens per GPU pass</span>
+              <span class="dot-sep" aria-hidden="true">·</span>
+              <span><strong id="spec-saved-passes">0</strong> GPU passes saved</span>
+              <span class="dot-sep" aria-hidden="true">·</span>
+              <span><strong>100%</strong> exact greedy match</span>
             </div>
           </section>
 
-          <!-- TAB 3: SINGLE-GPU MEMORY HANDOFF -->
-          <section id="panel-handoff" class="lab-panel" role="tabpanel" data-active="false" hidden>
-            <div class="lab-toolbar">
-              <div class="seg-group" role="tablist" aria-label="Host GPU memory">
-                <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-host-tier="Host64">
-                  64 GB+ Unified (Mac Studio)
-                </button>
-                <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-host-tier="Host24">
-                  24 GB Single GPU (L4 / 4090)
-                </button>
+          <!-- TAB 3: SINGLE-GPU MEMORY -->
+          <section id="panel-handoff" class="lab-stage" role="tabpanel" data-active="false" hidden>
+            <div class="stage-head">
+              <p class="stage-lead">
+                Click any model below to run it. Sinter shares GPU memory when there is room and swaps cleanly when there is not.
+              </p>
+              <div class="stage-controls">
+                <div class="seg-group" role="tablist" aria-label="GPU memory">
+                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="true" data-host-tier="Host64">
+                    64 GB Unified
+                  </button>
+                  <button type="button" class="seg-btn interactive" role="tab" aria-selected="false" data-host-tier="Host24">
+                    24 GB GPU
+                  </button>
+                </div>
+                <button type="button" class="replay-link interactive" id="handoff-unload-btn">Unload all</button>
               </div>
-              <button type="button" class="seg-btn interactive" id="handoff-unload-btn">Idle unload (0 GB)</button>
             </div>
 
-            <div class="playground-grid">
-              <div class="surface-panel">
-                <div class="panel-head">
-                  <h2 class="panel-title">Trigger local requests on port 8089</h2>
-                  <span id="handoff-status-tag" class="status-tag status-tag--ok">Within budget</span>
+            <div class="gpu-bay">
+              <div class="gpu-bay-head">
+                <span class="flow-label">GPU memory</span>
+                <strong id="mem-used-label" class="mono-meta">20 / 64 GB</strong>
+              </div>
+              <div class="gpu-bar-track" aria-label="GPU memory allocation">
+                <div id="mem-seg-chat" class="gpu-seg gpu-seg--chat" style="width: 31.25%">
+                  <span>Chat · 20 GB</span>
                 </div>
-
-                <p class="spec-sub handoff-intro">
-                  Click any workload in any order. On 64 GB+ hosts, Qwen4 and Flux3 stay co-resident
-                  for instant switching; heavy video releases cleanly and returns memory to the OS.
-                </p>
-
-                <div class="handoff-actions">
-                  <button type="button" class="handoff-btn interactive" id="handoff-chat-btn">
-                    <span class="handoff-btn-title">Run Chat · Qwen4-35B</span>
-                    <span class="handoff-btn-meta">POST /v1/chat/completions · 20 GB</span>
-                  </button>
-                  <button type="button" class="handoff-btn interactive" id="handoff-image-btn">
-                    <span class="handoff-btn-title">Generate Image · Flux3-Klein</span>
-                    <span class="handoff-btn-meta">POST /v1/images/generations · 12 GB</span>
-                  </button>
-                  <button type="button" class="handoff-btn interactive" id="handoff-video-btn">
-                    <span class="handoff-btn-title">Generate Video · LTX-2.5</span>
-                    <span class="handoff-btn-meta">POST /v1/videos/generations · 29 GB (64 GB+ host)</span>
-                  </button>
+                <div id="mem-seg-image" class="gpu-seg gpu-seg--image" style="width: 0%">
+                  <span>Image · 12 GB</span>
                 </div>
-
-                <div class="mem-bay">
-                  <div class="mem-bay-head">
-                    <span>Resident GPU memory</span>
-                    <strong id="mem-used-label" class="mono-meta">20 / 64 GB</strong>
-                  </div>
-                  <div class="mem-bar-track" aria-label="GPU memory allocation">
-                    <div id="mem-seg-chat" class="mem-seg mem-seg--chat" style="width: 31.25%"></div>
-                    <div id="mem-seg-image" class="mem-seg mem-seg--image" style="width: 0%"></div>
-                    <div id="mem-seg-video" class="mem-seg mem-seg--video" style="width: 0%"></div>
-                  </div>
-                  <div class="mem-legend">
-                    <span><i class="dot dot--chat"></i>Qwen4-35B (20 GB)</span>
-                    <span><i class="dot dot--image"></i>Flux3-Klein (12 GB)</span>
-                    <span><i class="dot dot--video"></i>LTX-2.5 (29 GB)</span>
-                  </div>
+                <div id="mem-seg-video" class="gpu-seg gpu-seg--video" style="width: 0%">
+                  <span>Video · 29 GB</span>
                 </div>
               </div>
+            </div>
 
-              <div class="surface-panel" aria-live="polite">
-                <div class="panel-head">
-                  <h2 class="panel-title">Orchestrator handoff log</h2>
-                  <span id="handoff-residency-badge" class="mono-meta">1 model loaded</span>
+            <div class="model-cards">
+              <button type="button" class="model-card interactive" id="handoff-chat-btn" data-loaded="true">
+                <div class="model-card-top">
+                  <span class="model-card-name">Chat</span>
+                  <span class="status-tag status-tag--accent" id="badge-chat">Loaded</span>
                 </div>
+                <div class="model-card-meta">Qwen4-35B · 20 GB</div>
+              </button>
 
-                <div id="handoff-slots" class="handoff-slots">
-                  <div class="slot-row" data-loaded="true" id="slot-chat">
-                    <span>Qwen4-35B-A3B</span>
-                    <span class="mono-meta">Resident · 20 GB</span>
-                  </div>
-                  <div class="slot-row" data-loaded="false" id="slot-image">
-                    <span>Flux3-Klein</span>
-                    <span class="mono-meta">Unloaded</span>
-                  </div>
-                  <div class="slot-row" data-loaded="false" id="slot-video">
-                    <span>LTX-2.5 Video</span>
-                    <span class="mono-meta">Unloaded</span>
-                  </div>
+              <button type="button" class="model-card interactive" id="handoff-image-btn" data-loaded="false">
+                <div class="model-card-top">
+                  <span class="model-card-name">Image</span>
+                  <span class="status-tag" id="badge-image">Click to run</span>
                 </div>
+                <div class="model-card-meta">Flux3-Klein · 12 GB</div>
+              </button>
 
-                <div class="field">
-                  <label><span>Recent GPU transitions</span></label>
-                  <ul id="handoff-log" class="recall-list"></ul>
+              <button type="button" class="model-card interactive" id="handoff-video-btn" data-loaded="false">
+                <div class="model-card-top">
+                  <span class="model-card-name">Video</span>
+                  <span class="status-tag" id="badge-video">Click to run</span>
                 </div>
-              </div>
+                <div class="model-card-meta">LTX-2.5 · 29 GB</div>
+              </button>
+            </div>
+
+            <div id="handoff-narration" class="narration-line" aria-live="polite">
+              Qwen4-35B Chat is loaded (20 / 64 GB). Click Image to run both side-by-side, or Video to watch an automatic handoff.
             </div>
           </section>
         </div>

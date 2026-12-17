@@ -668,6 +668,22 @@ pub async fn run_video_generation(
     }))
 }
 
+pub async fn unload_media_models(cfg: &MediaBackendConfig) {
+    match http_json_request(&cfg.base_url, "POST", "/sdcpp/v1/models/unload", None, 10).await {
+        Ok((200, _)) => {
+            eprintln!("[sinter/media] Released heavy media weights on {}", cfg.base_url);
+        }
+        Ok((st, val)) => {
+            eprintln!(
+                "[sinter/media] Media weight release returned HTTP {st}: {val}"
+            );
+        }
+        Err(err) => {
+            eprintln!("[sinter/media] Media weight release skipped: {err}");
+        }
+    }
+}
+
 pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelInfo> {
     let mut file_ids: Vec<String> = Vec::new();
     if let Some(arr) = files_val
@@ -690,7 +706,7 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
             id: "flux3-klein".to_string(),
             label: "FLUX.3 Klein".to_string(),
             kind: "image".to_string(),
-            speed_hint: "~30-45s".to_string(),
+            speed_hint: "~20-30s".to_string(),
             description: "Fast photoreal & stylized images (Q8 + TaylorSeer)".to_string(),
             installed: has_file("flux3-image-klein"),
         },
@@ -706,7 +722,7 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
             id: "ltx-2.5".to_string(),
             label: "LTX-2.5 Distilled".to_string(),
             kind: "video".to_string(),
-            speed_hint: "~5 min".to_string(),
+            speed_hint: "~1-2 min".to_string(),
             description: "24fps video with synchronized 48kHz stereo audio (INT8)".to_string(),
             installed: has_file("ltx-2.5"),
         },

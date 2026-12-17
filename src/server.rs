@@ -4472,7 +4472,12 @@ async fn handle_videos_generations(
         media_cfg.base_url,
         unloaded_rss as f64 / 1e9
     );
-    match crate::media::run_video_generation(media_cfg, req).await {
+    let res = crate::media::run_video_generation(media_cfg, req).await;
+    // Release heavy video weights (~37-47 GB) on sd-server before returning the GPU
+    // to Sinter so reloading Qwen4 + co-resident image models never exceeds the
+    // Apple Silicon wired GPU working-set limit (~78 GB on 96 GB hosts).
+    crate::media::unload_media_models(media_cfg).await;
+    match res {
         Ok(val) => Json(val).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
     }

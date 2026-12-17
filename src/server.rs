@@ -4422,15 +4422,29 @@ async fn handle_images_generations(
             .into_response();
     };
     let _media_lock = st.media_gpu_lock.lock().await;
-    let (_hold_guard, unloaded_rss) = match acquire_gpu_handoff(&st).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
+    // On high-memory Apple Silicon hosts (>= 64 GiB unified RAM), Qwen4 (~28 GB) and
+    // image models (FLUX.3 Klein ~10 GB, Qwen-Image 2.1 ~16 GB) fit comfortably
+    // co-resident with 45+ GiB headroom, avoiding a ~15-20s unload/reload penalty on
+    // every still image. Heavy video models still trigger full GPU handoff.
+    let phys_ram_gb = crate::device::detect_physical_ram_gb(0);
+    let _hold_guard = if phys_ram_gb >= 64 {
+        eprintln!(
+            "[sinter/media] Running image generation co-resident with Qwen4 ({} GiB unified RAM)",
+            phys_ram_gb
+        );
+        None
+    } else {
+        let (guard, unloaded_rss) = match acquire_gpu_handoff(&st).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        eprintln!(
+            "[sinter/media] Handed GPU to {} for image generation (sinter phys={:.2} GB)",
+            media_cfg.base_url,
+            unloaded_rss as f64 / 1e9
+        );
+        Some(guard)
     };
-    eprintln!(
-        "[sinter/media] Handed GPU to {} for image generation (sinter phys={:.2} GB)",
-        media_cfg.base_url,
-        unloaded_rss as f64 / 1e9
-    );
     match crate::media::run_image_generation(media_cfg, req).await {
         Ok(val) => Json(val).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),

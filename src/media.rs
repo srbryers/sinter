@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -21,6 +21,16 @@ use tokio::net::TcpStream;
 pub struct MediaBackendConfig {
     pub base_url: String,
     pub out_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaModelInfo {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub speed_hint: String,
+    pub description: String,
+    pub installed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,7 +73,7 @@ pub struct VideoGenRequest {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "video_frames")]
     pub frames: Option<u32>,
     #[serde(default)]
     pub fps: Option<u32>,
@@ -640,6 +650,7 @@ pub async fn run_video_generation(
         "width": width,
         "height": height,
         "fps": actual_fps,
+        "frames": actual_frames,
         "frame_count": actual_frames,
         "output_format": ext,
         "bytes": video_bytes.len()
@@ -655,6 +666,99 @@ pub async fn run_video_generation(
         "timing_ms": t0.elapsed().as_millis() as u64,
         "data": [item]
     }))
+}
+
+pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelInfo> {
+    let mut file_ids: Vec<String> = Vec::new();
+    if let Some(arr) = files_val
+        .and_then(|v| v.get("files"))
+        .and_then(|v| v.as_array())
+    {
+        for entry in arr {
+            if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                file_ids.push(id.to_ascii_lowercase());
+            }
+        }
+    }
+    let has_file = |needle: &str| {
+        let lower = needle.to_ascii_lowercase();
+        file_ids.iter().any(|id| id.contains(&lower))
+    };
+
+    let mut models = vec![
+        MediaModelInfo {
+            id: "flux3-klein".to_string(),
+            label: "FLUX.3 Klein".to_string(),
+            kind: "image".to_string(),
+            speed_hint: "~30-45s".to_string(),
+            description: "Fast photoreal & stylized images (Q8 + TaylorSeer)".to_string(),
+            installed: has_file("flux3-image-klein"),
+        },
+        MediaModelInfo {
+            id: "qwen-image-2.1".to_string(),
+            label: "Qwen-Image 2.1".to_string(),
+            kind: "image".to_string(),
+            speed_hint: "~3 min".to_string(),
+            description: "High-precision typography, posters & dense layouts (Q8)".to_string(),
+            installed: has_file("qwen_image_2.1"),
+        },
+        MediaModelInfo {
+            id: "ltx-2.5".to_string(),
+            label: "LTX-2.5 Distilled".to_string(),
+            kind: "video".to_string(),
+            speed_hint: "~5 min".to_string(),
+            description: "24fps video with synchronized 48kHz stereo audio (INT8)".to_string(),
+            installed: has_file("ltx-2.5"),
+        },
+    ];
+
+    // Surface any additional diffusion_models dropped into sd-server's model directory.
+    if let Some(arr) = files_val
+        .and_then(|v| v.get("files"))
+        .and_then(|v| v.as_array())
+    {
+        for entry in arr {
+            let category = entry.get("category").and_then(|v| v.as_str()).unwrap_or("");
+            if category != "diffusion_models" {
+                continue;
+            }
+            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("flux3-image-klein")
+                || lower.contains("qwen_image_2.1")
+                || lower.contains("ltx-2.5")
+            {
+                continue;
+            }
+            let stem = name
+                .trim_end_matches(".gguf")
+                .trim_end_matches(".safetensors");
+            let kind = if lower.contains("video") || lower.contains("wan") || lower.contains("ltx") {
+                "video"
+            } else {
+                "image"
+            };
+            models.push(MediaModelInfo {
+                id: stem.to_string(),
+                label: stem.to_string(),
+                kind: kind.to_string(),
+                speed_hint: "local".to_string(),
+                description: format!("Installed in sd-server ({name})"),
+                installed: true,
+            });
+        }
+    }
+
+    models
+}
+
+pub async fn discover_media_models(cfg: &MediaBackendConfig) -> Vec<MediaModelInfo> {
+    match http_json_request(&cfg.base_url, "GET", "/sdcpp/v1/model-files", None, 1).await {
+        Ok((200, val)) => media_models_from_sd_files(Some(&val)),
+        _ => media_models_from_sd_files(None),
+    }
 }
 
 #[cfg(test)]

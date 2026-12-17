@@ -560,6 +560,7 @@ struct AppState {
     embed_sidecar: Option<DenseSidecarClient>,
     media_backend: Option<crate::media::MediaBackendConfig>,
     media_gpu_lock: Arc<tokio::sync::Mutex<()>>,
+    media_models_cache: Arc<tokio::sync::RwLock<(Option<Instant>, Vec<crate::media::MediaModelInfo>)>>,
     device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -4242,6 +4243,33 @@ fn build_models_response_with_device(
     })
 }
 
+async fn resolve_media_models_cached(st: &AppState) -> Vec<crate::media::MediaModelInfo> {
+    let Some(ref cfg) = st.media_backend else {
+        return Vec::new();
+    };
+    {
+        let guard = st.media_models_cache.read().await;
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return guard.1.clone();
+            }
+        }
+    }
+    let models = crate::media::discover_media_models(cfg).await;
+    let mut guard = st.media_models_cache.write().await;
+    *guard = (Some(Instant::now()), models.clone());
+    models
+}
+
+async fn handle_media_models(State(st): State<AppState>) -> Json<Value> {
+    let models = resolve_media_models_cached(&st).await;
+    Json(json!({
+        "object": "list",
+        "supports_media_handoff": st.media_backend.is_some(),
+        "data": models,
+    }))
+}
+
 async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     let max_batch = st.metrics.max_batch;
     let loaded = st.metrics.loaded.load(Ordering::Relaxed);
@@ -4251,7 +4279,7 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     } else {
         MetalBackend::Metal4
     };
-    Json(build_models_response_with_device(
+    let mut body = build_models_response_with_device(
         &st.model_id,
         max_batch,
         loaded,
@@ -4262,7 +4290,15 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         st.kv_int8,
         st.kv_q4,
         st.ui_friendly,
-    ))
+    );
+    if st.media_backend.is_some() {
+        let media_models = resolve_media_models_cached(&st).await;
+        if let Some(sinter_obj) = body.pointer_mut("/data/0/sinter").and_then(Value::as_object_mut) {
+            sinter_obj.insert("supports_media_handoff".to_string(), Value::Bool(true));
+            sinter_obj.insert("media_models".to_string(), json!(media_models));
+        }
+    }
+    Json(body)
 }
 
 async fn handle_warmup(State(st): State<AppState>) -> Response {
@@ -5621,6 +5657,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         embed_sidecar,
         media_backend,
         media_gpu_lock: Arc::new(tokio::sync::Mutex::new(())),
+        media_models_cache: Arc::new(tokio::sync::RwLock::new((None, Vec::new()))),
         device_profile,
         tokenizer,
         worker_tx,
@@ -5648,6 +5685,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/embeddings", post(handle_embeddings))
             .route("/v1/images/generations", post(handle_images_generations))
             .route("/v1/videos/generations", post(handle_videos_generations))
+            .route("/v1/media/models", get(handle_media_models))
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);
 

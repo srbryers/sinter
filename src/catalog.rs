@@ -746,4 +746,18 @@ mod tests {
         let _ = models;
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn spock_witness_model_residency() {
+        let spec_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_model_residency.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        // Witness inv_memory_within_working_set: working-set guard rejects oversized model
+        let working_set_bytes: u64 = 80 * 1024 * 1024 * 1024;
+        let small_bytes = estimate_gpu_bytes(20 * 1024 * 1024 * 1024, "llm_mlx");
+        let oversized_bytes = estimate_gpu_bytes(100 * 1024 * 1024 * 1024, "llm_mlx");
+        assert!(small_bytes <= working_set_bytes);
+        assert!(oversized_bytes > working_set_bytes);
+    }
 }

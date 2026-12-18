@@ -535,7 +535,8 @@ pub fn scan_local_catalog(
                     } else {
                         kind_tag
                     };
-                    let architectures = if probed_arch != "unknown" {
+                    let is_loadable = probed_arch != "unknown";
+let architectures = if probed_arch != "unknown" {
                         vec![probed_arch]
                     } else {
                         vec![]
@@ -547,7 +548,7 @@ pub fn scan_local_catalog(
                         source: "vault_sd".to_string(),
                         kind: resolved_kind.to_string(),
                         engine_family: fam.to_string(),
-                        sinter_loadable: false,
+                        sinter_loadable: is_loadable,
                         size_bytes,
                         estimated_gpu_bytes: size_bytes,
                         residency: "cold".to_string(),

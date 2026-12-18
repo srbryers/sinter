@@ -1,0 +1,237 @@
+// Formal specification of Sinter's dynamic model residency & GPU memory-budget controller
+// (`src/catalog.rs` & `handle_models_load` / `handle_models_residency` in `src/server.rs`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// 1. GPU weights never exceed `WORKING_SET_GB` (zero double-allocation OOM during hot-swap).
+// 2. A model pinned `hot` (`residency == 2`) is NEVER silently evicted by idle-unload ticks.
+// 3. A `warm` model (`residency == 1`) transitions cleanly to `cold` (`residency == 0`, 0 GB) on idle expiry.
+// 4. Oversized models (`model_gb > WORKING_SET_GB`) are rejected without unloading the live model.
+// 5. Three can-fail bug controls prove each defect violates its invariant immediately.
+
+const WORKING_SET_GB: Int;
+const MODEL_SMALL_GB: Int;
+const MODEL_LARGE_GB: Int;
+const MODEL_OVERSIZED_GB: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_SKIP_UNLOAD_BEFORE_SWAP: Bool;
+const BUG_IDLE_EVICT_HOT_PINNED: Bool;
+const BUG_SKIP_BUDGET_CHECK: Bool;
+
+fn valid_config() -> Bool {
+    WORKING_SET_GB >= 24
+        && WORKING_SET_GB <= 256
+        && MODEL_SMALL_GB >= 1
+        && MODEL_SMALL_GB <= 24
+        && MODEL_LARGE_GB >= 24
+        && MODEL_LARGE_GB <= WORKING_SET_GB
+        && MODEL_SMALL_GB + MODEL_LARGE_GB > WORKING_SET_GB
+        && MODEL_OVERSIZED_GB > WORKING_SET_GB
+}
+
+// residency: 0 = cold, 1 = warm (idle TTL active), 2 = hot (pinned, immune to idle unload)
+struct State {
+    residency: Int,
+    active_model_gb: Int,
+    allocated_gb: Int,
+    hot_evictions: Int,
+    peak_allocated_gb: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            residency: 0,
+            active_model_gb: 0,
+            allocated_gb: 0,
+            hot_evictions: 0,
+            peak_allocated_gb: 0,
+        }
+    }
+
+    action load_small_warm(self) -> State {
+        let next_alloc = if BUG_SKIP_UNLOAD_BEFORE_SWAP {
+            self.allocated_gb + MODEL_SMALL_GB
+        } else {
+            MODEL_SMALL_GB
+        };
+        let next_peak = if next_alloc > self.peak_allocated_gb { next_alloc } else { self.peak_allocated_gb };
+        State {
+            ..self,
+            residency: 1,
+            active_model_gb: MODEL_SMALL_GB,
+            allocated_gb: next_alloc,
+            peak_allocated_gb: next_peak,
+        }
+    }
+
+    action load_large_hot(self) -> State {
+        let next_alloc = if BUG_SKIP_UNLOAD_BEFORE_SWAP {
+            self.allocated_gb + MODEL_LARGE_GB
+        } else {
+            MODEL_LARGE_GB
+        };
+        let next_peak = if next_alloc > self.peak_allocated_gb { next_alloc } else { self.peak_allocated_gb };
+        State {
+            ..self,
+            residency: 2,
+            active_model_gb: MODEL_LARGE_GB,
+            allocated_gb: next_alloc,
+            peak_allocated_gb: next_peak,
+        }
+    }
+
+    action try_load_oversized(self) -> State {
+        if BUG_SKIP_BUDGET_CHECK {
+            let next_peak = if MODEL_OVERSIZED_GB > self.peak_allocated_gb {
+                MODEL_OVERSIZED_GB
+            } else {
+                self.peak_allocated_gb
+            };
+            State {
+                ..self,
+                residency: 1,
+                active_model_gb: MODEL_OVERSIZED_GB,
+                allocated_gb: MODEL_OVERSIZED_GB,
+                peak_allocated_gb: next_peak,
+            }
+        } else {
+            // Rejected before evicting existing model
+            self
+        }
+    }
+
+    action pin_hot(self) -> State {
+        require self.residency == 1;
+        State {
+            ..self,
+            residency: 2,
+        }
+    }
+
+    action unpin_to_warm(self) -> State {
+        require self.residency == 2;
+        State {
+            ..self,
+            residency: 1,
+        }
+    }
+
+    action idle_tick_expire(self) -> State {
+        if self.residency == 1 {
+            State {
+                ..self,
+                residency: 0,
+                active_model_gb: 0,
+                allocated_gb: 0,
+            }
+        } else if self.residency == 2 && BUG_IDLE_EVICT_HOT_PINNED {
+            State {
+                ..self,
+                residency: 0,
+                active_model_gb: 0,
+                allocated_gb: 0,
+                hot_evictions: self.hot_evictions + 1,
+            }
+        } else {
+            // Hot-pinned or already cold: idle timer is a no-op
+            self
+        }
+    }
+
+    action explicit_unload_cold(self) -> State {
+        State {
+            ..self,
+            residency: 0,
+            active_model_gb: 0,
+            allocated_gb: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.load_small_warm(),
+            self.load_large_hot(),
+            self.try_load_oversized(),
+            self.pin_hot(),
+            self.unpin_to_warm(),
+            self.idle_tick_expire(),
+            self.explicit_unload_cold(),
+        }
+    }
+
+    fn inv_memory_within_working_set(self) -> Bool {
+        self.allocated_gb >= 0
+            && self.allocated_gb <= WORKING_SET_GB
+            && self.peak_allocated_gb <= WORKING_SET_GB
+    }
+
+    fn inv_hot_pin_never_idle_evicted(self) -> Bool {
+        self.hot_evictions == 0
+    }
+
+    fn inv_cold_holds_zero_bytes(self) -> Bool {
+        self.residency != 0 || (self.allocated_gb == 0 && self.active_model_gb == 0)
+    }
+
+    fn inv_residency_domain(self) -> Bool {
+        self.residency >= 0 && self.residency <= 2
+    }
+}
+
+model residency_bounded {
+    const WORKING_SET_GB = 80;
+    const MODEL_SMALL_GB = 24;
+    const MODEL_LARGE_GB = 60;
+    const MODEL_OVERSIZED_GB = 120;
+    const BUG_SKIP_UNLOAD_BEFORE_SWAP = false;
+    const BUG_IDLE_EVICT_HOT_PINNED = false;
+    const BUG_SKIP_BUDGET_CHECK = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_memory_within_working_set,
+        State::inv_hot_pin_never_idle_evicted,
+        State::inv_cold_holds_zero_bytes,
+        State::inv_residency_domain,
+    ];
+    deadlock = false;
+}
+
+model bug_skip_unload_before_swap {
+    ..residency_bounded;
+    const BUG_SKIP_UNLOAD_BEFORE_SWAP = true;
+    invariants = [State::inv_memory_within_working_set];
+    expect = invariant(State::inv_memory_within_working_set);
+}
+
+model bug_idle_evict_hot_pinned {
+    ..residency_bounded;
+    const BUG_IDLE_EVICT_HOT_PINNED = true;
+    invariants = [State::inv_hot_pin_never_idle_evicted];
+    expect = invariant(State::inv_hot_pin_never_idle_evicted);
+}
+
+model bug_skip_budget_check {
+    ..residency_bounded;
+    const BUG_SKIP_BUDGET_CHECK = true;
+    invariants = [State::inv_memory_within_working_set];
+    expect = invariant(State::inv_memory_within_working_set);
+}
+
+model unbounded_residency_proof {
+    const BUG_SKIP_UNLOAD_BEFORE_SWAP = false;
+    const BUG_IDLE_EVICT_HOT_PINNED = false;
+    const BUG_SKIP_BUDGET_CHECK = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_memory_within_working_set,
+        State::inv_hot_pin_never_idle_evicted,
+        State::inv_cold_holds_zero_bytes,
+        State::inv_residency_domain,
+    ];
+    deadlock = false;
+}

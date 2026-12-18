@@ -555,6 +555,7 @@ pub struct ServerConfig {
     pub alt_models: Vec<AltModelSpec>,
 }
 
+#[derive(Clone)]
 struct RegisteredModel {
     idx: usize,
     model_id: String,
@@ -612,14 +613,17 @@ struct StatusMetrics {
     requests_served: AtomicU64,
     active_requests: AtomicUsize,
     max_batch: usize,
-    idle_unload_secs: u64,
+    idle_unload_override_secs: AtomicU64,
+    residency_pinned: AtomicBool,
     active_model_idx: AtomicUsize,
 }
 
 #[derive(Clone)]
 struct AppState {
     model_id: String,
-    models: Arc<Vec<RegisteredModel>>,
+    models: Arc<std::sync::RwLock<Vec<RegisteredModel>>>,
+    no_vision: bool,
+    cfg_max_batch: usize,
     chat_format: ChatFormat,
     thinking_default: bool,
     #[allow(dead_code)]
@@ -649,9 +653,91 @@ struct AppState {
 }
 
 impl AppState {
-    fn resolve_model(&self, req_model: Option<&str>) -> &RegisteredModel {
-        let idx = match_registered_model_idx(&self.models, req_model);
-        &self.models[idx]
+    fn resolve_model(&self, req_model: Option<&str>) -> RegisteredModel {
+        let guard = self.models.read().unwrap_or_else(|e| e.into_inner());
+        let idx = match_registered_model_idx(&guard, req_model);
+        guard[idx].clone()
+    }
+
+    fn active_model_snapshot(&self) -> RegisteredModel {
+        let guard = self.models.read().unwrap_or_else(|e| e.into_inner());
+        let idx = self
+            .metrics
+            .active_model_idx
+            .load(Ordering::Relaxed)
+            .min(guard.len().saturating_sub(1));
+        guard[idx].clone()
+    }
+
+    fn effective_idle_unload_secs(&self) -> u64 {
+        self.metrics.idle_unload_override_secs.load(Ordering::Relaxed)
+    }
+
+    fn current_residency(&self) -> &'static str {
+        if !self.metrics.loaded.load(Ordering::Relaxed) {
+            "cold"
+        } else if self.metrics.residency_pinned.load(Ordering::Relaxed) {
+            "hot"
+        } else {
+            "warm"
+        }
+    }
+
+    fn working_set_bytes(&self) -> u64 {
+        self.device_profile
+            .as_ref()
+            .map(|d| (d.working_set_mb as u64) * 1024 * 1024)
+            .unwrap_or(64_u64 * 1024 * 1024 * 1024)
+    }
+
+    fn ensure_registered_model(
+        &self,
+        model_id: &str,
+        model_dir: &std::path::Path,
+    ) -> Result<RegisteredModel, String> {
+        {
+            let guard = self.models.read().unwrap_or_else(|e| e.into_inner());
+            for m in guard.iter() {
+                if m.model_id.eq_ignore_ascii_case(model_id) || m.model_dir == model_dir {
+                    return Ok(m.clone());
+                }
+            }
+        }
+        let tok = Arc::new(QwenTokenizer::load(model_dir)?);
+        let cf = detect_chat_format(model_dir);
+        let td = detect_thinking_default(model_dir, cf);
+        let is_qwen = matches!(
+            detect_model_family(model_dir),
+            Ok(ModelFamily::Qwen4Moe(_) | ModelFamily::HybridMoe(_))
+        );
+        let vis = !self.no_vision
+            && crate::vision::discover_qwen4_vision_path(model_dir).is_some();
+        let mb = self.cfg_max_batch.clamp(1, max_supported_batch_for_dir(model_dir));
+        let mut guard = self.models.write().unwrap_or_else(|e| e.into_inner());
+        for m in guard.iter() {
+            if m.model_id.eq_ignore_ascii_case(model_id) || m.model_dir == model_dir {
+                return Ok(m.clone());
+            }
+        }
+        let idx = guard.len();
+        let entry = RegisteredModel {
+            idx,
+            model_id: model_id.to_string(),
+            model_dir: model_dir.to_path_buf(),
+            tokenizer: tok,
+            chat_format: cf,
+            thinking_default: td,
+            is_qwen_thinking_model: is_qwen,
+            vision_capable: vis,
+            max_batch: mb,
+        };
+        eprintln!(
+            "[sinter] Dynamically registered model #{idx}: {} ({})",
+            entry.model_id,
+            entry.model_dir.display()
+        );
+        guard.push(entry.clone());
+        Ok(entry)
     }
 }
 
@@ -685,6 +771,12 @@ enum WorkerCmd {
         release: oneshot::Receiver<()>,
     },
     Warmup(oneshot::Sender<Result<(bool, u64), String>>),
+    LoadModel {
+        model_idx: usize,
+        pin_hot: Option<bool>,
+        idle_unload_secs: Option<u64>,
+        reply_tx: oneshot::Sender<Result<(bool, u64), String>>,
+    },
 }
 
 enum GenEvent {
@@ -3221,7 +3313,7 @@ fn step_single_slot_quantum(
 
 fn spawn_gpu_worker(
     cfg: ServerConfig,
-    models: Arc<Vec<RegisteredModel>>,
+    models: Arc<std::sync::RwLock<Vec<RegisteredModel>>>,
     metrics: Arc<StatusMetrics>,
 ) -> std_mpsc::Sender<WorkerCmd> {
     let (tx, rx) = std_mpsc::channel::<WorkerCmd>();
@@ -3247,7 +3339,13 @@ fn spawn_gpu_worker(
                 if eng_slot.is_some() {
                     return Ok(());
                 }
-                let reg = &models[target_idx];
+                let reg = {
+                    let guard = models.read().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .get(target_idx)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown model_idx {target_idx}"))?
+                };
                 let is_primary = target_idx == 0;
                 objc2::rc::autoreleasepool(|_| {
                     let mode_label = if cfg.moe_3bit { "3-bit MoE (opt-in)" } else { "4-bit lossless" };
@@ -3505,6 +3603,7 @@ fn spawn_gpu_worker(
             let mut pending_unloads: Vec<oneshot::Sender<u64>> = Vec::new();
             let mut pending_gpu_holds: VecDeque<(oneshot::Sender<u64>, oneshot::Receiver<()>)> = VecDeque::new();
             let mut pending_warmups: Vec<oneshot::Sender<Result<(bool, u64), String>>> = Vec::new();
+            let mut pending_loads: VecDeque<(usize, Option<bool>, Option<u64>, oneshot::Sender<Result<(bool, u64), String>>)> = VecDeque::new();
             let mut rx_disconnected = false;
 
             let pick_free_slot = |active: &[ActiveSlot],
@@ -3536,11 +3635,38 @@ fn spawn_gpu_worker(
                     && pending_embeds.is_empty()
                 {
                     if !pending_unloads.is_empty() {
+                        metrics.residency_pinned.store(false, Ordering::Relaxed);
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                         let rss = current_phys_footprint_bytes();
                         for reply in pending_unloads.drain(..) {
                             deliver_reply(reply, rss, "control");
                         }
+                    }
+                    if let Some((target_idx, pin_hot, idle_override, reply)) = pending_loads.pop_front() {
+                        if let Some(secs) = idle_override {
+                            metrics.idle_unload_override_secs.store(secs, Ordering::Relaxed);
+                        }
+                        if let Some(pin) = pin_hot {
+                            metrics.residency_pinned.store(pin, Ordering::Relaxed);
+                        }
+                        let already_loaded = engine.is_some() && loaded_model_idx == target_idx;
+                        let t0 = Instant::now();
+                        let res = if already_loaded {
+                            Ok((true, 0u64))
+                        } else {
+                            if engine.is_some() {
+                                unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                            }
+                            loaded_model_idx = target_idx;
+                            load_model(&mut engine, loaded_model_idx, &metrics)
+                                .map(|()| (false, t0.elapsed().as_millis() as u64))
+                        };
+                        last_active = Instant::now();
+                        metrics
+                            .last_activity_epoch_ms
+                            .store(now_unix_ms(), Ordering::Relaxed);
+                        deliver_reply(reply, res, "load_model");
+                        continue;
                     }
                     if let Some((unloaded_tx, release_rx)) = pending_gpu_holds.pop_front() {
                         unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
@@ -3575,8 +3701,40 @@ fn spawn_gpu_worker(
                     let poll = Duration::from_secs(2);
                     match rx.recv_timeout(poll) {
                         Ok(WorkerCmd::Unload(reply)) => {
+                            metrics.residency_pinned.store(false, Ordering::Relaxed);
                             unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                             deliver_reply(reply, current_phys_footprint_bytes(), "control");
+                            continue;
+                        }
+                        Ok(WorkerCmd::LoadModel {
+                            model_idx,
+                            pin_hot,
+                            idle_unload_secs,
+                            reply_tx,
+                        }) => {
+                            if let Some(secs) = idle_unload_secs {
+                                metrics.idle_unload_override_secs.store(secs, Ordering::Relaxed);
+                            }
+                            if let Some(pin) = pin_hot {
+                                metrics.residency_pinned.store(pin, Ordering::Relaxed);
+                            }
+                            let already_loaded = engine.is_some() && loaded_model_idx == model_idx;
+                            let t0 = Instant::now();
+                            let res = if already_loaded {
+                                Ok((true, 0u64))
+                            } else {
+                                if engine.is_some() {
+                                    unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                                }
+                                loaded_model_idx = model_idx;
+                                load_model(&mut engine, loaded_model_idx, &metrics)
+                                    .map(|()| (false, t0.elapsed().as_millis() as u64))
+                            };
+                            last_active = Instant::now();
+                            metrics
+                                .last_activity_epoch_ms
+                                .store(now_unix_ms(), Ordering::Relaxed);
+                            deliver_reply(reply_tx, res, "load_model");
                             continue;
                         }
                         Ok(WorkerCmd::HoldGpu { unloaded, release }) => {
@@ -3621,14 +3779,17 @@ fn spawn_gpu_worker(
                             continue;
                         }
                         Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                            if cfg.idle_unload_secs > 0
+                            let effective_idle = metrics.idle_unload_override_secs.load(Ordering::Relaxed);
+                            let pinned = metrics.residency_pinned.load(Ordering::Relaxed);
+                            if !pinned
+                                && effective_idle > 0
                                 && engine.is_some()
-                                && last_active.elapsed() >= Duration::from_secs(cfg.idle_unload_secs)
+                                && last_active.elapsed() >= Duration::from_secs(effective_idle)
                             {
                                 eprintln!(
                                     "[sinter] Idle for {}s >= {}s threshold; releasing GPU weights.",
                                     last_active.elapsed().as_secs(),
-                                    cfg.idle_unload_secs
+                                    effective_idle
                                 );
                                 unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                             }
@@ -3664,6 +3825,14 @@ fn spawn_gpu_worker(
                             } else {
                                 pending_warmups.push(reply);
                             }
+                        }
+                        Ok(WorkerCmd::LoadModel {
+                            model_idx,
+                            pin_hot,
+                            idle_unload_secs,
+                            reply_tx,
+                        }) => {
+                            pending_loads.push_back((model_idx, pin_hot, idle_unload_secs, reply_tx));
                         }
                         Err(std_mpsc::TryRecvError::Empty) => break,
                         Err(std_mpsc::TryRecvError::Disconnected) => {
@@ -3701,13 +3870,17 @@ fn spawn_gpu_worker(
                             continue;
                         }
                         let eng = engine.as_mut().unwrap();
+                        let score_tok = {
+                            let guard = models.read().unwrap_or_else(|e| e.into_inner());
+                            guard[loaded_model_idx].tokenizer.clone()
+                        };
                         let res = execute_metal_score_job(
                             slot_id,
                             spare_slot,
                             &sjob,
                             eng,
                             &mut prefix_cache,
-                            &models[loaded_model_idx].tokenizer,
+                            &score_tok,
                             &metrics,
                         );
                         deliver_reply(sjob.reply_tx, res, "score");
@@ -3739,7 +3912,10 @@ fn spawn_gpu_worker(
                     // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0,
                     // and requests targeting a different registered model wait for active slots to drain before hot-swapping).
                     while active.len() + prefilling.len() < max_batch {
-                        let cur_max_batch = models[loaded_model_idx].max_batch.min(max_batch);
+                        let cur_max_batch = {
+                            let guard = models.read().unwrap_or_else(|e| e.into_inner());
+                            guard[loaded_model_idx].max_batch.min(max_batch)
+                        };
                         if active.len() + prefilling.len() >= cur_max_batch {
                             break;
                         }
@@ -3760,11 +3936,14 @@ fn spawn_gpu_worker(
                             continue;
                         }
                         if job.model_idx != loaded_model_idx {
-                            eprintln!(
-                                "[sinter] Switching active model: {} -> {}",
-                                models[loaded_model_idx].model_id,
-                                models[job.model_idx].model_id
-                            );
+                            {
+                                let guard = models.read().unwrap_or_else(|e| e.into_inner());
+                                eprintln!(
+                                    "[sinter] Switching active model: {} -> {}",
+                                    guard[loaded_model_idx].model_id,
+                                    guard[job.model_idx].model_id
+                                );
+                            }
                             unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
                             loaded_model_idx = job.model_idx;
                         }
@@ -3772,13 +3951,16 @@ fn spawn_gpu_worker(
                             emit_gen_event(&job.event_tx, GenEvent::Error(e));
                             continue;
                         }
-                        let slot_cap = models[loaded_model_idx].max_batch.min(max_batch);
+                        let active_reg = {
+                            let guard = models.read().unwrap_or_else(|e| e.into_inner());
+                            guard[loaded_model_idx].clone()
+                        };
+                        let slot_cap = active_reg.max_batch.min(max_batch);
                         let Some(slot_id) = pick_free_slot(&active, &prefilling, slot_cap) else {
                             pending_jobs.push_front(job);
                             break;
                         };
                         let eng = engine.as_mut().unwrap();
-                        let active_reg = &models[loaded_model_idx];
                         match begin_job_into_slot(
                             slot_id,
                             job,
@@ -3857,7 +4039,11 @@ fn spawn_gpu_worker(
                     }
 
                     let eng = engine.as_mut().unwrap();
-                    let tokenizer = &models[loaded_model_idx].tokenizer;
+                    let tokenizer_arc = {
+                        let guard = models.read().unwrap_or_else(|e| e.into_inner());
+                        guard[loaded_model_idx].tokenizer.clone()
+                    };
+                    let tokenizer = &tokenizer_arc;
                     let eos_ids = eng.eos_token_ids().to_vec();
 
                     if !active.is_empty() {
@@ -4295,13 +4481,13 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
     } else {
         "sinter-metal4"
     };
-    let active_idx = st.metrics.active_model_idx.load(Ordering::Relaxed).min(st.models.len().saturating_sub(1));
+    let active_reg = st.active_model_snapshot();
     (
         code,
         Json(HealthResponse {
             status,
             engine: engine_tag,
-            model: st.models[active_idx].model_id.clone(),
+            model: active_reg.model_id,
             loaded: st.metrics.loaded.load(Ordering::Relaxed),
             vision: st.metrics.vision_loaded.load(Ordering::Relaxed),
             weight_bytes: st.metrics.weight_bytes.load(Ordering::Relaxed),
@@ -4309,7 +4495,7 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
             prefix_cache_entries: st.metrics.prefix_cache_entries.load(Ordering::Relaxed),
             prefix_cache_bytes: st.metrics.prefix_cache_bytes.load(Ordering::Relaxed),
             disk_prefix_cache_hits: st.metrics.disk_prefix_cache_hits.load(Ordering::Relaxed),
-            idle_unload_secs: st.metrics.idle_unload_secs,
+            idle_unload_secs: st.effective_idle_unload_secs(),
             idle_secs,
             requests_served: st.metrics.requests_served.load(Ordering::Relaxed),
             active_requests: st.metrics.active_requests.load(Ordering::Relaxed),
@@ -4439,10 +4625,21 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
             sinter_obj.insert("media_models".to_string(), json!(media_models));
         }
     }
-    if st.models.len() > 1 {
-        let active_idx = st.metrics.active_model_idx.load(Ordering::Relaxed);
+    let registered_snapshot: Vec<RegisteredModel> = {
+        let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    let active_idx = st.metrics.active_model_idx.load(Ordering::Relaxed);
+    if let Some(sinter_obj) = body.pointer_mut("/data/0/sinter").and_then(Value::as_object_mut) {
+        sinter_obj.insert("loaded".to_string(), Value::Bool(loaded && active_idx == 0));
+        sinter_obj.insert("residency".to_string(), json!(if loaded && active_idx == 0 { st.current_residency() } else { "cold" }));
+        sinter_obj.insert("pinned".to_string(), Value::Bool(loaded && active_idx == 0 && st.metrics.residency_pinned.load(Ordering::Relaxed)));
+    }
+    if registered_snapshot.len() > 1 {
         if let Some(arr) = body.get_mut("data").and_then(Value::as_array_mut) {
-            for m in st.models.iter().skip(1) {
+            for m in registered_snapshot.iter().skip(1) {
+                let m_loaded = loaded && active_idx == m.idx;
+                let m_pinned = m_loaded && st.metrics.residency_pinned.load(Ordering::Relaxed);
                 arr.push(json!({
                     "id": m.model_id,
                     "object": "model",
@@ -4452,7 +4649,9 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
                         "version": env!("CARGO_PKG_VERSION"),
                         "metal_backend": metal_backend.as_str(),
                         "max_batch": m.max_batch,
-                        "loaded": loaded && active_idx == m.idx,
+                        "loaded": m_loaded,
+                        "pinned": m_pinned,
+                        "residency": if m_pinned { "hot" } else if m_loaded { "warm" } else { "cold" },
                         "supports_vision": m.vision_capable,
                         "supports_thinking_budget": true,
                         "supports_reasoning_effort": true,
@@ -4464,6 +4663,347 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         }
     }
     Json(body)
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelLoadRequest {
+    model: String,
+    #[serde(default)]
+    residency: Option<String>,
+    #[serde(default)]
+    pin: Option<bool>,
+    #[serde(default)]
+    idle_unload_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelResidencyRequest {
+    #[serde(default)]
+    model: Option<String>,
+    residency: String,
+    #[serde(default)]
+    idle_unload_secs: Option<u64>,
+}
+
+fn build_catalog_overlay(st: &AppState) -> crate::catalog::ActiveResidencyOverlay {
+    let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
+    let active_idx = st
+        .metrics
+        .active_model_idx
+        .load(Ordering::Relaxed)
+        .min(guard.len().saturating_sub(1));
+    let active_model_id = guard.get(active_idx).map(|m| m.model_id.clone());
+    let mut registered_ids = std::collections::HashSet::new();
+    let mut registered_dirs = std::collections::HashMap::new();
+    for m in guard.iter() {
+        let lower = m.model_id.to_ascii_lowercase();
+        registered_ids.insert(lower.clone());
+        registered_dirs.insert(lower, m.model_dir.display().to_string());
+    }
+    crate::catalog::ActiveResidencyOverlay {
+        active_model_id,
+        loaded: st.metrics.loaded.load(Ordering::Relaxed),
+        pinned: st.metrics.residency_pinned.load(Ordering::Relaxed),
+        registered_ids,
+        registered_dirs,
+    }
+}
+
+async fn handle_models_catalog(State(st): State<AppState>) -> Json<Value> {
+    let overlay = build_catalog_overlay(&st);
+    let (models, scan_roots) = tokio::task::spawn_blocking(move || {
+        crate::catalog::scan_local_catalog(&overlay, &[])
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), Vec::new()));
+
+    let active_reg = st.active_model_snapshot();
+    let loaded = st.metrics.loaded.load(Ordering::Relaxed);
+    let pinned = loaded && st.metrics.residency_pinned.load(Ordering::Relaxed);
+    let working_set_bytes = st.working_set_bytes();
+    let physical_ram_bytes = st
+        .device_profile
+        .as_ref()
+        .map(|d| (d.physical_ram_gb as u64) * 1024 * 1024 * 1024)
+        .unwrap_or(working_set_bytes);
+    let current_footprint_bytes = current_phys_footprint_bytes();
+    let active_weight_bytes = st.metrics.weight_bytes.load(Ordering::Relaxed);
+    let available_headroom_bytes = working_set_bytes.saturating_sub(active_weight_bytes);
+    let last_ms = st.metrics.last_activity_epoch_ms.load(Ordering::Relaxed);
+    let idle_secs = if last_ms == 0 {
+        0
+    } else {
+        now_unix_ms().saturating_sub(last_ms) / 1000
+    };
+    let media_models = if st.media_backend.is_some() {
+        resolve_media_models_cached(&st).await
+    } else {
+        Vec::new()
+    };
+
+    Json(json!({
+        "ok": true,
+        "active_model_id": active_reg.model_id,
+        "loaded": loaded,
+        "pinned": pinned,
+        "residency": st.current_residency(),
+        "idle_unload_secs": st.effective_idle_unload_secs(),
+        "idle_secs": idle_secs,
+        "memory": {
+            "physical_ram_bytes": physical_ram_bytes,
+            "working_set_bytes": working_set_bytes,
+            "current_footprint_bytes": current_footprint_bytes,
+            "active_weight_bytes": active_weight_bytes,
+            "available_headroom_bytes": available_headroom_bytes,
+        },
+        "models": models,
+        "media_models": media_models,
+        "scan_roots": scan_roots,
+    }))
+}
+
+async fn resolve_and_load_catalog_model(
+    st: &AppState,
+    raw_model: &str,
+    pin_hot: Option<bool>,
+    idle_unload_secs: Option<u64>,
+) -> Response {
+    let query = raw_model.trim();
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "model_required"})),
+        )
+            .into_response();
+    }
+
+    // 1. Check already-registered models first
+    let existing = {
+        let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
+        let lower = query.to_ascii_lowercase();
+        let bare = lower.strip_prefix("sinter/").unwrap_or(&lower);
+        guard
+            .iter()
+            .find(|m| {
+                let mid = m.model_id.to_ascii_lowercase();
+                let mbare = mid.rsplit('/').next().unwrap_or(&mid);
+                mid == lower || mid == bare || mbare == bare || m.model_dir.display().to_string() == query
+            })
+            .cloned()
+    };
+
+    let target_reg = if let Some(reg) = existing {
+        reg
+    } else {
+        // 2. Discover from local catalog and enforce working-set memory budget
+        let overlay = build_catalog_overlay(st);
+        let q_owned = query.to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            let (models, _) = crate::catalog::scan_local_catalog(&overlay, &[]);
+            let lower = q_owned.to_ascii_lowercase();
+            let bare = lower.strip_prefix("sinter/").unwrap_or(&lower);
+            models.into_iter().find(|m| {
+                let mid = m.id.to_ascii_lowercase();
+                let mbare = mid.rsplit('/').next().unwrap_or(&mid);
+                mid == lower || mid == bare || mbare == bare || m.path == q_owned
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(entry) = found else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "ok": false,
+                    "error": "model_not_found_in_catalog",
+                    "detail": format!("No local model or checkpoint matched '{query}'.")
+                })),
+            )
+                .into_response();
+        };
+
+        if !entry.sinter_loadable {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "model_not_sinter_loadable",
+                    "kind": entry.kind,
+                    "engine_family": entry.engine_family,
+                    "path": entry.path,
+                    "detail": format!("'{}' is a {} checkpoint ({}), not a direct Sinter Metal 4 LLM.", entry.id, entry.kind, entry.engine_family)
+                })),
+            )
+                .into_response();
+        }
+
+        let working_set = st.working_set_bytes();
+        if entry.estimated_gpu_bytes > working_set {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "memory_budget_exceeded",
+                    "estimated_gpu_bytes": entry.estimated_gpu_bytes,
+                    "working_set_bytes": working_set,
+                    "detail": format!(
+                        "'{}' needs ~{:.1} GB, which exceeds this Mac's {:.1} GB GPU working set.",
+                        entry.id,
+                        entry.estimated_gpu_bytes as f64 / 1_073_741_824.0,
+                        working_set as f64 / 1_073_741_824.0
+                    )
+                })),
+            )
+                .into_response();
+        }
+
+        let model_dir = PathBuf::from(&entry.path);
+        match st.ensure_registered_model(&entry.id, &model_dir) {
+            Ok(reg) => reg,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": "model_register_failed", "detail": e})),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if st
+        .worker_tx
+        .send(WorkerCmd::LoadModel {
+            model_idx: target_reg.idx,
+            pin_hot,
+            idle_unload_secs,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "gpu_worker_unavailable"})),
+        )
+            .into_response();
+    }
+
+    match reply_rx.await {
+        Ok(Ok((already_loaded, elapsed_ms))) => Json(json!({
+            "ok": true,
+            "model_id": target_reg.model_id,
+            "loaded": true,
+            "already_loaded": already_loaded,
+            "elapsed_ms": elapsed_ms,
+            "pinned": st.metrics.residency_pinned.load(Ordering::Relaxed),
+            "residency": st.current_residency(),
+            "idle_unload_secs": st.effective_idle_unload_secs(),
+            "weight_bytes": st.metrics.weight_bytes.load(Ordering::Relaxed),
+            "phys_footprint_bytes": current_phys_footprint_bytes(),
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "model_load_failed", "detail": e})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "model_load_cancelled"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_models_load(
+    State(st): State<AppState>,
+    Json(req): Json<ModelLoadRequest>,
+) -> Response {
+    let residency_lower = req
+        .residency
+        .as_deref()
+        .unwrap_or("warm")
+        .trim()
+        .to_ascii_lowercase();
+    let pin_hot = match req.pin {
+        Some(p) => Some(p),
+        None => match residency_lower.as_str() {
+            "hot" => Some(true),
+            "warm" => Some(false),
+            _ => Some(false),
+        },
+    };
+    resolve_and_load_catalog_model(&st, &req.model, pin_hot, req.idle_unload_secs).await
+}
+
+async fn handle_models_residency(
+    State(st): State<AppState>,
+    Json(req): Json<ModelResidencyRequest>,
+) -> Response {
+    let mode = req.residency.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "cold" | "unload" => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if st.worker_tx.send(WorkerCmd::Unload(reply_tx)).is_err() {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": "gpu_worker_unavailable"})),
+                )
+                    .into_response();
+            }
+            match reply_rx.await {
+                Ok(rss) => Json(json!({
+                    "ok": true,
+                    "model_id": st.active_model_snapshot().model_id,
+                    "loaded": false,
+                    "pinned": false,
+                    "residency": "cold",
+                    "phys_footprint_bytes": rss,
+                }))
+                .into_response(),
+                Err(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": "unload_failed"})),
+                )
+                    .into_response(),
+            }
+        }
+        "hot" => {
+            let target = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| st.active_model_snapshot().model_id);
+            resolve_and_load_catalog_model(&st, &target, Some(true), req.idle_unload_secs).await
+        }
+        "warm" => {
+            let target = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| st.active_model_snapshot().model_id);
+            let idle = req.idle_unload_secs.or_else(|| {
+                let cur = st.effective_idle_unload_secs();
+                if cur > 0 { Some(cur) } else { Some(1800) }
+            });
+            resolve_and_load_catalog_model(&st, &target, Some(false), idle).await
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "invalid_residency",
+                "detail": "residency must be one of 'hot', 'warm', or 'cold'."
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_warmup(State(st): State<AppState>) -> Response {
@@ -5779,7 +6319,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         requests_served: AtomicU64::new(0),
         active_requests: AtomicUsize::new(0),
         max_batch,
-        idle_unload_secs: cfg.idle_unload_secs,
+        idle_unload_override_secs: AtomicU64::new(cfg.idle_unload_secs),
+        residency_pinned: AtomicBool::new(false),
         active_model_idx: AtomicUsize::new(0),
     });
 
@@ -5864,12 +6405,16 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             max_batch: alt_mb,
         });
     }
-    let models = Arc::new(models_vec);
+    let no_vision = cfg.no_vision;
+    let cfg_max_batch = cfg.max_batch;
+    let models = Arc::new(std::sync::RwLock::new(models_vec));
     let worker_tx = spawn_gpu_worker(cfg, models.clone(), metrics.clone());
 
     let state = AppState {
         model_id: model_id.clone(),
         models,
+        no_vision,
+        cfg_max_batch,
         chat_format,
         thinking_default,
         is_qwen_thinking_model,
@@ -5906,6 +6451,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         let app = Router::new()
             .route("/health", get(handle_health))
             .route("/v1/models", get(handle_models))
+            .route("/v1/models/catalog", get(handle_models_catalog))
+            .route("/v1/models/load", post(handle_models_load))
+            .route("/v1/models/residency", post(handle_models_residency))
             .route("/v1/warmup", post(handle_warmup))
             .route("/v1/unload", post(handle_unload))
             .route("/v1/chat/completions", post(handle_chat_completions))
@@ -9241,7 +9789,8 @@ mod models_api_tests {
             requests_served: AtomicU64::new(0),
             active_requests: AtomicUsize::new(0),
             max_batch: 2,
-            idle_unload_secs: 0,
+            idle_unload_override_secs: AtomicU64::new(0),
+            residency_pinned: AtomicBool::new(false),
             active_model_idx: AtomicUsize::new(0),
         };
         let mut cache: VecDeque<(Arc<StateSnapshot>, bool)> = VecDeque::new();

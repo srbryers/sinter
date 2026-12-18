@@ -3,6 +3,8 @@ mod abliterate;
 #[cfg(target_os = "macos")]
 mod bench;
 mod bench_cli;
+#[cfg(target_os = "macos")]
+mod catalog;
 mod compact;
 mod config;
 #[cfg(not(target_os = "macos"))]

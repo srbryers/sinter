@@ -79,7 +79,7 @@ fn default_lora_multiplier() -> f32 {
     1.0
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ImageGenRequest {
     pub prompt: String,
     #[serde(default)]
@@ -122,7 +122,7 @@ pub struct ImageGenRequest {
     pub model_override: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct VideoGenRequest {
     pub prompt: String,
     #[serde(default)]

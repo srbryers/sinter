@@ -28,6 +28,7 @@ mod gguf;
 #[cfg(target_os = "macos")]
 mod lora;
 mod media;
+mod recipes;
 #[cfg(target_os = "macos")]
 mod metal4;
 #[cfg(target_os = "macos")]

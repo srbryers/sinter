@@ -536,7 +536,7 @@ pub fn scan_local_catalog(
                         kind_tag
                     };
                     let is_loadable = probed_arch != "unknown";
-let architectures = if probed_arch != "unknown" {
+                    let architectures = if probed_arch != "unknown" {
                         vec![probed_arch]
                     } else {
                         vec![]
@@ -780,5 +780,36 @@ mod tests {
         let oversized_bytes = estimate_gpu_bytes(100 * 1024 * 1024 * 1024, "llm_mlx");
         assert!(small_bytes <= working_set_bytes);
         assert!(oversized_bytes > working_set_bytes);
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use crate::media::probe_sd_architecture;
+    use std::path::Path;
+
+    #[test]
+    fn probe_sd_architecture_detects_known_patterns() {
+        assert_eq!(probe_sd_architecture(Path::new("PonyRealism_v2.2_VAE.safetensors")), "sdxl");
+        assert_eq!(probe_sd_architecture(Path::new("Realistic_Vision_V5.1_Hyper_pruned.safetensors")), "unknown");
+        assert_eq!(probe_sd_architecture(Path::new("majicmix7.safetensors")), "unknown");
+        assert_eq!(probe_sd_architecture(Path::new("flux3-klein.safetensors")), "flux3_klein");
+        assert_eq!(probe_sd_architecture(Path::new("qwen-image-2.1.safetensors")), "qwen_image");
+        assert_eq!(probe_sd_architecture(Path::new("ltx-2.5.safetensors")), "ltx25");
+        assert_eq!(probe_sd_architecture(Path::new("wan2_2_i2v.safetensors")), "wan22");
+        assert_eq!(probe_sd_architecture(Path::new("wan2_1_i2v.safetensors")), "wan14b");
+        assert_eq!(probe_sd_architecture(Path::new("10eros_max.safetensors")), "minimax_h3");
+        assert_eq!(probe_sd_architecture(Path::new("unknown_model.safetensors")), "unknown");
+    }
+
+    #[test]
+    fn vault_sd_loadable_matches_known_arch() {
+        // Known architectures should be loadable
+        let known = probe_sd_architecture(Path::new("PonyRealism_v2.2_VAE.safetensors"));
+        assert_ne!(known, "unknown");
+        
+        // Unknown should not be loadable
+        let unknown = probe_sd_architecture(Path::new("mystery.safetensors"));
+        assert_eq!(unknown, "unknown");
     }
 }

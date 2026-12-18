@@ -31,6 +31,52 @@ pub struct MediaModelInfo {
     pub speed_hint: String,
     pub description: String,
     pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_size: Option<String>,
+    #[serde(default = "default_true")]
+    pub runnable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_components: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaLoraInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub architecture: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatible_with: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaCatalogSnapshot {
+    pub models: Vec<MediaModelInfo>,
+    pub loras: Vec<MediaLoraInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LoraRequest {
+    #[serde(default, alias = "name", alias = "id")]
+    pub path: String,
+    #[serde(default = "default_lora_multiplier", alias = "weight")]
+    pub multiplier: f32,
+    #[serde(default)]
+    pub is_high_noise: bool,
+}
+
+fn default_lora_multiplier() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +96,12 @@ pub struct ImageGenRequest {
     pub steps: Option<u32>,
     #[serde(default)]
     pub cfg_scale: Option<f32>,
+    #[serde(default, alias = "sample_method")]
+    pub sampler: Option<String>,
+    #[serde(default)]
+    pub scheduler: Option<String>,
+    #[serde(default)]
+    pub clip_skip: Option<i32>,
     #[serde(default)]
     pub seed: Option<i64>,
     #[serde(default)]
@@ -57,7 +109,15 @@ pub struct ImageGenRequest {
     #[serde(default)]
     pub response_format: Option<String>,
     #[serde(default)]
+    pub init_image: Option<String>,
+    #[serde(default)]
+    pub strength: Option<f32>,
+    #[serde(default)]
     pub ref_images: Option<Vec<String>>,
+    #[serde(default, alias = "lora")]
+    pub loras: Option<Vec<LoraRequest>>,
+    #[serde(default)]
+    pub force_lora_compat: bool,
     #[serde(default)]
     pub model_override: Option<Value>,
 }
@@ -81,6 +141,10 @@ pub struct VideoGenRequest {
     pub steps: Option<u32>,
     #[serde(default)]
     pub cfg_scale: Option<f32>,
+    #[serde(default, alias = "sample_method")]
+    pub sampler: Option<String>,
+    #[serde(default)]
+    pub scheduler: Option<String>,
     #[serde(default)]
     pub seed: Option<i64>,
     #[serde(default)]
@@ -89,6 +153,10 @@ pub struct VideoGenRequest {
     pub output_format: Option<String>,
     #[serde(default)]
     pub response_format: Option<String>,
+    #[serde(default, alias = "lora")]
+    pub loras: Option<Vec<LoraRequest>>,
+    #[serde(default)]
+    pub force_lora_compat: bool,
     #[serde(default)]
     pub model_override: Option<Value>,
 }
@@ -147,19 +215,230 @@ pub fn parse_size_str(size: &str) -> Result<(u32, u32), String> {
 }
 
 struct ImagePreset {
-    canonical_name: &'static str,
+    canonical_name: String,
+    architecture: String,
     model_block: Value,
+    default_width: u32,
+    default_height: u32,
     default_steps: u32,
     default_cfg: f32,
     default_method: &'static str,
     default_cache_mode: &'static str,
 }
 
+fn normalize_lookup_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sd/")
+        .unwrap_or(trimmed)
+        .strip_prefix("checkpoints/")
+        .or_else(|| trimmed.strip_prefix("sd/checkpoints/"))
+        .or_else(|| trimmed.strip_prefix("diffusion_models/"))
+        .or_else(|| trimmed.strip_prefix("sd/diffusion_models/"))
+        .or_else(|| trimmed.strip_prefix("loras/"))
+        .or_else(|| trimmed.strip_prefix("sd/loras/"))
+        .unwrap_or(trimmed);
+    let no_ext = stripped
+        .strip_suffix(".safetensors")
+        .or_else(|| stripped.strip_suffix(".gguf"))
+        .or_else(|| stripped.strip_suffix(".ckpt"))
+        .or_else(|| stripped.strip_suffix(".pt"))
+        .unwrap_or(stripped);
+    no_ext.to_ascii_lowercase()
+}
+
+/// Fast header-only probe (<1 ms, reads only safetensors JSON header up to 8 MiB,
+/// zero tensor weight I/O) to determine base diffusion architecture (`sdxl`, `sd15`,
+/// `wan14b`, `minimax_h3`, `flux3_klein`, `qwen_image`, `ltx25`, `kera2`, `dit_3072`).
+pub fn probe_sd_architecture(path: &Path) -> String {
+    let fname_lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if fname_lower.contains("flux3") || fname_lower.contains("flux-3") {
+        return "flux3_klein".to_string();
+    }
+    if fname_lower.contains("qwen_image") || fname_lower.contains("qwen-image") {
+        return "qwen_image".to_string();
+    }
+    if fname_lower.contains("ltx-2.5") || fname_lower.contains("ltx25") {
+        return "ltx25".to_string();
+    }
+
+    if fname_lower.ends_with(".safetensors") {
+        if let Ok(arch) = probe_safetensors_header_arch(path) {
+            if arch != "unknown" {
+                return arch;
+            }
+        }
+    }
+
+    if fname_lower.contains("wan2_2") || fname_lower.contains("wan2.2") || fname_lower.contains("wan22") {
+        return "wan22".to_string();
+    }
+    if fname_lower.contains("wan2_1") || fname_lower.contains("wan2.1") || fname_lower.contains("wan21") || fname_lower.starts_with("wan_") {
+        return "wan14b".to_string();
+    }
+    if fname_lower.contains("minimax") || fname_lower.contains("mmh3") || fname_lower.contains("10eros") {
+        return "minimax_h3".to_string();
+    }
+    if fname_lower.contains("sdxl") || fname_lower.contains("pony") {
+        return "sdxl".to_string();
+    }
+    if fname_lower.contains("sd15") || fname_lower.contains("sd1.5") {
+        return "sd15".to_string();
+    }
+    "unknown".to_string()
+}
+
+fn probe_safetensors_header_arch(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| format!("header length read failed: {e}"))?;
+    let hdr_len = u64::from_le_bytes(len_buf);
+    if hdr_len == 0 || hdr_len > 16 * 1024 * 1024 {
+        return Err("header length out of bounds".to_string());
+    }
+    let read_cap = (hdr_len as usize).min(8 * 1024 * 1024);
+    let mut hdr_buf = vec![0u8; read_cap];
+    file.read_exact(&mut hdr_buf)
+        .map_err(|e| format!("header read failed: {e}"))?;
+    let hdr: Value =
+        serde_json::from_slice(&hdr_buf).map_err(|e| format!("header json parse failed: {e}"))?;
+    let Some(obj) = hdr.as_object() else {
+        return Ok("unknown".to_string());
+    };
+
+    if let Some(meta) = obj.get("__metadata__").and_then(Value::as_object) {
+        let meta_joined: String = meta
+            .values()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if meta_joined.contains("minimax_h3") || meta_joined.contains("mid_m3") {
+            return Ok("minimax_h3".to_string());
+        }
+    }
+
+    let mut has_cond2 = false;
+    let mut has_cond1 = false;
+    let mut has_tb2 = false;
+    let mut has_db0_attn = false;
+    let mut has_wan_cross = false;
+    let mut has_minimax_qkv = false;
+    let mut has_kera_wk = false;
+    let mut has_dit_ffn_3072 = false;
+    let mut attn2_ctx_dim: Option<u64> = None;
+
+    for (k, v) in obj {
+        if k == "__metadata__" {
+            continue;
+        }
+        if k.contains("conditioner.embedders.1") || k.contains("lora_te2") {
+            has_cond2 = true;
+        }
+        if k.contains("cond_stage_model") || k.starts_with("lora_te_") {
+            has_cond1 = true;
+        }
+        if k.contains("transformer_blocks.2") || k.contains("transformer_blocks_2") {
+            has_tb2 = true;
+        }
+        if k.contains("down_blocks_0_attentions") || k.contains("down_blocks.0.attentions") {
+            has_db0_attn = true;
+        }
+        if k.contains("audio_patch_proj") || k.contains("attn.qkv_proj") || k.contains("attn_qkv_proj") {
+            has_minimax_qkv = true;
+        }
+        if k.contains("attn.wk.") || k.contains("attn_wk.") {
+            has_kera_wk = true;
+        }
+        if k.contains("proj_ffn_down") {
+            has_dit_ffn_3072 = true;
+        }
+        if (k.contains("cross_attn.k.") || k.contains("cross_attn_k."))
+            && shape_contains_dim(v, 5120)
+        {
+            has_wan_cross = true;
+        }
+        if attn2_ctx_dim.is_none()
+            && k.contains("attn2")
+            && k.contains("to_k")
+            && k.ends_with(".weight")
+        {
+            if let Some(shape) = v.get("shape").and_then(Value::as_array) {
+                if shape.len() == 2 {
+                    if let Some(dim) = shape[1].as_u64() {
+                        if dim == 2048 || dim == 768 || dim == 1024 {
+                            attn2_ctx_dim = Some(dim);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_wan_cross {
+        return Ok("wan14b".to_string());
+    }
+    if has_minimax_qkv {
+        return Ok("minimax_h3".to_string());
+    }
+    if has_cond2 || attn2_ctx_dim == Some(2048) || (has_tb2 && !has_db0_attn) {
+        return Ok("sdxl".to_string());
+    }
+    if has_cond1 || attn2_ctx_dim == Some(768) || has_db0_attn {
+        return Ok("sd15".to_string());
+    }
+    if has_kera_wk {
+        return Ok("kera2".to_string());
+    }
+    if has_dit_ffn_3072 {
+        return Ok("dit_3072".to_string());
+    }
+    Ok("unknown".to_string())
+}
+
+fn shape_contains_dim(v: &Value, expected: u64) -> bool {
+    v.get("shape")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().any(|d| d.as_u64() == Some(expected)))
+        .unwrap_or(false)
+}
+
+pub fn lora_compatible_architectures(lora_arch: &str) -> Vec<String> {
+    match lora_arch {
+        "sdxl" => vec!["sdxl".to_string()],
+        "sd15" => vec!["sd15".to_string()],
+        "wan14b" => vec!["wan14b".to_string(), "wan21".to_string(), "wan22".to_string()],
+        "minimax_h3" => vec!["minimax_h3".to_string()],
+        "flux3_klein" => vec!["flux3_klein".to_string()],
+        "qwen_image" => vec!["qwen_image".to_string()],
+        "ltx25" => vec!["ltx25".to_string()],
+        other if other != "unknown" => vec![other.to_string()],
+        _ => vec![],
+    }
+}
+
+pub fn is_lora_compatible_with_model(lora_arch: &str, model_arch: &str) -> bool {
+    if lora_arch == "unknown" || model_arch == "unknown" || model_arch == "custom" {
+        return true;
+    }
+    lora_compatible_architectures(lora_arch)
+        .iter()
+        .any(|a| a == model_arch)
+}
+
 fn resolve_image_preset(model_name: Option<&str>) -> Result<ImagePreset, String> {
     let key = model_name.unwrap_or("flux3-klein").trim().to_ascii_lowercase();
     match key.as_str() {
-        "" | "flux3" | "flux3-klein" | "flux-3-klein" | "flux3-image-klein" => Ok(ImagePreset {
-            canonical_name: "flux3-klein",
+        "" | "auto" | "flux3" | "flux3-klein" | "flux-3-klein" | "flux3-image-klein"
+        | "flux3-image-klein-q8_0" => Ok(ImagePreset {
+            canonical_name: "flux3-klein".to_string(),
+            architecture: "flux3_klein".to_string(),
             model_block: json!({
                 "recipe": "flux3-klein",
                 "models": {
@@ -168,13 +447,17 @@ fn resolve_image_preset(model_name: Option<&str>) -> Result<ImagePreset, String>
                     "vae": "vae/flux2_ae.safetensors"
                 }
             }),
+            default_width: 1024,
+            default_height: 1024,
             default_steps: 16,
             default_cfg: 1.0,
             default_method: "euler",
             default_cache_mode: "taylorseer",
         }),
-        "qwen-image-2.1" | "qwen-image-21" | "qwen-image" | "qwen2.1" => Ok(ImagePreset {
-            canonical_name: "qwen-image-2.1",
+        "qwen-image-2.1" | "qwen-image-21" | "qwen-image" | "qwen2.1"
+        | "qwen_image_2.1-q8_0" => Ok(ImagePreset {
+            canonical_name: "qwen-image-2.1".to_string(),
+            architecture: "qwen_image".to_string(),
             model_block: json!({
                 "recipe": "qwen-image-21",
                 "models": {
@@ -184,19 +467,115 @@ fn resolve_image_preset(model_name: Option<&str>) -> Result<ImagePreset, String>
                     "vae": "vae/qwen_image_2.1_vae_bf16.safetensors"
                 }
             }),
+            default_width: 1024,
+            default_height: 1024,
             default_steps: 20,
             default_cfg: 4.0,
             default_method: "euler",
             default_cache_mode: "taylorseer",
         }),
         other => Err(format!(
-            "Unsupported image model `{other}` (supported: `flux3-klein`, `qwen-image-2.1`, or pass `model_override`)"
+            "Unsupported image model `{other}` (not a built-in preset or runnable sd-server checkpoint)"
         )),
     }
 }
 
+fn resolve_image_checkpoint_from_files(
+    requested: &str,
+    files_val: &Value,
+) -> Option<Result<ImagePreset, String>> {
+    let want = normalize_lookup_key(requested);
+    let want_raw = requested.trim().to_ascii_lowercase();
+    let arr = files_val.get("files")?.as_array()?;
+
+    for entry in arr {
+        let category = entry.get("category").and_then(Value::as_str).unwrap_or("");
+        if category != "checkpoints" && category != "diffusion_models" {
+            continue;
+        }
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        let path_str = entry.get("path").and_then(Value::as_str).unwrap_or("");
+
+        let id_norm = normalize_lookup_key(id);
+        let name_norm = normalize_lookup_key(name);
+        if id.to_ascii_lowercase() != want_raw
+            && format!("sd/{id}").to_ascii_lowercase() != want_raw
+            && name.to_ascii_lowercase() != want_raw
+            && id_norm != want
+            && name_norm != want
+        {
+            continue;
+        }
+
+        let arch = probe_sd_architecture(Path::new(path_str));
+        let stem = name
+            .trim_end_matches(".safetensors")
+            .trim_end_matches(".gguf")
+            .trim_end_matches(".ckpt")
+            .to_string();
+
+        if arch == "flux3_klein" {
+            return Some(resolve_image_preset(Some("flux3-klein")));
+        }
+        if arch == "qwen_image" {
+            return Some(resolve_image_preset(Some("qwen-image-2.1")));
+        }
+
+        if category == "checkpoints" && arch == "sdxl" {
+            return Some(Ok(ImagePreset {
+                canonical_name: stem,
+                architecture: "sdxl".to_string(),
+                model_block: json!({
+                    "recipe": "sdxl-checkpoint",
+                    "models": {
+                        "model": id
+                    }
+                }),
+                default_width: 1024,
+                default_height: 1024,
+                default_steps: 20,
+                default_cfg: 5.0,
+                default_method: "euler",
+                default_cache_mode: "disabled",
+            }));
+        }
+
+        if category == "checkpoints" && arch == "sd15" {
+            return Some(Ok(ImagePreset {
+                canonical_name: stem,
+                architecture: "sd15".to_string(),
+                model_block: json!({
+                    "recipe": "sd1-checkpoint",
+                    "models": {
+                        "model": id
+                    }
+                }),
+                default_width: 512,
+                default_height: 512,
+                default_steps: 20,
+                default_cfg: 7.5,
+                default_method: "euler_a",
+                default_cache_mode: "disabled",
+            }));
+        }
+
+        if arch == "wan14b" || arch == "wan21" || arch == "wan22" || arch == "ltx25" {
+            return Some(Err(format!(
+                "Model `{stem}` ({arch}) is a video model — use `generate_video` instead of `generate_image`"
+            )));
+        }
+
+        return Some(Err(format!(
+            "Checkpoint `{stem}` (detected architecture `{arch}`) does not have an active sd-server image recipe yet. Runnable image models right now: flux3-klein, qwen-image-2.1, and any installed SDXL or SD 1.5 checkpoint."
+        )));
+    }
+    None
+}
+
 struct VideoPreset {
-    canonical_name: &'static str,
+    canonical_name: String,
+    architecture: String,
     model_block: Value,
     default_width: u32,
     default_height: u32,
@@ -209,8 +588,10 @@ struct VideoPreset {
 fn resolve_video_preset(model_name: Option<&str>) -> Result<VideoPreset, String> {
     let key = model_name.unwrap_or("ltx-2.5").trim().to_ascii_lowercase();
     match key.as_str() {
-        "" | "ltx-2.5" | "ltx25" | "ltx25-distilled" | "ltx-2.5-distilled" => Ok(VideoPreset {
-            canonical_name: "ltx-2.5",
+        "" | "auto" | "ltx-2.5" | "ltx25" | "ltx25-distilled" | "ltx-2.5-distilled"
+        | "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot" => Ok(VideoPreset {
+            canonical_name: "ltx-2.5".to_string(),
+            architecture: "ltx25".to_string(),
             model_block: json!({
                 "recipe": "ltx25-dev",
                 "models": {
@@ -228,9 +609,115 @@ fn resolve_video_preset(model_name: Option<&str>) -> Result<VideoPreset, String>
             default_cfg: 1.0,
         }),
         other => Err(format!(
-            "Unsupported video model `{other}` (supported: `ltx-2.5`, or pass `model_override`)"
+            "Unsupported video model `{other}` (supported: `ltx-2.5`, Wan 2.1/2.2 when companion files are installed, or pass `model_override`)"
         )),
     }
+}
+
+fn find_sd_file_id(files_val: &Value, category: &str, needle: &str) -> Option<String> {
+    let needle_lower = needle.to_ascii_lowercase();
+    files_val
+        .get("files")?
+        .as_array()?
+        .iter()
+        .find_map(|entry| {
+            let cat = entry.get("category").and_then(Value::as_str)?;
+            let id = entry.get("id").and_then(Value::as_str)?;
+            if cat == category && id.to_ascii_lowercase().contains(&needle_lower) {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        })
+}
+
+fn resolve_video_checkpoint_from_files(
+    requested: &str,
+    files_val: &Value,
+) -> Option<Result<VideoPreset, String>> {
+    let want = normalize_lookup_key(requested);
+    let want_raw = requested.trim().to_ascii_lowercase();
+    let arr = files_val.get("files")?.as_array()?;
+
+    for entry in arr {
+        let category = entry.get("category").and_then(Value::as_str).unwrap_or("");
+        if category != "checkpoints" && category != "diffusion_models" {
+            continue;
+        }
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        let path_str = entry.get("path").and_then(Value::as_str).unwrap_or("");
+
+        let id_norm = normalize_lookup_key(id);
+        let name_norm = normalize_lookup_key(name);
+        if id.to_ascii_lowercase() != want_raw
+            && format!("sd/{id}").to_ascii_lowercase() != want_raw
+            && name.to_ascii_lowercase() != want_raw
+            && id_norm != want
+            && name_norm != want
+        {
+            continue;
+        }
+
+        let arch = probe_sd_architecture(Path::new(path_str));
+        let stem = name
+            .trim_end_matches(".safetensors")
+            .trim_end_matches(".gguf")
+            .trim_end_matches(".ckpt")
+            .to_string();
+
+        if arch == "ltx25" {
+            return Some(resolve_video_preset(Some("ltx-2.5")));
+        }
+
+        if arch == "wan14b" || arch == "wan21" || arch == "wan22" {
+            let mut missing: Vec<String> = Vec::new();
+            if category != "diffusion_models" {
+                missing.push(format!("move `{name}` into `diffusion_models/`"));
+            }
+            let t5 = find_sd_file_id(files_val, "text_encoders", "umt5")
+                .or_else(|| find_sd_file_id(files_val, "text_encoders", "t5xxl"));
+            if t5.is_none() {
+                missing.push("UMT5-XXL text encoder in `text_encoders/`".to_string());
+            }
+            let wan_vae = find_sd_file_id(files_val, "vae", "wan");
+            if wan_vae.is_none() {
+                missing.push("Wan 2.1 VAE in `vae/`".to_string());
+            }
+            if !missing.is_empty() {
+                return Some(Err(format!(
+                    "Wan video model `{stem}` is installed on disk, but cannot run in sd-server yet — missing: {}",
+                    missing.join("; ")
+                )));
+            }
+            let mut models = json!({
+                "diffusion_model": id,
+                "t5xxl": t5.unwrap_or_default(),
+            });
+            if let Some(v) = wan_vae {
+                models["vae"] = Value::String(v);
+            }
+            return Some(Ok(VideoPreset {
+                canonical_name: stem,
+                architecture: arch,
+                model_block: json!({
+                    "recipe": "wan21-i2v",
+                    "models": models
+                }),
+                default_width: 832,
+                default_height: 480,
+                default_frames: 33,
+                default_fps: 16,
+                default_steps: 20,
+                default_cfg: 5.0,
+            }));
+        }
+
+        return Some(Err(format!(
+            "Model `{stem}` (architecture `{arch}`) is not a runnable video recipe in sd-server yet (use `ltx-2.5` or pass `model_override`)."
+        )));
+    }
+    None
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -419,47 +906,206 @@ async fn poll_sdcpp_job(base_url: &str, job_id: &str, max_wait_secs: u64) -> Res
     }
 }
 
+async fn fetch_sd_model_files(cfg: &MediaBackendConfig, refresh_first: bool) -> Result<Value, String> {
+    if refresh_first {
+        let _ = http_json_request(&cfg.base_url, "POST", "/sdcpp/v1/models/refresh", None, 10).await;
+    }
+    let (st, val) = http_json_request(&cfg.base_url, "GET", "/sdcpp/v1/model-files", None, 10).await?;
+    if st != 200 {
+        return Err(format!("sd-server /sdcpp/v1/model-files failed with HTTP {st}: {val}"));
+    }
+    Ok(val)
+}
+
+async fn fetch_sd_loras(cfg: &MediaBackendConfig) -> Result<Value, String> {
+    let (st, val) = http_json_request(&cfg.base_url, "GET", "/sdapi/v1/loras", None, 10).await?;
+    if st != 200 {
+        return Err(format!("sd-server /sdapi/v1/loras failed with HTTP {st}: {val}"));
+    }
+    Ok(val)
+}
+
+fn resolve_loras_from_catalog(
+    requested: &[LoraRequest],
+    model_arch: &str,
+    force_compat: bool,
+    catalog_loras: &[MediaLoraInfo],
+) -> Result<Vec<Value>, String> {
+    let mut resolved = Vec::with_capacity(requested.len());
+    for req_lora in requested {
+        let raw = req_lora.path.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let want_raw = raw.to_ascii_lowercase();
+        let want_norm = normalize_lookup_key(raw);
+
+        let Some(matched) = catalog_loras.iter().find(|l| {
+            l.path.to_ascii_lowercase() == want_raw
+                || l.name.to_ascii_lowercase() == want_raw
+                || l.id.to_ascii_lowercase() == want_raw
+                || format!("loras/{}", l.path).to_ascii_lowercase() == want_raw
+                || format!("sd/loras/{}", l.path).to_ascii_lowercase() == want_raw
+                || normalize_lookup_key(&l.path) == want_norm
+                || normalize_lookup_key(&l.name) == want_norm
+        }) else {
+            let available: Vec<String> = catalog_loras
+                .iter()
+                .map(|l| format!("{} ({})", l.id, l.architecture))
+                .collect();
+            return Err(format!(
+                "LoRA `{raw}` not found in sd-server. Installed LoRAs: {}",
+                if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                }
+            ));
+        };
+
+        if !force_compat && !is_lora_compatible_with_model(&matched.architecture, model_arch) {
+            let compat: Vec<String> = catalog_loras
+                .iter()
+                .filter(|l| is_lora_compatible_with_model(&l.architecture, model_arch))
+                .map(|l| l.id.clone())
+                .collect();
+            return Err(format!(
+                "LoRA `{}` is built for `{}` and is incompatible with `{}` target model. Compatible LoRAs for `{}`: {}",
+                matched.id,
+                matched.architecture,
+                model_arch,
+                model_arch,
+                if compat.is_empty() {
+                    "none installed".to_string()
+                } else {
+                    compat.join(", ")
+                }
+            ));
+        }
+
+        let mult = if req_lora.multiplier.is_finite() {
+            req_lora.multiplier.clamp(-5.0, 5.0)
+        } else {
+            1.0
+        };
+        resolved.push(json!({
+            "path": matched.path,
+            "multiplier": mult,
+            "is_high_noise": req_lora.is_high_noise
+        }));
+    }
+    Ok(resolved)
+}
+
 pub async fn run_image_generation(
     cfg: &MediaBackendConfig,
     req: ImageGenRequest,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
+    let mut cached_files: Option<Value> = None;
+
+    let preset = if let Some(ov) = req.model_override {
+        ImagePreset {
+            canonical_name: req.model.clone().unwrap_or_else(|| "custom".to_string()),
+            architecture: "custom".to_string(),
+            model_block: ov,
+            default_width: 1024,
+            default_height: 1024,
+            default_steps: 16,
+            default_cfg: 1.0,
+            default_method: "euler",
+            default_cache_mode: "disabled",
+        }
+    } else {
+        match resolve_image_preset(req.model.as_deref()) {
+            Ok(p) => p,
+            Err(preset_err) => {
+                let requested = req.model.as_deref().unwrap_or("").trim();
+                if requested.is_empty() {
+                    return Err(preset_err);
+                }
+                let mut files = fetch_sd_model_files(cfg, false).await?;
+                let first_try = resolve_image_checkpoint_from_files(requested, &files);
+                let resolved = match first_try {
+                    Some(res) => res,
+                    None => {
+                        files = fetch_sd_model_files(cfg, true).await?;
+                        resolve_image_checkpoint_from_files(requested, &files)
+                            .unwrap_or_else(|| Err(preset_err))
+                    }
+                };
+                cached_files = Some(files);
+                resolved?
+            }
+        }
+    };
+
     let (width, height) = match (req.width, req.height, req.size.as_deref()) {
         (Some(w), Some(h), _) => (w, h),
         (_, _, Some(sz)) => parse_size_str(sz)?,
         (Some(w), None, None) => (w, w),
         (None, Some(h), None) => (h, h),
-        (None, None, None) => (1024, 1024),
+        (None, None, None) => (preset.default_width, preset.default_height),
     };
 
-    let (model_name, model_block, default_steps, default_cfg, default_method, default_cache) =
-        if let Some(ov) = req.model_override {
-            (
-                req.model.clone().unwrap_or_else(|| "custom".to_string()),
-                ov,
-                16u32,
-                1.0f32,
-                "euler",
-                "disabled",
-            )
-        } else {
-            let p = resolve_image_preset(req.model.as_deref())?;
-            (
-                p.canonical_name.to_string(),
-                p.model_block,
-                p.default_steps,
-                p.default_cfg,
-                p.default_method,
-                p.default_cache_mode,
-            )
-        };
-
-    let steps = req.steps.unwrap_or(default_steps);
-    let cfg_scale = req.cfg_scale.unwrap_or(default_cfg);
+    let steps = req.steps.unwrap_or(preset.default_steps);
+    let cfg_scale = req.cfg_scale.unwrap_or(preset.default_cfg);
+    let method = req
+        .sampler
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(preset.default_method);
     let seed = req.seed.unwrap_or(-1);
     let cache_mode = req
         .cache_mode
-        .unwrap_or_else(|| default_cache.to_string());
+        .unwrap_or_else(|| preset.default_cache_mode.to_string());
+
+    let resolved_loras = if let Some(ref req_loras) = req.loras {
+        if req_loras.is_empty() {
+            Vec::new()
+        } else {
+            let files_val = match cached_files {
+                Some(ref v) => Some(v.clone()),
+                None => fetch_sd_model_files(cfg, false).await.ok(),
+            };
+            let loras_val = fetch_sd_loras(cfg).await.ok();
+            let catalog_loras = media_loras_from_sd(files_val.as_ref(), loras_val.as_ref());
+            match resolve_loras_from_catalog(
+                req_loras,
+                &preset.architecture,
+                req.force_lora_compat,
+                &catalog_loras,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    let refreshed_files = fetch_sd_model_files(cfg, true).await.ok();
+                    let refreshed_loras = fetch_sd_loras(cfg).await.ok();
+                    let refreshed_catalog =
+                        media_loras_from_sd(refreshed_files.as_ref(), refreshed_loras.as_ref());
+                    resolve_loras_from_catalog(
+                        req_loras,
+                        &preset.architecture,
+                        req.force_lora_compat,
+                        &refreshed_catalog,
+                    )?
+                }
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut sample_params = json!({
+        "sample_method": method,
+        "sample_steps": steps,
+        "guidance": {
+            "txt_cfg": cfg_scale
+        }
+    });
+    if let Some(sched) = req.scheduler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sample_params["scheduler"] = Value::String(sched.to_string());
+    }
 
     let mut payload = json!({
         "prompt": req.prompt,
@@ -468,18 +1114,30 @@ pub async fn run_image_generation(
         "height": height,
         "seed": seed,
         "batch_count": 1,
-        "model": model_block,
-        "sample_params": {
-            "sample_method": default_method,
-            "sample_steps": steps,
-            "guidance": {
-                "txt_cfg": cfg_scale
-            }
-        },
+        "model": preset.model_block,
+        "sample_params": sample_params,
         "cache_mode": cache_mode,
         "output_format": "png",
         "preview": "none"
     });
+    if !resolved_loras.is_empty() {
+        payload["lora"] = Value::Array(resolved_loras.clone());
+    }
+    if let Some(cs) = req.clip_skip {
+        if (1..=12).contains(&cs) {
+            payload["clip_skip"] = json!(cs);
+        }
+    }
+    if let Some(init) = req.init_image {
+        if !init.trim().is_empty() {
+            payload["init_image"] = Value::String(init);
+            if let Some(str_val) = req.strength {
+                if str_val.is_finite() && str_val > 0.0 && str_val <= 1.0 {
+                    payload["strength"] = json!(str_val);
+                }
+            }
+        }
+    }
     if let Some(refs) = req.ref_images {
         if !refs.is_empty() {
             payload["ref_images"] = json!(refs);
@@ -508,6 +1166,7 @@ pub async fn run_image_generation(
         .map_err(|e| format!("Failed decoding PNG base64 from job `{job_id}`: {e}"))?;
 
     let ts = unix_ms_now();
+    let model_name = preset.canonical_name;
     let safe_model: String = model_name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
@@ -530,6 +1189,8 @@ pub async fn run_image_generation(
     Ok(json!({
         "created": (ts / 1000) as u64,
         "model": model_name,
+        "architecture": preset.architecture,
+        "loras": resolved_loras,
         "job_id": job_id,
         "timing_ms": t0.elapsed().as_millis() as u64,
         "data": [item]
@@ -541,43 +1202,107 @@ pub async fn run_video_generation(
     req: VideoGenRequest,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let (model_name, model_block, dw, dh, df, dfps, dsteps, dcfg) =
-        if let Some(ov) = req.model_override {
-            (
-                req.model.clone().unwrap_or_else(|| "custom".to_string()),
-                ov,
-                768u32,
-                512u32,
-                49u32,
-                24u32,
-                8u32,
-                1.0f32,
-            )
-        } else {
-            let p = resolve_video_preset(req.model.as_deref())?;
-            (
-                p.canonical_name.to_string(),
-                p.model_block,
-                p.default_width,
-                p.default_height,
-                p.default_frames,
-                p.default_fps,
-                p.default_steps,
-                p.default_cfg,
-            )
-        };
+    let mut cached_files: Option<Value> = None;
 
-    let width = req.width.unwrap_or(dw);
-    let height = req.height.unwrap_or(dh);
-    let frames = req.frames.unwrap_or(df);
-    let fps = req.fps.unwrap_or(dfps);
-    let steps = req.steps.unwrap_or(dsteps);
-    let cfg_scale = req.cfg_scale.unwrap_or(dcfg);
+    let preset = if let Some(ov) = req.model_override {
+        VideoPreset {
+            canonical_name: req.model.clone().unwrap_or_else(|| "custom".to_string()),
+            architecture: "custom".to_string(),
+            model_block: ov,
+            default_width: 768,
+            default_height: 512,
+            default_frames: 49,
+            default_fps: 24,
+            default_steps: 8,
+            default_cfg: 1.0,
+        }
+    } else {
+        match resolve_video_preset(req.model.as_deref()) {
+            Ok(p) => p,
+            Err(preset_err) => {
+                let requested = req.model.as_deref().unwrap_or("").trim();
+                if requested.is_empty() {
+                    return Err(preset_err);
+                }
+                let mut files = fetch_sd_model_files(cfg, false).await?;
+                let first_try = resolve_video_checkpoint_from_files(requested, &files);
+                let resolved = match first_try {
+                    Some(res) => res,
+                    None => {
+                        files = fetch_sd_model_files(cfg, true).await?;
+                        resolve_video_checkpoint_from_files(requested, &files)
+                            .unwrap_or_else(|| Err(preset_err))
+                    }
+                };
+                cached_files = Some(files);
+                resolved?
+            }
+        }
+    };
+
+    let width = req.width.unwrap_or(preset.default_width);
+    let height = req.height.unwrap_or(preset.default_height);
+    let frames = req.frames.unwrap_or(preset.default_frames);
+    let fps = req.fps.unwrap_or(preset.default_fps);
+    let steps = req.steps.unwrap_or(preset.default_steps);
+    let cfg_scale = req.cfg_scale.unwrap_or(preset.default_cfg);
+    let method = req
+        .sampler
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("euler");
     let seed = req.seed.unwrap_or(-1);
     let out_fmt = req
         .output_format
         .unwrap_or_else(|| "avi".to_string())
         .to_ascii_lowercase();
+
+    let resolved_loras = if let Some(ref req_loras) = req.loras {
+        if req_loras.is_empty() {
+            Vec::new()
+        } else {
+            let files_val = match cached_files {
+                Some(ref v) => Some(v.clone()),
+                None => fetch_sd_model_files(cfg, false).await.ok(),
+            };
+            let loras_val = fetch_sd_loras(cfg).await.ok();
+            let catalog_loras = media_loras_from_sd(files_val.as_ref(), loras_val.as_ref());
+            match resolve_loras_from_catalog(
+                req_loras,
+                &preset.architecture,
+                req.force_lora_compat,
+                &catalog_loras,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    let refreshed_files = fetch_sd_model_files(cfg, true).await.ok();
+                    let refreshed_loras = fetch_sd_loras(cfg).await.ok();
+                    let refreshed_catalog =
+                        media_loras_from_sd(refreshed_files.as_ref(), refreshed_loras.as_ref());
+                    resolve_loras_from_catalog(
+                        req_loras,
+                        &preset.architecture,
+                        req.force_lora_compat,
+                        &refreshed_catalog,
+                    )?
+                }
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut sample_params = json!({
+        "sample_method": method,
+        "sample_steps": steps,
+        "guidance": {
+            "txt_cfg": cfg_scale
+        }
+    });
+    if let Some(sched) = req.scheduler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sample_params["scheduler"] = Value::String(sched.to_string());
+    }
 
     let mut payload = json!({
         "prompt": req.prompt,
@@ -587,17 +1312,14 @@ pub async fn run_video_generation(
         "video_frames": frames,
         "fps": fps,
         "seed": seed,
-        "model": model_block,
-        "sample_params": {
-            "sample_method": "euler",
-            "sample_steps": steps,
-            "guidance": {
-                "txt_cfg": cfg_scale
-            }
-        },
+        "model": preset.model_block,
+        "sample_params": sample_params,
         "output_format": out_fmt,
         "preview": "none"
     });
+    if !resolved_loras.is_empty() {
+        payload["lora"] = Value::Array(resolved_loras.clone());
+    }
     if let Some(init) = req.init_image {
         payload["init_image"] = Value::String(init);
     }
@@ -637,6 +1359,7 @@ pub async fn run_video_generation(
         .unwrap_or(frames as u64);
 
     let ts = unix_ms_now();
+    let model_name = preset.canonical_name;
     let safe_model: String = model_name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
@@ -662,6 +1385,8 @@ pub async fn run_video_generation(
     Ok(json!({
         "created": (ts / 1000) as u64,
         "model": model_name,
+        "architecture": preset.architecture,
+        "loras": resolved_loras,
         "job_id": job_id,
         "timing_ms": t0.elapsed().as_millis() as u64,
         "data": [item]
@@ -709,6 +1434,11 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
             speed_hint: "~20-30s".to_string(),
             description: "Fast photoreal & stylized images (Q8 + TaylorSeer)".to_string(),
             installed: has_file("flux3-image-klein"),
+            architecture: Some("flux3_klein".to_string()),
+            recipe: Some("flux3-klein".to_string()),
+            default_size: Some("1024x1024".to_string()),
+            runnable: has_file("flux3-image-klein"),
+            missing_components: Vec::new(),
         },
         MediaModelInfo {
             id: "qwen-image-2.1".to_string(),
@@ -717,6 +1447,11 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
             speed_hint: "~3 min".to_string(),
             description: "High-precision typography, posters & dense layouts (Q8)".to_string(),
             installed: has_file("qwen_image_2.1"),
+            architecture: Some("qwen_image".to_string()),
+            recipe: Some("qwen-image-21".to_string()),
+            default_size: Some("1024x1024".to_string()),
+            runnable: has_file("qwen_image_2.1"),
+            missing_components: Vec::new(),
         },
         MediaModelInfo {
             id: "ltx-2.5".to_string(),
@@ -725,17 +1460,32 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
             speed_hint: "~1-2 min".to_string(),
             description: "24fps video with synchronized 48kHz stereo audio (INT8)".to_string(),
             installed: has_file("ltx-2.5"),
+            architecture: Some("ltx25".to_string()),
+            recipe: Some("ltx25-dev".to_string()),
+            default_size: Some("768x512".to_string()),
+            runnable: has_file("ltx-2.5"),
+            missing_components: Vec::new(),
         },
     ];
 
-    // Surface any additional diffusion_models dropped into sd-server's model directory.
+    let has_t5 = files_val
+        .and_then(|v| {
+            find_sd_file_id(v, "text_encoders", "umt5")
+                .or_else(|| find_sd_file_id(v, "text_encoders", "t5xxl"))
+        })
+        .is_some();
+    let has_wan_vae = files_val
+        .and_then(|v| find_sd_file_id(v, "vae", "wan"))
+        .is_some();
+
+    // Surface all additional checkpoints and diffusion_models discovered by sd-server.
     if let Some(arr) = files_val
         .and_then(|v| v.get("files"))
         .and_then(|v| v.as_array())
     {
         for entry in arr {
             let category = entry.get("category").and_then(|v| v.as_str()).unwrap_or("");
-            if category != "diffusion_models" {
+            if category != "diffusion_models" && category != "checkpoints" {
                 continue;
             }
             let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
@@ -750,19 +1500,96 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
             }
             let stem = name
                 .trim_end_matches(".gguf")
-                .trim_end_matches(".safetensors");
-            let kind = if lower.contains("video") || lower.contains("wan") || lower.contains("ltx") {
-                "video"
-            } else {
-                "image"
-            };
+                .trim_end_matches(".safetensors")
+                .trim_end_matches(".ckpt");
+            let path_str = entry.get("path").and_then(Value::as_str).unwrap_or("");
+            let arch = probe_sd_architecture(Path::new(path_str));
+
+            let (kind, recipe, default_size, speed_hint, description, runnable, missing) =
+                match arch.as_str() {
+                    "sdxl" if category == "checkpoints" => (
+                        "image",
+                        Some("sdxl-checkpoint".to_string()),
+                        Some("1024x1024".to_string()),
+                        "~15-25s",
+                        format!("SDXL checkpoint ({name}) — supports SDXL LoRAs"),
+                        true,
+                        Vec::new(),
+                    ),
+                    "sd15" if category == "checkpoints" => (
+                        "image",
+                        Some("sd1-checkpoint".to_string()),
+                        Some("512x512".to_string()),
+                        "~5-10s",
+                        format!("SD 1.5 checkpoint ({name}) — supports SD 1.5 LoRAs"),
+                        true,
+                        Vec::new(),
+                    ),
+                    "wan14b" | "wan21" | "wan22" => {
+                        let mut m = Vec::new();
+                        if category != "diffusion_models" {
+                            m.push(format!("move `{name}` into diffusion_models/"));
+                        }
+                        if !has_t5 {
+                            m.push("UMT5-XXL text encoder in text_encoders/".to_string());
+                        }
+                        if !has_wan_vae {
+                            m.push("Wan 2.1 VAE in vae/".to_string());
+                        }
+                        let ok = m.is_empty();
+                        (
+                            "video",
+                            Some("wan21-i2v".to_string()),
+                            Some("832x480".to_string()),
+                            "~2-4 min",
+                            if ok {
+                                format!("Wan video model ({name}) — supports Wan 14B LoRAs")
+                            } else {
+                                format!("Wan video model ({name}) — missing companion files")
+                            },
+                            ok,
+                            m,
+                        )
+                    }
+                    "minimax_h3" => (
+                        "video",
+                        None,
+                        None,
+                        "unsupported",
+                        format!("Minimax H3 checkpoint ({name}) — no sd-server recipe yet"),
+                        false,
+                        vec!["sd-server recipe for Minimax H3".to_string()],
+                    ),
+                    _ => {
+                        let k = if lower.contains("video") || lower.contains("wan") || lower.contains("ltx") {
+                            "video"
+                        } else {
+                            "image"
+                        };
+                        (
+                            k,
+                            None,
+                            None,
+                            "local",
+                            format!("Installed in sd-server ({name})"),
+                            false,
+                            vec!["unknown sd-server recipe".to_string()],
+                        )
+                    }
+                };
+
             models.push(MediaModelInfo {
                 id: stem.to_string(),
                 label: stem.to_string(),
                 kind: kind.to_string(),
-                speed_hint: "local".to_string(),
-                description: format!("Installed in sd-server ({name})"),
+                speed_hint: speed_hint.to_string(),
+                description,
                 installed: true,
+                architecture: Some(arch),
+                recipe,
+                default_size,
+                runnable,
+                missing_components: missing,
             });
         }
     }
@@ -770,16 +1597,135 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
     models
 }
 
-pub async fn discover_media_models(cfg: &MediaBackendConfig) -> Vec<MediaModelInfo> {
-    match http_json_request(&cfg.base_url, "GET", "/sdcpp/v1/model-files", None, 1).await {
-        Ok((200, val)) => media_models_from_sd_files(Some(&val)),
-        _ => media_models_from_sd_files(None),
+pub fn media_loras_from_sd(
+    files_val: Option<&Value>,
+    loras_val: Option<&Value>,
+) -> Vec<MediaLoraInfo> {
+    let mut path_lookup: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(arr) = files_val
+        .and_then(|v| v.get("files"))
+        .and_then(Value::as_array)
+    {
+        for entry in arr {
+            if entry.get("category").and_then(Value::as_str) != Some("loras") {
+                continue;
+            }
+            if let (Some(name), Some(full_path)) = (
+                entry.get("name").and_then(Value::as_str),
+                entry.get("path").and_then(Value::as_str),
+            ) {
+                path_lookup.insert(name.to_ascii_lowercase(), full_path.to_string());
+            }
+        }
     }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(arr) = loras_val.and_then(Value::as_array) {
+        for entry in arr {
+            let Some(rel_path) = entry.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(rel_path)
+                .to_string();
+            let id = normalize_lookup_key(rel_path);
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let fname_key = Path::new(rel_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| rel_path.to_ascii_lowercase());
+            let disk_path = path_lookup.get(&fname_key);
+            let (arch, size_bytes) = if let Some(dp) = disk_path {
+                let p = Path::new(dp);
+                let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                (probe_sd_architecture(p), sz)
+            } else {
+                (probe_sd_architecture(Path::new(rel_path)), 0)
+            };
+            let compatible_with = lora_compatible_architectures(&arch);
+            out.push(MediaLoraInfo {
+                id: name.clone(),
+                name,
+                path: rel_path.to_string(),
+                architecture: arch,
+                compatible_with,
+                size_bytes,
+            });
+        }
+    } else if let Some(arr) = files_val
+        .and_then(|v| v.get("files"))
+        .and_then(Value::as_array)
+    {
+        for entry in arr {
+            if entry.get("category").and_then(Value::as_str) != Some("loras") {
+                continue;
+            }
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let stem = name
+                .trim_end_matches(".safetensors")
+                .trim_end_matches(".gguf")
+                .to_string();
+            if !seen.insert(stem.to_ascii_lowercase()) {
+                continue;
+            }
+            let full_path = entry.get("path").and_then(Value::as_str).unwrap_or(name);
+            let p = Path::new(full_path);
+            let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let arch = probe_sd_architecture(p);
+            let compatible_with = lora_compatible_architectures(&arch);
+            out.push(MediaLoraInfo {
+                id: stem.clone(),
+                name: stem,
+                path: name.to_string(),
+                architecture: arch,
+                compatible_with,
+                size_bytes: sz,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    out
+}
+
+pub async fn discover_media_catalog(cfg: &MediaBackendConfig) -> MediaCatalogSnapshot {
+    // Refresh sd-server's directory index (fast ~5ms scan, cached for 10s by server.rs)
+    // so newly added checkpoints and LoRAs appear automatically without restarting sd-server.
+    let _ = http_json_request(&cfg.base_url, "POST", "/sdcpp/v1/models/refresh", None, 2).await;
+    let files_val = match http_json_request(&cfg.base_url, "GET", "/sdcpp/v1/model-files", None, 2).await {
+        Ok((200, val)) => Some(val),
+        _ => None,
+    };
+    let loras_val = match http_json_request(&cfg.base_url, "GET", "/sdapi/v1/loras", None, 2).await {
+        Ok((200, val)) => Some(val),
+        _ => None,
+    };
+    let models = media_models_from_sd_files(files_val.as_ref());
+    let loras = media_loras_from_sd(files_val.as_ref(), loras_val.as_ref());
+    MediaCatalogSnapshot { models, loras }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_fake_safetensors(dir: &Path, name: &str, header: &Value) -> PathBuf {
+        let p = dir.join(name);
+        let bytes = serde_json::to_vec(header).expect("json");
+        let mut raw = Vec::with_capacity(8 + bytes.len());
+        raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&bytes);
+        fs::write(&p, raw).expect("write fake safetensors");
+        p
+    }
 
     #[test]
     fn test_parse_http_url_and_size() {
@@ -809,6 +1755,94 @@ mod tests {
 
         let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(chunked).expect("chunked"), b"hello world");
+    }
+
+    #[test]
+    fn test_safetensors_arch_detection_and_dynamic_checkpoint_resolution() {
+        let dir = std::env::temp_dir().join(format!("sinter-arch-test-{}", unix_ms_now()));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let sdxl_ckpt = write_fake_safetensors(
+            &dir,
+            "CustomRealism.safetensors",
+            &json!({
+                "conditioner.embedders.1.model.transformer.weight": {"dtype": "F16", "shape": [1280, 1280], "data_offsets": [0, 0]},
+                "model.diffusion_model.input_blocks.4.1.transformer_blocks.0.attn2.to_k.weight": {"dtype": "F16", "shape": [640, 2048], "data_offsets": [0, 0]}
+            }),
+        );
+        let sd15_ckpt = write_fake_safetensors(
+            &dir,
+            "FilmV7.safetensors",
+            &json!({
+                "cond_stage_model.transformer.text_model.embeddings.position_ids": {"dtype": "I64", "shape": [1, 77], "data_offsets": [0, 0]},
+                "model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn2.to_k.weight": {"dtype": "F16", "shape": [320, 768], "data_offsets": [0, 0]}
+            }),
+        );
+        let sdxl_lora = write_fake_safetensors(
+            &dir,
+            "detail_slider.safetensors",
+            &json!({
+                "lora_unet_down_blocks_2_attentions_0_transformer_blocks_2_attn1_to_k.lora_down.weight": {"dtype": "F16", "shape": [4, 1280], "data_offsets": [0, 0]}
+            }),
+        );
+        let wan_lora = write_fake_safetensors(
+            &dir,
+            "camera_pan.safetensors",
+            &json!({
+                "diffusion_model.blocks.0.cross_attn.k.lora_A.weight": {"dtype": "F16", "shape": [32, 5120], "data_offsets": [0, 0]}
+            }),
+        );
+
+        assert_eq!(probe_sd_architecture(&sdxl_ckpt), "sdxl");
+        assert_eq!(probe_sd_architecture(&sd15_ckpt), "sd15");
+        assert_eq!(probe_sd_architecture(&sdxl_lora), "sdxl");
+        assert_eq!(probe_sd_architecture(&wan_lora), "wan14b");
+
+        let files_val = json!({
+            "files": [
+                {"category": "checkpoints", "id": "checkpoints/CustomRealism.safetensors", "name": "CustomRealism.safetensors", "path": sdxl_ckpt.display().to_string()},
+                {"category": "checkpoints", "id": "checkpoints/FilmV7.safetensors", "name": "FilmV7.safetensors", "path": sd15_ckpt.display().to_string()},
+                {"category": "loras", "id": "loras/detail_slider.safetensors", "name": "detail_slider.safetensors", "path": sdxl_lora.display().to_string()},
+                {"category": "loras", "id": "loras/camera_pan.safetensors", "name": "camera_pan.safetensors", "path": wan_lora.display().to_string()}
+            ]
+        });
+
+        let resolved_sdxl = resolve_image_checkpoint_from_files("CustomRealism", &files_val)
+            .expect("matched")
+            .expect("ok sdxl");
+        assert_eq!(resolved_sdxl.architecture, "sdxl");
+        assert_eq!(resolved_sdxl.model_block["recipe"], "sdxl-checkpoint");
+        assert_eq!(resolved_sdxl.default_width, 1024);
+
+        let resolved_sd15 = resolve_image_checkpoint_from_files("sd/checkpoints/FilmV7.safetensors", &files_val)
+            .expect("matched")
+            .expect("ok sd15");
+        assert_eq!(resolved_sd15.architecture, "sd15");
+        assert_eq!(resolved_sd15.model_block["recipe"], "sd1-checkpoint");
+        assert_eq!(resolved_sd15.default_width, 512);
+
+        let catalog_loras = media_loras_from_sd(Some(&files_val), None);
+        assert_eq!(catalog_loras.len(), 2);
+
+        let ok_loras = resolve_loras_from_catalog(
+            &[LoraRequest { path: "detail_slider".to_string(), multiplier: 0.75, is_high_noise: false }],
+            "sdxl",
+            false,
+            &catalog_loras,
+        )
+        .expect("compatible sdxl lora");
+        assert_eq!(ok_loras[0]["path"], "detail_slider.safetensors");
+        assert_eq!(ok_loras[0]["multiplier"], 0.75);
+
+        let bad_lora = resolve_loras_from_catalog(
+            &[LoraRequest { path: "camera_pan".to_string(), multiplier: 1.0, is_high_noise: false }],
+            "sdxl",
+            false,
+            &catalog_loras,
+        );
+        assert!(bad_lora.is_err(), "wan14b lora must be rejected on sdxl checkpoint");
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

@@ -645,7 +645,7 @@ struct AppState {
     embed_sidecar: Option<DenseSidecarClient>,
     media_backend: Option<crate::media::MediaBackendConfig>,
     media_gpu_lock: Arc<tokio::sync::Mutex<()>>,
-    media_models_cache: Arc<tokio::sync::RwLock<(Option<Instant>, Vec<crate::media::MediaModelInfo>)>>,
+    media_models_cache: Arc<tokio::sync::RwLock<(Option<Instant>, crate::media::MediaCatalogSnapshot)>>,
     device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
@@ -4570,9 +4570,9 @@ fn build_models_response_with_device(
     })
 }
 
-async fn resolve_media_models_cached(st: &AppState) -> Vec<crate::media::MediaModelInfo> {
+async fn resolve_media_catalog_cached(st: &AppState) -> crate::media::MediaCatalogSnapshot {
     let Some(ref cfg) = st.media_backend else {
-        return Vec::new();
+        return crate::media::MediaCatalogSnapshot::default();
     };
     {
         let guard = st.media_models_cache.read().await;
@@ -4582,18 +4582,19 @@ async fn resolve_media_models_cached(st: &AppState) -> Vec<crate::media::MediaMo
             }
         }
     }
-    let models = crate::media::discover_media_models(cfg).await;
+    let snapshot = crate::media::discover_media_catalog(cfg).await;
     let mut guard = st.media_models_cache.write().await;
-    *guard = (Some(Instant::now()), models.clone());
-    models
+    *guard = (Some(Instant::now()), snapshot.clone());
+    snapshot
 }
 
 async fn handle_media_models(State(st): State<AppState>) -> Json<Value> {
-    let models = resolve_media_models_cached(&st).await;
+    let snapshot = resolve_media_catalog_cached(&st).await;
     Json(json!({
         "object": "list",
         "supports_media_handoff": st.media_backend.is_some(),
-        "data": models,
+        "data": snapshot.models,
+        "loras": snapshot.loras,
     }))
 }
 
@@ -4619,10 +4620,11 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         st.ui_friendly,
     );
     if st.media_backend.is_some() {
-        let media_models = resolve_media_models_cached(&st).await;
+        let media_catalog = resolve_media_catalog_cached(&st).await;
         if let Some(sinter_obj) = body.pointer_mut("/data/0/sinter").and_then(Value::as_object_mut) {
             sinter_obj.insert("supports_media_handoff".to_string(), Value::Bool(true));
-            sinter_obj.insert("media_models".to_string(), json!(media_models));
+            sinter_obj.insert("media_models".to_string(), json!(media_catalog.models));
+            sinter_obj.insert("media_loras".to_string(), json!(media_catalog.loras));
         }
     }
     let registered_snapshot: Vec<RegisteredModel> = {
@@ -4735,10 +4737,10 @@ async fn handle_models_catalog(State(st): State<AppState>) -> Json<Value> {
     } else {
         now_unix_ms().saturating_sub(last_ms) / 1000
     };
-    let media_models = if st.media_backend.is_some() {
-        resolve_media_models_cached(&st).await
+    let media_catalog = if st.media_backend.is_some() {
+        resolve_media_catalog_cached(&st).await
     } else {
-        Vec::new()
+        crate::media::MediaCatalogSnapshot::default()
     };
 
     Json(json!({
@@ -4757,7 +4759,8 @@ async fn handle_models_catalog(State(st): State<AppState>) -> Json<Value> {
             "available_headroom_bytes": available_headroom_bytes,
         },
         "models": models,
-        "media_models": media_models,
+        "media_models": media_catalog.models,
+        "media_loras": media_catalog.loras,
         "scan_roots": scan_roots,
     }))
 }
@@ -6435,7 +6438,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         embed_sidecar,
         media_backend,
         media_gpu_lock: Arc::new(tokio::sync::Mutex::new(())),
-        media_models_cache: Arc::new(tokio::sync::RwLock::new((None, Vec::new()))),
+        media_models_cache: Arc::new(tokio::sync::RwLock::new((None, crate::media::MediaCatalogSnapshot::default()))),
         device_profile,
         tokenizer,
         worker_tx,

@@ -520,12 +520,32 @@ pub fn scan_local_catalog(
                     if !seen_ids.insert(id.to_ascii_lowercase()) {
                         continue;
                     }
+                    let probed_arch = if sub == "checkpoints" || sub == "diffusion_models" || sub == "loras" {
+                        crate::media::probe_sd_architecture(&p)
+                    } else {
+                        "unknown".to_string()
+                    };
+                    let resolved_kind = if (sub == "checkpoints" || sub == "diffusion_models")
+                        && matches!(
+                            probed_arch.as_str(),
+                            "ltx25" | "wan14b" | "wan21" | "wan22" | "minimax_h3"
+                        )
+                    {
+                        "video_model"
+                    } else {
+                        kind_tag
+                    };
+                    let architectures = if probed_arch != "unknown" {
+                        vec![probed_arch]
+                    } else {
+                        vec![]
+                    };
                     results.push(DiscoveredModel {
                         id,
                         display_name: fname,
                         path: p.display().to_string(),
                         source: "vault_sd".to_string(),
-                        kind: kind_tag.to_string(),
+                        kind: resolved_kind.to_string(),
                         engine_family: fam.to_string(),
                         sinter_loadable: false,
                         size_bytes,
@@ -535,7 +555,7 @@ pub fn scan_local_catalog(
                         pinned: false,
                         registered: false,
                         quantization: None,
-                        architectures: vec![],
+                        architectures,
                     });
                 }
             }

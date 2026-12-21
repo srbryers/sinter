@@ -4764,6 +4764,8 @@ async fn handle_models_catalog(State(st): State<AppState>) -> Json<Value> {
 
     Json(json!({
         "ok": true,
+        "current_backend": crate::config::current_backend_name(),
+        "supported_architectures": crate::config::supported_architectures_json(),
         "active_model_id": active_reg.model_id,
         "loaded": loaded,
         "pinned": pinned,
@@ -4783,6 +4785,120 @@ async fn handle_models_catalog(State(st): State<AppState>) -> Json<Value> {
         "media_recipes": crate::recipes::recipe_catalog_entries(),
         "scan_roots": scan_roots,
     }))
+}
+
+async fn resolve_or_register_chat_model(
+    st: &AppState,
+    req_model: Option<&str>,
+) -> Result<RegisteredModel, Response> {
+    let Some(raw) = req_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(st.resolve_model(None));
+    };
+    let lower = raw.to_ascii_lowercase();
+    let bare = lower.strip_prefix("sinter/").unwrap_or(&lower);
+    let already = {
+        let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .find(|m| {
+                let mid = m.model_id.to_ascii_lowercase();
+                let mbare = mid.rsplit('/').next().unwrap_or(&mid);
+                mid == lower || mid == bare || mbare == bare
+            })
+            .cloned()
+    };
+    if let Some(reg) = already {
+        return Ok(reg);
+    }
+    // Check friendly aliases for already-registered models first
+    if bare.contains("mistral5") || bare.contains("mistral-5") || bare.contains("nemochonk") || bare.contains("qwen4") {
+        let idx = {
+            let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
+            match_registered_model_idx(&guard, Some(raw))
+        };
+        let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
+        let candidate = &guard[idx];
+        let mid = candidate.model_id.to_ascii_lowercase();
+        let matched_alias = ((bare.contains("mistral5") || bare.contains("mistral-5") || bare.contains("nemochonk"))
+            && (mid.contains("nemochonk") || mid.contains("mistral5")))
+            || (bare.contains("qwen4") && mid.contains("qwen4"));
+        if matched_alias {
+            return Ok(candidate.clone());
+        }
+    }
+
+    // Auto-discover & register from local catalog when the requested model matches a discovered local LLM!
+    let overlay = build_catalog_overlay(st);
+    let q_owned = raw.to_string();
+    let found = tokio::task::spawn_blocking(move || {
+        let (models, _) = crate::catalog::scan_local_catalog(&overlay, &[]);
+        let q_lower = q_owned.to_ascii_lowercase();
+        let q_bare = q_lower.strip_prefix("sinter/").unwrap_or(&q_lower);
+        models.into_iter().find(|m| {
+            let mid = m.id.to_ascii_lowercase();
+            let mbare = mid.rsplit('/').next().unwrap_or(&mid);
+            mid == q_lower || mid == q_bare || mbare == q_bare || m.path == q_owned
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(entry) = found {
+        if !entry.sinter_loadable {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "message": format!(
+                            "Model '{}' ({}) is not loadable on Sinter ({}): {}",
+                            entry.id,
+                            entry.engine_family,
+                            crate::config::current_backend_name(),
+                            entry.unsupported_reason.as_deref().unwrap_or("unsupported_architecture"),
+                        ),
+                        "type": "unsupported_model_type",
+                        "code": entry.unsupported_reason.unwrap_or_else(|| "unsupported_model_type".to_string()),
+                    }
+                })),
+            )
+                .into_response());
+        }
+        let working_set = st.working_set_bytes();
+        if entry.estimated_gpu_bytes > working_set {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": {
+                        "message": format!(
+                            "Model '{}' needs ~{:.1} GB, exceeding this machine's {:.1} GB GPU working set.",
+                            entry.id,
+                            entry.estimated_gpu_bytes as f64 / 1_073_741_824.0,
+                            working_set as f64 / 1_073_741_824.0,
+                        ),
+                        "type": "memory_budget_exceeded",
+                    }
+                })),
+            )
+                .into_response());
+        }
+        let model_dir = PathBuf::from(&entry.path);
+        return st.ensure_registered_model(&entry.id, &model_dir).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "message": format!("Failed to register discovered model '{}': {e}", entry.id),
+                        "type": "model_register_failed",
+                    }
+                })),
+            )
+                .into_response()
+        });
+    }
+
+    // Preserve OpenAI-compatible fallback for generic model strings like "default" or "local"
+    Ok(st.resolve_model(req_model))
 }
 
 async fn resolve_and_load_catalog_model(
@@ -5633,7 +5749,10 @@ async fn handle_chat_completions(
     State(st): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    let reg = st.resolve_model(req.model.as_deref());
+    let reg = match resolve_or_register_chat_model(&st, req.model.as_deref()).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let effort_str = req.reasoning_effort.as_deref().or_else(|| {
         req.reasoning
             .as_ref()

@@ -158,7 +158,7 @@
     "src/config.rs": "14d82f6103c584bf55a2e6ab1294baae2dd4feea9465bef65221913066023bd6",
     "src/cuda_server.rs": "bceb7649f22506a0f7938956142cc428a858a4d06b4ce127083f96e02d886663",
     "src/main.rs": "f2e04c12d43509a37acd4a7e4ae4a3e45da89c0a1f7aab183cd3ca66098a8477",
-    "src/nemotron_h.rs": "ca9accb10b252a75794d95f05c8ed052746918446830e012cacf7a58854f7811",
+    "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
     "src/server.rs": "b41649af9172622c5c85e9a1f0efd8a8f9ddafb59ed7fb623bbf746a14343bbf",
     "src/tokenizer.rs": "d206cbf45eb9696add98bb7913b8549c66940b59a2059b462de1481ad58e6609"
   }

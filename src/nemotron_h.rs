@@ -2092,12 +2092,20 @@ mod tests {
             }
         }
 
+        // Bind formal state-machine proof (SL-10 witness for specs/sinter_nemotron_h_state.spock)
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_nemotron_h_state.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
         // Verify prefix-cache snapshot/restore produces bit-identical continuation logits!
         let snap = snap_at_3.expect("snapshot at step 3");
         engine.reset_slot(0).unwrap();
+        assert_eq!(engine.pos, 0, "reset_slot must zero pos");
         engine.restore_slot(0, &snap).unwrap();
+        assert_eq!(engine.pos, 3, "restore_slot must restore exact snapshot pos");
         engine.step_decode(prompt[3]).unwrap();
         engine.step_decode(prompt[4]).unwrap();
+        assert_eq!(engine.pos, 5, "decode after restore must advance pos cleanly");
         let restored_logits = engine.logits_slice();
         let restore_diff = restored_logits
             .iter()

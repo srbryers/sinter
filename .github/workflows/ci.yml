@@ -37,6 +37,7 @@ jobs:
             spock prove specs/sinter_prefix_cache_lifecycle.spock --model unbounded_prefix_cache_lifecycle_proof
             spock prove specs/sinter_ranked_compaction.spock --model unbounded_ranked_compaction_proof
             spock prove specs/sinter_speculative_decode.spock --model unbounded_speculative_decode_proof
+            spock prove specs/sinter_model_effort_capabilities.spock --model unbounded_effort_capabilities_proof
             spock prove specs/sinter_architecture_integrity.spock --model unbounded_sinter_architecture_integrity_proof
           else
             echo "spock CLI not installed on runner; skipping live Spock verification (static rigor & witness bindings verified by sinter-laws-gate.mjs)."
@@ -67,7 +68,9 @@ jobs:
           cargo test -- --test-threads=1 \
             abliterate::tests:: \
             architecture_integrity_tests:: \
+            catalog::tests:: \
             compact:: \
+            config::effort_capabilities_tests:: \
             device::tests:: \
             download::tests:: \
             lora::tests:: \

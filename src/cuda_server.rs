@@ -1492,10 +1492,10 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 fn resolve_enable_thinking(reasoning_effort: Option<&str>, kw: Option<&Value>, default_thinking: bool) -> bool {
     if let Some(eff) = reasoning_effort {
         let low = eff.trim().to_ascii_lowercase();
-        if low == "none" || low == "off" || low == "disabled" {
+        if low == "none" || low == "off" || low == "disabled" || low == "minimal" {
             return false;
         }
-        if low == "low" || low == "medium" || low == "high" {
+        if low == "low" || low == "medium" || low == "high" || low == "xhigh" || low == "max" {
             return true;
         }
     }
@@ -1804,6 +1804,7 @@ async fn handle_health(State(st): State<Arc<CudaServerState>>) -> Json<Value> {
 
 async fn handle_models(State(st): State<Arc<CudaServerState>>) -> Json<Value> {
     let dev = &st.device;
+    let effort_caps = crate::config::model_effort_capabilities_binary(st.default_thinking);
     Json(json!({
         "object": "list",
         "data": [{
@@ -1817,7 +1818,10 @@ async fn handle_models(State(st): State<Arc<CudaServerState>>) -> Json<Value> {
                 "loaded": true,
                 "max_batch": st.max_batch,
                 "dflash2": st.dflash_enabled,
-                "supports_reasoning_effort": true,
+                "supports_thinking_budget": effort_caps.supports_thinking_budget,
+                "supports_reasoning_effort": effort_caps.supports_reasoning_effort,
+                "supported_efforts": effort_caps.supported_efforts,
+                "default_effort": effort_caps.default_effort,
                 "supports_score": true,
                 "supports_compact": true,
                 "device": {
@@ -3828,4 +3832,37 @@ pub fn run_cuda_bench_qwen4(
     }
     println!("  Sample out:\n{}", text.trim());
     Ok(())
+}
+
+#[cfg(test)]
+mod cuda_effort_tests {
+    use super::*;
+
+    #[test]
+    fn cuda_resolve_enable_thinking_handles_all_effort_aliases() {
+        assert!(!resolve_enable_thinking(Some("none"), None, true));
+        assert!(!resolve_enable_thinking(Some("minimal"), None, true));
+        assert!(!resolve_enable_thinking(Some("off"), None, true));
+        assert!(resolve_enable_thinking(Some("low"), None, false));
+        assert!(resolve_enable_thinking(Some("medium"), None, false));
+        assert!(resolve_enable_thinking(Some("high"), None, false));
+        assert!(resolve_enable_thinking(Some("xhigh"), None, false));
+        assert!(!resolve_enable_thinking(None, None, false));
+        assert!(resolve_enable_thinking(None, None, true));
+    }
+
+    #[test]
+    fn cuda_binary_effort_capabilities_match_runtime_behavior() {
+        let thinking = crate::config::model_effort_capabilities_binary(true);
+        assert!(thinking.supports_reasoning_effort);
+        assert!(!thinking.supports_thinking_budget);
+        assert_eq!(thinking.supported_efforts, &["none", "high"]);
+        assert_eq!(thinking.default_effort, Some("high"));
+
+        let non_thinking = crate::config::model_effort_capabilities_binary(false);
+        assert!(!non_thinking.supports_reasoning_effort);
+        assert!(!non_thinking.supports_thinking_budget);
+        assert!(non_thinking.supported_efforts.is_empty());
+        assert_eq!(non_thinking.default_effort, None);
+    }
 }

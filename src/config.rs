@@ -136,6 +136,84 @@ pub fn supported_architectures_json() -> Value {
     json!(SUPPORTED_ARCHITECTURES)
 }
 
+/// Canonical per-model reasoning/thinking effort capabilities.
+/// Single source of truth shared by `GET /v1/models` (Metal 4 & CUDA) and
+/// `GET /v1/models/catalog` so downstream apps (Mahi, Taura) show only the
+/// effort levels each local model and backend actually support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ModelEffortCapabilities {
+    pub supports_reasoning_effort: bool,
+    pub supports_thinking_budget: bool,
+    pub supported_efforts: &'static [&'static str],
+    pub default_effort: Option<&'static str>,
+}
+
+/// Effort levels for thinking-capable models on backends with per-request `thinking_budget`
+/// (`none` -> 0 / disabled, `low` -> 1024, `medium` -> 4096, `high` -> unbounded).
+pub const SUPPORTED_EFFORTS_BUDGETED: &[&str] = &["none", "low", "medium", "high"];
+
+/// Effort levels for thinking-capable models on backends with binary thinking toggle only
+/// (`none` -> disabled, `high` -> unbounded on).
+pub const SUPPORTED_EFFORTS_BINARY: &[&str] = &["none", "high"];
+
+/// Empty effort set for non-thinking checkpoints (e.g. Llama 3, Qwen3-Coder, media/embed models).
+pub const SUPPORTED_EFFORTS_NONE: &[&str] = &[];
+
+/// Derive canonical reasoning/thinking effort capabilities for a model on budgeted backends
+/// (Metal 4) with no server-wide `--thinking-budget` cap configured.
+#[allow(dead_code)]
+pub fn model_effort_capabilities(thinking_capable: bool) -> ModelEffortCapabilities {
+    model_effort_capabilities_with_budget(thinking_capable, None)
+}
+
+/// Derive canonical reasoning/thinking effort capabilities for a model on budgeted backends
+/// (Metal 4), aligning `default_effort` with the active server `--thinking-budget` default.
+pub fn model_effort_capabilities_with_budget(
+    thinking_capable: bool,
+    default_thinking_budget: Option<usize>,
+) -> ModelEffortCapabilities {
+    if !thinking_capable {
+        return ModelEffortCapabilities {
+            supports_reasoning_effort: false,
+            supports_thinking_budget: false,
+            supported_efforts: SUPPORTED_EFFORTS_NONE,
+            default_effort: None,
+        };
+    }
+    let default_effort = match default_thinking_budget {
+        Some(0) => Some("none"),
+        Some(1..=1024) => Some("low"),
+        Some(1025..=4096) => Some("medium"),
+        None | Some(_) => Some("high"),
+    };
+    ModelEffortCapabilities {
+        supports_reasoning_effort: true,
+        supports_thinking_budget: true,
+        supported_efforts: SUPPORTED_EFFORTS_BUDGETED,
+        default_effort,
+    }
+}
+
+/// Derive canonical reasoning/thinking effort capabilities for backends that only toggle
+/// thinking off vs unbounded on without a per-request `thinking_budget` cap (CUDA).
+#[allow(dead_code)]
+pub fn model_effort_capabilities_binary(thinking_capable: bool) -> ModelEffortCapabilities {
+    if !thinking_capable {
+        return ModelEffortCapabilities {
+            supports_reasoning_effort: false,
+            supports_thinking_budget: false,
+            supported_efforts: SUPPORTED_EFFORTS_NONE,
+            default_effort: None,
+        };
+    }
+    ModelEffortCapabilities {
+        supports_reasoning_effort: true,
+        supports_thinking_budget: false,
+        supported_efforts: SUPPORTED_EFFORTS_BINARY,
+        default_effort: Some("high"),
+    }
+}
+
 /// Detected model architecture family from `config.json`.
 #[derive(Debug, Clone)]
 pub enum ModelFamily {
@@ -2347,5 +2425,136 @@ mod tests {
             .expect("compile qwen4_spec.metal for 125B-A6B (Q4 KV)");
 
         let _ = std::fs::remove_dir_all(&q38_dir);
+    }
+}
+
+#[cfg(test)]
+mod effort_capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn thinking_capable_model_exposes_honest_budgeted_efforts() {
+        let caps = model_effort_capabilities(true);
+        assert!(caps.supports_reasoning_effort);
+        assert!(caps.supports_thinking_budget);
+        assert_eq!(caps.supported_efforts, &["none", "low", "medium", "high"]);
+        assert_eq!(caps.default_effort, Some("high"));
+
+        let v = serde_json::to_value(caps).expect("serialize thinking caps");
+        assert_eq!(v["supports_reasoning_effort"], json!(true));
+        assert_eq!(v["supports_thinking_budget"], json!(true));
+        assert_eq!(v["supported_efforts"], json!(["none", "low", "medium", "high"]));
+        assert_eq!(v["default_effort"], json!("high"));
+    }
+
+    #[test]
+    fn non_thinking_model_exposes_empty_efforts_and_null_default() {
+        let caps = model_effort_capabilities(false);
+        assert!(!caps.supports_reasoning_effort);
+        assert!(!caps.supports_thinking_budget);
+        assert!(caps.supported_efforts.is_empty());
+        assert_eq!(caps.default_effort, None);
+
+        let v = serde_json::to_value(caps).expect("serialize non-thinking caps");
+        assert_eq!(v["supports_reasoning_effort"], json!(false));
+        assert_eq!(v["supports_thinking_budget"], json!(false));
+        assert_eq!(v["supported_efforts"], json!([]));
+        assert_eq!(v["default_effort"], Value::Null);
+    }
+
+    #[test]
+    fn default_effort_tracks_server_thinking_budget_and_binary_backend() {
+        assert_eq!(
+            model_effort_capabilities_with_budget(true, Some(0)).default_effort,
+            Some("none")
+        );
+        assert_eq!(
+            model_effort_capabilities_with_budget(true, Some(512)).default_effort,
+            Some("low")
+        );
+        assert_eq!(
+            model_effort_capabilities_with_budget(true, Some(1024)).default_effort,
+            Some("low")
+        );
+        assert_eq!(
+            model_effort_capabilities_with_budget(true, Some(2048)).default_effort,
+            Some("medium")
+        );
+        assert_eq!(
+            model_effort_capabilities_with_budget(true, Some(4096)).default_effort,
+            Some("medium")
+        );
+        assert_eq!(
+            model_effort_capabilities_with_budget(true, Some(8192)).default_effort,
+            Some("high")
+        );
+        assert_eq!(
+            model_effort_capabilities_with_budget(true, None).default_effort,
+            Some("high")
+        );
+        // Non-thinking model stays disabled regardless of server --thinking-budget
+        let non_think = model_effort_capabilities_with_budget(false, Some(4096));
+        assert!(!non_think.supports_reasoning_effort);
+        assert!(!non_think.supports_thinking_budget);
+        assert!(non_think.supported_efforts.is_empty());
+        assert_eq!(non_think.default_effort, None);
+
+        // Binary (CUDA) backend truthfully omits low/medium budget tiers
+        let bin_think = model_effort_capabilities_binary(true);
+        assert!(bin_think.supports_reasoning_effort);
+        assert!(!bin_think.supports_thinking_budget);
+        assert_eq!(bin_think.supported_efforts, &["none", "high"]);
+        assert_eq!(bin_think.default_effort, Some("high"));
+
+        let bin_no_think = model_effort_capabilities_binary(false);
+        assert!(!bin_no_think.supports_reasoning_effort);
+        assert!(!bin_no_think.supports_thinking_budget);
+        assert!(bin_no_think.supported_efforts.is_empty());
+        assert_eq!(bin_no_think.default_effort, None);
+    }
+
+    #[test]
+    fn spock_witness_model_effort_capabilities() {
+        let spec_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_model_effort_capabilities.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        // Witness inv_non_thinking_zero_efforts across budgeted & binary modes
+        for budget in [None, Some(0), Some(1024), Some(4096), Some(8192)] {
+            let c = model_effort_capabilities_with_budget(false, budget);
+            assert!(!c.supports_reasoning_effort);
+            assert!(!c.supports_thinking_budget);
+            assert_eq!(c.supported_efforts.len(), 0);
+            assert_eq!(c.default_effort, None);
+        }
+        let cb = model_effort_capabilities_binary(false);
+        assert!(!cb.supports_reasoning_effort);
+        assert!(!cb.supports_thinking_budget);
+        assert_eq!(cb.supported_efforts.len(), 0);
+        assert_eq!(cb.default_effort, None);
+
+        // Witness inv_default_in_supported & inv_effort_count_matches_backend
+        for (budget, expected_default) in [
+            (Some(0), "none"),
+            (Some(1024), "low"),
+            (Some(4096), "medium"),
+            (None, "high"),
+            (Some(8192), "high"),
+        ] {
+            let c = model_effort_capabilities_with_budget(true, budget);
+            assert!(c.supports_reasoning_effort);
+            assert!(c.supports_thinking_budget);
+            assert_eq!(c.supported_efforts.len(), 4);
+            let def = c.default_effort.expect("thinking model must have default_effort");
+            assert_eq!(def, expected_default);
+            assert!(c.supported_efforts.contains(&def));
+        }
+
+        let b = model_effort_capabilities_binary(true);
+        assert!(b.supports_reasoning_effort);
+        assert!(!b.supports_thinking_budget);
+        assert_eq!(b.supported_efforts.len(), 2);
+        let bdef = b.default_effort.expect("binary thinking model must have default_effort");
+        assert!(b.supported_efforts.contains(&bdef));
     }
 }

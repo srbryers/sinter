@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "claims": [
+    {
+      "id": "effort-non-thinking-zero-efforts",
+      "kind": "formal",
+      "predicate": "Non-thinking checkpoints never advertise reasoning effort, thinking budget, non-empty supported_efforts, or a default_effort across /v1/models and /v1/models/catalog.",
+      "inputs": [
+        "src/config.rs",
+        "src/tokenizer.rs",
+        "src/catalog.rs",
+        "src/server.rs",
+        "specs/sinter_model_effort_capabilities.spock"
+      ],
+      "witness": {
+        "file": "src/config.rs",
+        "symbol": "spock_witness_model_effort_capabilities"
+      },
+      "model": {
+        "file": "specs/sinter_model_effort_capabilities.spock",
+        "invariant": "State::inv_non_thinking_zero_efforts",
+        "bounded": "effort_capabilities_bounded",
+        "inductive": "unbounded_effort_capabilities_proof",
+        "negative": "bug_non_thinking_claims_effort"
+      }
+    },
+    {
+      "id": "effort-default-in-supported",
+      "kind": "formal",
+      "predicate": "Every advertised default_effort is always an element of supported_efforts for the active Metal 4 or CUDA backend.",
+      "inputs": [
+        "src/config.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_model_effort_capabilities.spock"
+      ],
+      "witness": {
+        "file": "src/config.rs",
+        "symbol": "spock_witness_model_effort_capabilities"
+      },
+      "model": {
+        "file": "specs/sinter_model_effort_capabilities.spock",
+        "invariant": "State::inv_default_in_supported",
+        "bounded": "effort_capabilities_bounded",
+        "inductive": "unbounded_effort_capabilities_proof",
+        "negative": "bug_default_outside_supported"
+      }
+    },
+    {
+      "id": "effort-count-matches-backend",
+      "kind": "formal",
+      "predicate": "Budgeted Metal 4 models advertise exactly 4 distinct effort levels (none, low, medium, high) while binary CUDA models advertise exactly 2 (none, high).",
+      "inputs": [
+        "src/config.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_model_effort_capabilities.spock"
+      ],
+      "witness": {
+        "file": "src/cuda_server.rs",
+        "symbol": "cuda_binary_effort_capabilities_match_runtime_behavior"
+      },
+      "model": {
+        "file": "specs/sinter_model_effort_capabilities.spock",
+        "invariant": "State::inv_effort_count_matches_backend",
+        "bounded": "effort_capabilities_bounded",
+        "inductive": "unbounded_effort_capabilities_proof",
+        "negative": "bug_binary_claims_budget_tiers"
+      }
+    },
+    {
+      "id": "effort-default-tracks-thinking-budget",
+      "kind": "formal",
+      "predicate": "Server --thinking-budget defaults map truthfully to default_effort (0->none, 1..=1024->low, 1025..=4096->medium, None/>4096->high).",
+      "inputs": [
+        "src/config.rs",
+        "src/server.rs",
+        "src/catalog.rs",
+        "specs/sinter_model_effort_capabilities.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "models_endpoint_reflects_per_model_thinking_and_non_thinking_effort_caps"
+      },
+      "model": {
+        "file": "specs/sinter_model_effort_capabilities.spock",
+        "invariant": "State::inv_budget_maps_to_truthful_default",
+        "bounded": "effort_capabilities_bounded",
+        "inductive": "unbounded_effort_capabilities_proof",
+        "negative": "bug_mismap_default_budget"
+      }
+    }
+  ],
+  "sha256": {
+    "src/config.rs": "b0192665729bc09d1a97ecc6e1e1fb0b529415b57ff786e6a2186cce2178bfa9",
+    "src/tokenizer.rs": "d206cbf45eb9696add98bb7913b8549c66940b59a2059b462de1481ad58e6609",
+    "src/catalog.rs": "7e9a5810c005e73f6aa63f762a0ea2e674f07490fcb05bd69136f7be31591b34",
+    "src/server.rs": "941d25883fce6e27ea334f068bd195f9db1653d77615bc9e8a359e4c50dbe2c7",
+    "src/cuda_server.rs": "bceb7649f22506a0f7938956142cc428a858a4d06b4ce127083f96e02d886663",
+    "specs/sinter_model_effort_capabilities.spock": "7728bc10dfab9f5437ac874f3dfd5009a83f1f68de811647cc8b9eb7f3c7d29d"
+  }
+}

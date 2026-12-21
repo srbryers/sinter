@@ -170,3 +170,16 @@ model canfail_video_coresident {
     deadlock = false;
     expect = invariant;
 }
+
+model unbounded_gpu_handoff_proof {
+    const ALLOW_OOM_OVERCOMMIT = false;
+    const ALLOW_VIDEO_CORESIDENT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::within_memory_budget,
+        State::video_is_exclusive,
+        State::small_host_single_model,
+    ];
+    deadlock = false;
+}

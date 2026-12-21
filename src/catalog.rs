@@ -6,8 +6,10 @@
 //! colon-separated extra directories in `SINTER_MODEL_DIRS`.
 
 use crate::config::{
-    current_backend_name, lookup_architecture_capability, BackendSupport,
+    current_backend_name, lookup_architecture_capability, model_effort_capabilities_with_budget,
+    BackendSupport,
 };
+use crate::tokenizer::{detect_chat_format, detect_thinking_default};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,6 +29,10 @@ pub struct DiscoveredModel {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
     pub vision_capable: bool,
+    pub supports_reasoning_effort: bool,
+    pub supports_thinking_budget: bool,
+    pub supported_efforts: &'static [&'static str],
+    pub default_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
     pub size_bytes: u64,
@@ -48,6 +54,7 @@ struct SnapshotClassification {
     supported_backends: BackendSupport,
     unsupported_reason: Option<String>,
     vision_capable: bool,
+    thinking_capable: bool,
     context_length: Option<u64>,
     quantization: Option<String>,
     architectures: Vec<String>,
@@ -67,6 +74,7 @@ pub struct ActiveResidencyOverlay {
     pub pinned: bool,
     pub registered_ids: HashSet<String>,
     pub registered_dirs: HashMap<String, String>,
+    pub default_thinking_budget: Option<usize>,
 }
 
 pub fn default_scan_roots() -> Vec<(String, PathBuf)> {
@@ -319,6 +327,7 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
         supported_backends: BackendSupport::NONE,
         unsupported_reason,
         vision_capable: false,
+        thinking_capable: false,
         context_length,
         quantization,
         architectures,
@@ -389,6 +398,12 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
                     cap.family
                 ))
             };
+            let thinking_capable = if loadable {
+                let chat_format = detect_chat_format(snapshot_dir);
+                detect_thinking_default(snapshot_dir, chat_format)
+            } else {
+                false
+            };
             return SnapshotClassification {
                 kind: "llm_mlx".to_string(),
                 engine_family: cap.family.to_string(),
@@ -397,6 +412,7 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
                 supported_backends: cap.backends,
                 unsupported_reason,
                 vision_capable: cap.supports_vision && (has_vision_config || cap.family == "qwen4_moe"),
+                thinking_capable,
                 context_length,
                 quantization: quant_bits,
                 architectures,
@@ -422,6 +438,7 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
                 supported_backends: BackendSupport::NONE,
                 unsupported_reason: Some(format!("missing_arch:{missing_tag}")),
                 vision_capable: has_vision_config,
+                thinking_capable: false,
                 context_length,
                 quantization: quant_bits,
                 architectures,
@@ -534,6 +551,10 @@ pub fn scan_local_catalog(
                     .unwrap_or(&repo_id)
                     .to_string();
                 let estimated_gpu_bytes = estimate_gpu_bytes(size_bytes, &cls.kind);
+                let effort_caps = model_effort_capabilities_with_budget(
+                    cls.thinking_capable,
+                    overlay.default_thinking_budget,
+                );
                 results.push(DiscoveredModel {
                     id: repo_id,
                     display_name,
@@ -546,6 +567,10 @@ pub fn scan_local_catalog(
                     supported_backends: cls.supported_backends,
                     unsupported_reason: cls.unsupported_reason,
                     vision_capable: cls.vision_capable,
+                    supports_reasoning_effort: effort_caps.supports_reasoning_effort,
+                    supports_thinking_budget: effort_caps.supports_thinking_budget,
+                    supported_efforts: effort_caps.supported_efforts,
+                    default_effort: effort_caps.default_effort,
                     context_length: cls.context_length,
                     size_bytes,
                     estimated_gpu_bytes,
@@ -616,6 +641,10 @@ pub fn scan_local_catalog(
                     } else {
                         vec![]
                     };
+                    let effort_caps = model_effort_capabilities_with_budget(
+                        false,
+                        overlay.default_thinking_budget,
+                    );
                     results.push(DiscoveredModel {
                         id,
                         display_name: fname,
@@ -635,6 +664,10 @@ pub fn scan_local_catalog(
                             Some("unknown_media_checkpoint".to_string())
                         },
                         vision_capable: false,
+                        supports_reasoning_effort: effort_caps.supports_reasoning_effort,
+                        supports_thinking_budget: effort_caps.supports_thinking_budget,
+                        supported_efforts: effort_caps.supported_efforts,
+                        default_effort: effort_caps.default_effort,
                         context_length: None,
                         size_bytes,
                         estimated_gpu_bytes: size_bytes,
@@ -678,6 +711,10 @@ pub fn scan_local_catalog(
                     continue;
                 }
                 let size_bytes = meta.len();
+                let effort_caps = model_effort_capabilities_with_budget(
+                    false,
+                    overlay.default_thinking_budget,
+                );
                 results.push(DiscoveredModel {
                     id,
                     display_name: fname,
@@ -694,6 +731,10 @@ pub fn scan_local_catalog(
                         None
                     },
                     vision_capable: false,
+                    supports_reasoning_effort: effort_caps.supports_reasoning_effort,
+                    supports_thinking_budget: effort_caps.supports_thinking_budget,
+                    supported_efforts: effort_caps.supported_efforts,
+                    default_effort: effort_caps.default_effort,
                     context_length: None,
                     size_bytes,
                     estimated_gpu_bytes: estimate_gpu_bytes(size_bytes, kind),
@@ -723,6 +764,10 @@ pub fn scan_local_catalog(
                 let pinned = loaded && overlay.pinned;
                 let registered = overlay.registered_ids.contains(&id.to_ascii_lowercase());
                 let estimated_gpu_bytes = estimate_gpu_bytes(size_bytes, &cls.kind);
+                let effort_caps = model_effort_capabilities_with_budget(
+                    cls.thinking_capable,
+                    overlay.default_thinking_budget,
+                );
                 results.push(DiscoveredModel {
                     id,
                     display_name: fname,
@@ -735,6 +780,10 @@ pub fn scan_local_catalog(
                     supported_backends: cls.supported_backends,
                     unsupported_reason: cls.unsupported_reason,
                     vision_capable: cls.vision_capable,
+                    supports_reasoning_effort: effort_caps.supports_reasoning_effort,
+                    supports_thinking_budget: effort_caps.supports_thinking_budget,
+                    supported_efforts: effort_caps.supported_efforts,
+                    default_effort: effort_caps.default_effort,
                     context_length: cls.context_length,
                     size_bytes,
                     estimated_gpu_bytes,
@@ -775,6 +824,16 @@ pub fn scan_local_catalog(
             .unwrap_or(false);
         let loaded = is_active && overlay.loaded;
         let pinned = loaded && overlay.pinned;
+        let cli_thinking_capable = if p.exists() {
+            let cf = detect_chat_format(&p);
+            detect_thinking_default(&p, cf)
+        } else {
+            false
+        };
+        let effort_caps = model_effort_capabilities_with_budget(
+            cli_thinking_capable,
+            overlay.default_thinking_budget,
+        );
         results.push(DiscoveredModel {
             id: reg_lower.clone(),
             display_name: reg_lower.rsplit('/').next().unwrap_or(reg_lower).to_string(),
@@ -799,6 +858,10 @@ pub fn scan_local_catalog(
                 }),
             unsupported_reason: None,
             vision_capable: cls.as_ref().map(|c| c.vision_capable).unwrap_or(false),
+            supports_reasoning_effort: effort_caps.supports_reasoning_effort,
+            supports_thinking_budget: effort_caps.supports_thinking_budget,
+            supported_efforts: effort_caps.supported_efforts,
+            default_effort: effort_caps.default_effort,
             context_length: cls.as_ref().and_then(|c| c.context_length),
             size_bytes,
             estimated_gpu_bytes: estimate_gpu_bytes(size_bytes, "llm_mlx"),
@@ -877,6 +940,7 @@ mod tests {
             pinned: true,
             registered_ids: HashSet::from(["mlx-community/testqwen-4bit".to_string()]),
             registered_dirs: HashMap::new(),
+            default_thinking_budget: None,
         };
         let (models, _) = scan_local_catalog(&overlay, &[tmp.clone()]);
         // Note: extra_roots scans generic dir, so let's test direct classify_hf_snapshot too
@@ -969,6 +1033,124 @@ mod tests {
         let oversized_bytes = estimate_gpu_bytes(100 * 1024 * 1024 * 1024, "llm_mlx");
         assert!(small_bytes <= working_set_bytes);
         assert!(oversized_bytes > working_set_bytes);
+    }
+
+    #[test]
+    fn catalog_reports_truthful_per_model_effort_capabilities() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-catalog-effort-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Thinking-capable Qwen3 checkpoint
+        let qwen_think = tmp.join("Qwen3-4B-4bit");
+        fs::create_dir_all(&qwen_think).unwrap();
+        fs::write(
+            qwen_think.join("config.json"),
+            r#"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        fs::write(
+            qwen_think.join("tokenizer_config.json"),
+            r#"{"chat_template":"{% if enable_thinking %}<think>\n{% endif %}"}"#,
+        )
+        .unwrap();
+        fs::write(qwen_think.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        // 2. Non-thinking Qwen3-Coder checkpoint (no <think> in template)
+        let qwen_coder = tmp.join("Qwen3-Coder-Next-MLX");
+        fs::create_dir_all(&qwen_coder).unwrap();
+        fs::write(
+            qwen_coder.join("config.json"),
+            r#"{"model_type":"qwen3_next","architectures":["Qwen3NextForCausalLM"],"quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        fs::write(
+            qwen_coder.join("tokenizer_config.json"),
+            r#"{"chat_template":"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>{% endfor %}"}"#,
+        )
+        .unwrap();
+        fs::write(qwen_coder.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        // 3. Non-thinking Llama 3 checkpoint
+        let llama3 = tmp.join("Llama-3.2-1B-Instruct-4bit");
+        fs::create_dir_all(&llama3).unwrap();
+        fs::write(
+            llama3.join("config.json"),
+            r#"{"model_type":"llama","architectures":["LlamaForCausalLM"],"quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        fs::write(llama3.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        // 4. Thinking-capable Mistral 5 / NemoChonk checkpoint
+        let nemochonk = tmp.join("NemoChonk-Nano");
+        fs::create_dir_all(&nemochonk).unwrap();
+        fs::write(
+            nemochonk.join("params.json"),
+            r#"{"hybrid_layer_pattern":"GGS","gdp":{},"max_seq_len":131072}"#,
+        )
+        .unwrap();
+        fs::write(nemochonk.join("tekken.json"), r#"{}"#).unwrap();
+        fs::write(nemochonk.join("consolidated.safetensors"), vec![0u8; 4096]).unwrap();
+
+        let overlay = ActiveResidencyOverlay {
+            active_model_id: None,
+            loaded: false,
+            pinned: false,
+            registered_ids: HashSet::new(),
+            registered_dirs: HashMap::new(),
+            default_thinking_budget: None,
+        };
+        let (models, _) = scan_local_catalog(&overlay, &[tmp.clone()]);
+
+        let find_m = |suffix: &str| {
+            models
+                .iter()
+                .find(|m| m.id.ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing model {suffix}"))
+        };
+
+        let m_think = find_m("/Qwen3-4B-4bit");
+        assert!(m_think.supports_reasoning_effort);
+        assert!(m_think.supports_thinking_budget);
+        assert_eq!(m_think.supported_efforts, &["none", "low", "medium", "high"]);
+        assert_eq!(m_think.default_effort, Some("high"));
+
+        let v_think = serde_json::to_value(m_think).unwrap();
+        assert_eq!(v_think["supports_reasoning_effort"], serde_json::json!(true));
+        assert_eq!(v_think["supports_thinking_budget"], serde_json::json!(true));
+        assert_eq!(
+            v_think["supported_efforts"],
+            serde_json::json!(["none", "low", "medium", "high"])
+        );
+        assert_eq!(v_think["default_effort"], serde_json::json!("high"));
+
+        let m_coder = find_m("/Qwen3-Coder-Next-MLX");
+        assert!(!m_coder.supports_reasoning_effort);
+        assert!(!m_coder.supports_thinking_budget);
+        assert!(m_coder.supported_efforts.is_empty());
+        assert_eq!(m_coder.default_effort, None);
+
+        let v_coder = serde_json::to_value(m_coder).unwrap();
+        assert_eq!(v_coder["supports_reasoning_effort"], serde_json::json!(false));
+        assert_eq!(v_coder["supports_thinking_budget"], serde_json::json!(false));
+        assert_eq!(v_coder["supported_efforts"], serde_json::json!([]));
+        assert_eq!(v_coder["default_effort"], serde_json::Value::Null);
+
+        let m_llama = find_m("/Llama-3.2-1B-Instruct-4bit");
+        assert!(!m_llama.supports_reasoning_effort);
+        assert!(!m_llama.supports_thinking_budget);
+        assert!(m_llama.supported_efforts.is_empty());
+        assert_eq!(m_llama.default_effort, None);
+
+        let m_nc = find_m("/NemoChonk-Nano");
+        assert!(m_nc.supports_reasoning_effort);
+        assert!(m_nc.supports_thinking_budget);
+        assert_eq!(m_nc.supported_efforts, &["none", "low", "medium", "high"]);
+        assert_eq!(m_nc.default_effort, Some("high"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

@@ -1,0 +1,247 @@
+// Formal specification of Sinter's per-model reasoning/thinking effort capabilities
+// (`model_effort_capabilities`, `model_effort_capabilities_with_budget`, and
+// `model_effort_capabilities_binary` in `src/config.rs`, exposed by `/v1/models`
+// and `/v1/models/catalog`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// 1. Non-thinking checkpoints (Llama 3, Qwen3-Coder, media/embed) NEVER advertise
+//    reasoning effort, thinking budget, non-empty effort lists, or a default effort.
+// 2. Every advertised `default_effort` is always a member of `supported_efforts`
+//    for the active backend mode (budgeted 4-level Metal 4 vs binary 2-level CUDA).
+// 3. Budgeted backends advertise exactly 4 distinct levels (`none`, `low`, `medium`, `high`),
+//    while binary backends advertise exactly 2 (`none`, `high`) without fake middle tiers.
+// 4. Server `--thinking-budget` defaults map truthfully to the matching `default_effort`.
+// 5. Four can-fail bug controls prove each defect violates its invariant immediately.
+
+const MAX_CUSTOM_BUDGET: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_NON_THINKING_CLAIMS_EFFORT: Bool;
+const BUG_DEFAULT_OUTSIDE_SUPPORTED: Bool;
+const BUG_BINARY_CLAIMS_BUDGET_TIERS: Bool;
+const BUG_MISMAP_DEFAULT_BUDGET: Bool;
+
+fn valid_config() -> Bool {
+    MAX_CUSTOM_BUDGET >= 4097 && MAX_CUSTOM_BUDGET <= 65536
+}
+
+// default_effort encoding: 0 = None, 1 = "none", 2 = "low", 3 = "medium", 4 = "high"
+// default_budget encoding: -1 = None (unbounded), >= 0 = explicit --thinking-budget token cap
+struct State {
+    thinking_capable: Bool,
+    backend_supports_budget: Bool,
+    default_budget: Int,
+    supports_reasoning_effort: Bool,
+    supports_thinking_budget: Bool,
+    supported_efforts_count: Int,
+    default_effort: Int,
+}
+
+impl State {
+    fn derive(thinking: Bool, budgeted_backend: Bool, budget: Int) -> State {
+        if !thinking {
+            if BUG_NON_THINKING_CLAIMS_EFFORT {
+                State {
+                    thinking_capable: false,
+                    backend_supports_budget: budgeted_backend,
+                    default_budget: budget,
+                    supports_reasoning_effort: true,
+                    supports_thinking_budget: budgeted_backend,
+                    supported_efforts_count: if budgeted_backend { 4 } else { 2 },
+                    default_effort: 4,
+                }
+            } else {
+                State {
+                    thinking_capable: false,
+                    backend_supports_budget: budgeted_backend,
+                    default_budget: budget,
+                    supports_reasoning_effort: false,
+                    supports_thinking_budget: false,
+                    supported_efforts_count: 0,
+                    default_effort: 0,
+                }
+            }
+        } else if budgeted_backend {
+            let truthful_default = if budget == 0 {
+                1
+            } else if budget >= 1 && budget <= 1024 {
+                2
+            } else if budget >= 1025 && budget <= 4096 {
+                3
+            } else {
+                4
+            };
+            let chosen_default = if BUG_MISMAP_DEFAULT_BUDGET {
+                3
+            } else {
+                truthful_default
+            };
+            State {
+                thinking_capable: true,
+                backend_supports_budget: true,
+                default_budget: budget,
+                supports_reasoning_effort: true,
+                supports_thinking_budget: true,
+                supported_efforts_count: 4,
+                default_effort: chosen_default,
+            }
+        } else {
+            let eff_count = if BUG_BINARY_CLAIMS_BUDGET_TIERS { 4 } else { 2 };
+            let def_eff = if BUG_DEFAULT_OUTSIDE_SUPPORTED { 3 } else { 4 };
+            State {
+                thinking_capable: true,
+                backend_supports_budget: false,
+                default_budget: -1,
+                supports_reasoning_effort: true,
+                supports_thinking_budget: false,
+                supported_efforts_count: eff_count,
+                default_effort: def_eff,
+            }
+        }
+    }
+
+    action init() -> State {
+        State::derive(false, true, -1)
+    }
+
+    action load_non_thinking_budgeted(self) -> State {
+        State::derive(false, true, self.default_budget)
+    }
+
+    action load_non_thinking_binary(self) -> State {
+        State::derive(false, false, -1)
+    }
+
+    action load_thinking_unbounded(self) -> State {
+        State::derive(true, true, -1)
+    }
+
+    action load_thinking_budget_zero(self) -> State {
+        State::derive(true, true, 0)
+    }
+
+    action load_thinking_budget_low(self) -> State {
+        State::derive(true, true, 1024)
+    }
+
+    action load_thinking_budget_medium(self) -> State {
+        State::derive(true, true, 4096)
+    }
+
+    action load_thinking_budget_high(self) -> State {
+        State::derive(true, true, MAX_CUSTOM_BUDGET)
+    }
+
+    action load_thinking_binary(self) -> State {
+        State::derive(true, false, -1)
+    }
+
+    action next(self) -> State {
+        any {
+            self.load_non_thinking_budgeted(),
+            self.load_non_thinking_binary(),
+            self.load_thinking_unbounded(),
+            self.load_thinking_budget_zero(),
+            self.load_thinking_budget_low(),
+            self.load_thinking_budget_medium(),
+            self.load_thinking_budget_high(),
+            self.load_thinking_binary(),
+        }
+    }
+
+    fn inv_non_thinking_zero_efforts(self) -> Bool {
+        !self.thinking_capable ==> (
+            !self.supports_reasoning_effort
+                && !self.supports_thinking_budget
+                && self.supported_efforts_count == 0
+                && self.default_effort == 0
+        )
+    }
+
+    fn inv_default_in_supported(self) -> Bool {
+        self.supports_reasoning_effort ==> (
+            self.default_effort >= 1
+                && self.default_effort <= 4
+                && (self.supports_thinking_budget || self.default_effort == 1 || self.default_effort == 4)
+        )
+    }
+
+    fn inv_effort_count_matches_backend(self) -> Bool {
+        self.supports_reasoning_effort ==> (
+            (self.supports_thinking_budget && self.supported_efforts_count == 4)
+                || (!self.supports_thinking_budget && self.supported_efforts_count == 2)
+        )
+    }
+
+    fn inv_budget_maps_to_truthful_default(self) -> Bool {
+        (self.thinking_capable && self.supports_thinking_budget) ==> (
+            (self.default_budget == 0 ==> self.default_effort == 1)
+                && ((self.default_budget >= 1 && self.default_budget <= 1024) ==> self.default_effort == 2)
+                && ((self.default_budget >= 1025 && self.default_budget <= 4096) ==> self.default_effort == 3)
+                && ((self.default_budget < 0 || self.default_budget > 4096) ==> self.default_effort == 4)
+        )
+    }
+}
+
+model effort_capabilities_bounded {
+    const MAX_CUSTOM_BUDGET = 8192;
+    const BUG_NON_THINKING_CLAIMS_EFFORT = false;
+    const BUG_DEFAULT_OUTSIDE_SUPPORTED = false;
+    const BUG_BINARY_CLAIMS_BUDGET_TIERS = false;
+    const BUG_MISMAP_DEFAULT_BUDGET = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_non_thinking_zero_efforts,
+        State::inv_default_in_supported,
+        State::inv_effort_count_matches_backend,
+        State::inv_budget_maps_to_truthful_default,
+    ];
+    deadlock = false;
+}
+
+model bug_non_thinking_claims_effort {
+    ..effort_capabilities_bounded;
+    const BUG_NON_THINKING_CLAIMS_EFFORT = true;
+    invariants = [State::inv_non_thinking_zero_efforts];
+    expect = invariant(State::inv_non_thinking_zero_efforts);
+}
+
+model bug_default_outside_supported {
+    ..effort_capabilities_bounded;
+    const BUG_DEFAULT_OUTSIDE_SUPPORTED = true;
+    invariants = [State::inv_default_in_supported];
+    expect = invariant(State::inv_default_in_supported);
+}
+
+model bug_binary_claims_budget_tiers {
+    ..effort_capabilities_bounded;
+    const BUG_BINARY_CLAIMS_BUDGET_TIERS = true;
+    invariants = [State::inv_effort_count_matches_backend];
+    expect = invariant(State::inv_effort_count_matches_backend);
+}
+
+model bug_mismap_default_budget {
+    ..effort_capabilities_bounded;
+    const BUG_MISMAP_DEFAULT_BUDGET = true;
+    invariants = [State::inv_budget_maps_to_truthful_default];
+    expect = invariant(State::inv_budget_maps_to_truthful_default);
+}
+
+model unbounded_effort_capabilities_proof {
+    const BUG_NON_THINKING_CLAIMS_EFFORT = false;
+    const BUG_DEFAULT_OUTSIDE_SUPPORTED = false;
+    const BUG_BINARY_CLAIMS_BUDGET_TIERS = false;
+    const BUG_MISMAP_DEFAULT_BUDGET = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_non_thinking_zero_efforts,
+        State::inv_default_in_supported,
+        State::inv_effort_count_matches_backend,
+        State::inv_budget_maps_to_truthful_default,
+    ];
+    deadlock = false;
+}

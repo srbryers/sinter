@@ -135,23 +135,41 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
     if model_dir.join("tekken.json").exists() {
         return ChatFormat::MistralTekken;
     }
+    if let Ok(params_text) = std::fs::read_to_string(model_dir.join("params.json")) {
+        if let Ok(params_val) = serde_json::from_str::<Value>(&params_text) {
+            if params_val.get("hybrid_layer_pattern").is_some() && params_val.get("gdp").is_some() {
+                return ChatFormat::MistralTekken;
+            }
+        }
+    }
     let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) else {
         return ChatFormat::QwenChatMl;
     };
     let Ok(val) = serde_json::from_str::<Value>(&text) else {
         return ChatFormat::QwenChatMl;
     };
-    match val.get("model_type").and_then(|v| v.as_str()) {
+    let mt = val
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            val.get("text_config")
+                .and_then(|tc| tc.get("model_type"))
+                .and_then(|v| v.as_str())
+        });
+    match mt {
         Some("llama") => ChatFormat::Llama3,
         Some("olmoe") => ChatFormat::Tulu,
-        Some("mistral_large5") | Some("nemochonk") => ChatFormat::MistralTekken,
+        Some("mistral_large5") | Some("mistral4") | Some("mistral5") | Some("nemochonk") => {
+            ChatFormat::MistralTekken
+        }
         _ => ChatFormat::QwenChatMl,
     }
 }
 
 /// Detect whether the checkpoint's chat template enables `<think>` reasoning by default.
-/// Returns `false` for Llama 3 and non-thinking Qwen3-Coder / Qwen3-Next checkpoints whose
-/// template does not contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6 and Mistral 5 models.
+/// Returns `false` for Llama 3, Tulu, legacy non-thinking families (Qwen2, Mistral, Mixtral,
+/// Phi-MoE), and non-thinking Qwen3-Coder / Qwen3-Next checkpoints whose template does not
+/// contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6/3.8/4 and Mistral 5 models.
 pub fn detect_thinking_default(model_dir: &Path, chat_format: ChatFormat) -> bool {
     if chat_format == ChatFormat::MistralTekken {
         return true;
@@ -175,6 +193,38 @@ pub fn detect_thinking_default(model_dir: &Path, chat_format: ChatFormat) -> boo
                 if !tpl.trim().is_empty() {
                     return tpl.contains("<think>");
                 }
+            } else if let Some(arr) = val.get("chat_template").and_then(|v| v.as_array()) {
+                let any_non_empty = arr.iter().any(|item| {
+                    item.get("template")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+                if any_non_empty {
+                    return arr.iter().any(|item| {
+                        item.get("template")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.contains("<think>"))
+                    });
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            let mt = val
+                .get("model_type")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    val.get("text_config")
+                        .and_then(|tc| tc.get("model_type"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(|s| s.trim().to_ascii_lowercase());
+            if matches!(
+                mt.as_deref(),
+                Some("qwen2" | "qwen2_moe" | "llama" | "olmoe" | "mistral" | "mixtral" | "phimoe")
+            ) {
+                return false;
             }
         }
     }
@@ -197,6 +247,17 @@ mod thinking_default_tests {
             assert!(!detect_thinking_default(&coder, ChatFormat::QwenChatMl));
             assert!(detect_thinking_default(&think, ChatFormat::QwenChatMl));
             assert!(!detect_thinking_default(&think, ChatFormat::Llama3));
+
+            let qwen2 = base.join("qwen2");
+            let mistral5 = base.join("mistral5");
+            std::fs::create_dir_all(&qwen2).unwrap();
+            std::fs::create_dir_all(&mistral5).unwrap();
+            std::fs::write(qwen2.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+            std::fs::write(mistral5.join("params.json"), r#"{"hybrid_layer_pattern":"GGS","gdp":{}}"#).unwrap();
+            assert!(!detect_thinking_default(&qwen2, detect_chat_format(&qwen2)));
+            assert_eq!(detect_chat_format(&mistral5), ChatFormat::MistralTekken);
+            assert!(detect_thinking_default(&mistral5, detect_chat_format(&mistral5)));
+
             let _ = std::fs::remove_dir_all(&base);
         }
     }

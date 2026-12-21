@@ -4523,6 +4523,7 @@ fn build_models_response(
         false,
         false,
         false,
+        crate::config::model_effort_capabilities(true),
     )
 }
 
@@ -4538,6 +4539,7 @@ fn build_models_response_with_device(
     kv_int8: bool,
     kv_q4: bool,
     ui_friendly: bool,
+    effort_caps: crate::config::ModelEffortCapabilities,
 ) -> Value {
     let mut sinter_meta = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -4546,8 +4548,10 @@ fn build_models_response_with_device(
         "loaded": loaded,
         "ui_friendly": ui_friendly,
         "supports_vision": vision,
-        "supports_thinking_budget": true,
-        "supports_reasoning_effort": true,
+        "supports_thinking_budget": effort_caps.supports_thinking_budget,
+        "supports_reasoning_effort": effort_caps.supports_reasoning_effort,
+        "supported_efforts": effort_caps.supported_efforts,
+        "default_effort": effort_caps.default_effort,
         "supports_responses_api": true,
         "supports_score": true,
         "supports_compact": true
@@ -4567,6 +4571,39 @@ fn build_models_response_with_device(
             "owned_by": "sinter",
             "sinter": sinter_meta
         }]
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_registered_model_entry(
+    model_id: &str,
+    metal_backend: MetalBackend,
+    max_batch: usize,
+    loaded: bool,
+    pinned: bool,
+    vision_capable: bool,
+    effort_caps: crate::config::ModelEffortCapabilities,
+) -> Value {
+    json!({
+        "id": model_id,
+        "object": "model",
+        "created": now_unix_secs(),
+        "owned_by": "sinter",
+        "sinter": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "metal_backend": metal_backend.as_str(),
+            "max_batch": max_batch,
+            "loaded": loaded,
+            "pinned": pinned,
+            "residency": if pinned { "hot" } else if loaded { "warm" } else { "cold" },
+            "supports_vision": vision_capable,
+            "supports_thinking_budget": effort_caps.supports_thinking_budget,
+            "supports_reasoning_effort": effort_caps.supports_reasoning_effort,
+            "supported_efforts": effort_caps.supported_efforts,
+            "default_effort": effort_caps.default_effort,
+            "supports_responses_api": true,
+            "hot_swap": true
+        }
     })
 }
 
@@ -4622,6 +4659,10 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
     } else {
         MetalBackend::Metal4
     };
+    let primary_effort_caps = crate::config::model_effort_capabilities_with_budget(
+        st.thinking_default,
+        st.default_thinking_budget,
+    );
     let mut body = build_models_response_with_device(
         &st.model_id,
         max_batch,
@@ -4633,6 +4674,7 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         st.kv_int8,
         st.kv_q4,
         st.ui_friendly,
+        primary_effort_caps,
     );
     if st.media_backend.is_some() {
         let media_catalog = resolve_media_catalog_cached(&st).await;
@@ -4661,25 +4703,19 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
             for m in registered_snapshot.iter().skip(1) {
                 let m_loaded = loaded && active_idx == m.idx;
                 let m_pinned = m_loaded && st.metrics.residency_pinned.load(Ordering::Relaxed);
-                arr.push(json!({
-                    "id": m.model_id,
-                    "object": "model",
-                    "created": now_unix_secs(),
-                    "owned_by": "sinter",
-                    "sinter": {
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "metal_backend": metal_backend.as_str(),
-                        "max_batch": m.max_batch,
-                        "loaded": m_loaded,
-                        "pinned": m_pinned,
-                        "residency": if m_pinned { "hot" } else if m_loaded { "warm" } else { "cold" },
-                        "supports_vision": m.vision_capable,
-                        "supports_thinking_budget": true,
-                        "supports_reasoning_effort": true,
-                        "supports_responses_api": true,
-                        "hot_swap": true
-                    }
-                }));
+                let m_effort_caps = crate::config::model_effort_capabilities_with_budget(
+                    m.thinking_default,
+                    st.default_thinking_budget,
+                );
+                arr.push(build_registered_model_entry(
+                    &m.model_id,
+                    metal_backend,
+                    m.max_batch,
+                    m_loaded,
+                    m_pinned,
+                    m.vision_capable,
+                    m_effort_caps,
+                ));
             }
         }
     }
@@ -4727,6 +4763,7 @@ fn build_catalog_overlay(st: &AppState) -> crate::catalog::ActiveResidencyOverla
         pinned: st.metrics.residency_pinned.load(Ordering::Relaxed),
         registered_ids,
         registered_dirs,
+        default_thinking_budget: st.default_thinking_budget,
     }
 }
 
@@ -9464,9 +9501,67 @@ mod models_api_tests {
         assert_eq!(sinter["loaded"], json!(true));
         assert_eq!(sinter["supports_vision"], json!(false));
         assert_eq!(sinter["supports_thinking_budget"], json!(true));
+        assert_eq!(sinter["supports_reasoning_effort"], json!(true));
+        assert_eq!(sinter["supported_efforts"], json!(["none", "low", "medium", "high"]));
+        assert_eq!(sinter["default_effort"], json!("high"));
 
         let resp_m3 = build_models_response("test-model", 4, false, false, MetalBackend::Metal3);
         assert_eq!(resp_m3["data"][0]["sinter"]["metal_backend"], json!("metal3"));
+    }
+
+    #[test]
+    fn models_endpoint_reflects_per_model_thinking_and_non_thinking_effort_caps() {
+        // Non-thinking primary model (e.g. Llama 3 / Qwen3-Coder)
+        let non_think = build_models_response_with_device(
+            "mlx-community/Llama-3.2-1B-Instruct-4bit",
+            4,
+            true,
+            false,
+            MetalBackend::Metal4,
+            None,
+            INTERRUPTIBLE_PREFILL_CHUNK,
+            false,
+            false,
+            false,
+            crate::config::model_effort_capabilities_with_budget(false, None),
+        );
+        let s0 = &non_think["data"][0]["sinter"];
+        assert_eq!(s0["supports_reasoning_effort"], json!(false));
+        assert_eq!(s0["supports_thinking_budget"], json!(false));
+        assert_eq!(s0["supported_efforts"], json!([]));
+        assert_eq!(s0["default_effort"], Value::Null);
+
+        // Registered secondary thinking model with --thinking-budget 4096
+        let alt_think = build_registered_model_entry(
+            "unsloth/Qwen4-35B-A3B-MLX-4bit",
+            MetalBackend::Metal4,
+            8,
+            false,
+            false,
+            true,
+            crate::config::model_effort_capabilities_with_budget(true, Some(4096)),
+        );
+        let s1 = &alt_think["sinter"];
+        assert_eq!(s1["supports_reasoning_effort"], json!(true));
+        assert_eq!(s1["supports_thinking_budget"], json!(true));
+        assert_eq!(s1["supported_efforts"], json!(["none", "low", "medium", "high"]));
+        assert_eq!(s1["default_effort"], json!("medium"));
+
+        // Registered secondary non-thinking model (Qwen3-Coder)
+        let alt_coder = build_registered_model_entry(
+            "lmstudio-community/Qwen3-Coder-Next-MLX-6bit",
+            MetalBackend::Metal4,
+            4,
+            false,
+            false,
+            false,
+            crate::config::model_effort_capabilities_with_budget(false, Some(4096)),
+        );
+        let s2 = &alt_coder["sinter"];
+        assert_eq!(s2["supports_reasoning_effort"], json!(false));
+        assert_eq!(s2["supports_thinking_budget"], json!(false));
+        assert_eq!(s2["supported_efforts"], json!([]));
+        assert_eq!(s2["default_effort"], Value::Null);
     }
 
     #[test]
@@ -9848,6 +9943,7 @@ mod models_api_tests {
             false,
             true,
             true,
+            crate::config::model_effort_capabilities(true),
         );
         assert_eq!(resp["data"][0]["sinter"]["ui_friendly"], true);
         let dev = &resp["data"][0]["sinter"]["device"];

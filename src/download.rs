@@ -1156,12 +1156,27 @@ pub fn self_update(requested_tag: Option<&str>, check_only: bool) -> Result<Stri
         return Err(format!("Extracted archive {archive} did not contain `sinter` binary"));
     }
 
-    let _ = Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&extracted_bin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // Preserve real Developer ID signatures from signed releases; only sign ad-hoc if
+    // the extracted binary has no valid macOS signature.
+    #[cfg(target_os = "macos")]
+    {
+        let already_signed = Command::new("codesign")
+            .args(["--verify", "--strict"])
+            .arg(&extracted_bin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !already_signed {
+            let _ = Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&extracted_bin)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 
     let exe_path = std::env::current_exe().map_err(|e| {
         cleanup(&tmp_dir);

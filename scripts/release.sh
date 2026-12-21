@@ -127,7 +127,7 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 cp ./target/release/sinter "$STAGE_DIR/sinter"
 chmod 755 "$STAGE_DIR/sinter"
-codesign --force --sign - "$STAGE_DIR/sinter" >/dev/null 2>&1 || true
+./scripts/sign-sinter.sh "$STAGE_DIR/sinter"
 
 ARCHIVE="sinter-${TAG}-aarch64-apple-darwin.tar.gz"
 (
@@ -213,7 +213,7 @@ if [[ -f "$PLIST_PATH" ]]; then
   sleep 1
 fi
 install -m 755 "$STAGE_DIR/sinter" "$INSTALL_PATH"
-codesign --force --sign - "$INSTALL_PATH" >/dev/null 2>&1 || true
+codesign --verify --strict "$INSTALL_PATH"
 if [[ -f "$PLIST_PATH" ]]; then
   launchctl load "$PLIST_PATH"
   for _ in 1 2 3 4 5 6 7 8 9 10; do

@@ -314,6 +314,12 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
         })
         .unwrap_or(false);
 
+    let has_tokenizer = snapshot_dir.join("tokenizer.json").exists()
+        || snapshot_dir.join("tokenizer_config.json").exists()
+        || snapshot_dir.join("tokenizer.model").exists()
+        || snapshot_dir.join("tekken.json").exists()
+        || snapshot_dir.join("vocab.json").exists();
+
     let non_llm = |kind: &str,
                    engine_family: String,
                    quantization: Option<String>,
@@ -338,6 +344,48 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
     } else {
         Some(model_type.clone())
     };
+
+    let is_component_leaf = |name: &str| {
+        matches!(
+            name,
+            "text_model"
+                | "text_encoder"
+                | "text_encoder_2"
+                | "text_encoder_3"
+                | "vision_model"
+                | "vision_encoder"
+                | "vision_tower"
+                | "audio_encoder"
+                | "speech_encoder"
+                | "vae"
+                | "unet"
+                | "transformer"
+                | "scheduler"
+                | "feature_extractor"
+        )
+    };
+    let repo_leaf = repo_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(repo_id)
+        .trim()
+        .to_ascii_lowercase();
+    let dir_leaf = snapshot_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if is_component_leaf(&repo_leaf) || is_component_leaf(&dir_leaf) {
+        return non_llm(
+            "component",
+            model_type.if_empty_or("component"),
+            quant_bits,
+            architectures,
+            model_type_opt,
+            Some("subcomponent_not_standalone_llm".to_string()),
+        );
+    }
 
     if has_adapter_cfg || lower_id.contains("lora") {
         return non_llm("lora_adapter", "lora".to_string(), quant_bits, architectures, model_type_opt, None);
@@ -388,8 +436,10 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
             if architectures.is_empty() && !model_type.is_empty() {
                 architectures.push(model_type.clone());
             }
-            let loadable = cap.backends.supported_on_current_platform();
-            let unsupported_reason = if loadable {
+            let loadable = cap.backends.supported_on_current_platform() && has_tokenizer;
+            let unsupported_reason = if !has_tokenizer {
+                Some("missing_tokenizer_artifacts".to_string())
+            } else if loadable {
                 None
             } else {
                 Some(format!(
@@ -933,6 +983,7 @@ mod tests {
         )
         .unwrap();
         fs::write(snap.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(snap.join("tokenizer.json"), r#"{}"#).unwrap();
 
         let overlay = ActiveResidencyOverlay {
             active_model_id: Some("mlx-community/TestQwen-4bit".to_string()),
@@ -992,6 +1043,7 @@ mod tests {
         )
         .unwrap();
         fs::write(nh_dir.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(nh_dir.join("tokenizer.json"), r#"{}"#).unwrap();
         let nh_cls = classify_hf_snapshot("dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit", &nh_dir);
         assert_eq!(nh_cls.engine_family, "nemotron_h");
         assert_eq!(nh_cls.sinter_loadable, nh_cls.supported_backends.supported_on_current_platform());
@@ -1014,6 +1066,7 @@ mod tests {
         )
         .unwrap();
         fs::write(moe_dir.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(moe_dir.join("tokenizer.json"), r#"{}"#).unwrap();
         let moe_cls = classify_hf_snapshot("mlx-community/Qwen3-30B-A3B-4bit", &moe_dir);
         assert_eq!(moe_cls.engine_family, "standard_moe");
         assert_eq!(moe_cls.sinter_loadable, moe_cls.supported_backends.supported_on_current_platform());
@@ -1027,6 +1080,7 @@ mod tests {
         )
         .unwrap();
         fs::write(nc_dir.join("consolidated.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(nc_dir.join("tekken.json"), r#"{}"#).unwrap();
         let nc_cls = classify_hf_snapshot("mistralai/NemoChonk-Nano-95B-A7B-Preview", &nc_dir);
         assert_eq!(nc_cls.engine_family, "nemochonk");
         assert_eq!(nc_cls.model_type.as_deref(), Some("nemochonk"));
@@ -1047,6 +1101,54 @@ mod tests {
         let oversized_bytes = estimate_gpu_bytes(100 * 1024 * 1024 * 1024, "llm_mlx");
         assert!(small_bytes <= working_set_bytes);
         assert!(oversized_bytes > working_set_bytes);
+    }
+
+    #[test]
+    fn component_subdirectories_and_tokenizerless_dirs_are_not_loadable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-component-filter-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Bare `text_model/` sub-component (even with valid config + weights + tokenizer)
+        let text_model = tmp.join("text_model");
+        fs::create_dir_all(&text_model).unwrap();
+        fs::write(
+            text_model.join("config.json"),
+            r#"{"model_type":"llama","architectures":["LlamaForCausalLM"],"max_position_embeddings":131072}"#,
+        )
+        .unwrap();
+        fs::write(text_model.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(text_model.join("tokenizer.json"), r#"{}"#).unwrap();
+
+        let tm_cls = classify_hf_snapshot("custom/text_model", &text_model);
+        assert_eq!(tm_cls.kind, "component");
+        assert!(!tm_cls.sinter_loadable);
+        assert_eq!(
+            tm_cls.unsupported_reason.as_deref(),
+            Some("subcomponent_not_standalone_llm")
+        );
+
+        // 2. Arbitrary directory without tokenizer files cannot be marked sinter_loadable
+        let no_tok = tmp.join("SomeBackboneWeights");
+        fs::create_dir_all(&no_tok).unwrap();
+        fs::write(
+            no_tok.join("config.json"),
+            r#"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"max_position_embeddings":131072,"quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        fs::write(no_tok.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        let nt_cls = classify_hf_snapshot("org/SomeBackboneWeights", &no_tok);
+        assert_eq!(nt_cls.kind, "llm_mlx");
+        assert!(!nt_cls.sinter_loadable);
+        assert_eq!(
+            nt_cls.unsupported_reason.as_deref(),
+            Some("missing_tokenizer_artifacts")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1096,6 +1198,7 @@ mod tests {
         )
         .unwrap();
         fs::write(llama3.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(llama3.join("tokenizer.json"), r#"{}"#).unwrap();
 
         // 4. Thinking-capable Mistral 5 / NemoChonk checkpoint
         let nemochonk = tmp.join("NemoChonk-Nano");

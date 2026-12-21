@@ -154,7 +154,7 @@
     "specs/sinter_model_effort_capabilities.spock": "7728bc10dfab9f5437ac874f3dfd5009a83f1f68de811647cc8b9eb7f3c7d29d",
     "specs/sinter_nemotron_h_state.spock": "5ac3ebf150ec245768400118d5c10e8effcd0149b99f3ef34a641bef1a92e44a",
     "src/abliterate.rs": "8f660b49b22a003b789525f2687e160ed20a713e29d03c1f4c6febdc14e6f8ab",
-    "src/catalog.rs": "72238382e784a13f0b048864732c716e91964357ef2110d4e6e0a92117f2ebe6",
+    "src/catalog.rs": "e330cca6272e3e091766d21b04f07bb80b783fec9343b199d3213da649dfb1a0",
     "src/config.rs": "14d82f6103c584bf55a2e6ab1294baae2dd4feea9465bef65221913066023bd6",
     "src/cuda_server.rs": "bceb7649f22506a0f7938956142cc428a858a4d06b4ce127083f96e02d886663",
     "src/main.rs": "f2e04c12d43509a37acd4a7e4ae4a3e45da89c0a1f7aab183cd3ca66098a8477",

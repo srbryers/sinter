@@ -71,6 +71,8 @@ jobs:
             device::tests:: \
             download::tests:: \
             lora::tests:: \
+            media::tests:: \
+            recipes::tests:: \
             metal4::tests::address_range_map_resolves_offsets_and_bounds \
             model::disk_prefix_cache_tests:: \
             qwen4::tests::dflash2_controller_adapts_verify_width_and_latency_seeds_by_device \

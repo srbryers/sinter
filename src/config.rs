@@ -1,6 +1,140 @@
 use std::path::Path;
 
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+/// Per-platform backend availability for a Sinter LLM architecture family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BackendSupport {
+    pub metal4: bool,
+    pub cuda: bool,
+}
+
+impl BackendSupport {
+    pub const NONE: Self = Self {
+        metal4: false,
+        cuda: false,
+    };
+
+    pub const fn supported_on_current_platform(self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.metal4
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.cuda
+        }
+    }
+}
+
+/// Canonical capability metadata for an LLM architecture family implemented in Sinter.
+/// Single source of truth shared by `detect_model_family`, `catalog.rs`, `server.rs`,
+/// `cuda_server.rs`, and external monitors (`sinter-arch-radar`, Mahi, Taura).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ArchitectureCapability {
+    pub family: &'static str,
+    pub model_types: &'static [&'static str],
+    pub backends: BackendSupport,
+    pub supports_gguf: bool,
+    pub supports_vision: bool,
+    pub notes: &'static str,
+}
+
+pub const SUPPORTED_ARCHITECTURES: &[ArchitectureCapability] = &[
+    ArchitectureCapability {
+        family: "dense",
+        model_types: &["qwen3", "qwen2", "llama", "mistral"],
+        backends: BackendSupport {
+            metal4: true,
+            cuda: true,
+        },
+        supports_gguf: true,
+        supports_vision: false,
+        notes: "Dense GQA Transformer (Qwen2/3, Llama, Mistral) with Metal 4 + CUDA fused kernels",
+    },
+    ArchitectureCapability {
+        family: "standard_moe",
+        model_types: &["qwen3_moe", "qwen2_moe", "mixtral", "olmoe", "phimoe", "gpt_oss"],
+        backends: BackendSupport {
+            metal4: true,
+            cuda: false,
+        },
+        supports_gguf: true,
+        supports_vision: false,
+        notes: "Standard sparse MoE Transformer (Qwen2/3-MoE, Mixtral, OLMoE, Phi-MoE, GPT-OSS)",
+    },
+    ArchitectureCapability {
+        family: "hybrid_moe",
+        model_types: &[
+            "qwen3_next",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen3_5_text",
+            "qwen3_5_moe_text",
+            "qwen3_6",
+            "qwen3_6_moe",
+            "qwen3_8",
+            "qwen3_8_moe",
+        ],
+        backends: BackendSupport {
+            metal4: true,
+            cuda: false,
+        },
+        supports_gguf: true,
+        supports_vision: true,
+        notes: "Hybrid DeltaNet linear-attention + GQA MoE (Qwen3-Next / Qwen3.5+)",
+    },
+    ArchitectureCapability {
+        family: "qwen4_moe",
+        model_types: &["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"],
+        backends: BackendSupport {
+            metal4: true,
+            cuda: true,
+        },
+        supports_gguf: true,
+        supports_vision: true,
+        notes: "Qwen4 MoE + multimodal vision + MTP/DFlash2 across Metal 4 + CUDA",
+    },
+    ArchitectureCapability {
+        family: "nemochonk",
+        model_types: &["mistral4", "mistral5", "nemochonk"],
+        backends: BackendSupport {
+            metal4: true,
+            cuda: false,
+        },
+        supports_gguf: false,
+        supports_vision: false,
+        notes: "Mistral 5 / NemoChonk hybrid GDP + DSA Sparse-MQA + Shortcut Latent MXFP4 MoE",
+    },
+];
+
+pub const fn current_backend_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "metal4"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "cuda"
+    }
+}
+
+/// Exact case-insensitive capability lookup for a Hugging Face `config.json` `model_type`.
+pub fn lookup_architecture_capability(model_type: &str) -> Option<&'static ArchitectureCapability> {
+    let clean = model_type.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    SUPPORTED_ARCHITECTURES
+        .iter()
+        .find(|cap| cap.model_types.iter().any(|mt| *mt == clean))
+}
+
+/// Machine-readable capability manifest exported on `/v1/models/catalog`.
+pub fn supported_architectures_json() -> Value {
+    json!(SUPPORTED_ARCHITECTURES)
+}
 
 /// Detected model architecture family from `config.json`.
 #[derive(Debug, Clone)]
@@ -338,16 +472,22 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
         .get("model_type")
         .and_then(|v| v.as_str())
         .or_else(|| tc.get("model_type").and_then(|v| v.as_str()))
-        .unwrap_or("qwen3_5_moe");
-    match mt {
-        "qwen3" | "llama" | "mistral" | "qwen2" => Ok(ModelFamily::Dense(DenseConfig::from_dir(model_dir)?)),
-        "qwen3_moe" | "qwen2_moe" | "mixtral" | "olmoe" | "phimoe" | "gpt_oss" => {
-            Ok(ModelFamily::StandardMoe(StandardMoeConfig::from_dir(model_dir)?))
-        }
-        "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" => {
-            Ok(ModelFamily::Qwen4Moe(Qwen4Config::from_dir(model_dir)?))
-        }
-        _ => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mt.is_empty() {
+        return Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?));
+    }
+    match lookup_architecture_capability(&mt).map(|c| c.family) {
+        Some("dense") => Ok(ModelFamily::Dense(DenseConfig::from_dir(model_dir)?)),
+        Some("standard_moe") => Ok(ModelFamily::StandardMoe(StandardMoeConfig::from_dir(model_dir)?)),
+        Some("qwen4_moe") => Ok(ModelFamily::Qwen4Moe(Qwen4Config::from_dir(model_dir)?)),
+        Some("nemochonk") => Ok(ModelFamily::NemoChonk(NemoChonkConfig::from_dir(model_dir)?)),
+        Some("hybrid_moe") => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
+        _ => Err(format!(
+            "unsupported_model_type:{mt}: Sinter ({}) does not yet implement architecture '{mt}'. Run sinter-arch-radar to generate an architecture support brief or PR.",
+            current_backend_name()
+        )),
     }
 }
 

@@ -5,6 +5,9 @@
 //! across `HF_HOME`, `~/.cache/huggingface/hub`, `/Volumes/Vault/models/*`, and any
 //! colon-separated extra directories in `SINTER_MODEL_DIRS`.
 
+use crate::config::{
+    current_backend_name, lookup_architecture_capability, BackendSupport,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -18,7 +21,14 @@ pub struct DiscoveredModel {
     pub source: String,
     pub kind: String,
     pub engine_family: String,
+    pub model_type: Option<String>,
     pub sinter_loadable: bool,
+    pub supported_backends: BackendSupport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+    pub vision_capable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
     pub size_bytes: u64,
     pub estimated_gpu_bytes: u64,
     pub residency: String,
@@ -27,6 +37,20 @@ pub struct DiscoveredModel {
     pub registered: bool,
     pub quantization: Option<String>,
     pub architectures: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SnapshotClassification {
+    kind: String,
+    engine_family: String,
+    model_type: Option<String>,
+    sinter_loadable: bool,
+    supported_backends: BackendSupport,
+    unsupported_reason: Option<String>,
+    vision_capable: bool,
+    context_length: Option<u64>,
+    quantization: Option<String>,
+    architectures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,14 +206,14 @@ fn dir_weight_bytes(dir: &Path) -> u64 {
     total
 }
 
-fn classify_hf_snapshot(
-    repo_id: &str,
-    snapshot_dir: &Path,
-) -> (String, String, bool, Option<String>, Vec<String>) {
+fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassification {
     let lower_id = repo_id.to_ascii_lowercase();
     let has_adapter_cfg = snapshot_dir.join("adapter_config.json").exists();
     let cfg_path = snapshot_dir.join("config.json");
     let cfg_val: Option<serde_json::Value> = fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let params_val: Option<serde_json::Value> = fs::read_to_string(snapshot_dir.join("params.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
@@ -204,12 +228,40 @@ fn classify_hf_snapshot(
         })
         .unwrap_or_default();
 
-    let model_type = cfg_val
+    let text_cfg = cfg_val.as_ref().and_then(|v| v.get("text_config"));
+    let is_nemochonk_params = params_val
         .as_ref()
-        .and_then(|v| v.get("model_type"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .map(|p| p.get("hybrid_layer_pattern").is_some() && p.get("gdp").is_some())
+        .unwrap_or(false);
+
+    let model_type = if is_nemochonk_params {
+        "nemochonk".to_string()
+    } else {
+        cfg_val
+            .as_ref()
+            .and_then(|v| v.get("model_type").and_then(|x| x.as_str()))
+            .or_else(|| text_cfg.and_then(|tc| tc.get("model_type").and_then(|x| x.as_str())))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+
+    let context_length = cfg_val
+        .as_ref()
+        .and_then(|v| v.get("max_position_embeddings").and_then(|x| x.as_u64()))
+        .or_else(|| {
+            text_cfg.and_then(|tc| tc.get("max_position_embeddings").and_then(|x| x.as_u64()))
+        })
+        .or_else(|| {
+            params_val
+                .as_ref()
+                .and_then(|p| p.get("max_seq_len").and_then(|x| x.as_u64()))
+        });
+
+    let has_vision_config = cfg_val
+        .as_ref()
+        .map(|v| v.get("vision_config").is_some())
+        .unwrap_or(false);
 
     let quant_bits = cfg_val
         .as_ref()
@@ -219,6 +271,13 @@ fn classify_hf_snapshot(
                 .and_then(|b| b.as_u64())
                 .map(|b| format!("{b}bit"))
                 .or_else(|| q.get("quant_method").and_then(|m| m.as_str()).map(String::from))
+        })
+        .or_else(|| {
+            if is_nemochonk_params {
+                Some("mxfp4".to_string())
+            } else {
+                None
+            }
         });
 
     let has_safetensors = fs::read_dir(snapshot_dir)
@@ -247,124 +306,136 @@ fn classify_hf_snapshot(
         })
         .unwrap_or(false);
 
+    let non_llm = |kind: &str,
+                   engine_family: String,
+                   quantization: Option<String>,
+                   architectures: Vec<String>,
+                   model_type_opt: Option<String>,
+                   unsupported_reason: Option<String>| SnapshotClassification {
+        kind: kind.to_string(),
+        engine_family,
+        model_type: model_type_opt,
+        sinter_loadable: false,
+        supported_backends: BackendSupport::NONE,
+        unsupported_reason,
+        vision_capable: false,
+        context_length,
+        quantization,
+        architectures,
+    };
+
+    let model_type_opt = if model_type.is_empty() {
+        None
+    } else {
+        Some(model_type.clone())
+    };
+
     if has_adapter_cfg || lower_id.contains("lora") {
-        return (
-            "lora_adapter".to_string(),
-            "lora".to_string(),
-            false,
-            quant_bits,
-            architectures,
-        );
+        return non_llm("lora_adapter", "lora".to_string(), quant_bits, architectures, model_type_opt, None);
     }
     if lower_id.contains("dflash") || lower_id.contains("mtp") {
-        return (
-            "drafter".to_string(),
-            "dflash".to_string(),
-            false,
-            quant_bits,
-            architectures,
-        );
+        return non_llm("drafter", "dflash".to_string(), quant_bits, architectures, model_type_opt, None);
     }
     if lower_id.contains("rerank") {
-        return (
-            "reranker".to_string(),
-            "dense_reranker".to_string(),
-            false,
-            quant_bits,
-            architectures,
-        );
+        return non_llm("reranker", "dense_reranker".to_string(), quant_bits, architectures, model_type_opt, None);
     }
     if lower_id.contains("embed") {
-        return (
-            "embedding".to_string(),
-            "dense_embed".to_string(),
-            false,
-            quant_bits,
-            architectures,
-        );
+        return non_llm("embedding", "dense_embed".to_string(), quant_bits, architectures, model_type_opt, None);
     }
     if lower_id.contains("ltx-") || lower_id.contains("ltx_") {
-        return (
-            "video_model".to_string(),
-            "ltx".to_string(),
-            false,
-            quant_bits,
-            architectures,
-        );
+        return non_llm("video_model", "ltx".to_string(), quant_bits, architectures, model_type_opt, None);
     }
     if lower_id.contains("trellis") || lower_id.contains("hunyuan3d") {
-        return (
-            "3d_model".to_string(),
-            "3d".to_string(),
-            false,
-            quant_bits,
-            architectures,
-        );
+        return non_llm("3d_model", "3d".to_string(), quant_bits, architectures, model_type_opt, None);
     }
     if lower_id.contains("ideogram") || lower_id.contains("flux") || snapshot_dir.join("model_index.json").exists() {
-        return (
-            "image_checkpoint".to_string(),
-            "diffusion".to_string(),
-            false,
-            quant_bits,
-            architectures,
-        );
+        return non_llm("image_checkpoint", "diffusion".to_string(), quant_bits, architectures, model_type_opt, None);
     }
     if lower_id.contains("dino") || lower_id.contains("clip") || lower_id.contains("bioclip") || lower_id.contains("annotator") {
-        return (
-            "vision_encoder".to_string(),
+        return non_llm(
+            "vision_encoder",
             model_type.if_empty_or("vision"),
-            false,
             quant_bits,
             architectures,
+            model_type_opt,
+            None,
         );
     }
     if has_gguf && !has_safetensors {
-        return (
-            "llm_gguf".to_string(),
+        return non_llm(
+            "llm_gguf",
             "gguf".to_string(),
-            false,
             quant_bits.or_else(|| Some("gguf".to_string())),
             architectures,
+            model_type_opt,
+            Some("gguf_catalog_probe_only".to_string()),
         );
     }
 
-    // Check if Sinter Metal 4 can load this MLX/safetensors LLM directly!
+    // Strict single-source-of-truth capability lookup from `config.rs` (zero loose ForCausalLM wildcard!).
     let arch_joined = architectures.join(",").to_ascii_lowercase();
-    let is_qwen4 = lower_id.contains("qwen4") || model_type.contains("qwen4") || arch_joined.contains("qwen4");
-    let is_nemochonk = lower_id.contains("nemochonk") || model_type.contains("mistral4") || model_type.contains("mistral5") || arch_joined.contains("mistral4");
-    let is_qwen3_next = model_type.contains("qwen3_next") || model_type.contains("qwen3_5") || lower_id.contains("qwen3-coder-next") || lower_id.contains("qwen3.5") || lower_id.contains("qwen3.6") || lower_id.contains("qwen3.8");
-    let is_dense_llm = matches!(model_type.as_str(), "qwen3" | "qwen2" | "llama" | "mistral")
-        || arch_joined.contains("forcausallm");
-
-    if has_safetensors && (is_qwen4 || is_nemochonk || is_qwen3_next || is_dense_llm) {
-        let fam = if is_qwen4 {
-            "qwen4_moe"
-        } else if is_nemochonk {
-            "nemochonk"
-        } else if is_qwen3_next {
-            "hybrid_moe"
-        } else {
-            "dense"
-        };
-        if architectures.is_empty() && !model_type.is_empty() {
-            architectures.push(model_type);
+    if has_safetensors {
+        if let Some(cap) = lookup_architecture_capability(&model_type) {
+            if architectures.is_empty() && !model_type.is_empty() {
+                architectures.push(model_type.clone());
+            }
+            let loadable = cap.backends.supported_on_current_platform();
+            let unsupported_reason = if loadable {
+                None
+            } else {
+                Some(format!(
+                    "backend_missing:{}:{}",
+                    current_backend_name(),
+                    cap.family
+                ))
+            };
+            return SnapshotClassification {
+                kind: "llm_mlx".to_string(),
+                engine_family: cap.family.to_string(),
+                model_type: model_type_opt,
+                sinter_loadable: loadable,
+                supported_backends: cap.backends,
+                unsupported_reason,
+                vision_capable: cap.supports_vision && (has_vision_config || cap.family == "qwen4_moe"),
+                context_length,
+                quantization: quant_bits,
+                architectures,
+            };
         }
-        return (
-            "llm_mlx".to_string(),
-            fam.to_string(),
-            true,
-            quant_bits,
-            architectures,
-        );
+
+        // Recognize unsupported MLX/safetensors LLMs honestly so sinter-arch-radar can target them
+        // instead of crashing Sinter or silently hiding them as "other".
+        let looks_like_llm = arch_joined.contains("forcausallm")
+            || arch_joined.contains("forconditionalgeneration")
+            || !model_type.is_empty();
+        if looks_like_llm {
+            let missing_tag = if !model_type.is_empty() {
+                model_type.clone()
+            } else {
+                "unknown".to_string()
+            };
+            return SnapshotClassification {
+                kind: "llm_mlx".to_string(),
+                engine_family: missing_tag.clone(),
+                model_type: model_type_opt,
+                sinter_loadable: false,
+                supported_backends: BackendSupport::NONE,
+                unsupported_reason: Some(format!("missing_arch:{missing_tag}")),
+                vision_capable: has_vision_config,
+                context_length,
+                quantization: quant_bits,
+                architectures,
+            };
+        }
     }
 
-    (
-        "other".to_string(),
+    non_llm(
+        "other",
         model_type.if_empty_or("checkpoint"),
-        false,
         quant_bits,
         architectures,
+        model_type_opt,
+        None,
     )
 }
 
@@ -439,8 +510,7 @@ pub fn scan_local_catalog(
                 if size_bytes == 0 {
                     continue;
                 }
-                let (kind, engine_family, sinter_loadable, quantization, architectures) =
-                    classify_hf_snapshot(&repo_id, &snapshot_dir);
+                let cls = classify_hf_snapshot(&repo_id, &snapshot_dir);
                 let is_active = overlay
                     .active_model_id
                     .as_ref()
@@ -463,23 +533,28 @@ pub fn scan_local_catalog(
                     .next()
                     .unwrap_or(&repo_id)
                     .to_string();
-                let estimated_gpu_bytes = estimate_gpu_bytes(size_bytes, &kind);
+                let estimated_gpu_bytes = estimate_gpu_bytes(size_bytes, &cls.kind);
                 results.push(DiscoveredModel {
                     id: repo_id,
                     display_name,
                     path: snapshot_dir.display().to_string(),
                     source: label.clone(),
-                    kind,
-                    engine_family,
-                    sinter_loadable,
+                    kind: cls.kind,
+                    engine_family: cls.engine_family,
+                    model_type: cls.model_type,
+                    sinter_loadable: cls.sinter_loadable,
+                    supported_backends: cls.supported_backends,
+                    unsupported_reason: cls.unsupported_reason,
+                    vision_capable: cls.vision_capable,
+                    context_length: cls.context_length,
                     size_bytes,
                     estimated_gpu_bytes,
                     residency: residency.to_string(),
                     loaded,
                     pinned,
                     registered,
-                    quantization,
-                    architectures,
+                    quantization: cls.quantization,
+                    architectures: cls.architectures,
                 });
             }
             continue;
@@ -548,7 +623,19 @@ pub fn scan_local_catalog(
                         source: "vault_sd".to_string(),
                         kind: resolved_kind.to_string(),
                         engine_family: fam.to_string(),
+                        model_type: architectures.first().cloned(),
                         sinter_loadable: is_loadable,
+                        supported_backends: BackendSupport {
+                            metal4: is_loadable,
+                            cuda: is_loadable,
+                        },
+                        unsupported_reason: if is_loadable {
+                            None
+                        } else {
+                            Some("unknown_media_checkpoint".to_string())
+                        },
+                        vision_capable: false,
+                        context_length: None,
                         size_bytes,
                         estimated_gpu_bytes: size_bytes,
                         residency: "cold".to_string(),
@@ -598,7 +685,16 @@ pub fn scan_local_catalog(
                     source: label.clone(),
                     kind: kind.to_string(),
                     engine_family: ext.clone(),
+                    model_type: None,
                     sinter_loadable: false,
+                    supported_backends: BackendSupport::NONE,
+                    unsupported_reason: if kind == "llm_gguf" {
+                        Some("gguf_catalog_probe_only".to_string())
+                    } else {
+                        None
+                    },
+                    vision_capable: false,
+                    context_length: None,
                     size_bytes,
                     estimated_gpu_bytes: estimate_gpu_bytes(size_bytes, kind),
                     residency: "cold".to_string(),
@@ -608,7 +704,7 @@ pub fn scan_local_catalog(
                     quantization: Some(ext),
                     architectures: vec![],
                 });
-            } else if meta.is_dir() && p.join("config.json").exists() {
+            } else if meta.is_dir() && (p.join("config.json").exists() || p.join("params.json").exists()) {
                 let id = format!("{label}/{fname}");
                 if !seen_ids.insert(id.to_ascii_lowercase()) {
                     continue;
@@ -617,8 +713,7 @@ pub fn scan_local_catalog(
                 if size_bytes == 0 {
                     continue;
                 }
-                let (kind, engine_family, sinter_loadable, quantization, architectures) =
-                    classify_hf_snapshot(&id, &p);
+                let cls = classify_hf_snapshot(&id, &p);
                 let is_active = overlay
                     .active_model_id
                     .as_ref()
@@ -627,16 +722,22 @@ pub fn scan_local_catalog(
                 let loaded = is_active && overlay.loaded;
                 let pinned = loaded && overlay.pinned;
                 let registered = overlay.registered_ids.contains(&id.to_ascii_lowercase());
+                let estimated_gpu_bytes = estimate_gpu_bytes(size_bytes, &cls.kind);
                 results.push(DiscoveredModel {
                     id,
                     display_name: fname,
                     path: p.display().to_string(),
                     source: label.clone(),
-                    kind: kind.clone(),
-                    engine_family,
-                    sinter_loadable,
+                    kind: cls.kind,
+                    engine_family: cls.engine_family,
+                    model_type: cls.model_type,
+                    sinter_loadable: cls.sinter_loadable,
+                    supported_backends: cls.supported_backends,
+                    unsupported_reason: cls.unsupported_reason,
+                    vision_capable: cls.vision_capable,
+                    context_length: cls.context_length,
                     size_bytes,
-                    estimated_gpu_bytes: estimate_gpu_bytes(size_bytes, &kind),
+                    estimated_gpu_bytes,
                     residency: if pinned {
                         "hot"
                     } else if loaded {
@@ -648,8 +749,8 @@ pub fn scan_local_catalog(
                     loaded,
                     pinned,
                     registered,
-                    quantization,
-                    architectures,
+                    quantization: cls.quantization,
+                    architectures: cls.architectures,
                 });
             }
         }
@@ -662,6 +763,11 @@ pub fn scan_local_catalog(
         }
         let p = PathBuf::from(reg_dir);
         let size_bytes = if p.is_dir() { dir_weight_bytes(&p) } else { 0 };
+        let cls = if p.is_dir() {
+            Some(classify_hf_snapshot(reg_lower, &p))
+        } else {
+            None
+        };
         let is_active = overlay
             .active_model_id
             .as_ref()
@@ -674,9 +780,26 @@ pub fn scan_local_catalog(
             display_name: reg_lower.rsplit('/').next().unwrap_or(reg_lower).to_string(),
             path: reg_dir.clone(),
             source: "cli".to_string(),
-            kind: "llm_mlx".to_string(),
-            engine_family: "registered".to_string(),
+            kind: cls
+                .as_ref()
+                .map(|c| c.kind.clone())
+                .unwrap_or_else(|| "llm_mlx".to_string()),
+            engine_family: cls
+                .as_ref()
+                .map(|c| c.engine_family.clone())
+                .unwrap_or_else(|| "registered".to_string()),
+            model_type: cls.as_ref().and_then(|c| c.model_type.clone()),
             sinter_loadable: true,
+            supported_backends: cls
+                .as_ref()
+                .map(|c| c.supported_backends)
+                .unwrap_or(BackendSupport {
+                    metal4: true,
+                    cuda: false,
+                }),
+            unsupported_reason: None,
+            vision_capable: cls.as_ref().map(|c| c.vision_capable).unwrap_or(false),
+            context_length: cls.as_ref().and_then(|c| c.context_length),
             size_bytes,
             estimated_gpu_bytes: estimate_gpu_bytes(size_bytes, "llm_mlx"),
             residency: if pinned {
@@ -690,7 +813,7 @@ pub fn scan_local_catalog(
             loaded,
             pinned,
             registered: true,
-            quantization: None,
+            quantization: cls.and_then(|c| c.quantization),
             architectures: vec![],
         });
     }
@@ -757,14 +880,80 @@ mod tests {
         };
         let (models, _) = scan_local_catalog(&overlay, &[tmp.clone()]);
         // Note: extra_roots scans generic dir, so let's test direct classify_hf_snapshot too
-        let (kind, fam, loadable, quant, archs) =
-            classify_hf_snapshot("mlx-community/TestQwen-4bit", &snap);
-        assert_eq!(kind, "llm_mlx");
-        assert_eq!(fam, "dense");
-        assert!(loadable);
-        assert_eq!(quant.as_deref(), Some("4bit"));
-        assert_eq!(archs, vec!["Qwen3ForCausalLM"]);
+        let cls = classify_hf_snapshot("mlx-community/TestQwen-4bit", &snap);
+        assert_eq!(cls.kind, "llm_mlx");
+        assert_eq!(cls.engine_family, "dense");
+        assert_eq!(cls.model_type.as_deref(), Some("qwen3"));
+        assert!(cls.sinter_loadable);
+        assert!(cls.supported_backends.metal4 && cls.supported_backends.cuda);
+        assert!(cls.unsupported_reason.is_none());
+        assert_eq!(cls.quantization.as_deref(), Some("4bit"));
+        assert_eq!(cls.architectures, vec!["Qwen3ForCausalLM"]);
         let _ = models;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unsupported_forcausallm_architecture_is_not_falsely_loadable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-nemotron-h-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("config.json"),
+            r#"{"model_type":"nemotron_h","architectures":["NemotronHForCausalLM"],"max_position_embeddings":1048576,"quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        fs::write(tmp.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        let cls = classify_hf_snapshot("dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit", &tmp);
+        assert_eq!(cls.kind, "llm_mlx");
+        assert_eq!(cls.model_type.as_deref(), Some("nemotron_h"));
+        assert!(!cls.sinter_loadable, "nemotron_h must NOT be falsely marked loadable via ForCausalLM wildcard");
+        assert_eq!(cls.unsupported_reason.as_deref(), Some("missing_arch:nemotron_h"));
+        assert_eq!(cls.context_length, Some(1048576));
+        assert_eq!(cls.quantization.as_deref(), Some("4bit"));
+
+        let err = crate::config::detect_model_family(&tmp).unwrap_err();
+        assert!(err.contains("unsupported_model_type:nemotron_h"), "got: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn standard_moe_and_nemochonk_classify_accurately() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-moe-classify-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let moe_dir = tmp.join("mixtral");
+        fs::create_dir_all(&moe_dir).unwrap();
+        fs::write(
+            moe_dir.join("config.json"),
+            r#"{"model_type":"qwen3_moe","architectures":["Qwen3MoeForCausalLM"],"max_position_embeddings":262144}"#,
+        )
+        .unwrap();
+        fs::write(moe_dir.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+        let moe_cls = classify_hf_snapshot("mlx-community/Qwen3-30B-A3B-4bit", &moe_dir);
+        assert_eq!(moe_cls.engine_family, "standard_moe");
+        assert_eq!(moe_cls.sinter_loadable, moe_cls.supported_backends.supported_on_current_platform());
+        assert_eq!(moe_cls.context_length, Some(262144));
+
+        let nc_dir = tmp.join("nemochonk");
+        fs::create_dir_all(&nc_dir).unwrap();
+        fs::write(
+            nc_dir.join("params.json"),
+            r#"{"hybrid_layer_pattern":"GGS","gdp":{},"max_seq_len":131072}"#,
+        )
+        .unwrap();
+        fs::write(nc_dir.join("consolidated.safetensors"), vec![0u8; 4096]).unwrap();
+        let nc_cls = classify_hf_snapshot("mistralai/NemoChonk-Nano-95B-A7B-Preview", &nc_dir);
+        assert_eq!(nc_cls.engine_family, "nemochonk");
+        assert_eq!(nc_cls.model_type.as_deref(), Some("nemochonk"));
+        assert_eq!(nc_cls.quantization.as_deref(), Some("mxfp4"));
+        assert_eq!(nc_cls.context_length, Some(131072));
         let _ = fs::remove_dir_all(&tmp);
     }
 

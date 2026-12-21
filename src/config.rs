@@ -107,6 +107,17 @@ pub const SUPPORTED_ARCHITECTURES: &[ArchitectureCapability] = &[
         supports_vision: false,
         notes: "Mistral 5 / NemoChonk hybrid GDP + DSA Sparse-MQA + Shortcut Latent MXFP4 MoE",
     },
+    ArchitectureCapability {
+        family: "nemotron_h",
+        model_types: &["nemotron_h"],
+        backends: BackendSupport {
+            metal4: true,
+            cuda: false,
+        },
+        supports_gguf: false,
+        supports_vision: false,
+        notes: "NVIDIA Nemotron-H / Cascade 3 hybrid Mamba-2 SSM + ReLU2 MoE + NoPE GQA",
+    },
 ];
 
 pub const fn current_backend_name() -> &'static str {
@@ -222,6 +233,270 @@ pub enum ModelFamily {
     StandardMoe(StandardMoeConfig),
     Dense(DenseConfig),
     NemoChonk(NemoChonkConfig),
+    NemotronH(NemotronHConfig),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NemotronHLayerKind {
+    Mamba2,
+    Moe,
+    Attention,
+    Mlp,
+}
+
+#[derive(Debug, Clone)]
+pub struct NemotronHLayerSpec {
+    pub layer_idx: usize,
+    pub kind: NemotronHLayerKind,
+    pub mamba_idx: Option<usize>,
+    pub attn_idx: Option<usize>,
+}
+
+/// Runtime configuration for NVIDIA Nemotron-H / Cascade 3 hybrid Mamba-2 + ReLU2 MoE + NoPE GQA models.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct NemotronHConfig {
+    #[allow(dead_code)]
+    pub model_type: String,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    pub max_position_embeddings: usize,
+    pub eos_token_ids: Vec<u32>,
+    pub quant_bits: usize,
+    pub quant_group_size: usize,
+    // Mamba-2 SSM
+    pub mamba_num_heads: usize,
+    pub mamba_head_dim: usize,
+    pub ssm_state_size: usize,
+    pub n_groups: usize,
+    pub conv_kernel: usize,
+    pub use_conv_bias: bool,
+    pub time_step_limit_min: f32,
+    pub time_step_limit_max: f32,
+    // MoE / MLP
+    pub intermediate_size: usize,
+    pub moe_intermediate_size: usize,
+    pub moe_shared_expert_intermediate_size: usize,
+    pub n_routed_experts: usize,
+    pub n_shared_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub n_group: usize,
+    pub topk_group: usize,
+    pub norm_topk_prob: bool,
+    pub routed_scaling_factor: f32,
+    // Hybrid pattern
+    pub layers: Vec<NemotronHLayerSpec>,
+    pub num_mamba_layers: usize,
+    pub num_attn_layers: usize,
+}
+
+impl NemotronHConfig {
+    pub fn summary(&self) -> String {
+        let num_moe = self
+            .layers
+            .iter()
+            .filter(|l| l.kind == NemotronHLayerKind::Moe)
+            .count();
+        format!(
+            "NemotronH {}L ({}M/{}E/{}*), H={}, Mamba2({}h×{}, N={}), MoE({}e top-{}), GQA({}Q/{}KV×{})",
+            self.num_hidden_layers,
+            self.num_mamba_layers,
+            num_moe,
+            self.num_attn_layers,
+            self.hidden_size,
+            self.mamba_num_heads,
+            self.mamba_head_dim,
+            self.ssm_state_size,
+            self.n_routed_experts,
+            self.num_experts_per_tok,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+        )
+    }
+
+    pub fn mamba_d_inner(&self) -> usize {
+        self.mamba_num_heads * self.mamba_head_dim
+    }
+
+    pub fn mamba_conv_dim(&self) -> usize {
+        self.mamba_d_inner() + 2 * self.n_groups * self.ssm_state_size
+    }
+
+    pub fn mamba_in_proj_dim(&self) -> usize {
+        self.mamba_d_inner() + self.mamba_conv_dim() + self.mamba_num_heads
+    }
+
+    pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
+        let cfg_path = model_dir.join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
+        Self::from_json(&root)
+    }
+
+    pub fn from_json(root: &Value) -> Result<Self, String> {
+        let tc = root.get("text_config").unwrap_or(root);
+        let u = |k: &str, default: usize| -> usize {
+            root.get(k)
+                .or_else(|| tc.get(k))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(default)
+        };
+        let f = |k: &str, default: f32| -> f32 {
+            root.get(k)
+                .or_else(|| tc.get(k))
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+                .unwrap_or(default)
+        };
+        let b = |k: &str, default: bool| -> bool {
+            root.get(k)
+                .or_else(|| tc.get(k))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default)
+        };
+
+        let hidden_size = u("hidden_size", 2688);
+        let num_attention_heads = u("num_attention_heads", 32);
+        let num_key_value_heads = u("num_key_value_heads", 2);
+        let head_dim = u("head_dim", hidden_size / num_attention_heads.max(1));
+        let num_hidden_layers = u("num_hidden_layers", 52);
+
+        let pattern = root
+            .get("hybrid_override_pattern")
+            .or_else(|| tc.get("hybrid_override_pattern"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "nemotron_h config.json missing hybrid_override_pattern".to_string())?;
+
+        let mut layers = Vec::with_capacity(pattern.len());
+        let mut num_mamba_layers = 0usize;
+        let mut num_attn_layers = 0usize;
+        for (idx, ch) in pattern.chars().enumerate() {
+            let (kind, mamba_idx, attn_idx) = match ch {
+                'M' => {
+                    let mi = num_mamba_layers;
+                    num_mamba_layers += 1;
+                    (NemotronHLayerKind::Mamba2, Some(mi), None)
+                }
+                'E' => (NemotronHLayerKind::Moe, None, None),
+                '*' => {
+                    let ai = num_attn_layers;
+                    num_attn_layers += 1;
+                    (NemotronHLayerKind::Attention, None, Some(ai))
+                }
+                '-' => (NemotronHLayerKind::Mlp, None, None),
+                other => {
+                    return Err(format!(
+                        "Unsupported layer symbol '{other}' at index {idx} in nemotron_h hybrid_override_pattern"
+                    ));
+                }
+            };
+            layers.push(NemotronHLayerSpec {
+                layer_idx: idx,
+                kind,
+                mamba_idx,
+                attn_idx,
+            });
+        }
+        if layers.len() != num_hidden_layers {
+            return Err(format!(
+                "nemotron_h hybrid_override_pattern length {} != num_hidden_layers {}",
+                layers.len(),
+                num_hidden_layers
+            ));
+        }
+
+        let mut eos_token_ids = Vec::new();
+        if let Some(eos) = root.get("eos_token_id").or_else(|| tc.get("eos_token_id")) {
+            if let Some(id) = eos.as_u64() {
+                eos_token_ids.push(id as u32);
+            } else if let Some(arr) = eos.as_array() {
+                for item in arr {
+                    if let Some(id) = item.as_u64() {
+                        eos_token_ids.push(id as u32);
+                    }
+                }
+            }
+        }
+        if eos_token_ids.is_empty() {
+            eos_token_ids.push(2);
+            eos_token_ids.push(11);
+        }
+
+        let qcfg = root
+            .get("quantization")
+            .or_else(|| root.get("quantization_config"));
+        let quant_bits = qcfg
+            .and_then(|q| q.get("bits"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(4);
+        let quant_group_size = qcfg
+            .and_then(|q| q.get("group_size"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(64);
+
+        let (time_step_limit_min, time_step_limit_max) = root
+            .get("time_step_limit")
+            .or_else(|| tc.get("time_step_limit"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| {
+                if a.len() >= 2 {
+                    Some((
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(f32::INFINITY as f64) as f32,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((0.0, f32::INFINITY));
+
+        Ok(Self {
+            model_type: "nemotron_h".to_string(),
+            vocab_size: u("vocab_size", 131072),
+            hidden_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            rms_norm_eps: f("layer_norm_epsilon", f("norm_eps", 1e-5)),
+            max_position_embeddings: u("max_position_embeddings", 1_048_576),
+            eos_token_ids,
+            quant_bits,
+            quant_group_size,
+            mamba_num_heads: u("mamba_num_heads", 64),
+            mamba_head_dim: u("mamba_head_dim", 64),
+            ssm_state_size: u("ssm_state_size", 128),
+            n_groups: u("n_groups", 8),
+            conv_kernel: u("conv_kernel", 4),
+            use_conv_bias: b("use_conv_bias", true),
+            time_step_limit_min,
+            time_step_limit_max,
+            intermediate_size: u("intermediate_size", 1856),
+            moe_intermediate_size: u("moe_intermediate_size", u("intermediate_size", 1856)),
+            moe_shared_expert_intermediate_size: u("moe_shared_expert_intermediate_size", 3712),
+            n_routed_experts: u("n_routed_experts", 128),
+            n_shared_experts: u("n_shared_experts", 1),
+            num_experts_per_tok: u("num_experts_per_tok", 6),
+            n_group: u("n_group", 1),
+            topk_group: u("topk_group", 1),
+            norm_topk_prob: b("norm_topk_prob", true),
+            routed_scaling_factor: f("routed_scaling_factor", 2.5),
+            layers,
+            num_mamba_layers,
+            num_attn_layers,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +836,7 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
         Some("standard_moe") => Ok(ModelFamily::StandardMoe(StandardMoeConfig::from_dir(model_dir)?)),
         Some("qwen4_moe") => Ok(ModelFamily::Qwen4Moe(Qwen4Config::from_dir(model_dir)?)),
         Some("nemochonk") => Ok(ModelFamily::NemoChonk(NemoChonkConfig::from_dir(model_dir)?)),
+        Some("nemotron_h") => Ok(ModelFamily::NemotronH(NemotronHConfig::from_dir(model_dir)?)),
         Some("hybrid_moe") => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
         _ => Err(format!(
             "unsupported_model_type:{mt}: Sinter ({}) does not yet implement architecture '{mt}'. Run sinter-arch-radar to generate an architecture support brief or PR.",

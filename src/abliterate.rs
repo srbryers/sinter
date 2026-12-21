@@ -343,6 +343,9 @@ fn collect_refusal_directions(
         ModelFamily::NemoChonk(_) => {
             return Err("Abliteration is not yet supported for NemoChonk BF16/MXFP4 checkpoints".to_string());
         }
+        ModelFamily::NemotronH(_) => {
+            return Err("Abliteration is not yet supported for NemotronH hybrid Mamba-2/MoE checkpoints".to_string());
+        }
     };
 
     let (dir, sep) = compute_biprojected_refusal_direction(&refusal_vecs, &harmless_vecs)?;

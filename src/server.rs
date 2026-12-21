@@ -29,6 +29,7 @@ use crate::metal4::{detect_preferred_backend, Metal4Context, MetalBackend};
 use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
 use crate::nemochonk::{NemoChonkEngine, NEMOCHONK_MAX_BATCH_SLOTS, NEMOCHONK_MAX_SPEC_B};
+use crate::nemotron_h::{NemotronHEngine, NEMOTRON_H_MAX_BATCH_SLOTS, NEMOTRON_H_MAX_SPEC_B};
 use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::schema_guard::{JsonSchemaGuard, ToolCallGuard};
@@ -44,6 +45,7 @@ enum SinterEngine {
     StandardMoe(MoeEngine),
     Dense(DenseEngine),
     NemoChonk(NemoChonkEngine),
+    NemotronH(NemotronHEngine),
 }
 
 impl SinterEngine {
@@ -54,6 +56,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.max_seq,
             SinterEngine::Dense(e) => e.max_seq,
             SinterEngine::NemoChonk(e) => e.max_seq,
+            SinterEngine::NemotronH(e) => e.max_seq,
         }
     }
 
@@ -64,6 +67,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.pos,
             SinterEngine::Dense(e) => e.pos,
             SinterEngine::NemoChonk(e) => e.pos,
+            SinterEngine::NemotronH(e) => e.pos,
         }
     }
 
@@ -74,6 +78,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => &e.cfg.eos_token_ids,
             SinterEngine::Dense(e) => &e.cfg.eos_token_ids,
             SinterEngine::NemoChonk(e) => &e.cfg.eos_token_ids,
+            SinterEngine::NemotronH(e) => &e.cfg.eos_token_ids,
         }
     }
 
@@ -84,6 +89,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.cfg.vocab_size,
             SinterEngine::Dense(e) => e.cfg.vocab_size,
             SinterEngine::NemoChonk(e) => e.cfg.vocab_size,
+            SinterEngine::NemotronH(e) => e.cfg.vocab_size,
         }
     }
 
@@ -94,6 +100,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.cfg.top_k,
             SinterEngine::Dense(_) => 8,
             SinterEngine::NemoChonk(e) => e.cfg.top_k,
+            SinterEngine::NemotronH(e) => e.cfg.num_experts_per_tok,
         }
     }
 
@@ -104,6 +111,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(_) => MOE_MAX_SPEC_B - 1,
             SinterEngine::Dense(_) => DENSE_MAX_SPEC_B - 1,
             SinterEngine::NemoChonk(_) => NEMOCHONK_MAX_SPEC_B - 1,
+            SinterEngine::NemotronH(_) => NEMOTRON_H_MAX_SPEC_B - 1,
         }
     }
 
@@ -111,7 +119,10 @@ impl SinterEngine {
         match self {
             SinterEngine::Hybrid(e) => e.mtp.is_some(),
             SinterEngine::Qwen4(e) => e.mtp.is_some() || e.dflash2.is_some(),
-            SinterEngine::StandardMoe(_) | SinterEngine::Dense(_) | SinterEngine::NemoChonk(_) => false,
+            SinterEngine::StandardMoe(_)
+            | SinterEngine::Dense(_)
+            | SinterEngine::NemoChonk(_)
+            | SinterEngine::NemotronH(_) => false,
         }
     }
 
@@ -122,6 +133,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.ensure_slot(slot),
             SinterEngine::Dense(e) => e.ensure_slot(slot),
             SinterEngine::NemoChonk(e) => e.ensure_slot(slot),
+            SinterEngine::NemotronH(e) => e.ensure_slot(slot),
         }
     }
 
@@ -132,6 +144,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.slot_pos(slot),
             SinterEngine::Dense(e) => e.slot_pos(slot),
             SinterEngine::NemoChonk(e) => e.slot_pos(slot),
+            SinterEngine::NemotronH(e) => e.slot_pos(slot),
         }
     }
 
@@ -150,6 +163,7 @@ impl SinterEngine {
                 Ok(())
             }
             SinterEngine::NemoChonk(e) => e.reset_slot(slot),
+            SinterEngine::NemotronH(e) => e.reset_slot(slot),
         }
     }
 
@@ -160,6 +174,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => Ok(e.snapshot_slot(slot, tokens)),
             SinterEngine::Dense(e) => Ok(e.snapshot_slot(slot, tokens)),
             SinterEngine::NemoChonk(e) => e.snapshot_slot(slot, tokens),
+            SinterEngine::NemotronH(e) => e.snapshot_slot(slot, tokens),
         }
     }
 
@@ -170,6 +185,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.restore_slot(slot, snap),
             SinterEngine::Dense(e) => e.restore_slot(slot, snap),
             SinterEngine::NemoChonk(e) => e.restore_slot(slot, snap),
+            SinterEngine::NemotronH(e) => e.restore_slot(slot, snap),
         }
     }
 
@@ -185,6 +201,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
             SinterEngine::Dense(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
             SinterEngine::NemoChonk(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
+            SinterEngine::NemotronH(e) => e.prefill_tokens_slot(slot, tokens, compute_logits),
         }
     }
 
@@ -195,6 +212,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.step_decode_multi_slot(active),
             SinterEngine::Dense(e) => e.step_decode_multi_slot(active),
             SinterEngine::NemoChonk(e) => e.step_decode_multi_slot(active),
+            SinterEngine::NemotronH(e) => e.step_decode_multi_slot(active),
         }
     }
 
@@ -205,6 +223,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.batch_logits_slice(b_idx),
             SinterEngine::Dense(e) => e.batch_logits_slice(b_idx),
             SinterEngine::NemoChonk(e) => e.batch_logits_slice(b_idx),
+            SinterEngine::NemotronH(e) => e.batch_logits_slice(b_idx),
         }
     }
 
@@ -215,6 +234,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.step_decode(token_id),
             SinterEngine::Dense(e) => e.step_decode(token_id),
             SinterEngine::NemoChonk(e) => e.step_decode(token_id),
+            SinterEngine::NemotronH(e) => e.step_decode(token_id),
         }
     }
 
@@ -225,6 +245,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.logits_slice(),
             SinterEngine::Dense(e) => e.logits_slice(),
             SinterEngine::NemoChonk(e) => e.logits_slice(),
+            SinterEngine::NemotronH(e) => e.logits_slice(),
         }
     }
 
@@ -235,6 +256,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.spec_logits_slice(b_idx),
             SinterEngine::Dense(e) => e.spec_logits_slice(b_idx),
             SinterEngine::NemoChonk(e) => e.spec_logits_slice(b_idx),
+            SinterEngine::NemotronH(e) => e.spec_logits_slice(b_idx),
         }
     }
 
@@ -247,6 +269,7 @@ impl SinterEngine {
             SinterEngine::StandardMoe(e) => e.verify_spec_batch(batch),
             SinterEngine::Dense(e) => e.verify_spec_batch(batch),
             SinterEngine::NemoChonk(e) => e.verify_spec_batch(batch),
+            SinterEngine::NemotronH(e) => e.verify_spec_batch(batch),
         }
     }
 
@@ -269,6 +292,10 @@ impl SinterEngine {
                 Ok(())
             }
             SinterEngine::NemoChonk(e) => {
+                e.commit_spec_batch(path_slots.len());
+                Ok(())
+            }
+            SinterEngine::NemotronH(e) => {
                 e.commit_spec_batch(path_slots.len());
                 Ok(())
             }
@@ -312,6 +339,10 @@ impl SinterEngine {
             ),
             SinterEngine::NemoChonk(e) => (
                 format!("nemochonk|{}|max_seq={}", model_id, e.max_seq),
+                0,
+            ),
+            SinterEngine::NemotronH(e) => (
+                format!("nemotron_h|{}|max_seq={}", model_id, e.max_seq),
                 0,
             ),
         }
@@ -3531,6 +3562,28 @@ fn spawn_gpu_worker(
                             metrics.vision_loaded.store(false, Ordering::Relaxed);
                             (SinterEngine::NemoChonk(eng), wb, dev, bk, gc, pt, 0)
                         }
+                        ModelFamily::NemotronH(_) => {
+                            // Only 6 GQA attention layers (2 KV heads) -> 6 KB/token; 64k context is ~384 MB/slot.
+                            let nh_max_seq = cfg.max_seq.min(65_536);
+                            let eng = NemotronHEngine::load(&reg.model_dir, nh_max_seq)?;
+                            eprintln!(
+                                "[sinter] Model config: nemotron_h ({}L: {}M + {}*, H={}, E={} top-{}, max_seq={})",
+                                eng.cfg.num_hidden_layers,
+                                eng.cfg.num_mamba_layers,
+                                eng.cfg.num_attn_layers,
+                                eng.cfg.hidden_size,
+                                eng.cfg.n_routed_experts,
+                                eng.cfg.num_experts_per_tok,
+                                nh_max_seq,
+                            );
+                            let wb = eng.total_weight_bytes;
+                            let dev = eng.ctx.summary().name;
+                            let bk = eng.ctx.backend;
+                            let gc = eng.ctx.gpu_cores;
+                            let pt = eng.ctx.persistent_tgs;
+                            metrics.vision_loaded.store(false, Ordering::Relaxed);
+                            (SinterEngine::NemotronH(eng), wb, dev, bk, gc, pt, 0)
+                        }
                     };
                     metrics.active_model_idx.store(target_idx, Ordering::Relaxed);
                     metrics.metal3_backend.store(backend.is_metal3(), Ordering::Relaxed);
@@ -6468,6 +6521,7 @@ pub fn max_supported_batch_for_dir(model_dir: &std::path::Path) -> usize {
         Ok(ModelFamily::StandardMoe(_)) => MOE_MAX_BATCH_SLOTS,
         Ok(ModelFamily::Dense(_)) => DENSE_MAX_BATCH_SLOTS,
         Ok(ModelFamily::NemoChonk(_)) => NEMOCHONK_MAX_BATCH_SLOTS,
+        Ok(ModelFamily::NemotronH(_)) => NEMOTRON_H_MAX_BATCH_SLOTS,
         Ok(ModelFamily::HybridMoe(_)) => QWEN36_MAX_BATCH_SLOTS,
         Err(_) => QWEN36_MAX_BATCH_SLOTS,
     }

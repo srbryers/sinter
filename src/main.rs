@@ -1787,9 +1787,14 @@ mod architecture_integrity_tests {
             "specs/sinter_prefix_cache_lifecycle.spock",
             "specs/sinter_ranked_compaction.spock",
             "specs/sinter_speculative_decode.spock",
+            "specs/sinter_model_residency.spock",
+            "specs/sinter_schema_and_tool_guards.spock",
+            "specs/sinter_sse_protocol_translators.spock",
             "docs/SINTER-LAWS.md",
             "scripts/sinter-laws-gate.mjs",
             "docs/formal-coverage-baseline.json",
+            "docs/formal-obligations.json",
+            "docs/state-machine-registry.json",
         ] {
             let full = root.join(rel);
             assert!(full.exists(), "missing required Sinter integrity artifact: {}", full.display());

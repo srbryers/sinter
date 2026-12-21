@@ -1,46 +1,456 @@
 {
-  "root": "/Users/sebastianbryers/Development/_checkouts/sinter/universal-laws-and-formal-coverage",
-  "schema_version": "formal-coverage-v1",
-  "overall_pct": 100,
+  "root": "/Users/sebastianbryers/Development/_checkouts/sinter/sinter-state-machines-and-ul03-v2",
+  "schema_version": "formal-coverage-v2",
+  "empty_dimensions": [],
+  "overall_pct": 87.5,
   "totals": {
-    "spock_specs": 5,
-    "spock_models": 37,
-    "can_fail_bug_models": 27,
-    "state_machines": 0,
-    "subsystems": 0
+    "prod_code_files": 50,
+    "spock_specs": 15,
+    "spock_models": 107,
+    "can_fail_bug_models": 64,
+    "state_machines": 11,
+    "waived_state_machines": 0,
+    "subsystems": 38,
+    "unregistered_specs": 0
   },
   "dimensions": {
     "state_machines": {
-      "modeled": 0,
-      "total": 0,
+      "modeled": 11,
+      "total": 11,
       "unmodeled": 0,
+      "waived": 0,
+      "unmeasured": false,
       "pct": 100,
+      "by_kind": {
+        "explicit-enum": {
+          "total": 5,
+          "modeled": 5,
+          "unmodeled": 0,
+          "waived": 0
+        },
+        "ts-union": {
+          "total": 1,
+          "modeled": 1,
+          "unmodeled": 0,
+          "waived": 0
+        },
+        "inline-use-state": {
+          "total": 0,
+          "modeled": 0,
+          "unmodeled": 0,
+          "waived": 0
+        },
+        "use-reducer": {
+          "total": 0,
+          "modeled": 0,
+          "unmodeled": 0,
+          "waived": 0
+        },
+        "coupled-boolean-flags": {
+          "total": 0,
+          "modeled": 0,
+          "unmodeled": 0,
+          "waived": 0
+        },
+        "stateful-struct": {
+          "total": 5,
+          "modeled": 5,
+          "unmodeled": 0,
+          "waived": 0
+        }
+      },
       "unmodeled_items": []
     },
     "subsystems": {
-      "covered": 0,
-      "total": 0,
-      "uncovered": 0,
-      "pct": 100,
-      "uncovered_subsystems": [],
-      "details": []
+      "covered": 19,
+      "total": 38,
+      "uncovered": 19,
+      "unmeasured": false,
+      "pct": 50,
+      "uncovered_subsystems": [
+        "abliterate",
+        "bench_cli",
+        "bench",
+        "cuda_dense",
+        "cuda_dflash2",
+        "cuda_qwen4",
+        "cuda",
+        "dense",
+        "gguf",
+        "lora",
+        "metal4",
+        "moe",
+        "nemochonk",
+        "qwen4_mtp",
+        "recipes",
+        "sampler",
+        "tekken",
+        "vision",
+        "weights"
+      ],
+      "details": [
+        {
+          "name": "abliterate",
+          "kind": "rust-module",
+          "rel_dir": "src/abliterate.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "bench_cli",
+          "kind": "rust-module",
+          "rel_dir": "src/bench_cli.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "bench",
+          "kind": "rust-module",
+          "rel_dir": "src/bench.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "catalog",
+          "kind": "rust-module",
+          "rel_dir": "src/catalog.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_effort_capabilities.spock",
+            "specs/sinter_model_residency.spock"
+          ]
+        },
+        {
+          "name": "compact",
+          "kind": "rust-module",
+          "rel_dir": "src/compact.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_output_contract.spock",
+            "specs/sinter_ranked_compaction.spock"
+          ]
+        },
+        {
+          "name": "config",
+          "kind": "rust-module",
+          "rel_dir": "src/config.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_effort_capabilities.spock",
+            "specs/sinter_nemotron_h_state.spock"
+          ]
+        },
+        {
+          "name": "cuda_dense",
+          "kind": "rust-module",
+          "rel_dir": "src/cuda_dense.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "cuda_dflash2",
+          "kind": "rust-module",
+          "rel_dir": "src/cuda_dflash2.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "cuda_qwen4",
+          "kind": "rust-module",
+          "rel_dir": "src/cuda_qwen4.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "cuda_server",
+          "kind": "rust-module",
+          "rel_dir": "src/cuda_server.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_effort_capabilities.spock",
+            "specs/sinter_output_contract.spock",
+            "specs/sinter_schema_and_tool_guards.spock",
+            "specs/sinter_server_batch_and_slots.spock",
+            "specs/sinter_sse_protocol_translators.spock"
+          ]
+        },
+        {
+          "name": "cuda",
+          "kind": "rust-module",
+          "rel_dir": "src/cuda.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "dense",
+          "kind": "rust-module",
+          "rel_dir": "src/dense.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "device",
+          "kind": "rust-module",
+          "rel_dir": "src/device.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_residency.spock"
+          ]
+        },
+        {
+          "name": "dflash2",
+          "kind": "rust-module",
+          "rel_dir": "src/dflash2.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_speculative_decode.spock"
+          ]
+        },
+        {
+          "name": "download",
+          "kind": "rust-module",
+          "rel_dir": "src/download.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_prefix_cache_lifecycle.spock"
+          ]
+        },
+        {
+          "name": "gguf",
+          "kind": "rust-module",
+          "rel_dir": "src/gguf.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "lora",
+          "kind": "rust-module",
+          "rel_dir": "src/lora.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "main",
+          "kind": "rust-module",
+          "rel_dir": "src/main.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_architecture_integrity.spock",
+            "specs/sinter_model_residency.spock",
+            "specs/sinter_prefix_cache_lifecycle.spock",
+            "specs/sinter_ranked_compaction.spock",
+            "specs/sinter_schema_and_tool_guards.spock",
+            "specs/sinter_server_batch_and_slots.spock",
+            "specs/sinter_speculative_decode.spock",
+            "specs/sinter_sse_protocol_translators.spock"
+          ]
+        },
+        {
+          "name": "media",
+          "kind": "rust-module",
+          "rel_dir": "src/media.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_residency.spock"
+          ]
+        },
+        {
+          "name": "metal4",
+          "kind": "rust-module",
+          "rel_dir": "src/metal4.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "model",
+          "kind": "rust-module",
+          "rel_dir": "src/model.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_effort_capabilities.spock",
+            "specs/sinter_model_residency.spock",
+            "specs/sinter_prefix_cache_lifecycle.spock",
+            "specs/sinter_server_batch_and_slots.spock"
+          ]
+        },
+        {
+          "name": "moe",
+          "kind": "rust-module",
+          "rel_dir": "src/moe.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "mtp",
+          "kind": "rust-module",
+          "rel_dir": "src/mtp.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_speculative_decode.spock"
+          ]
+        },
+        {
+          "name": "nemochonk",
+          "kind": "rust-module",
+          "rel_dir": "src/nemochonk.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "nemotron_h",
+          "kind": "rust-module",
+          "rel_dir": "src/nemotron_h.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_nemotron_h_state.spock"
+          ]
+        },
+        {
+          "name": "output_contract",
+          "kind": "rust-module",
+          "rel_dir": "src/output_contract.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_output_contract.spock",
+            "specs/sinter_schema_and_tool_guards.spock",
+            "specs/sinter_sse_protocol_translators.spock"
+          ]
+        },
+        {
+          "name": "qwen4_mtp",
+          "kind": "rust-module",
+          "rel_dir": "src/qwen4_mtp.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "qwen4",
+          "kind": "rust-module",
+          "rel_dir": "src/qwen4.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_server_batch_and_slots.spock"
+          ]
+        },
+        {
+          "name": "recipes",
+          "kind": "rust-module",
+          "rel_dir": "src/recipes.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "sampler",
+          "kind": "rust-module",
+          "rel_dir": "src/sampler.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "schema_guard",
+          "kind": "rust-module",
+          "rel_dir": "src/schema_guard.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_schema_and_tool_guards.spock"
+          ]
+        },
+        {
+          "name": "server",
+          "kind": "rust-module",
+          "rel_dir": "src/server.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_effort_capabilities.spock",
+            "specs/sinter_model_residency.spock",
+            "specs/sinter_nemotron_h_state.spock",
+            "specs/sinter_output_contract.spock",
+            "specs/sinter_prefix_cache_lifecycle.spock",
+            "specs/sinter_schema_and_tool_guards.spock",
+            "specs/sinter_server_batch_and_slots.spock",
+            "specs/sinter_speculative_decode.spock",
+            "specs/sinter_sse_protocol_translators.spock"
+          ]
+        },
+        {
+          "name": "speculate",
+          "kind": "rust-module",
+          "rel_dir": "src/speculate.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_speculative_decode.spock"
+          ]
+        },
+        {
+          "name": "tekken",
+          "kind": "rust-module",
+          "rel_dir": "src/tekken.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "tokenizer",
+          "kind": "rust-module",
+          "rel_dir": "src/tokenizer.rs",
+          "covered": true,
+          "specs": [
+            "specs/sinter_model_effort_capabilities.spock",
+            "specs/sinter_output_contract.spock"
+          ]
+        },
+        {
+          "name": "vision",
+          "kind": "rust-module",
+          "rel_dir": "src/vision.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "weights",
+          "kind": "rust-module",
+          "rel_dir": "src/weights.rs",
+          "covered": false,
+          "specs": []
+        },
+        {
+          "name": "site",
+          "kind": "app-module",
+          "rel_dir": "site",
+          "covered": true,
+          "specs": [
+            "site/specs/canvas_lifecycle_and_scroll.spock",
+            "site/specs/gpu_handoff_lab.spock",
+            "site/specs/pipeline_mode.spock",
+            "site/specs/worker_rpc_queue.spock"
+          ]
+        }
+      ]
     },
     "proof_rigor": {
-      "full_rigor": 5,
-      "unbounded_proofs": 5,
-      "can_fail_specs": 5,
-      "total_specs": 5,
-      "total_bug_models": 27,
+      "full_rigor": 15,
+      "unbounded_proofs": 15,
+      "can_fail_specs": 15,
+      "total_specs": 15,
+      "total_bug_models": 64,
       "pct": 100,
       "weak_specs": []
     },
     "code_binding": {
-      "code_linked": 5,
-      "test_or_trace_bound": 5,
+      "code_linked": 15,
+      "test_or_trace_bound": 15,
       "paper_only": 0,
-      "total_specs": 5,
+      "total_specs": 15,
       "pct": 100,
-      "paper_only_specs": []
+      "paper_only_specs": [],
+      "unregistered_specs": []
+    },
+    "obligation_binding": {
+      "has_obligations_file": true,
+      "registered_specs": 15,
+      "unregistered_count": 0,
+      "total_specs": 15,
+      "pct": 100,
+      "unregistered_specs": []
     }
   }
 }

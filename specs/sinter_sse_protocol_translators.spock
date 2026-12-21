@@ -1,0 +1,315 @@
+// Formal specification of Sinter's HTTP JSON extraction and SSE protocol translators across
+// Metal 4 (`src/server.rs`), CUDA (`src/cuda_server.rs`), and shared `src/output_contract.rs`:
+// - `SinterJson<T>` custom Axum extractor (canonical JSON error envelope for malformed JSON / 4xx)
+// - OpenAI `/v1/responses` (`ResponsesSseTranslator`) strict block-lifecycle ordering across both
+//   live deltas AND `Done` tail-flushes on Metal 4 and CUDA
+// - Anthropic `/v1/messages` non-overlapping content-block lifecycle (`content_block_start` ->
+//   `content_block_delta`* -> `content_block_stop` -> `message_delta` -> `message_stop`).
+//
+// Proves via bounded exhaustive exploration, temporal liveness, AND unbounded Z3 SMT induction:
+// 1. `inv_responses_text_part_opened_before_delta`: Every `output_text.delta` (live OR tail-flushed)
+//    is preceded by BOTH `response.output_item.added` AND `response.content_part.added`.
+// 2. `inv_responses_call_full_lifecycle`: Every function call (live OR tail-flushed) emits
+//    `output_item.added` + `function_call_arguments.delta` + `function_call_arguments.done`
+//    before `output_item.done`.
+// 3. `inv_anthropic_blocks_non_overlapping`: At most one Anthropic content block is open at a time,
+//    and all blocks are closed before `message_stop`.
+// 4. `inv_sinter_json_structured_rejection`: Every malformed JSON / missing field / wrong media-type
+//    rejection returns structured JSON `{"error":{"type","code":"invalid_json","message"}}`.
+// 5. Four can-fail negative bug models prove each defect violates its invariant immediately.
+
+const MAX_ITEMS: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_TAIL_TEXT_SKIPS_PART_ADDED: Bool;
+const BUG_TAIL_CALL_SKIPS_ADDED_AND_ARGS: Bool;
+const BUG_ANTHROPIC_OVERLAP_BLOCKS: Bool;
+const BUG_MALFORMED_JSON_PLAIN_TEXT: Bool;
+
+fn valid_config() -> Bool {
+    MAX_ITEMS >= 1 && MAX_ITEMS <= 64
+}
+
+// protocol: 0 = OpenAiResponses, 1 = AnthropicMessages
+// phase: 0 = Idle, 1 = Streaming, 2 = Completed, 3 = RejectedJson
+// msg_state: 0 = NotOpened, 1 = OpenWithPartAdded, 2 = Closed
+// anthropic_open_blocks: 0 = None, 1 = SingleOpen, >=2 = OverlapBug
+struct State {
+    protocol: Int,
+    phase: Int,
+    msg_state: Int,
+    items_emitted: Int,
+    anthropic_open_blocks: Int,
+    text_delta_without_part: Bool,
+    call_done_without_lifecycle: Bool,
+    json_reject_plain_text: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            protocol: 0,
+            phase: 0,
+            msg_state: 0,
+            items_emitted: 0,
+            anthropic_open_blocks: 0,
+            text_delta_without_part: false,
+            call_done_without_lifecycle: false,
+            json_reject_plain_text: false,
+        }
+    }
+
+    action reject_malformed_json(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            phase: 3,
+            json_reject_plain_text: self.json_reject_plain_text || BUG_MALFORMED_JSON_PLAIN_TEXT,
+        }
+    }
+
+    action start_responses_stream(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            protocol: 0,
+            phase: 1,
+            msg_state: 0,
+            items_emitted: 0,
+            anthropic_open_blocks: 0,
+        }
+    }
+
+    action start_anthropic_stream(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            protocol: 1,
+            phase: 1,
+            msg_state: 0,
+            items_emitted: 0,
+            anthropic_open_blocks: 0,
+        }
+    }
+
+    // OpenAI /v1/responses live text delta (auto-opens output_item.added + content_part.added)
+    action responses_live_text_delta(self) -> State {
+        require self.phase == 1 && self.protocol == 0;
+        require self.msg_state == 0 || self.msg_state == 1;
+        require self.msg_state == 1 || self.items_emitted < MAX_ITEMS;
+        let next_items = if self.msg_state == 0 {
+            self.items_emitted + 1
+        } else {
+            self.items_emitted
+        };
+        State {
+            ..self,
+            msg_state: 1,
+            items_emitted: next_items,
+        }
+    }
+
+    // OpenAI /v1/responses live tool call (full added -> args.delta -> args.done -> done)
+    action responses_live_function_call(self) -> State {
+        require self.phase == 1 && self.protocol == 0 && self.items_emitted < MAX_ITEMS;
+        State {
+            ..self,
+            items_emitted: self.items_emitted + 1,
+        }
+    }
+
+    // OpenAI /v1/responses Done tail-flush for buffered text when message was never opened
+    action responses_done_tail_flush_text(self) -> State {
+        require self.phase == 1 && self.protocol == 0 && self.msg_state == 0;
+        require self.items_emitted < MAX_ITEMS;
+        State {
+            ..self,
+            phase: 2,
+            msg_state: 2,
+            items_emitted: self.items_emitted + 1,
+            text_delta_without_part: self.text_delta_without_part || BUG_TAIL_TEXT_SKIPS_PART_ADDED,
+        }
+    }
+
+    // OpenAI /v1/responses Done tail-flush for EOS-recovered tool call
+    action responses_done_tail_flush_call(self) -> State {
+        require self.phase == 1 && self.protocol == 0 && self.items_emitted < MAX_ITEMS;
+        let next_msg = if self.msg_state == 1 { 2 } else { self.msg_state };
+        State {
+            ..self,
+            phase: 2,
+            msg_state: next_msg,
+            items_emitted: self.items_emitted + 1,
+            call_done_without_lifecycle: self.call_done_without_lifecycle || BUG_TAIL_CALL_SKIPS_ADDED_AND_ARGS,
+        }
+    }
+
+    action responses_done_clean(self) -> State {
+        require self.phase == 1 && self.protocol == 0;
+        let next_msg = if self.msg_state == 1 { 2 } else { self.msg_state };
+        State {
+            ..self,
+            phase: 2,
+            msg_state: next_msg,
+        }
+    }
+
+    // Anthropic /v1/messages block lifecycle
+    action anthropic_open_block(self) -> State {
+        require self.phase == 1 && self.protocol == 1 && self.items_emitted < MAX_ITEMS;
+        require BUG_ANTHROPIC_OVERLAP_BLOCKS || self.anthropic_open_blocks == 0;
+        State {
+            ..self,
+            items_emitted: self.items_emitted + 1,
+            anthropic_open_blocks: self.anthropic_open_blocks + 1,
+        }
+    }
+
+    action anthropic_close_block(self) -> State {
+        require self.phase == 1 && self.protocol == 1 && self.anthropic_open_blocks > 0;
+        State {
+            ..self,
+            anthropic_open_blocks: self.anthropic_open_blocks - 1,
+        }
+    }
+
+    action anthropic_finish(self) -> State {
+        require self.phase == 1 && self.protocol == 1 && self.anthropic_open_blocks == 0;
+        State {
+            ..self,
+            phase: 2,
+        }
+    }
+
+    action reset_to_idle(self) -> State {
+        require self.phase == 2 || self.phase == 3;
+        State {
+            ..self,
+            phase: 0,
+            msg_state: 0,
+            items_emitted: 0,
+            anthropic_open_blocks: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.reject_malformed_json(),
+            self.start_responses_stream(),
+            self.start_anthropic_stream(),
+            self.responses_live_text_delta(),
+            self.responses_live_function_call(),
+            self.responses_done_tail_flush_text(),
+            self.responses_done_tail_flush_call(),
+            self.responses_done_clean(),
+            self.anthropic_open_block(),
+            self.anthropic_close_block(),
+            self.anthropic_finish(),
+            self.reset_to_idle(),
+        }
+    }
+
+    fn inv_state_domain(self) -> Bool {
+        (self.protocol == 0 || self.protocol == 1)
+            && self.phase >= 0
+            && self.phase <= 3
+            && self.msg_state >= 0
+            && self.msg_state <= 2
+            && self.items_emitted >= 0
+            && self.items_emitted <= MAX_ITEMS
+            && self.anthropic_open_blocks >= 0
+            && (self.protocol != 0 || self.anthropic_open_blocks == 0)
+            && (self.protocol != 1 || self.msg_state == 0)
+            && (self.phase != 2 || (self.msg_state != 1 && self.anthropic_open_blocks == 0))
+    }
+
+    fn inv_responses_text_part_opened_before_delta(self) -> Bool {
+        !self.text_delta_without_part
+    }
+
+    fn inv_responses_call_full_lifecycle(self) -> Bool {
+        !self.call_done_without_lifecycle
+    }
+
+    fn inv_anthropic_blocks_non_overlapping(self) -> Bool {
+        self.anthropic_open_blocks <= 1
+    }
+
+    fn inv_sinter_json_structured_rejection(self) -> Bool {
+        !self.json_reject_plain_text
+    }
+
+    fn always_can_settle_to_idle() -> Temporal {
+        always(possibly(|s: State| s.phase == 0))
+    }
+}
+
+model sse_translators_bounded {
+    const MAX_ITEMS = 3;
+    const BUG_TAIL_TEXT_SKIPS_PART_ADDED = false;
+    const BUG_TAIL_CALL_SKIPS_ADDED_AND_ARGS = false;
+    const BUG_ANTHROPIC_OVERLAP_BLOCKS = false;
+    const BUG_MALFORMED_JSON_PLAIN_TEXT = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_state_domain,
+        State::inv_responses_text_part_opened_before_delta,
+        State::inv_responses_call_full_lifecycle,
+        State::inv_anthropic_blocks_non_overlapping,
+        State::inv_sinter_json_structured_rejection,
+    ];
+    deadlock = false;
+}
+
+model sse_translators_liveness {
+    ..sse_translators_bounded;
+    properties = [State::always_can_settle_to_idle];
+}
+
+model bug_tail_text_skips_content_part_added {
+    ..sse_translators_bounded;
+    const BUG_TAIL_TEXT_SKIPS_PART_ADDED = true;
+    invariants = [State::inv_responses_text_part_opened_before_delta];
+    expect = invariant(State::inv_responses_text_part_opened_before_delta);
+}
+
+model bug_tail_call_skips_added_and_args_events {
+    ..sse_translators_bounded;
+    const BUG_TAIL_CALL_SKIPS_ADDED_AND_ARGS = true;
+    invariants = [State::inv_responses_call_full_lifecycle];
+    expect = invariant(State::inv_responses_call_full_lifecycle);
+}
+
+model bug_anthropic_overlapping_content_blocks {
+    ..sse_translators_bounded;
+    const BUG_ANTHROPIC_OVERLAP_BLOCKS = true;
+    invariants = [State::inv_anthropic_blocks_non_overlapping];
+    expect = invariant(State::inv_anthropic_blocks_non_overlapping);
+}
+
+model bug_malformed_json_plain_text_rejection {
+    ..sse_translators_bounded;
+    const BUG_MALFORMED_JSON_PLAIN_TEXT = true;
+    invariants = [State::inv_sinter_json_structured_rejection];
+    expect = invariant(State::inv_sinter_json_structured_rejection);
+}
+
+model unbounded_sse_translators_proof {
+    const BUG_TAIL_TEXT_SKIPS_PART_ADDED = false;
+    const BUG_TAIL_CALL_SKIPS_ADDED_AND_ARGS = false;
+    const BUG_ANTHROPIC_OVERLAP_BLOCKS = false;
+    const BUG_MALFORMED_JSON_PLAIN_TEXT = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_state_domain,
+        State::inv_responses_text_part_opened_before_delta,
+        State::inv_responses_call_full_lifecycle,
+        State::inv_anthropic_blocks_non_overlapping,
+        State::inv_sinter_json_structured_rejection,
+    ];
+    deadlock = false;
+}

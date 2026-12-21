@@ -231,7 +231,7 @@ model canfail_queue_order {
     next = State::next;
     invariants = [State::queue_is_strictly_newer];
     deadlock = false;
-    expect = invariant;
+    expect = invariant(State::queue_is_strictly_newer);
 }
 
 // Unbounded SMT induction proof over ALL MAX_GEN >= 1

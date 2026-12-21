@@ -1,12 +1,18 @@
 // Formal specification of Sinter's continuous-batching GPU worker slot lifecycle,
-// sequence-length bounds, and idle-unload safety (`src/server.rs`, `src/cuda_server.rs`).
+// prefill outcomes, engine recurrent/KV state synchronization, and idle-unload safety:
+// - `ActiveSlot` & `BeginPrefillOutcome` (`src/server.rs`)
+// - `CudaBeginPrefillOutcome` (`src/cuda_server.rs`)
+// - `Qwen36Engine` (`pending_dn_commit`, `pos`, `dn_states`, `kv_caches` in `src/model.rs`)
+// - `Qwen4Engine` (`in_thinking`, CoW `pos`, `dn_conv_states` in `src/qwen4.rs`).
 //
-// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// Proves via bounded exhaustive exploration, temporal liveness, AND unbounded Z3 SMT induction:
 // 1. Active + prefilling slots never exceed `MAX_BATCH` and never underflow below 0.
 // 2. Active decode KV positions never exceed `MAX_SEQ`.
 // 3. GPU weights stay loaded whenever any slot is active or prefilling.
 // 4. Idle-unload never evicts GPU weights while work is active or prefilling.
-// 5. Four can-fail bug controls prove each defect violates its invariant immediately.
+// 5. `Qwen36Engine::pending_dn_commit` is always flushed before any prefix snapshot or slot release,
+//    and `Qwen4Engine::in_thinking` resets cleanly on slot completion.
+// 6. Five can-fail bug controls prove each defect violates its invariant immediately.
 
 const MAX_BATCH: Int;
 const MAX_SEQ: Int;
@@ -18,6 +24,7 @@ const BUG_ALLOW_OVER_BATCH: Bool;
 const BUG_ALLOW_SEQ_OVERFLOW: Bool;
 const BUG_ALLOW_UNLOAD_WHILE_BUSY: Bool;
 const BUG_ALLOW_DUPLICATE_SLOT_RELEASE: Bool;
+const BUG_SNAPSHOT_WITH_UNCOMMITTED_DN: Bool;
 
 fn valid_config() -> Bool {
     MAX_BATCH >= 1
@@ -30,6 +37,8 @@ fn valid_config() -> Bool {
         && IDLE_UNLOAD_TICKS <= 3600
 }
 
+// last_prefill_outcome (`BeginPrefillOutcome` / `CudaBeginPrefillOutcome`):
+//   0 = Done, 1 = Prefilling, 2 = Active
 struct State {
     model_loaded: Bool,
     active_slots: Int,
@@ -38,6 +47,10 @@ struct State {
     max_slot_pos: Int,
     idle_ticks: Int,
     unload_while_busy_count: Int,
+    last_prefill_outcome: Int,
+    pending_dn_commit: Bool,
+    engine_in_thinking: Bool,
+    uncommitted_dn_snapshots: Int,
 }
 
 impl State {
@@ -50,6 +63,10 @@ impl State {
             max_slot_pos: 0,
             idle_ticks: 0,
             unload_while_busy_count: 0,
+            last_prefill_outcome: 0,
+            pending_dn_commit: false,
+            engine_in_thinking: false,
+            uncommitted_dn_snapshots: 0,
         }
     }
 
@@ -78,6 +95,7 @@ impl State {
             ..self,
             pending_jobs: self.pending_jobs - 1,
             prefilling_slots: self.prefilling_slots + 1,
+            last_prefill_outcome: 1,
             idle_ticks: 0,
         }
     }
@@ -90,6 +108,8 @@ impl State {
             prefilling_slots: self.prefilling_slots - 1,
             active_slots: self.active_slots + 1,
             max_slot_pos: next_pos,
+            last_prefill_outcome: 2,
+            engine_in_thinking: true,
             idle_ticks: 0,
         }
     }
@@ -100,22 +120,49 @@ impl State {
         State {
             ..self,
             max_slot_pos: self.max_slot_pos + 1,
+            pending_dn_commit: true,
             idle_ticks: 0,
+        }
+    }
+
+    action flush_pending_dn_commit(self) -> State {
+        require self.model_loaded && self.pending_dn_commit;
+        State {
+            ..self,
+            pending_dn_commit: false,
+            engine_in_thinking: false,
+        }
+    }
+
+    action take_prefix_snapshot(self) -> State {
+        require self.model_loaded && (self.active_slots > 0 || self.prefilling_slots > 0);
+        require BUG_SNAPSHOT_WITH_UNCOMMITTED_DN || !self.pending_dn_commit;
+        State {
+            ..self,
+            uncommitted_dn_snapshots: if self.pending_dn_commit {
+                self.uncommitted_dn_snapshots + 1
+            } else {
+                self.uncommitted_dn_snapshots
+            },
         }
     }
 
     action finish_slot(self) -> State {
         require BUG_ALLOW_DUPLICATE_SLOT_RELEASE || self.active_slots > 0;
+        require !self.pending_dn_commit;
         let next_active = self.active_slots - 1;
         let next_pos = if next_active <= 0 && self.prefilling_slots == 0 {
             0
         } else {
             self.max_slot_pos
         };
+        let next_think = if next_active <= 0 { false } else { self.engine_in_thinking };
         State {
             ..self,
             active_slots: next_active,
             max_slot_pos: next_pos,
+            last_prefill_outcome: 0,
+            engine_in_thinking: next_think,
         }
     }
 
@@ -124,6 +171,7 @@ impl State {
             && self.active_slots == 0
             && self.prefilling_slots == 0
             && self.pending_jobs == 0
+            && !self.pending_dn_commit
             && self.idle_ticks < IDLE_UNLOAD_TICKS;
         State {
             ..self,
@@ -137,12 +185,14 @@ impl State {
             || (self.active_slots == 0
                 && self.prefilling_slots == 0
                 && self.pending_jobs == 0
+                && !self.pending_dn_commit
                 && self.idle_ticks >= IDLE_UNLOAD_TICKS);
         let was_busy = self.active_slots > 0 || self.prefilling_slots > 0;
         State {
             ..self,
             model_loaded: false,
             idle_ticks: 0,
+            engine_in_thinking: false,
             unload_while_busy_count: if was_busy {
                 self.unload_while_busy_count + 1
             } else {
@@ -158,17 +208,21 @@ impl State {
             self.admit_prefill(),
             self.finish_prefill_to_decode(),
             self.step_decode(),
+            self.flush_pending_dn_commit(),
+            self.take_prefix_snapshot(),
             self.finish_slot(),
             self.idle_tick(),
             self.idle_unload(),
         }
     }
 
-    // Core batching, KV-slot, and idle-unload invariants (inductive)
+    // Core batching, KV-slot, engine recurrent sync, and idle-unload invariants (inductive)
     fn inv_batch_capacity(self) -> Bool {
         self.active_slots >= 0
             && self.prefilling_slots >= 0
             && self.active_slots + self.prefilling_slots <= MAX_BATCH
+            && self.last_prefill_outcome >= 0
+            && self.last_prefill_outcome <= 2
     }
 
     fn inv_pending_bounded(self) -> Bool {
@@ -180,15 +234,25 @@ impl State {
     }
 
     fn inv_loaded_when_busy(self) -> Bool {
-        !(self.active_slots > 0 || self.prefilling_slots > 0) || self.model_loaded
+        (!(self.active_slots > 0 || self.prefilling_slots > 0) || self.model_loaded)
+            && (!self.pending_dn_commit || self.active_slots > 0)
+            && (!self.engine_in_thinking || self.active_slots > 0)
     }
 
     fn inv_no_unload_while_busy(self) -> Bool {
         self.unload_while_busy_count == 0
     }
 
+    fn inv_dn_commit_flushed_before_snapshot(self) -> Bool {
+        self.uncommitted_dn_snapshots == 0
+    }
+
     fn inv_idle_ticks_bounded(self) -> Bool {
         self.idle_ticks >= 0 && self.idle_ticks <= IDLE_UNLOAD_TICKS
+    }
+
+    fn always_can_drain_slots() -> Temporal {
+        always(possibly(|s: State| s.active_slots == 0 && s.prefilling_slots == 0 && !s.pending_dn_commit))
     }
 }
 
@@ -202,6 +266,7 @@ model server_batch_slots_bounded {
     const BUG_ALLOW_SEQ_OVERFLOW = false;
     const BUG_ALLOW_UNLOAD_WHILE_BUSY = false;
     const BUG_ALLOW_DUPLICATE_SLOT_RELEASE = false;
+    const BUG_SNAPSHOT_WITH_UNCOMMITTED_DN = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -211,9 +276,15 @@ model server_batch_slots_bounded {
         State::inv_seq_bounds,
         State::inv_loaded_when_busy,
         State::inv_no_unload_while_busy,
+        State::inv_dn_commit_flushed_before_snapshot,
         State::inv_idle_ticks_bounded,
     ];
     deadlock = false;
+}
+
+model server_batch_slots_liveness {
+    ..server_batch_slots_bounded;
+    properties = [State::always_can_drain_slots];
 }
 
 // 2. Can-fail bug controls
@@ -245,12 +316,20 @@ model bug_duplicate_slot_release {
     expect = invariant(State::inv_batch_capacity);
 }
 
+model bug_snapshot_with_uncommitted_dn {
+    ..server_batch_slots_bounded;
+    const BUG_SNAPSHOT_WITH_UNCOMMITTED_DN = true;
+    invariants = [State::inv_dn_commit_flushed_before_snapshot];
+    expect = invariant(State::inv_dn_commit_flushed_before_snapshot);
+}
+
 // 3. Unbounded SMT induction proof (holds for ALL valid batch/seq/idle configs)
 model unbounded_server_batch_slots_proof {
     const BUG_ALLOW_OVER_BATCH = false;
     const BUG_ALLOW_SEQ_OVERFLOW = false;
     const BUG_ALLOW_UNLOAD_WHILE_BUSY = false;
     const BUG_ALLOW_DUPLICATE_SLOT_RELEASE = false;
+    const BUG_SNAPSHOT_WITH_UNCOMMITTED_DN = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -260,6 +339,7 @@ model unbounded_server_batch_slots_proof {
         State::inv_seq_bounds,
         State::inv_loaded_when_busy,
         State::inv_no_unload_while_busy,
+        State::inv_dn_commit_flushed_before_snapshot,
         State::inv_idle_ticks_bounded,
     ];
     deadlock = false;

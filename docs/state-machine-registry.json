@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "description": "Canonical UL-03 v2 state-machine registry mapping every discovered Sinter state machine to its formally proved Spock specification and bound claim in docs/formal-obligations.json.",
+  "entries": [
+    {
+      "file": "src/schema_guard.rs",
+      "name": "ObjStage",
+      "kind": "explicit-enum",
+      "status": "modeled",
+      "spec": "specs/sinter_schema_and_tool_guards.spock",
+      "claim_id": "schema-guard-obj-arr-stack-soundness"
+    },
+    {
+      "file": "src/schema_guard.rs",
+      "name": "ArrStage",
+      "kind": "explicit-enum",
+      "status": "modeled",
+      "spec": "specs/sinter_schema_and_tool_guards.spock",
+      "claim_id": "schema-guard-obj-arr-stack-soundness"
+    },
+    {
+      "file": "src/server.rs",
+      "name": "ActiveSlot",
+      "kind": "stateful-struct",
+      "status": "modeled",
+      "spec": "specs/sinter_server_batch_and_slots.spock",
+      "claim_id": "server-batch-slots-and-prefill-outcomes"
+    },
+    {
+      "file": "src/server.rs",
+      "name": "BeginPrefillOutcome",
+      "kind": "explicit-enum",
+      "status": "modeled",
+      "spec": "specs/sinter_server_batch_and_slots.spock",
+      "claim_id": "server-batch-slots-and-prefill-outcomes"
+    },
+    {
+      "file": "src/cuda_server.rs",
+      "name": "CudaBeginPrefillOutcome",
+      "kind": "explicit-enum",
+      "status": "modeled",
+      "spec": "specs/sinter_server_batch_and_slots.spock",
+      "claim_id": "server-batch-slots-and-prefill-outcomes"
+    },
+    {
+      "file": "src/model.rs",
+      "name": "Qwen36Engine",
+      "kind": "stateful-struct",
+      "status": "modeled",
+      "spec": "specs/sinter_server_batch_and_slots.spock",
+      "claim_id": "server-engine-dn-commit-and-thinking-sync"
+    },
+    {
+      "file": "src/qwen4.rs",
+      "name": "Qwen4Engine",
+      "kind": "stateful-struct",
+      "status": "modeled",
+      "spec": "specs/sinter_server_batch_and_slots.spock",
+      "claim_id": "server-engine-dn-commit-and-thinking-sync"
+    },
+    {
+      "file": "src/mtp.rs",
+      "name": "SpecPlan",
+      "kind": "explicit-enum",
+      "status": "modeled",
+      "spec": "specs/sinter_speculative_decode.spock",
+      "claim_id": "speculative-decode-plan-and-rollback"
+    },
+    {
+      "file": "src/speculate.rs",
+      "name": "PromptLookup",
+      "kind": "stateful-struct",
+      "status": "modeled",
+      "spec": "specs/sinter_speculative_decode.spock",
+      "claim_id": "speculative-decode-plan-and-rollback"
+    },
+    {
+      "file": "src/tokenizer.rs",
+      "name": "StreamTextSplitter",
+      "kind": "stateful-struct",
+      "status": "modeled",
+      "spec": "specs/sinter_output_contract.spock",
+      "claim_id": "output-contract-code-literal-think-preserved"
+    },
+    {
+      "file": "site/src/workers/pipeline-render.worker.ts",
+      "name": "PipelineMode",
+      "kind": "ts-union",
+      "status": "modeled",
+      "spec": "site/specs/pipeline_mode.spock",
+      "claim_id": "site-pipeline-mode-ledger-worker-sync"
+    }
+  ]
+}

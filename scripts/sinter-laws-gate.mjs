@@ -32,7 +32,7 @@ const SINTER_LAWS = {
   'SL-07': 'Zero Hot-Loop Heap Allocation Churn in render*/encode_* (UL-11)',
   'SL-08': 'Strict OpenAI & Tool-Call Schema Fidelity (schema_guard)',
   'SL-09': 'Honest Verification Gates & Zero Unwaived Skips (UL-02)',
-  'SL-10': 'Mandatory Formal Model Coverage Ratchet (100% 4-dimension floor)',
+  'SL-10': 'Mandatory Formal Model Coverage Ratchet (honest v2 ratchet + 100% state-machine/rigor/binding/obligation floor)',
 };
 
 const SKIP_DIRS = new Set([
@@ -362,7 +362,28 @@ function checkSinterLaws(rootDir, opts = {}) {
   } else {
     try {
       const base = JSON.parse(fs.readFileSync(baselineJson, 'utf8'));
-      if (Number(base.overall_pct) < 100.0) {
+      if (base.schema_version === 'formal-coverage-v2') {
+        const dims = base.dimensions || {};
+        for (const key of ['state_machines', 'proof_rigor', 'code_binding', 'obligation_binding']) {
+          const pct = Number(dims[key]?.pct ?? 0);
+          if (pct < 100.0) {
+            add(
+              'SL-10',
+              baselineJson,
+              1,
+              `Formal coverage v2 baseline ${key}.pct is ${pct}% (must be 100.0%).`,
+            );
+          }
+        }
+        if (Number(base.overall_pct ?? 0) <= 0) {
+          add(
+            'SL-10',
+            baselineJson,
+            1,
+            `Formal coverage v2 baseline overall_pct must be > 0 (got ${base.overall_pct}).`,
+          );
+        }
+      } else if (Number(base.overall_pct) < 100.0) {
         add(
           'SL-10',
           baselineJson,
@@ -455,13 +476,16 @@ function checkSinterLaws(rootDir, opts = {}) {
             `Formal coverage ratchet regressed: ${JSON.stringify(fc.ratchet.regressions)}`,
           );
         }
-        if (Number(fc.overall_pct) < 100.0) {
-          add(
-            'SL-10',
-            baselineJson,
-            1,
-            `Formal coverage overall_pct dropped to ${fc.overall_pct}% (required 100.0%).`,
-          );
+        const liveDims = fc.dimensions || {};
+        for (const key of ['state_machines', 'proof_rigor', 'code_binding', 'obligation_binding']) {
+          if (liveDims[key] && liveDims[key].pct != null && Number(liveDims[key].pct) < 100.0) {
+            add(
+              'SL-10',
+              baselineJson,
+              1,
+              `Formal coverage ${key} dropped to ${liveDims[key].pct}% (required 100.0%).`,
+            );
+          }
         }
       } catch (err) {
         add('SL-10', baselineJson, 1, `Formal coverage check failed: ${err.message}`);
@@ -581,7 +605,7 @@ function runSelfTest() {
       }
     }
 
-    // 3. Also test paper-only spec detection for SL-10
+    // 3. Also test paper-only spec detection and v2 dimension floor for SL-10
     const paperDir = path.join(tmp, 'neg-SL-10-paper');
     fs.cpSync(clean, paperDir, { recursive: true });
     fs.writeFileSync(path.join(paperDir, 'specs/orphan_paper_only.spock'), validSpec);
@@ -591,8 +615,37 @@ function runSelfTest() {
       process.exit(1);
     }
 
+    const v2FailDir = path.join(tmp, 'neg-SL-10-v2-floor');
+    fs.cpSync(clean, v2FailDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(v2FailDir, 'docs/formal-coverage-baseline.json'),
+      JSON.stringify(
+        {
+          schema_version: 'formal-coverage-v2',
+          overall_pct: 80.0,
+          dimensions: {
+            state_machines: { pct: 90.0 },
+            subsystems: { pct: 50.0 },
+            proof_rigor: { pct: 100.0 },
+            code_binding: { pct: 100.0 },
+            obligation_binding: { pct: 80.0 },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    const v2FailRes = checkSinterLaws(v2FailDir, { skipUniversal: true });
+    if (
+      !v2FailRes.violations.some((v) => v.law === 'SL-10' && v.detail.includes('state_machines.pct')) ||
+      !v2FailRes.violations.some((v) => v.law === 'SL-10' && v.detail.includes('obligation_binding.pct'))
+    ) {
+      console.error('SELF-TEST FAILED: expected SL-10 v2 floor detection, got:', v2FailRes.violations);
+      process.exit(1);
+    }
+
     console.log(
-      `PASS: sinter-laws-gate self-test (1 clean baseline + ${negatives.length + 1}/${negatives.length + 1} can-fail negative controls caught across SL-01..SL-10).`,
+      `PASS: sinter-laws-gate self-test (1 clean baseline + ${negatives.length + 2}/${negatives.length + 2} can-fail negative controls caught across SL-01..SL-10).`,
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

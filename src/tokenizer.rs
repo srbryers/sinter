@@ -840,20 +840,117 @@ impl QwenTokenizer {
     }
 }
 
-/// UTF-8 safe incremental token stream decoder that splits optional `<think>...</think>` into
-/// `reasoning_content` vs `content` deltas cleanly.
+/// UTF-8 safe incremental token stream decoder that splits `<think>...</think>` and
+/// `[THINK]...[/THINK]` blocks into `reasoning_content` vs `content` deltas cleanly while
+/// preserving literal control tags inside Markdown inline code spans (`` `...` ``) and
+/// fenced code blocks (```` ``` ```` / `~~~`).
+///
+/// Formally verified by `specs/sinter_output_contract.spock` (`code_literal_think_preserved`
+/// + `bug_splitter_eats_code_literal_think`).
 ///
 /// When `has_tools` is true (or whenever the dedicated `<tool_call>` special token is emitted),
-/// an unclosed `<think>` block automatically closes upon encountering `<tool_call>` or
-/// `<function=` so tool-call XML never leaks into `reasoning_content` and always reaches the
+/// an unclosed `<think>` / `[THINK]` block automatically closes upon encountering `<tool_call>`
+/// or `<function=` so tool-call XML never leaks into `reasoning_content` and always reaches the
 /// structured tool-call parser.
 pub struct StreamTextSplitter {
     tokens: Vec<u32>,
     emitted_bytes: usize,
     in_thinking: bool,
     has_tools: bool,
-    pending_close_check: String,
+    pending: String,
     skip_leading_newlines: bool,
+    in_inline_code_len: usize,
+    in_fence: Option<(char, usize)>,
+    at_line_start: bool,
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    for i in 0..=h.len() - n.len() {
+        if h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn starts_with_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    h.len() >= n.len()
+        && h[..n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
+fn is_ascii_case_insensitive_prefix_of(prefix: &str, target_lower: &str) -> bool {
+    let p = prefix.as_bytes();
+    let t = target_lower.as_bytes();
+    !p.is_empty()
+        && p.len() < t.len()
+        && p.iter()
+            .zip(t.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
+fn count_byte_run(bytes: &[u8], start: usize, target: u8) -> usize {
+    let mut i = start;
+    while i < bytes.len() && bytes[i] == target {
+        i += 1;
+    }
+    i - start
+}
+
+fn is_closing_fence_line(line: &str, fence_char: char, min_len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    let fc = fence_char as u8;
+    let run = count_byte_run(bytes, i, fc);
+    if run < min_len {
+        return false;
+    }
+    i += run;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'\r' {
+        i += 1;
+    }
+    i + 1 == bytes.len() && bytes[i] == b'\n'
+}
+
+fn maybe_closing_fence_prefix(fragment: &str, fence_char: char) -> bool {
+    let bytes = fragment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    let fc = fence_char as u8;
+    if bytes[i] != fc {
+        return false;
+    }
+    while i < bytes.len() && bytes[i] == fc {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r') {
+        i += 1;
+    }
+    i == bytes.len()
 }
 
 impl StreamTextSplitter {
@@ -868,8 +965,11 @@ impl StreamTextSplitter {
             emitted_bytes: 0,
             in_thinking: started_in_thinking,
             has_tools,
-            pending_close_check: String::new(),
+            pending: String::new(),
             skip_leading_newlines: false,
+            in_inline_code_len: 0,
+            in_fence: None,
+            at_line_start: true,
         }
     }
 
@@ -880,35 +980,37 @@ impl StreamTextSplitter {
     /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
         if tok.think_start_id == Some(id) {
-            if !self.in_thinking {
-                self.in_thinking = true;
-                self.skip_leading_newlines = false;
+            if self.in_thinking {
+                return (String::new(), String::new());
             }
-            return (String::new(), String::new());
+            let tag = match tok.inner {
+                InnerTokenizer::Tekken(_) => "[THINK]",
+                InnerTokenizer::Hf(_) => "<think>",
+            };
+            return self.route_delta(tag);
         }
         if tok.think_end_id == Some(id) {
-            if self.in_thinking {
-                let reason_tail = std::mem::take(&mut self.pending_close_check);
-                self.in_thinking = false;
-                self.skip_leading_newlines = true;
-                return (reason_tail, String::new());
-            }
-            // Drop stray late `</think>` tokens after thinking already auto-closed on `<tool_call>`
-            return (String::new(), String::new());
+            let tag = match tok.inner {
+                InnerTokenizer::Tekken(_) => "[/THINK]",
+                InnerTokenizer::Hf(_) => "</think>",
+            };
+            return self.route_delta(tag);
         }
         if tok.tool_call_start_id == Some(id) {
-            let reason_tail = if self.in_thinking {
+            if self.in_thinking {
+                let reason_tail = std::mem::take(&mut self.pending);
                 self.in_thinking = false;
-                std::mem::take(&mut self.pending_close_check)
-            } else {
-                String::new()
-            };
-            self.skip_leading_newlines = false;
-            return (reason_tail, "<tool_call>".to_string());
+                self.skip_leading_newlines = false;
+                self.at_line_start = false;
+                self.in_inline_code_len = 0;
+                self.in_fence = None;
+                return (reason_tail, "<tool_call>".to_string());
+            }
+            return self.route_delta("<tool_call>");
         }
         if tok.tool_call_end_id == Some(id) {
             if !self.in_thinking {
-                return (String::new(), "</tool_call>".to_string());
+                return self.route_delta("</tool_call>");
             }
             // Special `</tool_call>` inside thinking shouldn't leak raw into reasoning
             return (String::new(), String::new());
@@ -937,102 +1039,312 @@ impl StreamTextSplitter {
     }
 
     pub fn flush(&mut self) -> (String, String) {
-        if self.pending_close_check.is_empty() {
-            return (String::new(), String::new());
-        }
-        let rem = std::mem::take(&mut self.pending_close_check);
-        if self.in_thinking {
-            (rem, String::new())
-        } else {
-            (String::new(), rem)
-        }
+        self.drain(true)
     }
 
-    fn route_delta(&mut self, delta: &str) -> (String, String) {
-        if !self.in_thinking {
-            if self.skip_leading_newlines {
-                let trimmed = delta.trim_start_matches('\n');
-                if trimmed.is_empty() {
-                    return (String::new(), String::new());
-                }
-                self.skip_leading_newlines = false;
-                return (String::new(), trimmed.to_string());
-            }
-            return (String::new(), delta.to_string());
+    pub fn route_delta(&mut self, delta: &str) -> (String, String) {
+        if delta.is_empty() {
+            return (String::new(), String::new());
         }
+        self.pending.push_str(delta);
+        self.drain(false)
+    }
 
-        // Currently inside <think>: watch for "</think>", literal "<tool_call>", and (when
-        // tools are declared) bare "<function=" across token boundaries so tool-call XML never
-        // leaks into `reasoning_content` if the model omits `</think>`.
-        const THINK_END: &str = "</think>";
+    fn drain(&mut self, flush_all: bool) -> (String, String) {
+        const THINK_OPEN: &str = "<think>";
+        const THINK_CLOSE: &str = "</think>";
+        const MISTRAL_THINK_OPEN: &str = "[THINK]";
+        const MISTRAL_THINK_CLOSE: &str = "[/THINK]";
         const TOOL_OPEN: &str = "<tool_call>";
         const FN_OPEN: &str = "<function=";
 
-        self.pending_close_check.push_str(delta);
+        let mut reasoning = String::new();
+        let mut content = String::new();
 
-        // Find the earliest trigger in `pending_close_check`
-        let mut earliest: Option<(usize, bool)> = None; // (byte_pos, strip_tag)
-        if let Some(p) = self.pending_close_check.find(THINK_END) {
-            earliest = Some((p, true));
-        }
-        if let Some(p) = self.pending_close_check.find(TOOL_OPEN) {
-            if earliest.is_none_or(|(ep, _)| p < ep) {
-                earliest = Some((p, false));
-            }
-        }
-        if self.has_tools {
-            if let Some(p) = self.pending_close_check.find(FN_OPEN) {
-                if earliest.is_none_or(|(ep, _)| p < ep) {
-                    earliest = Some((p, false));
+        while !self.pending.is_empty() {
+            if self.in_thinking {
+                // Currently inside `<think>` / `[THINK]`: watch for `</think>`, `[/THINK]`,
+                // literal `<tool_call>`, and (when tools are declared) bare `<function=` across
+                // token boundaries so tool-call XML never leaks into `reasoning_content`.
+                let mut earliest: Option<(usize, usize, bool)> = None; // (pos, tag_len, strip_tag)
+                if let Some(p) = find_ascii_case_insensitive(&self.pending, THINK_CLOSE) {
+                    earliest = Some((p, THINK_CLOSE.len(), true));
                 }
-            }
-        }
-
-        if let Some((pos, strip_think_end)) = earliest {
-            let reason_part = self.pending_close_check[..pos].to_string();
-            let after = if strip_think_end {
-                self.pending_close_check[pos + THINK_END.len()..].to_string()
-            } else {
-                // Keep `<tool_call>` or `<function=` intact in content for ToolCallStreamParser
-                self.pending_close_check[pos..].to_string()
-            };
-            self.pending_close_check.clear();
-            self.in_thinking = false;
-            if strip_think_end {
-                let trimmed = after.trim_start_matches('\n').to_string();
-                self.skip_leading_newlines = trimmed.is_empty();
-                return (reason_part, trimmed);
-            } else {
-                self.skip_leading_newlines = false;
-                return (reason_part, after);
-            }
-        }
-
-        // Hold back trailing bytes that could be a partial prefix of any active trigger tag
-        let bytes = self.pending_close_check.as_bytes();
-        let mut hold = 0usize;
-        let tags: &[&str] = if self.has_tools {
-            &[THINK_END, TOOL_OPEN, FN_OPEN]
-        } else {
-            &[THINK_END, TOOL_OPEN]
-        };
-        for tag in tags {
-            for len in (1..tag.len().min(bytes.len() + 1)).rev() {
-                if bytes.ends_with(&tag.as_bytes()[..len]) {
-                    if len > hold {
-                        hold = len;
+                if let Some(p) = self.pending.find(MISTRAL_THINK_CLOSE) {
+                    if earliest.is_none_or(|(ep, _, _)| p < ep) {
+                        earliest = Some((p, MISTRAL_THINK_CLOSE.len(), true));
                     }
+                }
+                if let Some(p) = self.pending.find(TOOL_OPEN) {
+                    if earliest.is_none_or(|(ep, _, _)| p < ep) {
+                        earliest = Some((p, TOOL_OPEN.len(), false));
+                    }
+                }
+                if self.has_tools {
+                    if let Some(p) = self.pending.find(FN_OPEN) {
+                        if earliest.is_none_or(|(ep, _, _)| p < ep) {
+                            earliest = Some((p, FN_OPEN.len(), false));
+                        }
+                    }
+                }
+
+                if let Some((pos, tag_len, strip_tag)) = earliest {
+                    reasoning.push_str(&self.pending[..pos]);
+                    self.in_thinking = false;
+                    self.in_inline_code_len = 0;
+                    self.in_fence = None;
+                    if strip_tag {
+                        self.pending.drain(..pos + tag_len);
+                        self.skip_leading_newlines = true;
+                        self.at_line_start = true;
+                    } else {
+                        // Keep `<tool_call>` or `<function=` intact in content for ToolCallStreamParser
+                        content.push_str(&self.pending[pos..pos + tag_len]);
+                        self.pending.drain(..pos + tag_len);
+                        self.skip_leading_newlines = false;
+                        self.at_line_start = false;
+                    }
+                    continue;
+                }
+
+                if flush_all {
+                    reasoning.push_str(&self.pending);
+                    self.pending.clear();
                     break;
                 }
+
+                // Hold back trailing bytes that could be a partial prefix of any active trigger tag
+                let bytes = self.pending.as_bytes();
+                let mut hold = 0usize;
+                for len in (1..THINK_CLOSE.len().min(bytes.len() + 1)).rev() {
+                    let suffix = &bytes[bytes.len() - len..];
+                    if suffix
+                        .iter()
+                        .zip(THINK_CLOSE.as_bytes().iter())
+                        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+                    {
+                        hold = hold.max(len);
+                        break;
+                    }
+                }
+                let exact_tags: &[&str] = if self.has_tools {
+                    &[MISTRAL_THINK_CLOSE, TOOL_OPEN, FN_OPEN]
+                } else {
+                    &[MISTRAL_THINK_CLOSE, TOOL_OPEN]
+                };
+                for tag in exact_tags {
+                    for len in (1..tag.len().min(bytes.len() + 1)).rev() {
+                        if bytes.ends_with(&tag.as_bytes()[..len]) {
+                            hold = hold.max(len);
+                            break;
+                        }
+                    }
+                }
+                let emit_len = self.pending.len() - hold;
+                if emit_len > 0 {
+                    reasoning.push_str(&self.pending[..emit_len]);
+                    self.pending.drain(..emit_len);
+                }
+                break;
+            }
+
+            // Outside thinking: trim leading newlines immediately following a stripped `</think>` / `[/THINK]`.
+            if self.skip_leading_newlines {
+                let trim_len = self.pending.len() - self.pending.trim_start_matches('\n').len();
+                if trim_len > 0 {
+                    self.pending.drain(..trim_len);
+                    self.at_line_start = true;
+                }
+                if self.pending.is_empty() {
+                    break;
+                }
+                self.skip_leading_newlines = false;
+            }
+
+            // Inside a Markdown fenced code block (``` or ~~~): emit verbatim until matching closing fence.
+            if let Some((fence_char, fence_len)) = self.in_fence {
+                if let Some(nl_idx) = self.pending.find('\n') {
+                    let line = self.pending[..=nl_idx].to_string();
+                    self.pending.drain(..=nl_idx);
+                    if self.at_line_start && is_closing_fence_line(&line, fence_char, fence_len) {
+                        self.in_fence = None;
+                    }
+                    content.push_str(&line);
+                    self.at_line_start = true;
+                    continue;
+                }
+                if flush_all {
+                    self.at_line_start = self.pending.ends_with('\n');
+                    content.push_str(&self.pending);
+                    self.pending.clear();
+                    self.in_fence = None;
+                    break;
+                }
+                if self.at_line_start && maybe_closing_fence_prefix(&self.pending, fence_char) {
+                    break;
+                }
+                self.at_line_start = false;
+                content.push_str(&self.pending);
+                self.pending.clear();
+                break;
+            }
+
+            // Inside a Markdown inline code span (`...` or ``...``): emit verbatim until exact matching backtick run.
+            if self.in_inline_code_len > 0 {
+                let Some(bt_idx) = self.pending.find('`') else {
+                    self.at_line_start = self.pending.ends_with('\n');
+                    content.push_str(&self.pending);
+                    self.pending.clear();
+                    break;
+                };
+                if bt_idx > 0 {
+                    let chunk = &self.pending[..bt_idx];
+                    self.at_line_start = chunk.ends_with('\n');
+                    content.push_str(chunk);
+                    self.pending.drain(..bt_idx);
+                }
+                let run_len = count_byte_run(self.pending.as_bytes(), 0, b'`');
+                if run_len == self.pending.len() && !flush_all {
+                    // Hold split backtick run across chunk boundaries so run length is counted accurately.
+                    break;
+                }
+                content.push_str(&self.pending[..run_len]);
+                self.at_line_start = false;
+                self.pending.drain(..run_len);
+                if run_len == self.in_inline_code_len {
+                    self.in_inline_code_len = 0;
+                }
+                continue;
+            }
+
+            // Outside think, outside fence, outside inline code.
+            // Check for Markdown fenced code opener at start of line (0-3 spaces + ``` or ~~~).
+            if self.at_line_start {
+                let bytes = self.pending.as_bytes();
+                let mut sp = 0;
+                while sp < bytes.len() && sp < 3 && bytes[sp] == b' ' {
+                    sp += 1;
+                }
+                if sp == bytes.len() && !flush_all {
+                    break;
+                }
+                if sp < bytes.len() && (bytes[sp] == b'`' || bytes[sp] == b'~') {
+                    let fence_byte = bytes[sp];
+                    let fence_char = fence_byte as char;
+                    let run_len = count_byte_run(bytes, sp, fence_byte);
+                    if sp + run_len == bytes.len() && !flush_all {
+                        break;
+                    }
+                    if run_len >= 3 {
+                        if let Some(rel_nl) = self.pending[sp + run_len..].find('\n') {
+                            let nl_idx = sp + run_len + rel_nl;
+                            let info_str = &self.pending[sp + run_len..=nl_idx];
+                            // CommonMark: backtick fence info string cannot contain backticks.
+                            if fence_byte == b'`' && info_str.contains('`') {
+                                if sp > 0 {
+                                    content.push_str(&self.pending[..sp]);
+                                    self.at_line_start = false;
+                                    self.pending.drain(..sp);
+                                }
+                            } else {
+                                self.in_fence = Some((fence_char, run_len));
+                                content.push_str(&self.pending[..=nl_idx]);
+                                self.at_line_start = true;
+                                self.pending.drain(..=nl_idx);
+                                continue;
+                            }
+                        } else {
+                            if !flush_all {
+                                break;
+                            }
+                            self.in_fence = Some((fence_char, run_len));
+                            self.at_line_start = self.pending.ends_with('\n');
+                            content.push_str(&self.pending);
+                            self.pending.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Find next interesting delimiter in normal prose: `<`, `[`, `` ` ``, or `\n`.
+            let next_idx = self
+                .pending
+                .as_bytes()
+                .iter()
+                .position(|&b| matches!(b, b'<' | b'[' | b'`' | b'\n'));
+            let Some(next_idx) = next_idx else {
+                self.at_line_start = self.pending.ends_with('\n');
+                content.push_str(&self.pending);
+                self.pending.clear();
+                break;
+            };
+            if next_idx > 0 {
+                let plain = &self.pending[..next_idx];
+                self.at_line_start = plain.ends_with('\n');
+                content.push_str(plain);
+                self.pending.drain(..next_idx);
+            }
+
+            match self.pending.as_bytes()[0] {
+                b'\n' => {
+                    content.push('\n');
+                    self.at_line_start = true;
+                    self.pending.drain(..1);
+                }
+                b'`' => {
+                    let run_len = count_byte_run(self.pending.as_bytes(), 0, b'`');
+                    if run_len == self.pending.len() && !flush_all {
+                        break;
+                    }
+                    content.push_str(&self.pending[..run_len]);
+                    self.at_line_start = false;
+                    self.pending.drain(..run_len);
+                    self.in_inline_code_len = run_len;
+                }
+                b'<' => {
+                    if starts_with_ascii_case_insensitive(&self.pending, THINK_OPEN) {
+                        self.pending.drain(..THINK_OPEN.len());
+                        self.in_thinking = true;
+                        self.skip_leading_newlines = false;
+                    } else if starts_with_ascii_case_insensitive(&self.pending, THINK_CLOSE) {
+                        // Strip stray outside-code `</think>`
+                        self.pending.drain(..THINK_CLOSE.len());
+                    } else if !flush_all
+                        && (is_ascii_case_insensitive_prefix_of(&self.pending, THINK_OPEN)
+                            || is_ascii_case_insensitive_prefix_of(&self.pending, THINK_CLOSE))
+                    {
+                        break;
+                    } else {
+                        content.push('<');
+                        self.at_line_start = false;
+                        self.pending.drain(..1);
+                    }
+                }
+                b'[' => {
+                    if self.pending.starts_with(MISTRAL_THINK_OPEN) {
+                        self.pending.drain(..MISTRAL_THINK_OPEN.len());
+                        self.in_thinking = true;
+                        self.skip_leading_newlines = false;
+                    } else if self.pending.starts_with(MISTRAL_THINK_CLOSE) {
+                        // Strip stray outside-code `[/THINK]`
+                        self.pending.drain(..MISTRAL_THINK_CLOSE.len());
+                    } else if !flush_all
+                        && (MISTRAL_THINK_OPEN.starts_with(&self.pending)
+                            || MISTRAL_THINK_CLOSE.starts_with(&self.pending))
+                    {
+                        break;
+                    } else {
+                        content.push('[');
+                        self.at_line_start = false;
+                        self.pending.drain(..1);
+                    }
+                }
+                _ => unreachable!(),
             }
         }
-        let emit_len = self.pending_close_check.len() - hold;
-        if emit_len == 0 {
-            return (String::new(), String::new());
-        }
-        let emit = self.pending_close_check[..emit_len].to_string();
-        self.pending_close_check = self.pending_close_check[emit_len..].to_string();
-        (emit, String::new())
+
+        (reasoning, content)
     }
 }
 
@@ -1230,5 +1542,127 @@ mod tests {
         let (r3b, c3b) = sp3.flush();
         assert_eq!(format!("{r3a}{r3b}"), "Note: <function=foo> is syntax.");
         assert_eq!(format!("{c3a}{c3b}"), "Answer");
+    }
+
+    fn feed_char_by_char(started_in_thinking: bool, has_tools: bool, input: &str) -> (String, String) {
+        let mut sp = StreamTextSplitter::new_with_tools(started_in_thinking, has_tools);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for ch in input.chars() {
+            let (r, c) = sp.route_delta(&ch.to_string());
+            reasoning.push_str(&r);
+            content.push_str(&c);
+        }
+        let (rf, cf) = sp.flush();
+        reasoning.push_str(&rf);
+        content.push_str(&cf);
+        (reasoning, content)
+    }
+
+    #[test]
+    fn splitter_preserves_literal_tags_in_inline_code_and_fenced_blocks_char_by_char() {
+        // 1. Inline single-backtick and double-backtick spans streamed 1 char at a time
+        let inline_input = "Use `<think>`, `</think>`, `<tool_call>`, `[THINK]`, `[/THINK]`, and ``<think>nested `tick`</think>`` safely.";
+        let (r, c) = feed_char_by_char(false, false, inline_input);
+        assert_eq!(r, "", "inline code tags must never enter reasoning");
+        assert_eq!(c, inline_input, "inline code tags must survive verbatim");
+
+        // 2. Backtick fenced code block streamed 1 char at a time, followed by a real `<think>` block
+        let fenced_input = "Example:\n```xml\n<think>foo</think>\n[THINK]bar[/THINK]\n<tool_call>x</tool_call>\n```\n<think>real thought</think>\nVisible answer.";
+        let (r, c) = feed_char_by_char(false, false, fenced_input);
+        assert_eq!(r, "real thought");
+        assert_eq!(
+            c,
+            "Example:\n```xml\n<think>foo</think>\n[THINK]bar[/THINK]\n<tool_call>x</tool_call>\n```\nVisible answer."
+        );
+
+        // 3. Tilde fenced code block (~~~) streamed 1 char at a time
+        let tilde_input = "~~~md\n<think>keep me</think>\n~~~\nAfter tilde";
+        let (r, c) = feed_char_by_char(false, false, tilde_input);
+        assert_eq!(r, "");
+        assert_eq!(c, tilde_input);
+
+        // 4. Started in thinking -> closes -> immediately emits fenced code block with literal `<think>`
+        let after_think = "Plan first.</think>\n```xml\n<think>literal</think>\n```\nDone";
+        let (r, c) = feed_char_by_char(true, false, after_think);
+        assert_eq!(r, "Plan first.");
+        assert_eq!(c, "```xml\n<think>literal</think>\n```\nDone");
+
+        // 5. Mistral `[THINK]...[/THINK]` blocks outside code spans + literal `[THINK]` in prose links
+        let mistral = "[THINK]check step 1[/THINK]\nRead [think](https://example.com) and `[THINK]` carefully.";
+        let (r, c) = feed_char_by_char(false, false, mistral);
+        assert_eq!(r, "check step 1");
+        assert_eq!(c, "Read [think](https://example.com) and `[THINK]` carefully.");
+
+        // 6. CommonMark triple-backtick inline span on a single line (info string contains backticks)
+        let triple_inline = "Literal ```<think>x</think>``` inline.";
+        let (r, c) = feed_char_by_char(false, false, triple_inline);
+        assert_eq!(r, "");
+        assert_eq!(c, triple_inline);
+
+        // 7. Orphan outside-code `</think>` and `[/THINK]` are stripped while inside-code ones stay
+        let orphan = "Before </think> `</think>` [/THINK] `[/THINK]` After";
+        let (r, c) = feed_char_by_char(false, false, orphan);
+        assert_eq!(r, "");
+        assert_eq!(c, "Before  `</think>`  `[/THINK]` After");
+    }
+
+    #[test]
+    fn splitter_push_preserves_special_think_token_ids_inside_markdown_code() {
+        use std::str::FromStr;
+
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 8, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 9, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 10, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 11, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Fuse"},
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "Use ": 0,
+                    "`": 1,
+                    " and\n": 2,
+                    "```xml\n": 3,
+                    "foo": 4,
+                    "\n```\n": 5,
+                    "real": 6,
+                    "\nDone": 7
+                },
+                "unk_token": "foo"
+            }
+        });
+        let inner = Tokenizer::from_str(&tok_json.to_string()).unwrap();
+        let tok = QwenTokenizer::from_inner(inner);
+        let id_think = tok.think_start_id.expect("<think> special token");
+        let id_end = tok.think_end_id.expect("</think> special token");
+
+        // Token stream: "Use " "`" <think> "`" " and\n" "```xml\n" <think> "foo" </think> "\n```\n" <think> "real" </think> "\nDone"
+        let seq = [0, 1, id_think, 1, 2, 3, id_think, 4, id_end, 5, id_think, 6, id_end, 7];
+        let mut sp = StreamTextSplitter::new_with_tools(false, false);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for id in seq {
+            let (r, c) = sp.push(&tok, id);
+            reasoning.push_str(&r);
+            content.push_str(&c);
+        }
+        let (rf, cf) = sp.flush();
+        reasoning.push_str(&rf);
+        content.push_str(&cf);
+
+        assert_eq!(reasoning, "real");
+        assert_eq!(
+            content,
+            "Use `<think>` and\n```xml\n<think>foo</think>\n```\nDone"
+        );
     }
 }

@@ -30,6 +30,11 @@ use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
 use crate::nemochonk::{NemoChonkEngine, NEMOCHONK_MAX_BATCH_SLOTS, NEMOCHONK_MAX_SPEC_B};
 use crate::nemotron_h::{NemotronHEngine, NEMOTRON_H_MAX_BATCH_SLOTS, NEMOTRON_H_MAX_SPEC_B};
+use crate::output_contract::{
+    chat_stream_final_chunk, chat_stream_usage_chunk, chat_usage_json, openai_error_body,
+    openai_error_for_status, openai_error_response, responses_sse_error_payload,
+    CompletionTimings, StreamOptions,
+};
 use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::schema_guard::{JsonSchemaGuard, ToolCallGuard};
@@ -1758,11 +1763,7 @@ fn finalize_active_slot(
         }
 
         let decode_secs = slot.decode_t0.elapsed().as_secs_f64();
-        let decode_tok_s = if slot.generated_ids.len() > 1 && decode_secs > 1e-6 {
-            (slot.generated_ids.len() - 1) as f64 / decode_secs
-        } else {
-            0.0
-        };
+        let decode_tok_s = CompletionTimings::compute_decode_tok_s(slot.generated_ids.len(), decode_secs);
 
         emit_gen_event(&slot.job.event_tx, GenEvent::Done {
             finish_reason: slot.finish_reason,
@@ -4405,12 +4406,6 @@ struct ChatTemplateKwargs {
     thinking_budget: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct StreamOptions {
-    #[serde(default)]
-    include_usage: bool,
-}
-
 #[derive(Debug, Deserialize)]
 struct ChatCompletionRequest {
     #[serde(default)]
@@ -4936,54 +4931,45 @@ async fn resolve_or_register_chat_model(
 
     if let Some(entry) = found {
         if !entry.sinter_loadable {
-            return Err((
+            let code = entry
+                .unsupported_reason
+                .as_deref()
+                .unwrap_or("unsupported_model_type");
+            return Err(openai_error_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": {
-                        "message": format!(
-                            "Model '{}' ({}) is not loadable on Sinter ({}): {}",
-                            entry.id,
-                            entry.engine_family,
-                            crate::config::current_backend_name(),
-                            entry.unsupported_reason.as_deref().unwrap_or("unsupported_architecture"),
-                        ),
-                        "type": "unsupported_model_type",
-                        "code": entry.unsupported_reason.unwrap_or_else(|| "unsupported_model_type".to_string()),
-                    }
-                })),
-            )
-                .into_response());
+                "unsupported_model_type",
+                code,
+                format!(
+                    "Model '{}' ({}) is not loadable on Sinter ({}): {}",
+                    entry.id,
+                    entry.engine_family,
+                    crate::config::current_backend_name(),
+                    entry.unsupported_reason.as_deref().unwrap_or("unsupported_architecture"),
+                ),
+            ));
         }
         let working_set = st.working_set_bytes();
         if entry.estimated_gpu_bytes > working_set {
-            return Err((
+            return Err(openai_error_response(
                 StatusCode::CONFLICT,
-                Json(json!({
-                    "error": {
-                        "message": format!(
-                            "Model '{}' needs ~{:.1} GB, exceeding this machine's {:.1} GB GPU working set.",
-                            entry.id,
-                            entry.estimated_gpu_bytes as f64 / 1_073_741_824.0,
-                            working_set as f64 / 1_073_741_824.0,
-                        ),
-                        "type": "memory_budget_exceeded",
-                    }
-                })),
-            )
-                .into_response());
+                "memory_budget_exceeded",
+                "memory_budget_exceeded",
+                format!(
+                    "Model '{}' needs ~{:.1} GB, exceeding this machine's {:.1} GB GPU working set.",
+                    entry.id,
+                    entry.estimated_gpu_bytes as f64 / 1_073_741_824.0,
+                    working_set as f64 / 1_073_741_824.0,
+                ),
+            ));
         }
         let model_dir = PathBuf::from(&entry.path);
         return st.ensure_registered_model(&entry.id, &model_dir).map_err(|e| {
-            (
+            openai_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "error": {
-                        "message": format!("Failed to register discovered model '{}': {e}", entry.id),
-                        "type": "model_register_failed",
-                    }
-                })),
+                "model_register_failed",
+                "model_register_failed",
+                format!("Failed to register discovered model '{}': {e}", entry.id),
             )
-                .into_response()
         });
     }
 
@@ -5001,7 +4987,14 @@ async fn resolve_and_load_catalog_model(
     if query.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "model_required"})),
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "model_required",
+                    "message": "Field 'model' is required."
+                }
+            })),
         )
             .into_response();
     }
@@ -5042,27 +5035,40 @@ async fn resolve_and_load_catalog_model(
         .flatten();
 
         let Some(entry) = found else {
+            let detail = format!("No local model or checkpoint matched '{query}'.");
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({
                     "ok": false,
-                    "error": "model_not_found_in_catalog",
-                    "detail": format!("No local model or checkpoint matched '{query}'.")
+                    "error": {
+                        "type": "not_found_error",
+                        "code": "model_not_found_in_catalog",
+                        "message": detail
+                    },
+                    "detail": detail
                 })),
             )
                 .into_response();
         };
 
         if !entry.sinter_loadable {
+            let detail = format!(
+                "'{}' is a {} checkpoint ({}), not a direct Sinter Metal 4 LLM.",
+                entry.id, entry.kind, entry.engine_family
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "ok": false,
-                    "error": "model_not_sinter_loadable",
+                    "error": {
+                        "type": "unsupported_model_type",
+                        "code": "model_not_sinter_loadable",
+                        "message": detail
+                    },
                     "kind": entry.kind,
                     "engine_family": entry.engine_family,
                     "path": entry.path,
-                    "detail": format!("'{}' is a {} checkpoint ({}), not a direct Sinter Metal 4 LLM.", entry.id, entry.kind, entry.engine_family)
+                    "detail": detail
                 })),
             )
                 .into_response();
@@ -5070,19 +5076,24 @@ async fn resolve_and_load_catalog_model(
 
         let working_set = st.working_set_bytes();
         if entry.estimated_gpu_bytes > working_set {
+            let detail = format!(
+                "'{}' needs ~{:.1} GB, which exceeds this Mac's {:.1} GB GPU working set.",
+                entry.id,
+                entry.estimated_gpu_bytes as f64 / 1_073_741_824.0,
+                working_set as f64 / 1_073_741_824.0
+            );
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
                     "ok": false,
-                    "error": "memory_budget_exceeded",
+                    "error": {
+                        "type": "memory_budget_exceeded",
+                        "code": "memory_budget_exceeded",
+                        "message": detail
+                    },
                     "estimated_gpu_bytes": entry.estimated_gpu_bytes,
                     "working_set_bytes": working_set,
-                    "detail": format!(
-                        "'{}' needs ~{:.1} GB, which exceeds this Mac's {:.1} GB GPU working set.",
-                        entry.id,
-                        entry.estimated_gpu_bytes as f64 / 1_073_741_824.0,
-                        working_set as f64 / 1_073_741_824.0
-                    )
+                    "detail": detail
                 })),
             )
                 .into_response();
@@ -5094,7 +5105,15 @@ async fn resolve_and_load_catalog_model(
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"ok": false, "error": "model_register_failed", "detail": e})),
+                    Json(json!({
+                        "ok": false,
+                        "error": {
+                            "type": "server_error",
+                            "code": "model_register_failed",
+                            "message": e
+                        },
+                        "detail": e
+                    })),
                 )
                     .into_response();
             }
@@ -5114,7 +5133,14 @@ async fn resolve_and_load_catalog_model(
     {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": "gpu_worker_unavailable"})),
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "type": "service_unavailable_error",
+                    "code": "gpu_worker_unavailable",
+                    "message": "GPU worker unavailable"
+                }
+            })),
         )
             .into_response();
     }
@@ -5135,12 +5161,27 @@ async fn resolve_and_load_catalog_model(
         .into_response(),
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": "model_load_failed", "detail": e})),
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "type": "server_error",
+                    "code": "model_load_failed",
+                    "message": e
+                },
+                "detail": e
+            })),
         )
             .into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": "model_load_cancelled"})),
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "type": "server_error",
+                    "code": "model_load_cancelled",
+                    "message": "Model load cancelled"
+                }
+            })),
         )
             .into_response(),
     }
@@ -5178,7 +5219,14 @@ async fn handle_models_residency(
             if st.worker_tx.send(WorkerCmd::Unload(reply_tx)).is_err() {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"ok": false, "error": "gpu_worker_unavailable"})),
+                    Json(json!({
+                        "ok": false,
+                        "error": {
+                            "type": "service_unavailable_error",
+                            "code": "gpu_worker_unavailable",
+                            "message": "GPU worker unavailable"
+                        }
+                    })),
                 )
                     .into_response();
             }
@@ -5194,7 +5242,14 @@ async fn handle_models_residency(
                 .into_response(),
                 Err(_) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"ok": false, "error": "unload_failed"})),
+                    Json(json!({
+                        "ok": false,
+                        "error": {
+                            "type": "server_error",
+                            "code": "unload_failed",
+                            "message": "Unload failed"
+                        }
+                    })),
                 )
                     .into_response(),
             }
@@ -5227,7 +5282,11 @@ async fn handle_models_residency(
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "error": "invalid_residency",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_residency",
+                    "message": "residency must be one of 'hot', 'warm', or 'cold'."
+                },
                 "detail": "residency must be one of 'hot', 'warm', or 'cold'."
             })),
         )
@@ -5248,11 +5307,12 @@ async fn handle_warmup(State(st): State<AppState>) -> Response {
     }
     let (reply_tx, reply_rx) = oneshot::channel();
     if st.worker_tx.send(WorkerCmd::Warmup(reply_tx)).is_err() {
-        return (
+        return openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "GPU worker unavailable"})),
-        )
-            .into_response();
+            "service_unavailable_error",
+            "gpu_worker_unavailable",
+            "GPU worker unavailable",
+        );
     }
     match reply_rx.await {
         Ok(Ok((already_warm, elapsed_ms))) => Json(json!({
@@ -5263,23 +5323,30 @@ async fn handle_warmup(State(st): State<AppState>) -> Response {
             "supports_vision": st.metrics.vision_loaded.load(Ordering::Relaxed),
         }))
         .into_response(),
-        Ok(Err(e)) => (
+        Ok(Err(e)) => openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e})),
-        )
-            .into_response(),
-        Err(_) => (
+            "server_error",
+            "warmup_failed",
+            e,
+        ),
+        Err(_) => openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "Warmup failed"})),
-        )
-            .into_response(),
+            "server_error",
+            "warmup_failed",
+            "Warmup failed",
+        ),
     }
 }
 
 async fn handle_unload(State(st): State<AppState>) -> Response {
     let (reply_tx, reply_rx) = oneshot::channel();
     if st.worker_tx.send(WorkerCmd::Unload(reply_tx)).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "GPU worker unavailable"}))).into_response();
+        return openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "service_unavailable_error",
+            "gpu_worker_unavailable",
+            "GPU worker unavailable",
+        );
     }
     match reply_rx.await {
         Ok(rss) => Json(json!({
@@ -5288,7 +5355,12 @@ async fn handle_unload(State(st): State<AppState>) -> Response {
             "phys_footprint_bytes": rss
         }))
         .into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Unload failed"}))).into_response(),
+        Err(_) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "unload_failed",
+            "Unload failed",
+        ),
     }
 }
 
@@ -5317,22 +5389,24 @@ async fn acquire_gpu_handoff(st: &AppState) -> Result<(GpuHoldGuard, u64), Respo
         })
         .is_err()
     {
-        return Err((
+        return Err(openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "GPU worker unavailable"})),
-        )
-            .into_response());
+            "service_unavailable_error",
+            "gpu_worker_unavailable",
+            "GPU worker unavailable",
+        ));
     }
     let guard = GpuHoldGuard {
         release_tx: Some(release_tx),
     };
     match unloaded_rx.await {
         Ok(rss) => Ok((guard, rss)),
-        Err(_) => Err((
+        Err(_) => Err(openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "GPU handoff unload failed"})),
-        )
-            .into_response()),
+            "server_error",
+            "gpu_handoff_unload_failed",
+            "GPU handoff unload failed",
+        )),
     }
 }
 
@@ -5341,11 +5415,12 @@ async fn handle_images_generations(
     Json(req): Json<crate::media::ImageGenRequest>,
 ) -> Response {
     let Some(ref media_cfg) = st.media_backend else {
-        return (
+        return openai_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)"})),
-        )
-            .into_response();
+            "service_unavailable_error",
+            "media_backend_not_configured",
+            "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)",
+        );
     };
     let _media_lock = st.media_gpu_lock.lock().await;
     // On high-memory Apple Silicon hosts (>= 64 GiB unified RAM), Qwen4 (~28 GB) and
@@ -5373,7 +5448,12 @@ async fn handle_images_generations(
     };
     match crate::media::run_image_generation(media_cfg, req).await {
         Ok(val) => Json(val).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+        Err(e) => openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "image_generation_failed",
+            e,
+        ),
     }
 }
 
@@ -5382,11 +5462,12 @@ async fn handle_videos_generations(
     Json(req): Json<crate::media::VideoGenRequest>,
 ) -> Response {
     let Some(ref media_cfg) = st.media_backend else {
-        return (
+        return openai_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)"})),
-        )
-            .into_response();
+            "service_unavailable_error",
+            "media_backend_not_configured",
+            "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)",
+        );
     };
     let _media_lock = st.media_gpu_lock.lock().await;
     let (_hold_guard, unloaded_rss) = match acquire_gpu_handoff(&st).await {
@@ -5405,7 +5486,12 @@ async fn handle_videos_generations(
     crate::media::unload_media_models(media_cfg).await;
     match res {
         Ok(val) => Json(val).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+        Err(e) => openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "video_generation_failed",
+            e,
+        ),
     }
 }
 
@@ -5887,7 +5973,7 @@ async fn handle_chat_completions(
         match maybe_compact_request_messages(&st, &mut messages, req.tools.as_deref()).await {
             Ok(d) => d,
             Err((status, msg)) => {
-                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+                return openai_error_for_status(status, msg);
             }
         };
     let last_is_assistant = messages.last().is_some_and(|m| m.role == "assistant");
@@ -5902,11 +5988,25 @@ async fn handle_chat_completions(
 
     let images = match crate::tokenizer::extract_message_images(&messages) {
         Ok(imgs) => imgs,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_image_input",
+                e,
+            );
+        }
     };
     let formatted = match apply_chat_template(reg.chat_format, &messages, req.tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "chat_template_failed",
+                e,
+            );
+        }
     };
     let prompt_tokens = match if reg.chat_format == ChatFormat::Llama3 {
         reg.tokenizer.encode_no_special(&formatted)
@@ -5914,7 +6014,14 @@ async fn handle_chat_completions(
         reg.tokenizer.encode(&formatted)
     } {
         Ok(ids) => ids,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "tokenize_failed",
+                e,
+            );
+        }
     };
     let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
         false
@@ -6020,8 +6127,12 @@ async fn handle_chat_completions(
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "GPU worker stopped"}})))
-            .into_response();
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable_error",
+            "gpu_worker_stopped",
+            "GPU worker stopped",
+        );
     }
 
     let req_id = gen_req_id("chatcmpl");
@@ -6170,49 +6281,38 @@ async fn handle_chat_completions(
                             }
                             finish_reason = resolve_tool_finish_reason(&finish_reason, parser);
                         }
-                        let final_chunk = json!({
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "system_fingerprint": "sinter-metal4-m3ultra",
-                            "choices": [{
-                                "index": 0,
-                                "delta": {"role": "assistant"},
-                                "finish_reason": finish_reason
-                            }],
-                            "timings": {
-                                "ttft_ms": ttft_ms,
-                                "decode_tok_s": decode_tok_s,
-                                "spec_drafted": spec_drafted,
-                                "spec_accepted": spec_accepted
-                            }
-                        });
+                        let timings = CompletionTimings::new(
+                            ttft_ms,
+                            decode_tok_s,
+                            spec_drafted,
+                            spec_accepted,
+                        );
+                        let final_chunk = chat_stream_final_chunk(
+                            &req_id,
+                            created,
+                            &model_name,
+                            Some("sinter-metal4-m3ultra"),
+                            &finish_reason,
+                            timings,
+                        );
                         emit_sse_event(&sse_tx, Event::default().data(final_chunk.to_string()));
 
                         if include_usage {
-                            let usage_chunk = json!({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [],
-                                "usage": {
-                                    "prompt_tokens": prompt_tokens,
-                                    "completion_tokens": completion_tokens,
-                                    "total_tokens": prompt_tokens + completion_tokens,
-                                    "prompt_tokens_details": {
-                                        "cached_tokens": cached_tokens
-                                    }
-                                }
-                            });
+                            let usage_chunk = chat_stream_usage_chunk(
+                                &req_id,
+                                created,
+                                &model_name,
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                            );
                             emit_sse_event(&sse_tx, Event::default().data(usage_chunk.to_string()));
                         }
                         emit_sse_event(&sse_tx, Event::default().data("[DONE]"));
                         break;
                     }
                     GenEvent::Error(msg) => {
-                        let err_chunk = json!({"error": {"message": msg}});
+                        let err_chunk = openai_error_body("server_error", "inference_error", msg);
                         emit_sse_event(&sse_tx, Event::default().data(err_chunk.to_string()));
                         emit_sse_event(&sse_tx, Event::default().data("[DONE]"));
                         break;
@@ -6265,7 +6365,12 @@ async fn handle_chat_completions(
                 s_accepted = sa;
             }
             GenEvent::Error(msg) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": msg}}))).into_response();
+                return openai_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "inference_error",
+                    msg,
+                );
             }
         }
     }
@@ -6309,6 +6414,7 @@ async fn handle_chat_completions(
         msg_obj.insert("reasoning_content".into(), json!(full_reasoning));
     }
 
+    let timings = CompletionTimings::new(ttft_ms, decode_tok_s, s_drafted, s_accepted);
     Json(json!({
         "id": req_id,
         "object": "chat.completion",
@@ -6320,20 +6426,8 @@ async fn handle_chat_completions(
             "finish_reason": finish_reason,
             "message": Value::Object(msg_obj)
         }],
-        "usage": {
-            "prompt_tokens": p_toks,
-            "completion_tokens": c_toks,
-            "total_tokens": p_toks + c_toks,
-            "prompt_tokens_details": {
-                "cached_tokens": c_cached
-            }
-        },
-        "timings": {
-            "ttft_ms": ttft_ms,
-            "decode_tok_s": decode_tok_s,
-            "spec_drafted": s_drafted,
-            "spec_accepted": s_accepted
-        }
+        "usage": chat_usage_json(p_toks, c_toks, c_cached),
+        "timings": timings.to_json()
     }))
     .into_response()
 }
@@ -6344,7 +6438,14 @@ async fn handle_completions(
 ) -> Response {
     let prompt_tokens = match st.tokenizer.encode(&req.prompt) {
         Ok(ids) => ids,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "tokenize_failed",
+                e,
+            );
+        }
     };
 
     let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
@@ -6393,8 +6494,12 @@ async fn handle_completions(
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "GPU worker stopped"}})))
-            .into_response();
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable_error",
+            "gpu_worker_stopped",
+            "GPU worker stopped",
+        );
     }
 
     let req_id = gen_req_id("cmpl");
@@ -6446,7 +6551,11 @@ async fn handle_completions(
                         break;
                     }
                     GenEvent::Error(msg) => {
-                        emit_sse_event(&sse_tx, Event::default().data(json!({"error": {"message": msg}}).to_string()));
+                        emit_sse_event(
+                            &sse_tx,
+                            Event::default()
+                                .data(openai_error_body("server_error", "inference_error", msg).to_string()),
+                        );
                         emit_sse_event(&sse_tx, Event::default().data("[DONE]"));
                         break;
                     }
@@ -6484,7 +6593,12 @@ async fn handle_completions(
                 decode_tok_s = d;
             }
             GenEvent::Error(msg) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": msg}}))).into_response();
+                return openai_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "inference_error",
+                    msg,
+                );
             }
         }
     }
@@ -8712,8 +8826,12 @@ async fn handle_openai_responses(
     ) {
         Ok(m) => m,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}})))
-                .into_response();
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_input",
+                e,
+            );
         }
     };
 
@@ -8742,7 +8860,7 @@ async fn handle_openai_responses(
         match maybe_compact_request_messages(&st, &mut messages, openai_tools.as_deref()).await {
             Ok(d) => d,
             Err((status, msg)) => {
-                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+                return openai_error_for_status(status, msg);
             }
         };
     let tpl_opts = ChatTemplateOptions {
@@ -8755,8 +8873,12 @@ async fn handle_openai_responses(
     let images = match crate::tokenizer::extract_message_images(&messages) {
         Ok(imgs) => imgs,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}})))
-                .into_response();
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_image_input",
+                e,
+            );
         }
     };
     let reg = st.resolve_model(req.model.as_deref());
@@ -8768,8 +8890,12 @@ async fn handle_openai_responses(
     ) {
         Ok(s) => s,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}})))
-                .into_response();
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "chat_template_failed",
+                e,
+            );
         }
     };
     let prompt_tokens = match if reg.chat_format == ChatFormat::Llama3 {
@@ -8779,11 +8905,12 @@ async fn handle_openai_responses(
     } {
         Ok(ids) => ids,
         Err(e) => {
-            return (
+            return openai_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": {"message": e}})),
-            )
-                .into_response();
+                "server_error",
+                "tokenize_failed",
+                e,
+            );
         }
     };
 
@@ -8869,11 +8996,12 @@ async fn handle_openai_responses(
         event_tx: ev_tx,
     };
     if st.worker_tx.send(WorkerCmd::Generate(job)).is_err() {
-        return (
+        return openai_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": {"message": "GPU worker stopped"}})),
-        )
-            .into_response();
+            "service_unavailable_error",
+            "gpu_worker_stopped",
+            "GPU worker stopped",
+        );
     }
 
     let resp_id = gen_req_id("resp").replace("resp-", "resp_");
@@ -9256,7 +9384,7 @@ async fn handle_openai_responses(
                         let _ = send_ev(
                             &sse_tx,
                             "error",
-                            json!({"type": "error", "error": {"message": msg}}),
+                            responses_sse_error_payload("server_error", "inference_error", msg),
                         );
                         break;
                     }
@@ -9297,11 +9425,12 @@ async fn handle_openai_responses(
                 c_toks = completion_tokens;
             }
             GenEvent::Error(msg) => {
-                return (
+                return openai_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": {"message": msg}})),
-                )
-                    .into_response();
+                    "server_error",
+                    "inference_error",
+                    msg,
+                );
             }
         }
     }
@@ -10134,5 +10263,60 @@ mod models_api_tests {
             .sum();
         assert!(remaining_bytes <= 128, "expected <= 128 bytes after prune, got {remaining_bytes}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metal_error_and_timings_contract_uses_structured_json_envelope() {
+        use axum::http::header::CONTENT_TYPE;
+
+        // Verify media & chat error responses use canonical `{"error":{"type","code","message"}}`
+        let media_err = openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable_error",
+            "media_backend_not_configured",
+            "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)",
+        );
+        assert_eq!(media_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            media_err
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let body = rt
+            .block_on(axum::body::to_bytes(media_err.into_body(), usize::MAX))
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed["error"].is_object());
+        assert_eq!(parsed["error"]["type"], json!("service_unavailable_error"));
+        assert_eq!(parsed["error"]["code"], json!("media_backend_not_configured"));
+        assert!(parsed["error"]["message"].as_str().unwrap().contains("--media-url"));
+
+        // Verify Metal streaming final chunk emits exact `timings` keys and omits `usage` until requested
+        let timings = CompletionTimings::new(12.5, 185.0, 20, 15);
+        let final_chunk = chat_stream_final_chunk(
+            "chatcmpl-test",
+            1_700_000_000,
+            "qwen4",
+            Some("sinter-metal4-m3ultra"),
+            "stop",
+            timings,
+        );
+        assert_eq!(final_chunk["timings"]["ttft_ms"], json!(12.5));
+        assert_eq!(final_chunk["timings"]["decode_tok_s"], json!(185.0));
+        assert_eq!(final_chunk["timings"]["spec_drafted"], json!(20));
+        assert_eq!(final_chunk["timings"]["spec_accepted"], json!(15));
+        assert!(final_chunk.get("usage").is_none());
+
+        // Verify SSE error payload is structured JSON object
+        let sse_err = openai_error_body("server_error", "inference_error", "kv limit");
+        assert_eq!(sse_err["error"]["type"], json!("server_error"));
+        assert_eq!(sse_err["error"]["code"], json!("inference_error"));
+        assert_eq!(sse_err["error"]["message"], json!("kv limit"));
     }
 }

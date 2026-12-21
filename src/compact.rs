@@ -357,7 +357,11 @@ pub async fn execute_score_with_sidecar(
     {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": {"message": "Judge sidecar worker stopped"}}),
+            crate::output_contract::openai_error_body(
+                "service_unavailable_error",
+                "judge_sidecar_stopped",
+                "Judge sidecar worker stopped",
+            ),
         );
     }
     match reply_rx.await {
@@ -381,13 +385,26 @@ pub async fn execute_score_with_sidecar(
                         documents_scored: n_docs,
                     },
                 })
-                .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
+                .unwrap_or_else(|e| {
+                    crate::output_contract::openai_error_body(
+                        "server_error",
+                        "serialization_failed",
+                        e.to_string(),
+                    )
+                }),
             )
         }
-        Ok(Err((status, msg))) => (status, json!({"error": {"message": msg}})),
+        Ok(Err((status, msg))) => (
+            status,
+            crate::output_contract::openai_error_body_for_status(status, msg),
+        ),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": {"message": "Judge sidecar worker dropped reply"}}),
+            crate::output_contract::openai_error_body(
+                "server_error",
+                "judge_sidecar_dropped_reply",
+                "Judge sidecar worker dropped reply",
+            ),
         ),
     }
 }
@@ -1759,10 +1776,19 @@ where
                         documents_scored: n_docs,
                     },
                 })
-                .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
+                .unwrap_or_else(|e| {
+                    crate::output_contract::openai_error_body(
+                        "server_error",
+                        "serialization_failed",
+                        e.to_string(),
+                    )
+                }),
             )
         }
-        Err((status, msg)) => (status, json!({"error": {"message": msg}})),
+        Err((status, msg)) => (
+            status,
+            crate::output_contract::openai_error_body_for_status(status, msg),
+        ),
     }
 }
 
@@ -1819,20 +1845,42 @@ where
     let inputs = match req.input {
         EmbeddingInput::SingleText(s) => vec![match tok.encode(&s) {
             Ok(ids) => ids,
-            Err(e) => return (StatusCode::BAD_REQUEST, json!({"error": {"message": e}})),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    crate::output_contract::openai_error_body(
+                        "invalid_request_error",
+                        "tokenize_failed",
+                        e,
+                    ),
+                );
+            }
         }],
         EmbeddingInput::TextList(list) => {
             if list.is_empty() {
                 return (
                     StatusCode::BAD_REQUEST,
-                    json!({"error": {"message": "input list must not be empty"}}),
+                    crate::output_contract::openai_error_body(
+                        "invalid_request_error",
+                        "empty_input_list",
+                        "input list must not be empty",
+                    ),
                 );
             }
             let mut out = Vec::with_capacity(list.len());
             for s in list {
                 match tok.encode(&s) {
                     Ok(ids) => out.push(ids),
-                    Err(e) => return (StatusCode::BAD_REQUEST, json!({"error": {"message": e}})),
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            crate::output_contract::openai_error_body(
+                                "invalid_request_error",
+                                "tokenize_failed",
+                                e,
+                            ),
+                        );
+                    }
                 }
             }
             out
@@ -1842,7 +1890,11 @@ where
             if batch.is_empty() {
                 return (
                     StatusCode::BAD_REQUEST,
-                    json!({"error": {"message": "input token batch must not be empty"}}),
+                    crate::output_contract::openai_error_body(
+                        "invalid_request_error",
+                        "empty_input_batch",
+                        "input token batch must not be empty",
+                    ),
                 );
             }
             batch
@@ -1853,17 +1905,34 @@ where
     if let Err(e) = send_embed(EmbedJob { inputs, reply_tx }) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": {"message": e}}),
+            crate::output_contract::openai_error_body(
+                "service_unavailable_error",
+                "embedding_worker_unavailable",
+                e,
+            ),
         );
     }
     let vecs = match reply_rx.await {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, json!({"error": {"message": e}})),
+        Ok(Err(e)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                crate::output_contract::openai_error_body(
+                    "invalid_request_error",
+                    "embedding_failed",
+                    e,
+                ),
+            );
+        }
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": {"message": "Embedding worker dropped reply"}}),
-            )
+                crate::output_contract::openai_error_body(
+                    "server_error",
+                    "embedding_worker_dropped_reply",
+                    "Embedding worker dropped reply",
+                ),
+            );
         }
     };
     let data = vecs
@@ -1894,7 +1963,13 @@ where
                 total_tokens: prompt_tokens,
             },
         })
-        .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
+        .unwrap_or_else(|e| {
+            crate::output_contract::openai_error_body(
+                "server_error",
+                "serialization_failed",
+                e.to_string(),
+            )
+        }),
     )
 }
 
@@ -2171,9 +2246,18 @@ where
                 recalled_indices: outcome.recalled_indices,
                 stats: outcome.stats,
             })
-            .unwrap_or_else(|e| json!({"error": {"message": e.to_string()}})),
+            .unwrap_or_else(|e| {
+                crate::output_contract::openai_error_body(
+                    "server_error",
+                    "serialization_failed",
+                    e.to_string(),
+                )
+            }),
         ),
-        Err((status, msg)) => (status, json!({"error": {"message": msg}})),
+        Err((status, msg)) => (
+            status,
+            crate::output_contract::openai_error_body_for_status(status, msg),
+        ),
     }
 }
 

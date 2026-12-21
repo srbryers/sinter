@@ -41,6 +41,7 @@ mod mtp;
 mod nemochonk;
 #[cfg(target_os = "macos")]
 mod nemotron_h;
+mod output_contract;
 #[cfg(target_os = "macos")]
 mod qwen4;
 #[cfg(target_os = "macos")]

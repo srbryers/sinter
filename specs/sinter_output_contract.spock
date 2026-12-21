@@ -1,0 +1,437 @@
+// Formal specification of Sinter's unified transcript & HTTP/SSE output contract across
+// Metal 4 (`src/server.rs`), CUDA (`src/cuda_server.rs`), shared output contract builders
+// (`src/output_contract.rs`), and Markdown-aware `StreamTextSplitter` (`src/tokenizer.rs`).
+//
+// Proves via bounded exhaustive exploration, temporal liveness, AND unbounded Z3 induction:
+// 1. `backend_timings_parity`: Both Metal 4 and CUDA emit structured top-level `timings`
+//    (`ttft_ms`, `decode_tok_s`, `spec_drafted`, `spec_accepted`) on streaming & non-streaming
+//    `/v1/chat/completions` completion.
+// 2. `structured_error_envelope`: All HTTP and SSE errors across Metal chat, CUDA pre-stream
+//    + SSE, and media endpoints (`/v1/images/generations`, `/v1/videos/generations`) emit the
+//    canonical OpenAI JSON envelope `{"error": {"type", "code", "message"}}` with
+//    `Content-Type: application/json` (never raw plain text or bare string `"error": "..."`).
+// 3. `code_literal_think_preserved`: Literal `<think>`, `</think>`, `[THINK]`, `[/THINK]`, and
+//    `<tool_call>` inside Markdown inline code spans or fenced code blocks remain verbatim in
+//    visible `content`.
+// 4. `usage_chunk_honors_include_usage`: Streaming `/v1/chat/completions` emits the trailing
+//    usage chunk iff `stream_options.include_usage` is true on both Metal 4 and CUDA.
+// 5. Four can-fail negative bug models prove each defect violates its invariant immediately.
+
+const MAX_CHUNKS: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_CUDA_DROPS_TIMINGS: Bool;
+const BUG_PLAIN_TEXT_ERROR_LEAK: Bool;
+const BUG_SPLITTER_EATS_CODE_LITERAL_THINK: Bool;
+const BUG_MEDIA_STRING_ERROR_ENVELOPE: Bool;
+const BUG_IGNORES_INCLUDE_USAGE: Bool;
+
+fn valid_config() -> Bool {
+    MAX_CHUNKS >= 1 && MAX_CHUNKS <= 65536
+}
+
+// backend: 0 = Metal4, 1 = CUDA
+// endpoint: 0 = Chat, 1 = Media
+// phase: 0 = Idle, 1 = Active, 2 = Completed, 3 = Errored
+// code_context: 0 = Prose, 1 = InlineCode, 2 = FencedCode
+// error_envelope_kind: 0 = None, 1 = StructuredJsonObject, 2 = PlainText, 3 = BareStringJson
+struct State {
+    backend: Int,
+    endpoint: Int,
+    phase: Int,
+    is_streaming: Bool,
+    include_usage: Bool,
+    chunks_emitted: Int,
+    code_context: Int,
+    emitted_timings: Bool,
+    emitted_usage_chunk: Bool,
+    error_envelope_kind: Int,
+    code_literal_corrupted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            backend: 0,
+            endpoint: 0,
+            phase: 0,
+            is_streaming: false,
+            include_usage: false,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+            code_literal_corrupted: false,
+        }
+    }
+
+    action start_metal_chat_nonstream(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            backend: 0,
+            endpoint: 0,
+            phase: 1,
+            is_streaming: false,
+            include_usage: false,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action start_metal_chat_stream_no_usage(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            backend: 0,
+            endpoint: 0,
+            phase: 1,
+            is_streaming: true,
+            include_usage: false,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action start_metal_chat_stream_with_usage(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            backend: 0,
+            endpoint: 0,
+            phase: 1,
+            is_streaming: true,
+            include_usage: true,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action start_cuda_chat_nonstream(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            backend: 1,
+            endpoint: 0,
+            phase: 1,
+            is_streaming: false,
+            include_usage: false,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action start_cuda_chat_stream_no_usage(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            backend: 1,
+            endpoint: 0,
+            phase: 1,
+            is_streaming: true,
+            include_usage: false,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action start_cuda_chat_stream_with_usage(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            backend: 1,
+            endpoint: 0,
+            phase: 1,
+            is_streaming: true,
+            include_usage: true,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action start_media_request(self) -> State {
+        require self.phase == 0;
+        State {
+            ..self,
+            backend: 0,
+            endpoint: 1,
+            phase: 1,
+            is_streaming: false,
+            include_usage: false,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action enter_inline_code(self) -> State {
+        require self.phase == 1 && self.endpoint == 0 && self.code_context == 0;
+        require self.chunks_emitted < MAX_CHUNKS;
+        State {
+            ..self,
+            chunks_emitted: self.chunks_emitted + 1,
+            code_context: 1,
+        }
+    }
+
+    action enter_fenced_code(self) -> State {
+        require self.phase == 1 && self.endpoint == 0 && self.code_context == 0;
+        require self.chunks_emitted < MAX_CHUNKS;
+        State {
+            ..self,
+            chunks_emitted: self.chunks_emitted + 1,
+            code_context: 2,
+        }
+    }
+
+    action emit_code_literal_think(self) -> State {
+        require self.phase == 1 && self.endpoint == 0;
+        require self.code_context == 1 || self.code_context == 2;
+        require self.chunks_emitted < MAX_CHUNKS;
+        let corrupted = if BUG_SPLITTER_EATS_CODE_LITERAL_THINK {
+            true
+        } else {
+            self.code_literal_corrupted
+        };
+        State {
+            ..self,
+            chunks_emitted: self.chunks_emitted + 1,
+            code_literal_corrupted: corrupted,
+        }
+    }
+
+    action exit_code_context(self) -> State {
+        require self.phase == 1 && self.endpoint == 0;
+        require self.code_context == 1 || self.code_context == 2;
+        require self.chunks_emitted < MAX_CHUNKS;
+        State {
+            ..self,
+            chunks_emitted: self.chunks_emitted + 1,
+            code_context: 0,
+        }
+    }
+
+    action complete_request(self) -> State {
+        require self.phase == 1;
+        let timings_ok = if self.endpoint == 0 {
+            if self.backend == 1 && BUG_CUDA_DROPS_TIMINGS {
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let usage_chunk = if self.endpoint == 0 && self.is_streaming {
+            if BUG_IGNORES_INCLUDE_USAGE {
+                true
+            } else {
+                self.include_usage
+            }
+        } else {
+            false
+        };
+        State {
+            ..self,
+            phase: 2,
+            code_context: 0,
+            emitted_timings: timings_ok,
+            emitted_usage_chunk: usage_chunk,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action fail_request(self) -> State {
+        require self.phase == 1;
+        let env_kind = if self.endpoint == 1 && BUG_MEDIA_STRING_ERROR_ENVELOPE {
+            3
+        } else if self.endpoint == 0 && self.backend == 1 && BUG_PLAIN_TEXT_ERROR_LEAK {
+            2
+        } else {
+            1
+        };
+        State {
+            ..self,
+            phase: 3,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: env_kind,
+        }
+    }
+
+    action reset_to_idle(self) -> State {
+        require self.phase == 2 || self.phase == 3;
+        State {
+            ..self,
+            phase: 0,
+            chunks_emitted: 0,
+            code_context: 0,
+            emitted_timings: false,
+            emitted_usage_chunk: false,
+            error_envelope_kind: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_metal_chat_nonstream(),
+            self.start_metal_chat_stream_no_usage(),
+            self.start_metal_chat_stream_with_usage(),
+            self.start_cuda_chat_nonstream(),
+            self.start_cuda_chat_stream_no_usage(),
+            self.start_cuda_chat_stream_with_usage(),
+            self.start_media_request(),
+            self.enter_inline_code(),
+            self.enter_fenced_code(),
+            self.emit_code_literal_think(),
+            self.exit_code_context(),
+            self.complete_request(),
+            self.fail_request(),
+            self.reset_to_idle(),
+        }
+    }
+
+    fn inv_state_domain(self) -> Bool {
+        (self.backend == 0 || self.backend == 1)
+            && (self.endpoint == 0 || self.endpoint == 1)
+            && self.phase >= 0
+            && self.phase <= 3
+            && self.chunks_emitted >= 0
+            && self.chunks_emitted <= MAX_CHUNKS
+            && self.code_context >= 0
+            && self.code_context <= 2
+            && self.error_envelope_kind >= 0
+            && self.error_envelope_kind <= 3
+    }
+
+    fn backend_timings_parity(self) -> Bool {
+        (self.phase == 2 && self.endpoint == 0) ==> self.emitted_timings
+    }
+
+    fn structured_error_envelope(self) -> Bool {
+        (self.phase == 3) ==> (self.error_envelope_kind == 1)
+    }
+
+    fn code_literal_think_preserved(self) -> Bool {
+        !self.code_literal_corrupted
+    }
+
+    fn usage_chunk_honors_include_usage(self) -> Bool {
+        (self.phase == 2 && self.endpoint == 0 && self.is_streaming)
+            ==> (self.emitted_usage_chunk == self.include_usage)
+    }
+
+    fn always_can_settle_to_idle() -> Temporal {
+        always(possibly(|s: State| s.phase == 0))
+    }
+}
+
+model output_contract_bounded {
+    const MAX_CHUNKS = 3;
+    const BUG_CUDA_DROPS_TIMINGS = false;
+    const BUG_PLAIN_TEXT_ERROR_LEAK = false;
+    const BUG_SPLITTER_EATS_CODE_LITERAL_THINK = false;
+    const BUG_MEDIA_STRING_ERROR_ENVELOPE = false;
+    const BUG_IGNORES_INCLUDE_USAGE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_state_domain,
+        State::backend_timings_parity,
+        State::structured_error_envelope,
+        State::code_literal_think_preserved,
+        State::usage_chunk_honors_include_usage,
+    ];
+    deadlock = false;
+}
+
+model output_contract_liveness {
+    const MAX_CHUNKS = 3;
+    const BUG_CUDA_DROPS_TIMINGS = false;
+    const BUG_PLAIN_TEXT_ERROR_LEAK = false;
+    const BUG_SPLITTER_EATS_CODE_LITERAL_THINK = false;
+    const BUG_MEDIA_STRING_ERROR_ENVELOPE = false;
+    const BUG_IGNORES_INCLUDE_USAGE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    properties = [State::always_can_settle_to_idle];
+    deadlock = false;
+}
+
+model bug_cuda_drops_timings {
+    ..output_contract_bounded;
+    const BUG_CUDA_DROPS_TIMINGS = true;
+    invariants = [State::backend_timings_parity];
+    expect = invariant(State::backend_timings_parity);
+}
+
+model bug_plain_text_error_leak {
+    ..output_contract_bounded;
+    const BUG_PLAIN_TEXT_ERROR_LEAK = true;
+    invariants = [State::structured_error_envelope];
+    expect = invariant(State::structured_error_envelope);
+}
+
+model bug_splitter_eats_code_literal_think {
+    ..output_contract_bounded;
+    const BUG_SPLITTER_EATS_CODE_LITERAL_THINK = true;
+    invariants = [State::code_literal_think_preserved];
+    expect = invariant(State::code_literal_think_preserved);
+}
+
+model bug_media_string_error_envelope {
+    ..output_contract_bounded;
+    const BUG_MEDIA_STRING_ERROR_ENVELOPE = true;
+    invariants = [State::structured_error_envelope];
+    expect = invariant(State::structured_error_envelope);
+}
+
+model bug_usage_chunk_ignores_include_usage {
+    ..output_contract_bounded;
+    const BUG_IGNORES_INCLUDE_USAGE = true;
+    invariants = [State::usage_chunk_honors_include_usage];
+    expect = invariant(State::usage_chunk_honors_include_usage);
+}
+
+model unbounded_sinter_output_contract_proof {
+    const BUG_CUDA_DROPS_TIMINGS = false;
+    const BUG_PLAIN_TEXT_ERROR_LEAK = false;
+    const BUG_SPLITTER_EATS_CODE_LITERAL_THINK = false;
+    const BUG_MEDIA_STRING_ERROR_ENVELOPE = false;
+    const BUG_IGNORES_INCLUDE_USAGE = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_state_domain,
+        State::backend_timings_parity,
+        State::structured_error_envelope,
+        State::code_literal_think_preserved,
+        State::usage_chunk_honors_include_usage,
+    ];
+    deadlock = false;
+}

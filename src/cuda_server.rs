@@ -44,6 +44,11 @@ use crate::cuda::CudaDeviceSummary;
 use crate::cuda_dense::{CudaKvSnapshot, DenseCudaEngine};
 use crate::cuda_dflash2::{Dflash2CudaSnapshot, Dflash2CudaState};
 use crate::cuda_qwen4::{QWEN4_CUDA_MAX_SLOTS, QWEN4_CUDA_MAX_SPEC_B, Qwen4CudaEngine, Qwen4CudaSnapshot};
+use crate::output_contract::{
+    chat_stream_final_chunk, chat_stream_usage_chunk, chat_usage_json, openai_error_body,
+    openai_error_for_status, openai_error_response, responses_sse_error_payload,
+    CompletionTimings, StreamOptions,
+};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::schema_guard::ToolCallGuard;
 use crate::speculate::{CudaDflashController, RequestDrafter, SessionNgramBank};
@@ -199,6 +204,10 @@ struct ActiveCudaSlot {
     tool_guard: Option<ToolCallGuard>,
     drafter: RequestDrafter,
     prefetched_df: Option<(u32, usize, Vec<u32>, Vec<f32>)>,
+    ttft_ms: f64,
+    decode_t0: Instant,
+    spec_drafted: usize,
+    spec_accepted: usize,
     event_tx: mpsc::UnboundedSender<CudaStreamEvent>,
     cancelled: bool,
 }
@@ -282,6 +291,7 @@ struct PendingCudaPrefill {
     boundary_opt: Option<usize>,
     df_valid_slot0: bool,
     tool_guard: Option<ToolCallGuard>,
+    req_t0: Instant,
 }
 
 enum CudaBeginPrefillOutcome {
@@ -314,6 +324,7 @@ fn begin_cuda_job_into_slot(
     slot_id: usize,
     job: CudaGenJob,
 ) -> CudaBeginPrefillOutcome {
+    let req_t0 = Instant::now();
     let prompt_len = job.prompt_tokens.len();
     if job.event_tx.is_closed() {
         return CudaBeginPrefillOutcome::Done;
@@ -373,6 +384,7 @@ fn begin_cuda_job_into_slot(
         boundary_opt,
         df_valid_slot0: slot_df_valid,
         tool_guard,
+        req_t0,
     })
 }
 
@@ -425,6 +437,8 @@ fn finish_cuda_prefill_slot(
         }
     };
 
+    let ttft_ms = p.req_t0.elapsed().as_secs_f64() * 1000.0;
+    let decode_t0 = Instant::now();
     let drafter = RequestDrafter::new(&p.job.prompt_tokens);
     let all_tokens = p.job.prompt_tokens;
     Some(ActiveCudaSlot {
@@ -445,6 +459,10 @@ fn finish_cuda_prefill_slot(
         tool_guard: p.tool_guard,
         drafter,
         prefetched_df: None,
+        ttft_ms,
+        decode_t0,
+        spec_drafted: 0,
+        spec_accepted: 0,
         event_tx: p.job.event_tx,
         cancelled: false,
     })
@@ -594,6 +612,14 @@ fn finish_slot(
         }
     }
     if !slot.cancelled {
+        let decode_secs = slot.decode_t0.elapsed().as_secs_f64();
+        let decode_tok_s = CompletionTimings::compute_decode_tok_s(slot.generated, decode_secs);
+        let timings = CompletionTimings::new(
+            slot.ttft_ms,
+            decode_tok_s,
+            slot.spec_drafted,
+            slot.spec_accepted,
+        );
         emit_cuda_event(&slot.event_tx, CudaStreamEvent::Done(CudaGenOutput {
             content: std::mem::take(&mut slot.full_content),
             reasoning: std::mem::take(&mut slot.full_reasoning),
@@ -601,6 +627,7 @@ fn finish_slot(
             prompt_tokens: slot.prompt_len,
             cached_tokens: slot.cached_tokens,
             completion_tokens: slot.generated,
+            timings,
         }));
     }
 }
@@ -1098,6 +1125,8 @@ fn run_cuda_gpu_worker(
                     }
 
                     let n_acc_draft = accepted_extra.len();
+                    slot.spec_drafted += k_use;
+                    slot.spec_accepted += n_acc_draft;
                     if used_ngram {
                         slot.drafter.record_outcome(draft_buf.len(), n_acc_draft);
                     }
@@ -1413,6 +1442,8 @@ struct ChatCompletionReq {
     frequency_penalty: Option<f32>,
     #[serde(default)]
     stream: Option<bool>,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
@@ -2021,7 +2052,7 @@ async fn handle_chat_completions(
         match maybe_compact_cuda_messages(&st, &mut req_messages, req.tools.as_deref()).await {
             Ok(d) => d,
             Err((status, msg)) => {
-                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+                return openai_error_for_status(status, msg);
             }
         };
     let prompt_text = match apply_chat_template(
@@ -2031,12 +2062,33 @@ async fn handle_chat_completions(
         &tpl_opts,
     ) {
         Ok(s) => s,
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("chat template failed: {e}")).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "chat_template_failed",
+                format!("chat template failed: {e}"),
+            );
+        }
     };
     let prompt_tokens = match st.tokenizer.encode(&prompt_text) {
         Ok(t) if !t.is_empty() => t,
-        Ok(_) => return (StatusCode::BAD_REQUEST, "empty prompt").into_response(),
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("tokenize failed: {e}")).into_response(),
+        Ok(_) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "empty_prompt",
+                "empty prompt",
+            );
+        }
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "tokenize_failed",
+                format!("tokenize failed: {e}"),
+            );
+        }
     };
 
     let max_tokens = req.max_tokens.unwrap_or(512).clamp(1, 8192);
@@ -2048,6 +2100,7 @@ async fn handle_chat_completions(
     });
     let freq_pen = req.frequency_penalty.unwrap_or(0.0);
     let is_stream = req.stream.unwrap_or(false);
+    let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
     let model_name = req.model.clone().unwrap_or_else(|| st.model_id.clone());
     let req_id = next_req_uid("chatcmpl-cuda");
     let tools_vec = req.tools.clone();
@@ -2072,7 +2125,14 @@ async fn handle_chat_completions(
         },
     ) {
         Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "inference_dispatch_failed",
+                e,
+            );
+        }
     };
 
     if !is_stream {
@@ -2126,16 +2186,21 @@ async fn handle_chat_completions(
                         "message": Value::Object(msg),
                         "finish_reason": finish_reason
                     }],
-                    "usage": {
-                        "prompt_tokens": gen_out.prompt_tokens,
-                        "completion_tokens": gen_out.completion_tokens,
-                        "total_tokens": gen_out.prompt_tokens + gen_out.completion_tokens,
-                        "prompt_tokens_details": { "cached_tokens": gen_out.cached_tokens }
-                    }
+                    "usage": chat_usage_json(
+                        gen_out.prompt_tokens,
+                        gen_out.completion_tokens,
+                        gen_out.cached_tokens,
+                    ),
+                    "timings": gen_out.timings.to_json()
                 }))
                 .into_response()
             }
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            Err(e) => openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "inference_error",
+                e,
+            ),
         };
     }
 
@@ -2212,25 +2277,35 @@ async fn handle_chat_completions(
                             finish_reason = "tool_calls".to_string();
                         }
                     }
-                    let done_chunk = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
-                        "usage": {
-                            "prompt_tokens": gen_out.prompt_tokens,
-                            "completion_tokens": gen_out.completion_tokens,
-                            "total_tokens": gen_out.prompt_tokens + gen_out.completion_tokens,
-                            "prompt_tokens_details": { "cached_tokens": gen_out.cached_tokens }
-                        }
-                    });
-                    emit_cuda_sse(&tx, Event::default().data(done_chunk.to_string()));
+                    let final_chunk = chat_stream_final_chunk(
+                        &req_id,
+                        created,
+                        &model_name,
+                        None,
+                        &finish_reason,
+                        gen_out.timings,
+                    );
+                    emit_cuda_sse(&tx, Event::default().data(final_chunk.to_string()));
+                    if include_usage {
+                        let usage_chunk = chat_stream_usage_chunk(
+                            &req_id,
+                            created,
+                            &model_name,
+                            gen_out.prompt_tokens,
+                            gen_out.completion_tokens,
+                            gen_out.cached_tokens,
+                        );
+                        emit_cuda_sse(&tx, Event::default().data(usage_chunk.to_string()));
+                    }
                     emit_cuda_sse(&tx, Event::default().data("[DONE]"));
                     break;
                 }
                 CudaStreamEvent::Error(e) => {
-                    emit_cuda_sse(&tx, Event::default().data(json!({ "error": { "message": e } }).to_string()));
+                    emit_cuda_sse(
+                        &tx,
+                        Event::default()
+                            .data(openai_error_body("server_error", "inference_error", e).to_string()),
+                    );
                     emit_cuda_sse(&tx, Event::default().data("[DONE]"));
                     break;
                 }
@@ -2619,7 +2694,14 @@ async fn handle_openai_responses(
 ) -> Response {
     let mut messages = match convert_responses_input(req.instructions.as_deref(), &req.input) {
         Ok(m) => m,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_input",
+                e,
+            );
+        }
     };
     let eff = req.reasoning_effort.as_deref().or_else(|| {
         req.reasoning.as_ref().and_then(|r| r.get("effort")).and_then(|v| v.as_str())
@@ -2630,7 +2712,7 @@ async fn handle_openai_responses(
         match maybe_compact_cuda_messages(&st, &mut messages, openai_tools.as_deref()).await {
             Ok(d) => d,
             Err((status, msg)) => {
-                return (status, Json(json!({"error": {"message": msg}}))).into_response();
+                return openai_error_for_status(status, msg);
             }
         };
     let has_tools = openai_tools.as_ref().is_some_and(|t| !t.is_empty());
@@ -2647,12 +2729,33 @@ async fn handle_openai_responses(
     };
     let formatted = match apply_chat_template(st.chat_format, &messages, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "chat_template_failed",
+                e,
+            );
+        }
     };
     let prompt_tokens = match st.tokenizer.encode(&formatted) {
         Ok(t) if !t.is_empty() => t,
-        Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "empty prompt"}}))).into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+        Ok(_) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "empty_prompt",
+                "empty prompt",
+            );
+        }
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "tokenize_failed",
+                e,
+            );
+        }
     };
 
     let max_tokens = req.max_output_tokens.or(req.max_tokens).unwrap_or(2048).clamp(1, 8192);
@@ -2683,7 +2786,14 @@ async fn handle_openai_responses(
         },
     ) {
         Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "inference_dispatch_failed",
+                e,
+            );
+        }
     };
 
     fn build_resp_obj(
@@ -2749,7 +2859,12 @@ async fn handle_openai_responses(
                 let status = if incomplete { "incomplete" } else { "completed" };
                 Json(build_resp_obj(&resp_id, created, &model_name, status, incomplete, output_items, &clean_text, &gen_out)).into_response()
             }
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+            Err(e) => openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "inference_error",
+                e,
+            ),
         };
     }
 
@@ -2919,7 +3034,11 @@ async fn handle_openai_responses(
                     break;
                 }
                 CudaStreamEvent::Error(e) => {
-                    send_ev(&tx, "error", json!({"type": "error", "message": e}));
+                    send_ev(
+                        &tx,
+                        "error",
+                        responses_sse_error_payload("server_error", "inference_error", e),
+                    );
                     break;
                 }
             }
@@ -2941,6 +3060,7 @@ struct CudaGenOutput {
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
+    timings: CompletionTimings,
 }
 
 struct CudaParsedToolCall {
@@ -3864,5 +3984,31 @@ mod cuda_effort_tests {
         assert!(!non_thinking.supports_thinking_budget);
         assert!(non_thinking.supported_efforts.is_empty());
         assert_eq!(non_thinking.default_effort, None);
+    }
+
+    #[test]
+    fn cuda_chat_req_parses_stream_options_and_timings_contract() {
+        let req_default: ChatCompletionReq = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .unwrap();
+        assert!(!req_default.stream_options.map(|o| o.include_usage).unwrap_or(false));
+
+        let req_usage: ChatCompletionReq = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        }))
+        .unwrap();
+        assert!(req_usage.stream_options.map(|o| o.include_usage).unwrap_or(false));
+
+        let timings = CompletionTimings::new(15.5, 110.0, 4, 3);
+        let chunk = chat_stream_final_chunk("chatcmpl-cuda-1", 1, "qwen4", None, "stop", timings);
+        assert_eq!(chunk["timings"]["ttft_ms"], json!(15.5));
+        assert_eq!(chunk["timings"]["decode_tok_s"], json!(110.0));
+        assert_eq!(chunk["timings"]["spec_drafted"], json!(4));
+        assert_eq!(chunk["timings"]["spec_accepted"], json!(3));
+        assert!(chunk.get("usage").is_none());
     }
 }

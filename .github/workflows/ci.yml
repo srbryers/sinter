@@ -38,6 +38,7 @@ jobs:
             spock prove specs/sinter_ranked_compaction.spock --model unbounded_ranked_compaction_proof
             spock prove specs/sinter_speculative_decode.spock --model unbounded_speculative_decode_proof
             spock prove specs/sinter_model_effort_capabilities.spock --model unbounded_effort_capabilities_proof
+            spock prove specs/sinter_output_contract.spock --model unbounded_sinter_output_contract_proof
             spock prove specs/sinter_architecture_integrity.spock --model unbounded_sinter_architecture_integrity_proof
           else
             echo "spock CLI not installed on runner; skipping live Spock verification (static rigor & witness bindings verified by sinter-laws-gate.mjs)."
@@ -75,6 +76,7 @@ jobs:
             download::tests:: \
             lora::tests:: \
             media::tests:: \
+            output_contract::tests:: \
             recipes::tests:: \
             metal4::tests::address_range_map_resolves_offsets_and_bounds \
             model::disk_prefix_cache_tests:: \

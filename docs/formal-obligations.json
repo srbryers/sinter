@@ -147,19 +147,131 @@
         "file": "src/nemotron_h.rs",
         "symbol": "metal4_nemotron_h_matches_cpu_fp32_reference_and_prefix_snapshot"
       }
+    },
+    {
+      "id": "output-contract-backend-timings-parity",
+      "kind": "formal",
+      "predicate": "Both Metal 4 and CUDA /v1/chat/completions responses (streaming final chunk and non-streaming) emit structured top-level timings {ttft_ms, decode_tok_s, spec_drafted, spec_accepted}.",
+      "inputs": [
+        "src/output_contract.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_output_contract.spock"
+      ],
+      "witness": {
+        "file": "src/output_contract.rs",
+        "symbol": "spock_witness_sinter_output_contract"
+      },
+      "model": {
+        "file": "specs/sinter_output_contract.spock",
+        "invariant": "State::backend_timings_parity",
+        "bounded": "output_contract_bounded",
+        "inductive": "unbounded_sinter_output_contract_proof",
+        "negative": "bug_cuda_drops_timings"
+      }
+    },
+    {
+      "id": "output-contract-structured-error-envelope",
+      "kind": "formal",
+      "predicate": "All HTTP and SSE error responses across Metal chat, CUDA pre-stream + SSE, and media endpoints emit the canonical OpenAI JSON envelope {error:{type,code,message}} with Content-Type: application/json.",
+      "inputs": [
+        "src/output_contract.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "src/compact.rs",
+        "specs/sinter_output_contract.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "metal_error_and_timings_contract_uses_structured_json_envelope"
+      },
+      "model": {
+        "file": "specs/sinter_output_contract.spock",
+        "invariant": "State::structured_error_envelope",
+        "bounded": "output_contract_bounded",
+        "inductive": "unbounded_sinter_output_contract_proof",
+        "negative": "bug_plain_text_error_leak"
+      }
+    },
+    {
+      "id": "output-contract-media-structured-error-envelope",
+      "kind": "formal",
+      "predicate": "Media generation endpoints (/v1/images/generations, /v1/videos/generations) emit structured JSON {error:{type,code,message}} rather than bare string error payloads.",
+      "inputs": [
+        "src/output_contract.rs",
+        "src/server.rs",
+        "specs/sinter_output_contract.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "metal_error_and_timings_contract_uses_structured_json_envelope"
+      },
+      "model": {
+        "file": "specs/sinter_output_contract.spock",
+        "invariant": "State::structured_error_envelope",
+        "bounded": "output_contract_bounded",
+        "inductive": "unbounded_sinter_output_contract_proof",
+        "negative": "bug_media_string_error_envelope"
+      }
+    },
+    {
+      "id": "output-contract-code-literal-think-preserved",
+      "kind": "formal",
+      "predicate": "StreamTextSplitter preserves literal <think>, </think>, [THINK], [/THINK], and <tool_call> tokens inside Markdown inline code spans and fenced code blocks verbatim in visible content.",
+      "inputs": [
+        "src/tokenizer.rs",
+        "src/output_contract.rs",
+        "specs/sinter_output_contract.spock"
+      ],
+      "witness": {
+        "file": "src/tokenizer.rs",
+        "symbol": "splitter_preserves_literal_tags_in_inline_code_and_fenced_blocks_char_by_char"
+      },
+      "model": {
+        "file": "specs/sinter_output_contract.spock",
+        "invariant": "State::code_literal_think_preserved",
+        "bounded": "output_contract_bounded",
+        "inductive": "unbounded_sinter_output_contract_proof",
+        "negative": "bug_splitter_eats_code_literal_think"
+      }
+    },
+    {
+      "id": "output-contract-usage-chunk-honors-include-usage",
+      "kind": "formal",
+      "predicate": "Streaming /v1/chat/completions emits a trailing usage chunk if and only if stream_options.include_usage is true on both Metal 4 and CUDA.",
+      "inputs": [
+        "src/output_contract.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_output_contract.spock"
+      ],
+      "witness": {
+        "file": "src/output_contract.rs",
+        "symbol": "stream_final_and_usage_chunks_enforce_timings_and_include_usage_parity"
+      },
+      "model": {
+        "file": "specs/sinter_output_contract.spock",
+        "invariant": "State::usage_chunk_honors_include_usage",
+        "bounded": "output_contract_bounded",
+        "inductive": "unbounded_sinter_output_contract_proof",
+        "negative": "bug_usage_chunk_ignores_include_usage"
+      }
     }
   ],
   "sha256": {
     "shaders/nemotron_h.metal": "dd827995f7f5b417c7a4bd0583ec752acf56ea8dfe74a506248f0587d4906d85",
     "specs/sinter_model_effort_capabilities.spock": "7728bc10dfab9f5437ac874f3dfd5009a83f1f68de811647cc8b9eb7f3c7d29d",
     "specs/sinter_nemotron_h_state.spock": "5ac3ebf150ec245768400118d5c10e8effcd0149b99f3ef34a641bef1a92e44a",
+    "specs/sinter_output_contract.spock": "98f326431c577c7c2d8d1d91e5e784e27a4bb57e819b7cd9ed62776640d5318c",
     "src/abliterate.rs": "8f660b49b22a003b789525f2687e160ed20a713e29d03c1f4c6febdc14e6f8ab",
     "src/catalog.rs": "e330cca6272e3e091766d21b04f07bb80b783fec9343b199d3213da649dfb1a0",
+    "src/compact.rs": "5e8f788dec6229cd3f96aa350c350561afce798824e2c2e53205aba332054fa9",
     "src/config.rs": "14d82f6103c584bf55a2e6ab1294baae2dd4feea9465bef65221913066023bd6",
-    "src/cuda_server.rs": "bceb7649f22506a0f7938956142cc428a858a4d06b4ce127083f96e02d886663",
-    "src/main.rs": "f2e04c12d43509a37acd4a7e4ae4a3e45da89c0a1f7aab183cd3ca66098a8477",
+    "src/cuda_server.rs": "6b26f61bfbdb238c192d10248e2650fc955900bccd56874b53f74ac993d60533",
+    "src/main.rs": "711ea92e622c6c9abb72b3eb19149006b333573bad323ff63951ef64b7200b11",
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
-    "src/server.rs": "b41649af9172622c5c85e9a1f0efd8a8f9ddafb59ed7fb623bbf746a14343bbf",
-    "src/tokenizer.rs": "d206cbf45eb9696add98bb7913b8549c66940b59a2059b462de1481ad58e6609"
+    "src/output_contract.rs": "e6ea4355c3a88b062d50c3eb2e0c3280f19c7e3ee85ee8b6fa5bcf63ef4a4b33",
+    "src/server.rs": "bceeb5a436796d085755345516c14445c27ace56aa419304ebfd251add3ac809",
+    "src/tokenizer.rs": "21db141926577816028dc2493d5db06315646c32184414c9bed41db2a86e641d"
   }
 }

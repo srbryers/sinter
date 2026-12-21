@@ -85,6 +85,8 @@ pub struct ImageGenRequest {
     #[serde(default)]
     pub negative_prompt: Option<String>,
     #[serde(default)]
+    pub recipe: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub size: Option<String>,
@@ -999,9 +1001,10 @@ fn resolve_loras_from_catalog(
 
 pub async fn run_image_generation(
     cfg: &MediaBackendConfig,
-    req: ImageGenRequest,
+    mut req: ImageGenRequest,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
+    let applied_recipe = crate::recipes::resolve_and_apply_recipe(&mut req)?;
     let mut cached_files: Option<Value> = None;
 
     let preset = if let Some(ov) = req.model_override {
@@ -1186,7 +1189,7 @@ pub async fn run_image_generation(
         item["b64_json"] = Value::String(b64.to_string());
     }
 
-    Ok(json!({
+    let mut resp = json!({
         "created": (ts / 1000) as u64,
         "model": model_name,
         "architecture": preset.architecture,
@@ -1194,7 +1197,11 @@ pub async fn run_image_generation(
         "job_id": job_id,
         "timing_ms": t0.elapsed().as_millis() as u64,
         "data": [item]
-    }))
+    });
+    if let Some(recipe_name) = applied_recipe {
+        resp["recipe"] = Value::String(recipe_name);
+    }
+    Ok(resp)
 }
 
 pub async fn run_video_generation(

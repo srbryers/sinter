@@ -11,7 +11,7 @@ import {
 
 test('parses Sinter canonical SUPPORTED_ARCHITECTURES from src/config.rs', () => {
   const caps = loadLocalSupportedArchitectures();
-  assert.ok(caps.length >= 5, `expected >= 5 families, got ${caps.length}`);
+  assert.ok(caps.length >= 6, `expected >= 6 families, got ${caps.length}`);
   const idx = buildArchitectureIndex(caps);
   assert.equal(idx.get('qwen3')?.family, 'dense');
   assert.equal(idx.get('qwen3')?.backends.metal4, true);
@@ -20,10 +20,13 @@ test('parses Sinter canonical SUPPORTED_ARCHITECTURES from src/config.rs', () =>
   assert.equal(idx.get('qwen4_moe')?.backends.cuda, true);
   assert.equal(idx.get('nemochonk')?.family, 'nemochonk');
   assert.equal(idx.get('nemochonk')?.backends.cuda, false);
-  assert.equal(idx.get('nemotron_h'), undefined);
+  assert.equal(idx.get('nemotron_h')?.family, 'nemotron_h');
+  assert.equal(idx.get('nemotron_h')?.backends.metal4, true);
+  assert.equal(idx.get('nemotron_h')?.backends.cuda, false);
+  assert.equal(idx.get('glm5_next'), undefined);
 });
 
-test('classifies nvidia/Nemotron-Labs-Cascade-3-30B-A3B as tier2_new_kernel with Mamba-2 + ReLU2 MoE primitives', () => {
+test('classifies nemotron_h as Metal-4 supported with CUDA parity gap and detects Mamba-2 + ReLU2 MoE primitives', () => {
   const idx = buildArchitectureIndex(loadLocalSupportedArchitectures());
   const nemotronConfig = {
     architectures: ['NemotronHForCausalLM'],
@@ -42,9 +45,10 @@ test('classifies nvidia/Nemotron-Labs-Cascade-3-30B-A3B as tier2_new_kernel with
 
   const analysis = analyzeModelConfig('nvidia/Nemotron-Labs-Cascade-3-30B-A3B', nemotronConfig, idx);
   assert.equal(analysis.model_type, 'nemotron_h');
-  assert.equal(analysis.status, 'unsupported_architecture');
-  assert.equal(analysis.tier, 'tier2_new_kernel');
-  assert.deepEqual(analysis.missing_backends, ['metal4', 'cuda']);
+  assert.equal(analysis.matched_family, 'nemotron_h');
+  assert.equal(analysis.status, 'platform_parity_gap');
+  assert.equal(analysis.tier, 'tier3_platform_parity');
+  assert.deepEqual(analysis.missing_backends, ['cuda']);
   assert.ok(analysis.primitives.includes('mamba2_ssm'));
   assert.ok(analysis.primitives.includes('moe_routed_plus_shared'));
   assert.ok(analysis.primitives.includes('relu2_activation'));

@@ -960,28 +960,42 @@ mod tests {
     #[test]
     fn unsupported_forcausallm_architecture_is_not_falsely_loadable() {
         let tmp = std::env::temp_dir().join(format!(
-            "sinter-nemotron-h-test-{}",
+            "sinter-unsupported-arch-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         fs::write(
             tmp.join("config.json"),
-            r#"{"model_type":"nemotron_h","architectures":["NemotronHForCausalLM"],"max_position_embeddings":1048576,"quantization":{"bits":4}}"#,
+            r#"{"model_type":"glm5_next","architectures":["Glm5NextForCausalLM"],"max_position_embeddings":131072,"quantization":{"bits":4}}"#,
         )
         .unwrap();
         fs::write(tmp.join("model.safetensors"), vec![0u8; 4096]).unwrap();
 
-        let cls = classify_hf_snapshot("dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit", &tmp);
+        let cls = classify_hf_snapshot("perplexity-ai/hydra-1-flash", &tmp);
         assert_eq!(cls.kind, "llm_mlx");
-        assert_eq!(cls.model_type.as_deref(), Some("nemotron_h"));
-        assert!(!cls.sinter_loadable, "nemotron_h must NOT be falsely marked loadable via ForCausalLM wildcard");
-        assert_eq!(cls.unsupported_reason.as_deref(), Some("missing_arch:nemotron_h"));
-        assert_eq!(cls.context_length, Some(1048576));
+        assert_eq!(cls.model_type.as_deref(), Some("glm5_next"));
+        assert!(!cls.sinter_loadable, "glm5_next must NOT be falsely marked loadable via ForCausalLM wildcard");
+        assert_eq!(cls.unsupported_reason.as_deref(), Some("missing_arch:glm5_next"));
+        assert_eq!(cls.context_length, Some(131072));
         assert_eq!(cls.quantization.as_deref(), Some("4bit"));
 
         let err = crate::config::detect_model_family(&tmp).unwrap_err();
-        assert!(err.contains("unsupported_model_type:nemotron_h"), "got: {err}");
+        assert!(err.contains("unsupported_model_type:glm5_next"), "got: {err}");
+
+        // Verify nemotron_h IS now supported on Metal 4!
+        let nh_dir = tmp.join("cascade3");
+        fs::create_dir_all(&nh_dir).unwrap();
+        fs::write(
+            nh_dir.join("config.json"),
+            r#"{"model_type":"nemotron_h","architectures":["NemotronHForCausalLM"],"hybrid_override_pattern":"ME*","num_hidden_layers":3,"max_position_embeddings":1048576,"quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        fs::write(nh_dir.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+        let nh_cls = classify_hf_snapshot("dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit", &nh_dir);
+        assert_eq!(nh_cls.engine_family, "nemotron_h");
+        assert_eq!(nh_cls.sinter_loadable, nh_cls.supported_backends.supported_on_current_platform());
+        assert!(nh_cls.supported_backends.metal4);
         let _ = fs::remove_dir_all(&tmp);
     }
 

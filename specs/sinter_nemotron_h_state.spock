@@ -1,0 +1,167 @@
+// Formal specification of Sinter's Nemotron-H hybrid Mamba-2 + ReLU2 MoE + NoPE GQA
+// sequence-slot state machine (`NemotronHEngine` in `src/nemotron_h.rs`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// 1. Sequence position `pos`, NoPE KV cache length `kv_len`, and Mamba-2 recurrent epoch
+//    `mamba_epoch` remain strictly synchronized and within `0..=MAX_SEQ` across decode,
+//    snapshot, restore, and reset transitions.
+// 2. Restoring a captured prefix-cache snapshot always restores exact `pos`, `kv_len`,
+//    and `mamba_epoch` to the captured snapshot state (preventing Mamba-2 conv/SSM drift
+//    from future tokens after prefix restore).
+// 3. Two can-fail bug controls prove each defect violates its invariant immediately.
+
+const MAX_SEQ: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_STEP_EXCEEDS_MAX_SEQ: Bool;
+const BUG_RESTORE_DROPS_MAMBA_EPOCH: Bool;
+
+fn valid_config() -> Bool {
+    MAX_SEQ >= 2 && MAX_SEQ <= 64
+}
+
+struct State {
+    pos: Int,
+    kv_len: Int,
+    mamba_epoch: Int,
+    has_snapshot: Bool,
+    snap_pos: Int,
+    snap_epoch: Int,
+    restored_ok: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pos: 0,
+            kv_len: 0,
+            mamba_epoch: 0,
+            has_snapshot: false,
+            snap_pos: 0,
+            snap_epoch: 0,
+            restored_ok: true,
+        }
+    }
+
+    action step_decode(self) -> State {
+        if self.pos < MAX_SEQ || BUG_STEP_EXCEEDS_MAX_SEQ {
+            State {
+                pos: self.pos + 1,
+                kv_len: self.kv_len + 1,
+                mamba_epoch: self.mamba_epoch + 1,
+                has_snapshot: self.has_snapshot,
+                snap_pos: self.snap_pos,
+                snap_epoch: self.snap_epoch,
+                restored_ok: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    action capture_snapshot(self) -> State {
+        State {
+            pos: self.pos,
+            kv_len: self.kv_len,
+            mamba_epoch: self.mamba_epoch,
+            has_snapshot: true,
+            snap_pos: self.pos,
+            snap_epoch: self.mamba_epoch,
+            restored_ok: true,
+        }
+    }
+
+    action restore_snapshot(self) -> State {
+        if self.has_snapshot {
+            let next_epoch = if BUG_RESTORE_DROPS_MAMBA_EPOCH {
+                self.mamba_epoch
+            } else {
+                self.snap_epoch
+            };
+            State {
+                pos: self.snap_pos,
+                kv_len: self.snap_pos,
+                mamba_epoch: next_epoch,
+                has_snapshot: true,
+                snap_pos: self.snap_pos,
+                snap_epoch: self.snap_epoch,
+                restored_ok: next_epoch == self.snap_epoch,
+            }
+        } else {
+            self
+        }
+    }
+
+    action reset_slot(self) -> State {
+        State {
+            pos: 0,
+            kv_len: 0,
+            mamba_epoch: 0,
+            has_snapshot: self.has_snapshot,
+            snap_pos: self.snap_pos,
+            snap_epoch: self.snap_epoch,
+            restored_ok: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.step_decode(),
+            self.capture_snapshot(),
+            self.restore_snapshot(),
+            self.reset_slot(),
+        }
+    }
+
+    fn inv_slot_pos_and_kv_bound(self) -> Bool {
+        self.pos >= 0
+            && self.pos <= MAX_SEQ
+            && self.kv_len == self.pos
+            && (!self.has_snapshot || (self.snap_pos >= 0 && self.snap_pos <= MAX_SEQ && self.snap_epoch == self.snap_pos))
+    }
+
+    fn inv_restore_matches_snapshot(self) -> Bool {
+        self.restored_ok && self.mamba_epoch == self.pos
+    }
+}
+
+model nemotron_h_state_bounded {
+    const MAX_SEQ = 6;
+    const BUG_STEP_EXCEEDS_MAX_SEQ = false;
+    const BUG_RESTORE_DROPS_MAMBA_EPOCH = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_slot_pos_and_kv_bound,
+        State::inv_restore_matches_snapshot,
+    ];
+    deadlock = false;
+}
+
+model bug_step_exceeds_max_seq {
+    ..nemotron_h_state_bounded;
+    const BUG_STEP_EXCEEDS_MAX_SEQ = true;
+    invariants = [State::inv_slot_pos_and_kv_bound];
+    expect = invariant(State::inv_slot_pos_and_kv_bound);
+}
+
+model bug_restore_drops_mamba_epoch {
+    ..nemotron_h_state_bounded;
+    const BUG_RESTORE_DROPS_MAMBA_EPOCH = true;
+    invariants = [State::inv_restore_matches_snapshot];
+    expect = invariant(State::inv_restore_matches_snapshot);
+}
+
+model unbounded_nemotron_h_state_proof {
+    const BUG_STEP_EXCEEDS_MAX_SEQ = false;
+    const BUG_RESTORE_DROPS_MAMBA_EPOCH = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_slot_pos_and_kv_bound,
+        State::inv_restore_matches_snapshot,
+    ];
+    deadlock = false;
+}

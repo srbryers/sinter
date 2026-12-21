@@ -256,22 +256,412 @@
         "inductive": "unbounded_sinter_output_contract_proof",
         "negative": "bug_usage_chunk_ignores_include_usage"
       }
+    },
+    {
+      "id": "residency-working-set-and-hot-pin",
+      "kind": "formal",
+      "predicate": "Dynamic model residency controller keeps active LLM + co-resident media weights within WORKING_SET_GB, rejects oversized models without evicting live weights, and never idle-evicts hot-pinned models.",
+      "inputs": [
+        "src/catalog.rs",
+        "src/server.rs",
+        "src/device.rs",
+        "specs/sinter_model_residency.spock"
+      ],
+      "witness": {
+        "file": "src/catalog.rs",
+        "symbol": "spock_witness_model_residency"
+      },
+      "model": {
+        "file": "specs/sinter_model_residency.spock",
+        "invariant": "State::inv_memory_within_working_set",
+        "bounded": "residency_bounded",
+        "inductive": "unbounded_residency_proof",
+        "negative": "bug_coreside_image_skips_working_set_budget"
+      }
+    },
+    {
+      "id": "residency-load-failure-rollback-consistency",
+      "kind": "formal",
+      "predicate": "If LoadModel fails after unloading the previous model, loaded_model_idx, active_model_idx, loaded, and residency_pinned roll back cleanly to None/false with zero stale references.",
+      "inputs": [
+        "src/server.rs",
+        "specs/sinter_model_residency.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "load_model_failure_after_unload_and_hold_gpu_maintain_strict_residency_consistency"
+      },
+      "model": {
+        "file": "specs/sinter_model_residency.spock",
+        "invariant": "State::inv_cold_holds_zero_bytes",
+        "bounded": "residency_bounded",
+        "inductive": "unbounded_residency_proof",
+        "negative": "bug_load_failure_leaves_stale_active_or_pin"
+      }
+    },
+    {
+      "id": "residency-video-cancel-safe-gpu-handoff",
+      "kind": "formal",
+      "predicate": "Cancelling a video generation request mid-poll always executes unload_media_models before dropping GpuHoldGuard and releasing Sinter's GPU worker, preventing unified-RAM OOM.",
+      "inputs": [
+        "src/server.rs",
+        "src/media.rs",
+        "specs/sinter_model_residency.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "video_generation_cancel_mid_poll_unloads_media_before_releasing_gpu"
+      },
+      "model": {
+        "file": "specs/sinter_model_residency.spock",
+        "invariant": "State::inv_video_exclusive_while_loaded",
+        "bounded": "residency_bounded",
+        "inductive": "unbounded_residency_proof",
+        "negative": "bug_video_cancel_releases_gpu_before_media_unload"
+      }
+    },
+    {
+      "id": "server-batch-slots-and-prefill-outcomes",
+      "kind": "formal",
+      "predicate": "Continuous-batching ActiveSlot, BeginPrefillOutcome, and CudaBeginPrefillOutcome keep active + prefilling slots within 0..=MAX_BATCH, KV positions within 0..=MAX_SEQ, and never unload GPU weights while busy.",
+      "inputs": [
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_server_batch_and_slots.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "spock_witness_server_batch_and_slots"
+      },
+      "model": {
+        "file": "specs/sinter_server_batch_and_slots.spock",
+        "invariant": "State::inv_batch_capacity",
+        "bounded": "server_batch_slots_bounded",
+        "inductive": "unbounded_server_batch_slots_proof",
+        "negative": "bug_over_batch"
+      }
+    },
+    {
+      "id": "server-engine-dn-commit-and-thinking-sync",
+      "kind": "formal",
+      "predicate": "Qwen36Engine pending_dn_commit and Qwen4Engine CoW/in_thinking state stay synchronized with slot lifecycle and are flushed before prefix snapshots or slot teardown.",
+      "inputs": [
+        "src/model.rs",
+        "src/qwen4.rs",
+        "src/server.rs",
+        "specs/sinter_server_batch_and_slots.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "spock_witness_server_batch_and_slots"
+      },
+      "model": {
+        "file": "specs/sinter_server_batch_and_slots.spock",
+        "invariant": "State::inv_dn_commit_flushed_before_snapshot",
+        "bounded": "server_batch_slots_bounded",
+        "inductive": "unbounded_server_batch_slots_proof",
+        "negative": "bug_snapshot_with_uncommitted_dn"
+      }
+    },
+    {
+      "id": "prefix-cache-non-blocking-atomic-disk",
+      "kind": "formal",
+      "predicate": "Disk prefix-cache persistence and Hugging Face curl fallback downloads always write to temporary files and finalize via atomic rename with quota/error cleanup, never leaving corrupt or partial visible files.",
+      "inputs": [
+        "src/server.rs",
+        "src/model.rs",
+        "src/download.rs",
+        "specs/sinter_prefix_cache_lifecycle.spock"
+      ],
+      "witness": {
+        "file": "src/server.rs",
+        "symbol": "spock_witness_prefix_cache_lifecycle"
+      },
+      "model": {
+        "file": "specs/sinter_prefix_cache_lifecycle.spock",
+        "invariant": "State::inv_atomic_visibility",
+        "bounded": "prefix_cache_lifecycle_bounded",
+        "inductive": "unbounded_prefix_cache_lifecycle_proof",
+        "negative": "bug_non_atomic_publish"
+      }
+    },
+    {
+      "id": "ranked-compaction-salience-and-preservation",
+      "kind": "formal",
+      "predicate": "Ranked context compaction preserves system messages, pinned constraints, recent tail, and atomic tool call/result pairs within token and top-k budgets.",
+      "inputs": [
+        "src/compact.rs",
+        "specs/sinter_ranked_compaction.spock"
+      ],
+      "witness": {
+        "file": "src/compact.rs",
+        "symbol": "spock_witness_ranked_compaction"
+      },
+      "model": {
+        "file": "specs/sinter_ranked_compaction.spock",
+        "invariant": "State::inv_tool_pairs_intact",
+        "bounded": "ranked_compaction_bounded",
+        "inductive": "unbounded_ranked_compaction_proof",
+        "negative": "bug_split_tool_pair"
+      }
+    },
+    {
+      "id": "speculative-decode-plan-and-rollback",
+      "kind": "formal",
+      "predicate": "Speculative decoding across PromptLookup, DFlash2, and MTP SpecPlan (Abort, Linear, RootSplit, Depth1Split) keeps accepted <= drafted, enforces MAX_SEQ bounds, and rolls GPU KV/DeltaNet cursors back to exact committed_pos.",
+      "inputs": [
+        "src/speculate.rs",
+        "src/mtp.rs",
+        "src/dflash2.rs",
+        "src/server.rs",
+        "specs/sinter_speculative_decode.spock"
+      ],
+      "witness": {
+        "file": "src/speculate.rs",
+        "symbol": "spock_witness_speculative_decode"
+      },
+      "model": {
+        "file": "specs/sinter_speculative_decode.spock",
+        "invariant": "State::inv_kv_synced",
+        "bounded": "speculative_decode_bounded",
+        "inductive": "unbounded_speculative_decode_proof",
+        "negative": "bug_kv_pos_mismatch"
+      }
+    },
+    {
+      "id": "architecture-integrity-laws-sl01-sl10",
+      "kind": "formal",
+      "predicate": "Sinter Architectural Integrity Laws SL-01 through SL-10 hold simultaneously across runtime engine guards, formal specs, and mechanical gate checks.",
+      "inputs": [
+        "src/main.rs",
+        "scripts/sinter-laws-gate.mjs",
+        "specs/sinter_architecture_integrity.spock"
+      ],
+      "witness": {
+        "file": "src/main.rs",
+        "symbol": "spock_witness_architecture_integrity"
+      },
+      "model": {
+        "file": "specs/sinter_architecture_integrity.spock",
+        "invariant": "State::sl01_kv_and_slot_bounds",
+        "bounded": "sinter_architecture_integrity_bounded",
+        "inductive": "unbounded_sinter_architecture_integrity_proof",
+        "negative": "bug_sl01_kv_slot_bound"
+      }
+    },
+    {
+      "id": "schema-guard-obj-arr-stack-soundness",
+      "kind": "formal",
+      "predicate": "JsonSchemaGuard (ObjStage and ArrStage) enforces bounded frame stack termination, requires all required object keys before closing, and only sets done when the frame stack is empty.",
+      "inputs": [
+        "src/schema_guard.rs",
+        "specs/sinter_schema_and_tool_guards.spock"
+      ],
+      "witness": {
+        "file": "src/schema_guard.rs",
+        "symbol": "json_schema_guard_enforces_required_types_enums_and_additional_properties"
+      },
+      "model": {
+        "file": "specs/sinter_schema_and_tool_guards.spock",
+        "invariant": "State::inv_done_implies_empty_stack",
+        "bounded": "schema_and_tool_guards_bounded",
+        "inductive": "unbounded_schema_and_tool_guards_proof",
+        "negative": "bug_done_with_nonempty_stack"
+      }
+    },
+    {
+      "id": "tool-call-stream-parser-metal-cuda-parity",
+      "kind": "formal",
+      "predicate": "Unified ToolCallStreamParser (OpenCallKind::{ToolCall, BareFunction}) handles both wrapped <tool_call> and bare <function=...> blocks identically across Metal 4 and CUDA with zero raw XML leak into prose and never executes truncated mid-parameter calls.",
+      "inputs": [
+        "src/output_contract.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_schema_and_tool_guards.spock"
+      ],
+      "witness": {
+        "file": "src/output_contract.rs",
+        "symbol": "unified_tool_call_stream_parser_handles_wrapped_and_bare_function_across_chunk_splits"
+      },
+      "model": {
+        "file": "specs/sinter_schema_and_tool_guards.spock",
+        "invariant": "State::inv_no_bare_function_xml_leak",
+        "bounded": "schema_and_tool_guards_bounded",
+        "inductive": "unbounded_schema_and_tool_guards_proof",
+        "negative": "bug_bare_function_xml_leak"
+      }
+    },
+    {
+      "id": "responses-sse-tail-flush-strict-ordering",
+      "kind": "formal",
+      "predicate": "OpenAI /v1/responses ResponsesSseTranslator and Anthropic /v1/messages SSE translators emit strict ordered block lifecycles across both live deltas and Done tail-flushes on Metal 4 and CUDA.",
+      "inputs": [
+        "src/output_contract.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_sse_protocol_translators.spock"
+      ],
+      "witness": {
+        "file": "src/output_contract.rs",
+        "symbol": "responses_sse_translator_enforces_strict_ordering_on_tail_flushed_text_and_tool_calls"
+      },
+      "model": {
+        "file": "specs/sinter_sse_protocol_translators.spock",
+        "invariant": "State::inv_responses_text_part_opened_before_delta",
+        "bounded": "sse_translators_bounded",
+        "inductive": "unbounded_sse_translators_proof",
+        "negative": "bug_tail_text_skips_content_part_added"
+      }
+    },
+    {
+      "id": "sinter-json-malformed-body-structured-error",
+      "kind": "formal",
+      "predicate": "SinterJson custom Axum extractor maps malformed JSON, missing fields, and wrong Content-Type rejections into canonical JSON {error:{type:'invalid_request_error',code:'invalid_json',message}} with Content-Type: application/json and 4xx status.",
+      "inputs": [
+        "src/output_contract.rs",
+        "src/server.rs",
+        "src/cuda_server.rs",
+        "specs/sinter_sse_protocol_translators.spock"
+      ],
+      "witness": {
+        "file": "src/output_contract.rs",
+        "symbol": "sinter_json_extractor_returns_structured_json_error_on_malformed_and_missing_fields"
+      },
+      "model": {
+        "file": "specs/sinter_sse_protocol_translators.spock",
+        "invariant": "State::inv_sinter_json_structured_rejection",
+        "bounded": "sse_translators_bounded",
+        "inductive": "unbounded_sse_translators_proof",
+        "negative": "bug_malformed_json_plain_text_rejection"
+      }
+    },
+    {
+      "id": "site-pipeline-mode-ledger-worker-sync",
+      "kind": "formal",
+      "predicate": "Landing page PipelineMode ('metal4' | 'cuda') keeps ledger mode, OffscreenCanvas worker palette, and pause state synchronized across mode switches and theme changes.",
+      "inputs": [
+        "site/src/workers/pipeline-render.worker.ts",
+        "site/src/lib/canvas-controller.ts",
+        "site/scripts/verify-site.mjs",
+        "site/specs/pipeline_mode.spock"
+      ],
+      "witness": {
+        "file": "site/scripts/verify-site.mjs",
+        "symbol": "verify_trace"
+      },
+      "model": {
+        "file": "site/specs/pipeline_mode.spock",
+        "invariant": "State::inv_ledger_worker_mode_synced",
+        "bounded": "pipeline_mode_bounded",
+        "inductive": "unbounded_pipeline_mode_proof",
+        "negative": "bug_mode_desync"
+      }
+    },
+    {
+      "id": "site-canvas-lifecycle-and-scroll-safety",
+      "kind": "formal",
+      "predicate": "Landing page OffscreenCanvas render worker never hijacks wheel/touch scroll, pauses when offscreen/hidden/reduced-motion, and never runs WASM compute on the main thread.",
+      "inputs": [
+        "site/src/lib/canvas-controller.ts",
+        "site/scripts/verify-site.mjs",
+        "site/specs/canvas_lifecycle_and_scroll.spock"
+      ],
+      "witness": {
+        "file": "site/scripts/verify-site.mjs",
+        "symbol": "verify_trace"
+      },
+      "model": {
+        "file": "site/specs/canvas_lifecycle_and_scroll.spock",
+        "invariant": "State::never_hijacks_scroll",
+        "bounded": "safety",
+        "inductive": "unbounded_canvas_lifecycle_proof",
+        "negative": "canfail_scroll_hijack"
+      }
+    },
+    {
+      "id": "site-worker-rpc-queue-no-stale-apply",
+      "kind": "formal",
+      "predicate": "Landing page async Rust/WASM compute worker RPC queue coalesces edits in strictly increasing generation order and never applies stale results.",
+      "inputs": [
+        "site/src/lib/worker-client.ts",
+        "site/scripts/verify-site.mjs",
+        "site/specs/worker_rpc_queue.spock"
+      ],
+      "witness": {
+        "file": "site/scripts/verify-site.mjs",
+        "symbol": "verify_trace"
+      },
+      "model": {
+        "file": "site/specs/worker_rpc_queue.spock",
+        "invariant": "State::queue_is_strictly_newer",
+        "bounded": "safety_and_liveness",
+        "inductive": "unbounded_worker_rpc_queue_proof",
+        "negative": "canfail_queue_order"
+      }
+    },
+    {
+      "id": "site-gpu-handoff-lab-memory-budget",
+      "kind": "formal",
+      "predicate": "Sinter Lab GPU handoff simulator keeps resident memory within host budget, enforces exclusive heavy video residency, and enforces single-model residency on 24 GB hosts.",
+      "inputs": [
+        "site/src/demo.ts",
+        "site/scripts/verify-site.mjs",
+        "site/specs/gpu_handoff_lab.spock"
+      ],
+      "witness": {
+        "file": "site/scripts/verify-site.mjs",
+        "symbol": "verify_trace"
+      },
+      "model": {
+        "file": "site/specs/gpu_handoff_lab.spock",
+        "invariant": "State::within_memory_budget",
+        "bounded": "safety",
+        "inductive": "unbounded_gpu_handoff_proof",
+        "negative": "canfail_oom_overcommit"
+      }
     }
   ],
   "sha256": {
+    "scripts/sinter-laws-gate.mjs": "ce80fdc0a2f1f2e3608f97bc219c3bdede8fbc3517181bedb87e055a2af16c01",
     "shaders/nemotron_h.metal": "dd827995f7f5b417c7a4bd0583ec752acf56ea8dfe74a506248f0587d4906d85",
+    "site/scripts/verify-site.mjs": "47c1b28eddac8ef8310d72d16543cdd0391bf0fc0fcfef63c7b0a81f05a63be3",
+    "site/specs/canvas_lifecycle_and_scroll.spock": "93c612e5c570365dee834e189235160a25b83cf36d969b5cbf641c93dd952688",
+    "site/specs/gpu_handoff_lab.spock": "77c028f3e8e9eb39488ebb9d6cb4bfbbafcc8f65decd551ea2dd396f8af1837d",
+    "site/specs/pipeline_mode.spock": "45082d55cdf54379be34523699269df96175a8cad12b0090a74d1e31d2298a36",
+    "site/specs/worker_rpc_queue.spock": "ed2cf59924af28a6f2dca2cf4ff133c307a31df5fffe1234d1cf8c059699d70a",
+    "site/src/demo.ts": "be3988a9ead73525f433e5ad4c748db288c0972e36e75e04419f1072649df099",
+    "site/src/lib/canvas-controller.ts": "2c3c8899896fdeb8fa540d8db9c4f33c3febe896bed5ad96a098d41652301a9c",
+    "site/src/lib/worker-client.ts": "ac7f4356dfe3a816f10dd1ad17728c199e5a9ca68cf06f93f9e0df918bd2f3bd",
+    "site/src/workers/pipeline-render.worker.ts": "dc79fe36dd4d126f328229d803949035d16066050b0096b4f8e757c0b12abcce",
+    "specs/sinter_architecture_integrity.spock": "f4be82ae8ea6c9ed249ea3f4d56207cd3b4d1632aa51c01696f58fd8ef3dcb1c",
     "specs/sinter_model_effort_capabilities.spock": "7728bc10dfab9f5437ac874f3dfd5009a83f1f68de811647cc8b9eb7f3c7d29d",
+    "specs/sinter_model_residency.spock": "c6c0003efc541443c42fa02e1510562e2e17280ac906ff317d007344cc970f2a",
     "specs/sinter_nemotron_h_state.spock": "5ac3ebf150ec245768400118d5c10e8effcd0149b99f3ef34a641bef1a92e44a",
     "specs/sinter_output_contract.spock": "98f326431c577c7c2d8d1d91e5e784e27a4bb57e819b7cd9ed62776640d5318c",
+    "specs/sinter_prefix_cache_lifecycle.spock": "659edc7b667fa3bba6387b042a48ddeade07233900e1b1ceea798c89b926cfcf",
+    "specs/sinter_ranked_compaction.spock": "c12932486d622fbc60bd560c14b7590ebc8f7206c70c86f84310f25b55bfb610",
+    "specs/sinter_schema_and_tool_guards.spock": "b8b199342778e11851e8d6d97da47bff9a0610621ed16f559b94111252df3a8f",
+    "specs/sinter_server_batch_and_slots.spock": "29a264afb9d57c33604e11691acc1601877d7b4d74462fa0bb6d4178b74b9984",
+    "specs/sinter_speculative_decode.spock": "5b15c4e49e97693831a7a07ec1ae7b4dc98dd49a3f3ca2cb205a365ba01d8d89",
+    "specs/sinter_sse_protocol_translators.spock": "992fca39dc59487ddbb7e8bc386d30f563ecbf4eb064cd74b35e85380496ffbb",
     "src/abliterate.rs": "8f660b49b22a003b789525f2687e160ed20a713e29d03c1f4c6febdc14e6f8ab",
     "src/catalog.rs": "e330cca6272e3e091766d21b04f07bb80b783fec9343b199d3213da649dfb1a0",
     "src/compact.rs": "5e8f788dec6229cd3f96aa350c350561afce798824e2c2e53205aba332054fa9",
     "src/config.rs": "14d82f6103c584bf55a2e6ab1294baae2dd4feea9465bef65221913066023bd6",
-    "src/cuda_server.rs": "6b26f61bfbdb238c192d10248e2650fc955900bccd56874b53f74ac993d60533",
-    "src/main.rs": "711ea92e622c6c9abb72b3eb19149006b333573bad323ff63951ef64b7200b11",
+    "src/cuda_server.rs": "7ca7d5d67dfe1bea38820af074be9e36fb8df0467e132926c5557854f1822f91",
+    "src/device.rs": "10c0104cc4b2d525a32c15e36ad1d34505d8c649cc30876df4ae002800e9828a",
+    "src/dflash2.rs": "0ed7fc1772bd8f20072232afae58384c0bfed4b073230d812ae9e91af785f952",
+    "src/download.rs": "25c02fd0bb001d1525bc5df3f8a9bf2b6dd9cff1c19a5c8fb8e5d974cb0c3109",
+    "src/main.rs": "f8bbfcb424855a3363a24b143e95d675373f2eb9b446575b5b8f1907e64663b0",
+    "src/media.rs": "d33d6fc1f40117d155c8fe2c81196db50a5095342fbd5deb7f61b1b009e15bf6",
+    "src/model.rs": "0c31f965a39cb9e856ddf44c5932daeb76d7eefc30433994f194ba816993601a",
+    "src/mtp.rs": "ad86104be4df1660c65e642fe3fd3358da9574066b18ba2bcad91891bb9264cc",
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
-    "src/output_contract.rs": "e6ea4355c3a88b062d50c3eb2e0c3280f19c7e3ee85ee8b6fa5bcf63ef4a4b33",
-    "src/server.rs": "bceeb5a436796d085755345516c14445c27ace56aa419304ebfd251add3ac809",
+    "src/output_contract.rs": "03db737af7384166755b3e2683c3d58bc3831c7466abbb9322a63b7cbbb8db7d",
+    "src/qwen4.rs": "6a7c5ed23fa82311da2df08dc281d6c6f82e85389599f7591745a3a3fcb87b35",
+    "src/schema_guard.rs": "8f2f42410c0ba081edaf042fb8451fd27cd8afccef8136b9b58ecf5485fd0073",
+    "src/server.rs": "fca3aaf7ef6b7cb44561434f041c82b4a4010c57d7c0244cd6dc99e1ee2beefd",
+    "src/speculate.rs": "142f0fe6ad3efced445e47574e01636e9f1e04c719d901142d10edd20a1fa17d",
     "src/tokenizer.rs": "21db141926577816028dc2493d5db06315646c32184414c9bed41db2a86e641d"
   }
 }

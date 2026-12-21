@@ -10,6 +10,11 @@
 
 const ALLOW_OOM_OVERCOMMIT: Bool;
 const ALLOW_VIDEO_CORESIDENT: Bool;
+const HOST64_CAP_GB: Int;
+
+fn valid_config() -> Bool {
+    HOST64_CAP_GB >= 64 && HOST64_CAP_GB <= 512
+}
 
 type HostTier =
     | Host64
@@ -25,7 +30,7 @@ struct State {
 impl State {
     fn capacity_gb(host: HostTier) -> Int {
         match host {
-            Host64 => 64,
+            Host64 => HOST64_CAP_GB,
             Host24 => 24,
         }
     }
@@ -141,8 +146,10 @@ impl State {
 model safety {
     const ALLOW_OOM_OVERCOMMIT = false;
     const ALLOW_VIDEO_CORESIDENT = false;
+    const HOST64_CAP_GB = 64;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [
         State::within_memory_budget,
         State::video_is_exclusive,
@@ -154,21 +161,25 @@ model safety {
 model canfail_oom_overcommit {
     const ALLOW_OOM_OVERCOMMIT = true;
     const ALLOW_VIDEO_CORESIDENT = false;
+    const HOST64_CAP_GB = 64;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [State::within_memory_budget];
     deadlock = false;
-    expect = invariant;
+    expect = invariant(State::within_memory_budget);
 }
 
 model canfail_video_coresident {
     const ALLOW_OOM_OVERCOMMIT = false;
     const ALLOW_VIDEO_CORESIDENT = true;
+    const HOST64_CAP_GB = 64;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [State::video_is_exclusive];
     deadlock = false;
-    expect = invariant;
+    expect = invariant(State::video_is_exclusive);
 }
 
 model unbounded_gpu_handoff_proof {
@@ -176,6 +187,7 @@ model unbounded_gpu_handoff_proof {
     const ALLOW_VIDEO_CORESIDENT = false;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [
         State::within_memory_budget,
         State::video_is_exclusive,

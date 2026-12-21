@@ -7,10 +7,46 @@
 //! `bug_splitter_eats_code_literal_think`, `bug_media_string_error_envelope`).
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+
+/// Custom Axum JSON extractor that maps malformed JSON, missing `Content-Type: application/json`,
+/// and schema/type deserialization errors into Sinter's canonical structured JSON error envelope:
+/// `{"error": {"type": "invalid_request_error", "code": "invalid_json", "message": "..."}}`
+/// with `Content-Type: application/json` and the appropriate 4xx status code (`400`/`415`/`422`).
+///
+/// Formally verified by `specs/sinter_sse_protocol_translators.spock`
+/// (`sse_translators_bounded`, `unbounded_sse_translators_proof`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SinterJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for SinterJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(SinterJson(value)),
+            Err(rejection) => Err(map_json_rejection(rejection)),
+        }
+    }
+}
+
+/// Convert an Axum `JsonRejection` into the canonical OpenAI-compatible JSON error envelope.
+pub fn map_json_rejection(rejection: JsonRejection) -> Response {
+    let status = rejection.status();
+    let message = rejection.body_text();
+    openai_error_response(status, "invalid_request_error", "invalid_json", message)
+}
 
 /// Shared `stream_options` request parameter for `/v1/chat/completions` on both Metal 4 and CUDA.
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
@@ -194,6 +230,686 @@ pub fn responses_sse_error_payload(
     })
 }
 
+// ============================================================================
+// Unified Metal 4 & CUDA Tool-Call Parser (Qwen XML, Bare <function=...>, JSON)
+// Formally verified by `specs/sinter_schema_and_tool_guards.spock`.
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+pub type ToolParamTypes = HashMap<String, HashMap<String, String>>;
+
+pub fn extract_tool_param_types(tools: &[Value]) -> ToolParamTypes {
+    let mut out = ToolParamTypes::new();
+    for tool in tools {
+        let func = tool.get("function").unwrap_or(tool);
+        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut pmap = HashMap::new();
+        if let Some(props) = func
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.as_object())
+        {
+            for (pname, pdef) in props {
+                if let Some(ty) = pdef.get("type").and_then(|t| t.as_str()) {
+                    pmap.insert(pname.clone(), ty.to_ascii_lowercase());
+                }
+            }
+        }
+        out.insert(name.to_string(), pmap);
+    }
+    out
+}
+
+fn strip_single_outer_newlines(s: &str) -> &str {
+    let s = s
+        .strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s);
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+/// Single-pass XML entity decoder for Qwen XML `<parameter=...>` payloads.
+/// Qwen4 frequently encodes `<` / `>` / `&` as `&lt;` / `&gt;` / `&amp;` inside
+/// XML parameter bodies (e.g. Rust generics `State<AppState>` or shell `<<'EOF'`).
+/// Leaves raw `&` (such as `a && b`) untouched and avoids double-unescaping `&amp;lt;`.
+fn unescape_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(rem) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = rem;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn coerce_param_value(raw: &str, schema_type: Option<&str>) -> Value {
+    let stripped = strip_single_outer_newlines(raw);
+    let val = unescape_xml_entities(stripped);
+    match schema_type {
+        Some("string") => Value::String(val),
+        Some("integer") | Some("number") | Some("boolean") | Some("array") | Some("object")
+        | Some("null") => {
+            serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| Value::String(val))
+        }
+        _ => {
+            let trimmed = val.trim();
+            if trimmed == "true"
+                || trimmed == "false"
+                || trimmed == "null"
+                || trimmed.starts_with('{')
+                || trimmed.starts_with('[')
+                || trimmed.parse::<i64>().is_ok()
+                || trimmed.parse::<f64>().is_ok()
+            {
+                serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(val))
+            } else {
+                Value::String(val)
+            }
+        }
+    }
+}
+
+pub fn parse_tool_call_body(body: &str, param_types: &ToolParamTypes) -> Option<(String, String)> {
+    let trimmed = body.trim();
+    if let Some(fn_start) = trimmed.find("<function=") {
+        let after_fn = &trimmed[fn_start + "<function=".len()..];
+        let gt_idx = after_fn.find('>')?;
+        let name = after_fn[..gt_idx].trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let rest = &after_fn[gt_idx + 1..];
+        let params_region = rest.find("</function>").map(|i| &rest[..i]).unwrap_or(rest);
+
+        let schema_map = param_types.get(&name);
+        let mut args_map = serde_json::Map::new();
+        let mut cursor = params_region;
+        while let Some(p_start) = cursor.find("<parameter=") {
+            let after_p = &cursor[p_start + "<parameter=".len()..];
+            let Some(p_gt) = after_p.find('>') else {
+                break;
+            };
+            let pname = after_p[..p_gt].trim().to_string();
+            let val_rest = &after_p[p_gt + 1..];
+            let (raw_val, next_cursor) = if let Some(p_end) = val_rest.find("</parameter>") {
+                (&val_rest[..p_end], &val_rest[p_end + "</parameter>".len()..])
+            } else {
+                (val_rest, "")
+            };
+            if !pname.is_empty() {
+                let stype = schema_map.and_then(|m| m.get(&pname)).map(|s| s.as_str());
+                args_map.insert(pname, coerce_param_value(raw_val, stype));
+            }
+            cursor = next_cursor;
+        }
+        let args_json = serde_json::to_string(&Value::Object(args_map)).ok()?;
+        return Some((name, args_json));
+    }
+
+    // Legacy Qwen2.5/Qwen3 JSON inside <tool_call>{"name": ..., "arguments": ...}</tool_call>
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            let name = obj.get("name").and_then(|v| v.as_str())?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let args_json = match obj.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => serde_json::to_string(v).ok()?,
+                None => "{}".to_string(),
+            };
+            return Some((name, args_json));
+        }
+    }
+
+    None
+}
+
+fn longest_tag_prefix_suffix(s: &str, tag: &str) -> usize {
+    let max_len = s.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if s.is_char_boundary(s.len() - len) && s.ends_with(&tag[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenCallKind {
+    ToolCall,
+    BareFunction,
+}
+
+/// Unified streaming tool-call parser shared across Metal 4 (`src/server.rs`) and CUDA
+/// (`src/cuda_server.rs`). Recognizes both `<tool_call>...</tool_call>` wrappers AND bare
+/// `<function=...>...</function>` blocks (e.g. when special tokens are stripped), preventing
+/// bare XML tool-call leaks into visible prose on either backend.
+pub struct ToolCallStreamParser {
+    pending: String,
+    in_call: Option<OpenCallKind>,
+    emitted_non_ws_content: bool,
+    had_unclosed_tool_call: bool,
+    next_index: usize,
+    call_prefix: String,
+    param_types: ToolParamTypes,
+}
+
+impl ToolCallStreamParser {
+    const OPEN_TAG: &'static str = "<tool_call>";
+    const CLOSE_TAG: &'static str = "</tool_call>";
+    const FN_OPEN_TAG: &'static str = "<function=";
+    const FN_CLOSE_TAG: &'static str = "</function>";
+
+    pub fn new(req_id: &str, param_types: ToolParamTypes) -> Self {
+        let short = req_id.trim_start_matches("chatcmpl-");
+        Self {
+            pending: String::new(),
+            in_call: None,
+            emitted_non_ws_content: false,
+            had_unclosed_tool_call: false,
+            next_index: 0,
+            call_prefix: short.chars().take(12).collect(),
+            param_types,
+        }
+    }
+
+    pub fn emitted_tool_calls(&self) -> usize {
+        self.next_index
+    }
+
+    pub fn had_unclosed_tool_call(&self) -> bool {
+        self.had_unclosed_tool_call
+    }
+
+    fn find_next_open(s: &str) -> Option<(usize, OpenCallKind)> {
+        match (s.find(Self::OPEN_TAG), s.find(Self::FN_OPEN_TAG)) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, OpenCallKind::ToolCall))
+                } else {
+                    Some((b, OpenCallKind::BareFunction))
+                }
+            }
+            (Some(a), None) => Some((a, OpenCallKind::ToolCall)),
+            (None, Some(b)) => Some((b, OpenCallKind::BareFunction)),
+            (None, None) => None,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> (String, Vec<ParsedToolCall>) {
+        self.pending.push_str(chunk);
+        let mut emit_content = String::new();
+        let mut emit_calls = Vec::new();
+
+        loop {
+            match self.in_call {
+                None => {
+                    if let Some((start, kind)) = Self::find_next_open(&self.pending) {
+                        let before = &self.pending[..start];
+                        if self.emitted_non_ws_content || !before.trim().is_empty() {
+                            let piece = before.trim_end_matches(['\n', '\r']);
+                            if !piece.is_empty() {
+                                emit_content.push_str(piece);
+                                if !piece.trim().is_empty() {
+                                    self.emitted_non_ws_content = true;
+                                }
+                            }
+                        }
+                        match kind {
+                            OpenCallKind::ToolCall => {
+                                self.pending.drain(..start + Self::OPEN_TAG.len());
+                            }
+                            OpenCallKind::BareFunction => {
+                                self.pending.drain(..start);
+                            }
+                        }
+                        self.in_call = Some(kind);
+                    } else {
+                        let hold = longest_tag_prefix_suffix(&self.pending, Self::OPEN_TAG)
+                            .max(longest_tag_prefix_suffix(&self.pending, Self::FN_OPEN_TAG));
+                        let safe_end = self.pending.len() - hold;
+                        if safe_end > 0 {
+                            let safe = &self.pending[..safe_end];
+                            if self.next_index > 0
+                                && !self.emitted_non_ws_content
+                                && safe.trim().is_empty()
+                            {
+                                self.pending.drain(..safe_end);
+                            } else if !self.emitted_non_ws_content
+                                && self.next_index == 0
+                                && safe.trim().is_empty()
+                            {
+                                break;
+                            } else {
+                                emit_content.push_str(safe);
+                                if !safe.trim().is_empty() {
+                                    self.emitted_non_ws_content = true;
+                                }
+                                self.pending.drain(..safe_end);
+                            }
+                        }
+                        break;
+                    }
+                }
+                Some(OpenCallKind::ToolCall) => {
+                    if let Some(end) = self.pending.find(Self::CLOSE_TAG) {
+                        let body = self.pending[..end].to_string();
+                        self.pending.drain(..end + Self::CLOSE_TAG.len());
+                        self.in_call = None;
+                        if let Some((name, arguments)) =
+                            parse_tool_call_body(&body, &self.param_types)
+                        {
+                            let idx = self.next_index;
+                            self.next_index += 1;
+                            emit_calls.push(ParsedToolCall {
+                                index: idx,
+                                id: format!("call_{}_{}", self.call_prefix, idx),
+                                name,
+                                arguments,
+                            });
+                        } else {
+                            emit_content.push_str(Self::OPEN_TAG);
+                            emit_content.push_str(&body);
+                            emit_content.push_str(Self::CLOSE_TAG);
+                            self.emitted_non_ws_content = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Some(OpenCallKind::BareFunction) => {
+                    if let Some(end) = self.pending.find(Self::FN_CLOSE_TAG) {
+                        let body = self.pending[..end + Self::FN_CLOSE_TAG.len()].to_string();
+                        self.pending.drain(..end + Self::FN_CLOSE_TAG.len());
+                        self.in_call = None;
+                        if let Some((name, arguments)) =
+                            parse_tool_call_body(&body, &self.param_types)
+                        {
+                            let idx = self.next_index;
+                            self.next_index += 1;
+                            emit_calls.push(ParsedToolCall {
+                                index: idx,
+                                id: format!("call_{}_{}", self.call_prefix, idx),
+                                name,
+                                arguments,
+                            });
+                        } else {
+                            emit_content.push_str(&body);
+                            self.emitted_non_ws_content = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        (emit_content, emit_calls)
+    }
+
+    pub fn finish(&mut self) -> (String, Vec<ParsedToolCall>) {
+        let mut emit_content = String::new();
+        let mut emit_calls = Vec::new();
+        if let Some(kind) = self.in_call.take() {
+            let body = std::mem::take(&mut self.pending);
+            // Recover an EOS-truncated tool call ONLY if `</function>` closed or all
+            // `<parameter=...>` tags closed (no unclosed `<parameter=` after the final
+            // `</parameter>`). Never silently execute a half-written parameter value.
+            let all_params_closed = match body.rfind("</parameter>") {
+                Some(last_close) => {
+                    !body[last_close + "</parameter>".len()..].contains("<parameter=")
+                }
+                None => false,
+            };
+            if body.contains(Self::FN_CLOSE_TAG) || all_params_closed {
+                if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
+                    let idx = self.next_index;
+                    self.next_index += 1;
+                    emit_calls.push(ParsedToolCall {
+                        index: idx,
+                        id: format!("call_{}_{}", self.call_prefix, idx),
+                        name,
+                        arguments,
+                    });
+                    return (emit_content, emit_calls);
+                }
+            }
+            self.had_unclosed_tool_call = true;
+            if kind == OpenCallKind::ToolCall {
+                emit_content.push_str(Self::OPEN_TAG);
+            }
+            emit_content.push_str(&body);
+        } else if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            if self.next_index == 0 || !tail.trim().is_empty() {
+                emit_content.push_str(&tail);
+            }
+        }
+        (emit_content, emit_calls)
+    }
+}
+
+pub fn resolve_tool_finish_reason(finish_reason: &str, parser: &ToolCallStreamParser) -> String {
+    if parser.had_unclosed_tool_call() {
+        "length".to_string()
+    } else if parser.emitted_tool_calls() > 0 && finish_reason == "stop" {
+        "tool_calls".to_string()
+    } else {
+        finish_reason.to_string()
+    }
+}
+
+/// Non-streaming batch convenience wrapper backed by the exact same `ToolCallStreamParser`
+/// state machine so Metal 4 and CUDA non-streaming and streaming outputs stay 100% identical.
+#[allow(dead_code)]
+pub fn parse_tool_calls_full(
+    req_id: &str,
+    raw: &str,
+    param_types: &ToolParamTypes,
+) -> (String, Vec<ParsedToolCall>, bool) {
+    let mut parser = ToolCallStreamParser::new(req_id, param_types.clone());
+    let (mut content, mut calls) = parser.push(raw);
+    let (tail_content, tail_calls) = parser.finish();
+    content.push_str(&tail_content);
+    calls.extend(tail_calls);
+    (content, calls, parser.had_unclosed_tool_call())
+}
+
+// ============================================================================
+// Unified OpenAI `/v1/responses` SSE Protocol Translator (Metal 4 & CUDA)
+// Formally verified by `specs/sinter_sse_protocol_translators.spock`.
+// ============================================================================
+
+/// Canonical OpenAI `/v1/responses` SSE block-lifecycle translator shared by Metal 4
+/// (`src/server.rs`) and CUDA (`src/cuda_server.rs`).
+///
+/// Guarantees that both live deltas AND `Done` tail-flushes emit strict ordered block lifecycles:
+/// - Text message: `response.output_item.added` -> `response.content_part.added` ->
+///   `response.output_text.delta`* -> `response.output_text.done` -> `response.content_part.done`
+///   -> `response.output_item.done`.
+/// - Function call: `response.output_item.added` -> `response.function_call_arguments.delta` ->
+///   `response.function_call_arguments.done` -> `response.output_item.done`.
+pub struct ResponsesSseTranslator {
+    resp_id: String,
+    msg_item_id: String,
+    rs_item_id: String,
+    next_output_index: usize,
+    msg_output_index: Option<usize>,
+    msg_closed: bool,
+    pub full_reasoning: String,
+    pub full_text: String,
+    pub emitted_calls: Vec<ParsedToolCall>,
+}
+
+impl ResponsesSseTranslator {
+    pub fn new(
+        resp_id: impl Into<String>,
+        msg_item_id: impl Into<String>,
+        rs_item_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            resp_id: resp_id.into(),
+            msg_item_id: msg_item_id.into(),
+            rs_item_id: rs_item_id.into(),
+            next_output_index: 0,
+            msg_output_index: None,
+            msg_closed: false,
+            full_reasoning: String::new(),
+            full_text: String::new(),
+            emitted_calls: Vec::new(),
+        }
+    }
+
+    pub fn emit_reasoning_delta(&mut self, reasoning: &str) -> Vec<(&'static str, Value)> {
+        if reasoning.is_empty() {
+            return Vec::new();
+        }
+        self.full_reasoning.push_str(reasoning);
+        vec![(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": self.rs_item_id,
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": reasoning
+            }),
+        )]
+    }
+
+    /// Emit visible output text (used identically for live deltas AND `Done` tail-flushes).
+    /// Always emits `response.output_item.added` + `response.content_part.added` before the
+    /// first `response.output_text.delta`.
+    pub fn emit_text_delta(&mut self, text: &str) -> Vec<(&'static str, Value)> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut events = Vec::with_capacity(3);
+        let idx = match self.msg_output_index {
+            Some(i) => i,
+            None => {
+                let i = self.next_output_index;
+                self.next_output_index += 1;
+                self.msg_output_index = Some(i);
+                events.push((
+                    "response.output_item.added",
+                    json!({
+                        "type": "response.output_item.added",
+                        "output_index": i,
+                        "item": {
+                            "id": self.msg_item_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": []
+                        }
+                    }),
+                ));
+                events.push((
+                    "response.content_part.added",
+                    json!({
+                        "type": "response.content_part.added",
+                        "item_id": self.msg_item_id,
+                        "output_index": i,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []}
+                    }),
+                ));
+                i
+            }
+        };
+        self.full_text.push_str(text);
+        events.push((
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": self.msg_item_id,
+                "output_index": idx,
+                "content_index": 0,
+                "delta": text
+            }),
+        ));
+        events
+    }
+
+    /// Emit a completed function call item (used identically for live deltas AND `Done`
+    /// tail-flushes). Always emits `response.output_item.added` ->
+    /// `response.function_call_arguments.delta` -> `response.function_call_arguments.done` ->
+    /// `response.output_item.done`.
+    pub fn emit_function_call(&mut self, tc: ParsedToolCall) -> Vec<(&'static str, Value)> {
+        let fc_idx = self.next_output_index;
+        self.next_output_index += 1;
+        let fc_id = format!("fc_{}_{}", self.resp_id, tc.index);
+        let events = vec![
+            (
+                "response.output_item.added",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": fc_idx,
+                    "item": {
+                        "id": fc_id,
+                        "type": "function_call",
+                        "status": "in_progress",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": ""
+                    }
+                }),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": fc_id,
+                    "output_index": fc_idx,
+                    "delta": tc.arguments
+                }),
+            ),
+            (
+                "response.function_call_arguments.done",
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": fc_id,
+                    "output_index": fc_idx,
+                    "arguments": tc.arguments
+                }),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": fc_idx,
+                    "item": {
+                        "id": fc_id,
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.arguments
+                    }
+                }),
+            ),
+        ];
+        self.emitted_calls.push(tc);
+        events
+    }
+
+    /// Close an open assistant message item cleanly before `response.completed`/`response.incomplete`.
+    pub fn close_open_message(&mut self) -> Vec<(&'static str, Value)> {
+        let Some(idx) = self.msg_output_index else {
+            return Vec::new();
+        };
+        if self.msg_closed {
+            return Vec::new();
+        }
+        self.msg_closed = true;
+        vec![
+            (
+                "response.output_text.done",
+                json!({
+                    "type": "response.output_text.done",
+                    "item_id": self.msg_item_id,
+                    "output_index": idx,
+                    "content_index": 0,
+                    "text": self.full_text
+                }),
+            ),
+            (
+                "response.content_part.done",
+                json!({
+                    "type": "response.content_part.done",
+                    "item_id": self.msg_item_id,
+                    "output_index": idx,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": self.full_text, "annotations": []}
+                }),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": idx,
+                    "item": {
+                        "id": self.msg_item_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": self.full_text, "annotations": []}]
+                    }
+                }),
+            ),
+        ]
+    }
+
+    /// Build the canonical `output` array for the terminal `response.completed`/`response.incomplete` event.
+    pub fn final_output_items(&self) -> Vec<Value> {
+        let mut final_output = Vec::new();
+        if !self.full_reasoning.is_empty() {
+            final_output.push(json!({
+                "id": self.rs_item_id,
+                "type": "reasoning",
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": self.full_reasoning}]
+            }));
+        }
+        if !self.full_text.is_empty() || self.emitted_calls.is_empty() {
+            final_output.push(json!({
+                "id": self.msg_item_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": self.full_text, "annotations": []}]
+            }));
+        }
+        for tc in &self.emitted_calls {
+            final_output.push(json!({
+                "id": format!("fc_{}_{}", self.resp_id, tc.index),
+                "type": "function_call",
+                "status": "completed",
+                "call_id": tc.id,
+                "name": tc.name,
+                "arguments": tc.arguments
+            }));
+        }
+        final_output
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +1083,289 @@ mod tests {
             content,
             "Inline `<think>` and:\n```xml\n<think>keep</think>\n```\nDone"
         );
+    }
+
+    #[test]
+    fn sinter_json_extractor_returns_structured_json_error_on_malformed_and_missing_fields() {
+        use axum::Router;
+        use axum::routing::post;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Deserialize)]
+        struct DummyImageReq {
+            #[allow(dead_code)]
+            prompt: String,
+        }
+
+        #[derive(Deserialize)]
+        struct DummyChatReq {
+            #[allow(dead_code)]
+            messages: Vec<Value>,
+        }
+
+        async fn img_handler(SinterJson(_req): SinterJson<DummyImageReq>) -> Response {
+            (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+        }
+
+        async fn chat_handler(SinterJson(_req): SinterJson<DummyChatReq>) -> Response {
+            (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+        }
+
+        let app = Router::new()
+            .route("/v1/images/generations", post(img_handler))
+            .route("/v1/chat/completions", post(chat_handler));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            async fn send_raw(addr: std::net::SocketAddr, raw: &str) -> (u16, String, Value) {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream.write_all(raw.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let resp = String::from_utf8(buf).unwrap();
+                let (head, body) = resp.split_once("\r\n\r\n").expect("HTTP response split");
+                let status: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let content_type = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-type") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                let parsed: Value = serde_json::from_str(body)
+                    .unwrap_or_else(|e| panic!("response body was not JSON ({e}): {body:?}"));
+                (status, content_type, parsed)
+            }
+
+            // 1. `{}` to /v1/images/generations -> 422 JSON envelope with code == "invalid_json"
+            let req1 = concat!(
+                "POST /v1/images/generations HTTP/1.1\r\n",
+                "Host: localhost\r\n",
+                "Content-Type: application/json\r\n",
+                "Content-Length: 2\r\n",
+                "Connection: close\r\n\r\n",
+                "{}"
+            );
+            let (st1, ct1, body1) = send_raw(addr, req1).await;
+            assert_eq!(st1, 422);
+            assert_eq!(ct1, "application/json");
+            assert_eq!(body1["error"]["type"], json!("invalid_request_error"));
+            assert_eq!(body1["error"]["code"], json!("invalid_json"));
+            assert!(
+                body1["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("prompt"))
+            );
+
+            // 2. Malformed JSON syntax to /v1/chat/completions -> 400 JSON envelope
+            let bad = "{broken";
+            let req2 = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad.len(),
+                bad
+            );
+            let (st2, ct2, body2) = send_raw(addr, &req2).await;
+            assert_eq!(st2, 400);
+            assert_eq!(ct2, "application/json");
+            assert_eq!(body2["error"]["type"], json!("invalid_request_error"));
+            assert_eq!(body2["error"]["code"], json!("invalid_json"));
+            assert!(
+                body2["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| !m.is_empty())
+            );
+
+            // 3. Missing application/json Content-Type -> 415 JSON envelope
+            let req3 = concat!(
+                "POST /v1/chat/completions HTTP/1.1\r\n",
+                "Host: localhost\r\n",
+                "Content-Type: text/plain\r\n",
+                "Content-Length: 2\r\n",
+                "Connection: close\r\n\r\n",
+                "{}"
+            );
+            let (st3, ct3, body3) = send_raw(addr, req3).await;
+            assert_eq!(st3, 415);
+            assert_eq!(ct3, "application/json");
+            assert_eq!(body3["error"]["type"], json!("invalid_request_error"));
+            assert_eq!(body3["error"]["code"], json!("invalid_json"));
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn responses_sse_translator_enforces_strict_ordering_on_tail_flushed_text_and_tool_calls() {
+        // Code-binding witness for `specs/sinter_sse_protocol_translators.spock`
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_sse_protocol_translators.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        // Case A: Text buffered until `Done` tail-flush (e.g. `<tool` prefix that never became a tag)
+        let mut parser_a = ToolCallStreamParser::new("resp_tail_text", ToolParamTypes::new());
+        let (live_c, live_tc) = parser_a.push("<too");
+        assert!(live_c.is_empty() && live_tc.is_empty());
+        let (tail_c, tail_tc) = parser_a.finish();
+        assert_eq!(tail_c, "<too");
+        assert!(tail_tc.is_empty());
+
+        let mut tr_a = ResponsesSseTranslator::new("resp_a", "msg_a", "rs_a");
+        let mut seq_a: Vec<&'static str> = Vec::new();
+        for (ev, _) in tr_a.emit_text_delta(&tail_c) {
+            seq_a.push(ev);
+        }
+        for (ev, _) in tr_a.close_open_message() {
+            seq_a.push(ev);
+        }
+        assert_eq!(
+            seq_a,
+            vec![
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+            ]
+        );
+
+        // Case B: Tool call recovered only on `Done` tail-flush (EOS before `</tool_call>`)
+        let mut parser_b = ToolCallStreamParser::new("resp_tail_call", ToolParamTypes::new());
+        let (live_c2, live_tc2) = parser_b.push(
+            "<tool_call>\n<function=search>\n<parameter=q>sinter</parameter>\n</function>\n",
+        );
+        assert!(live_c2.is_empty() && live_tc2.is_empty());
+        let (tail_c2, tail_tc2) = parser_b.finish();
+        assert!(tail_c2.is_empty());
+        assert_eq!(tail_tc2.len(), 1);
+
+        let mut tr_b = ResponsesSseTranslator::new("resp_b", "msg_b", "rs_b");
+        let mut seq_b: Vec<(&'static str, u64)> = Vec::new();
+        for tc in tail_tc2 {
+            for (ev, payload) in tr_b.emit_function_call(tc) {
+                seq_b.push((ev, payload["output_index"].as_u64().unwrap()));
+            }
+        }
+        assert_eq!(
+            seq_b,
+            vec![
+                ("response.output_item.added", 0),
+                ("response.function_call_arguments.delta", 0),
+                ("response.function_call_arguments.done", 0),
+                ("response.output_item.done", 0),
+            ]
+        );
+
+        // Case C: Live text + live tool call + tail-flushed tool call have unique monotonic output_index
+        let mut tr_c = ResponsesSseTranslator::new("resp_c", "msg_c", "rs_c");
+        let evs1 = tr_c.emit_text_delta("Checking...");
+        assert_eq!(evs1[0].1["output_index"], json!(0));
+        assert_eq!(evs1[1].0, "response.content_part.added");
+        assert_eq!(evs1[2].0, "response.output_text.delta");
+
+        let evs2 = tr_c.emit_function_call(ParsedToolCall {
+            index: 0,
+            id: "call_0".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a"}"#.into(),
+        });
+        assert!(evs2.iter().all(|(_, p)| p["output_index"] == json!(1)));
+
+        let evs3 = tr_c.emit_function_call(ParsedToolCall {
+            index: 1,
+            id: "call_1".into(),
+            name: "write".into(),
+            arguments: r#"{"path":"b"}"#.into(),
+        });
+        assert!(evs3.iter().all(|(_, p)| p["output_index"] == json!(2)));
+
+        let close_evs = tr_c.close_open_message();
+        assert_eq!(close_evs.len(), 3);
+        assert!(close_evs.iter().all(|(_, p)| p["output_index"] == json!(0)));
+    }
+
+    #[test]
+    fn unified_tool_call_stream_parser_handles_wrapped_and_bare_function_across_chunk_splits() {
+        // Code-binding witness for `specs/sinter_schema_and_tool_guards.spock`
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("specs/sinter_schema_and_tool_guards.spock");
+        assert!(spec_path.exists(), "missing {}", spec_path.display());
+
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                    }
+                }
+            }
+        })];
+        let ptypes = extract_tool_param_types(&tools);
+        let inputs = [
+            "Checking.\n<tool_call>\n<function=lookup>\n<parameter=city>Auckland</parameter>\n<parameter=days>3</parameter>\n</function>\n</tool_call>",
+            "Checking.\n<function=lookup>\n<parameter=city>Auckland</parameter>\n<parameter=days>3</parameter>\n</function>\n",
+        ];
+
+        for input in inputs {
+            let (batch_c, batch_calls, batch_unclosed) =
+                parse_tool_calls_full("chatcmpl-parity", input, &ptypes);
+            assert!(!batch_unclosed);
+            assert_eq!(batch_c.trim(), "Checking.");
+            assert!(!batch_c.contains("<function="), "bare XML leaked: {batch_c:?}");
+            assert_eq!(batch_calls.len(), 1);
+            assert_eq!(batch_calls[0].name, "lookup");
+            let args: Value = serde_json::from_str(&batch_calls[0].arguments).unwrap();
+            assert_eq!(args["city"], json!("Auckland"));
+            assert_eq!(args["days"], json!(3));
+
+            // Verify 1-char, 2-char, and 5-char streaming chunk splits produce identical results.
+            for step in [1usize, 2, 5] {
+                let mut parser = ToolCallStreamParser::new("chatcmpl-parity", ptypes.clone());
+                let mut streamed_c = String::new();
+                let mut streamed_calls = Vec::new();
+                let chars: Vec<char> = input.chars().collect();
+                for chunk in chars.chunks(step) {
+                    let s: String = chunk.iter().collect();
+                    let (c, tcs) = parser.push(&s);
+                    streamed_c.push_str(&c);
+                    streamed_calls.extend(tcs);
+                }
+                let (tc, tcs) = parser.finish();
+                streamed_c.push_str(&tc);
+                streamed_calls.extend(tcs);
+
+                assert_eq!(streamed_c.trim(), batch_c.trim());
+                assert_eq!(streamed_calls, batch_calls);
+                assert!(!streamed_c.contains("<function="));
+                assert_eq!(resolve_tool_finish_reason("stop", &parser), "tool_calls");
+            }
+        }
     }
 }

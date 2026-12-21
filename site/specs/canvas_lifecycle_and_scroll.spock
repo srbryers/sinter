@@ -12,6 +12,11 @@
 const ALLOW_OFFSCREEN_BURN: Bool;
 const ALLOW_SCROLL_HIJACK: Bool;
 const ALLOW_REDUCED_MOTION_LOOP: Bool;
+const MAX_FRAME_BUDGET_MS: Int;
+
+fn valid_config() -> Bool {
+    MAX_FRAME_BUDGET_MS >= 1 && MAX_FRAME_BUDGET_MS <= 1000
+}
 
 type RenderMode =
     | OffscreenWorker
@@ -148,8 +153,10 @@ model safety {
     const ALLOW_OFFSCREEN_BURN = false;
     const ALLOW_SCROLL_HIJACK = false;
     const ALLOW_REDUCED_MOTION_LOOP = false;
+    const MAX_FRAME_BUDGET_MS = 16;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [
         State::never_hijacks_scroll,
         State::paused_when_hidden_offscreen_or_reduced,
@@ -162,33 +169,39 @@ model canfail_offscreen_burn {
     const ALLOW_OFFSCREEN_BURN = true;
     const ALLOW_SCROLL_HIJACK = false;
     const ALLOW_REDUCED_MOTION_LOOP = false;
+    const MAX_FRAME_BUDGET_MS = 16;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [State::paused_when_hidden_offscreen_or_reduced];
     deadlock = false;
-    expect = invariant;
+    expect = invariant(State::paused_when_hidden_offscreen_or_reduced);
 }
 
 model canfail_scroll_hijack {
     const ALLOW_OFFSCREEN_BURN = false;
     const ALLOW_SCROLL_HIJACK = true;
     const ALLOW_REDUCED_MOTION_LOOP = false;
+    const MAX_FRAME_BUDGET_MS = 16;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [State::never_hijacks_scroll];
     deadlock = false;
-    expect = invariant;
+    expect = invariant(State::never_hijacks_scroll);
 }
 
 model canfail_reduced_motion {
     const ALLOW_OFFSCREEN_BURN = false;
     const ALLOW_SCROLL_HIJACK = false;
     const ALLOW_REDUCED_MOTION_LOOP = true;
+    const MAX_FRAME_BUDGET_MS = 16;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [State::paused_when_hidden_offscreen_or_reduced];
     deadlock = false;
-    expect = invariant;
+    expect = invariant(State::paused_when_hidden_offscreen_or_reduced);
 }
 
 // Unbounded SMT induction proof (holds for every trace length and interleaving)
@@ -198,6 +211,7 @@ model unbounded_canvas_lifecycle_proof {
     const ALLOW_REDUCED_MOTION_LOOP = false;
     init = State::init;
     next = State::next;
+    assumptions = [valid_config];
     invariants = [
         State::never_hijacks_scroll,
         State::paused_when_hidden_offscreen_or_reduced,

@@ -1,0 +1,395 @@
+// Formal specification of Sinter's structured output & tool-call guards:
+// - `JsonSchemaGuard` (`ObjStage`, `ArrStage`, frame stack termination) in `src/schema_guard.rs`
+// - `ToolCallGuard` in `src/schema_guard.rs`
+// - Unified Metal 4 & CUDA `ToolCallStreamParser` (`OpenCallKind::{ToolCall, BareFunction}`)
+//   in `src/output_contract.rs`, wired into `src/server.rs` and `src/cuda_server.rs`.
+//
+// Proves via bounded exhaustive exploration, temporal liveness, AND unbounded Z3 SMT induction:
+// 1. `inv_done_implies_empty_stack`: `JsonSchemaGuard::done` holds only when the frame stack is empty.
+// 2. `inv_object_requires_all_keys_before_close`: An object frame (`ObjStage`) never closes until
+//    all required keys have been emitted and parsed.
+// 3. `inv_no_bare_function_xml_leak`: Both `<tool_call>` and bare `<function=...>` blocks are
+//    captured by `OpenCallKind` across Metal 4 and CUDA with zero raw XML leaked into prose.
+// 4. `inv_truncated_call_never_executes`: An EOS-truncated mid-parameter tool call sets
+//    `had_unclosed` (mapping to `finish_reason = "length"`) and is never executed as a tool call.
+// 5. Four can-fail negative bug models prove each defect violates its invariant immediately.
+
+const MAX_STACK_DEPTH: Int;
+const REQUIRED_KEYS: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_BARE_FUNCTION_XML_LEAK: Bool;
+const BUG_OBJECT_CLOSE_MISSING_REQUIRED: Bool;
+const BUG_DONE_WITH_NONEMPTY_STACK: Bool;
+const BUG_EXECUTE_TRUNCATED_CALL: Bool;
+
+fn valid_config() -> Bool {
+    MAX_STACK_DEPTH >= 1
+        && MAX_STACK_DEPTH <= 64
+        && REQUIRED_KEYS >= 1
+        && REQUIRED_KEYS <= 16
+}
+
+// obj_stage (`ObjStage`): 0=ExpectKeyOrClose, 1=ExpectColon, 2=ExpectValue, 3=ExpectCommaOrClose, 4=ExpectKey
+// arr_stage (`ArrStage`): 0=ExpectItemOrClose, 1=ExpectCommaOrClose, 2=ExpectItem
+// open_call_kind (`OpenCallKind`): 0=None, 1=ToolCall, 2=BareFunction
+// backend: 0=Metal4, 1=CUDA
+struct State {
+    backend: Int,
+    stack_depth: Int,
+    obj_stage: Int,
+    arr_stage: Int,
+    required_seen: Int,
+    schema_done: Bool,
+    open_call_kind: Int,
+    param_open: Bool,
+    had_unclosed: Bool,
+    bare_xml_leaked: Bool,
+    missing_req_closed: Bool,
+    truncated_executed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            backend: 0,
+            stack_depth: 1,
+            obj_stage: 0,
+            arr_stage: 0,
+            required_seen: 0,
+            schema_done: false,
+            open_call_kind: 0,
+            param_open: false,
+            had_unclosed: false,
+            bare_xml_leaked: false,
+            missing_req_closed: false,
+            truncated_executed: false,
+        }
+    }
+
+    action select_cuda_backend(self) -> State {
+        require self.backend == 0 && self.open_call_kind == 0;
+        State {
+            ..self,
+            backend: 1,
+        }
+    }
+
+    action select_metal_backend(self) -> State {
+        require self.backend == 1 && self.open_call_kind == 0;
+        State {
+            ..self,
+            backend: 0,
+        }
+    }
+
+    // JsonSchemaGuard: ObjStage transitions
+    action obj_read_key(self) -> State {
+        require !self.schema_done && self.stack_depth >= 1;
+        require self.obj_stage == 0 || self.obj_stage == 4;
+        State {
+            ..self,
+            obj_stage: 1,
+        }
+    }
+
+    action obj_read_colon(self) -> State {
+        require !self.schema_done && self.stack_depth >= 1 && self.obj_stage == 1;
+        State {
+            ..self,
+            obj_stage: 2,
+        }
+    }
+
+    action obj_read_value_scalar(self) -> State {
+        require !self.schema_done && self.stack_depth >= 1 && self.obj_stage == 2;
+        let next_req = if self.required_seen < REQUIRED_KEYS {
+            self.required_seen + 1
+        } else {
+            self.required_seen
+        };
+        State {
+            ..self,
+            obj_stage: 3,
+            required_seen: next_req,
+        }
+    }
+
+    action obj_read_comma(self) -> State {
+        require !self.schema_done && self.stack_depth >= 1 && self.obj_stage == 3;
+        State {
+            ..self,
+            obj_stage: 4,
+        }
+    }
+
+    action arr_push_nested(self) -> State {
+        require !self.schema_done && self.stack_depth >= 1 && self.stack_depth < MAX_STACK_DEPTH;
+        require self.obj_stage == 2 && (self.arr_stage == 0 || self.arr_stage == 2);
+        State {
+            ..self,
+            stack_depth: self.stack_depth + 1,
+            arr_stage: 1,
+        }
+    }
+
+    action arr_comma(self) -> State {
+        require !self.schema_done && self.stack_depth > 1 && self.arr_stage == 1;
+        State {
+            ..self,
+            arr_stage: 2,
+        }
+    }
+
+    action arr_close(self) -> State {
+        require !self.schema_done && self.stack_depth > 1;
+        require self.arr_stage == 0 || self.arr_stage == 1;
+        let next_req = if self.required_seen < REQUIRED_KEYS {
+            self.required_seen + 1
+        } else {
+            self.required_seen
+        };
+        State {
+            ..self,
+            stack_depth: self.stack_depth - 1,
+            arr_stage: 0,
+            obj_stage: 3,
+            required_seen: next_req,
+        }
+    }
+
+    action obj_close(self) -> State {
+        require !self.schema_done && self.stack_depth >= 1;
+        require self.obj_stage == 0 || self.obj_stage == 3;
+        require BUG_OBJECT_CLOSE_MISSING_REQUIRED || self.required_seen >= REQUIRED_KEYS;
+        let missed = self.required_seen < REQUIRED_KEYS;
+        let next_depth = if BUG_DONE_WITH_NONEMPTY_STACK {
+            self.stack_depth
+        } else {
+            self.stack_depth - 1
+        };
+        let next_done = if BUG_DONE_WITH_NONEMPTY_STACK {
+            true
+        } else {
+            next_depth == 0
+        };
+        State {
+            ..self,
+            stack_depth: next_depth,
+            obj_stage: 0,
+            schema_done: next_done,
+            missing_req_closed: self.missing_req_closed || missed,
+        }
+    }
+
+    action reset_schema(self) -> State {
+        require self.schema_done;
+        State {
+            ..self,
+            stack_depth: 1,
+            obj_stage: 0,
+            arr_stage: 0,
+            required_seen: 0,
+            schema_done: false,
+        }
+    }
+
+    // ToolCallStreamParser: unified OpenCallKind::{ToolCall, BareFunction}
+    action open_wrapped_tool_call(self) -> State {
+        require self.open_call_kind == 0;
+        State {
+            ..self,
+            open_call_kind: 1,
+            param_open: false,
+        }
+    }
+
+    action open_bare_function_call(self) -> State {
+        require self.open_call_kind == 0;
+        if self.backend == 1 && BUG_BARE_FUNCTION_XML_LEAK {
+            // Bug: CUDA parser ignores bare `<function=...>` and leaks XML to prose
+            State {
+                ..self,
+                bare_xml_leaked: true,
+            }
+        } else {
+            State {
+                ..self,
+                open_call_kind: 2,
+                param_open: false,
+            }
+        }
+    }
+
+    action begin_parameter(self) -> State {
+        require (self.open_call_kind == 1 || self.open_call_kind == 2) && !self.param_open;
+        State {
+            ..self,
+            param_open: true,
+        }
+    }
+
+    action close_parameter(self) -> State {
+        require (self.open_call_kind == 1 || self.open_call_kind == 2) && self.param_open;
+        State {
+            ..self,
+            param_open: false,
+        }
+    }
+
+    action close_tool_call(self) -> State {
+        require (self.open_call_kind == 1 || self.open_call_kind == 2) && !self.param_open;
+        State {
+            ..self,
+            open_call_kind: 0,
+            param_open: false,
+        }
+    }
+
+    action eos_with_truncated_param(self) -> State {
+        require (self.open_call_kind == 1 || self.open_call_kind == 2) && self.param_open;
+        if BUG_EXECUTE_TRUNCATED_CALL {
+            State {
+                ..self,
+                open_call_kind: 0,
+                param_open: false,
+                truncated_executed: true,
+            }
+        } else {
+            State {
+                ..self,
+                open_call_kind: 0,
+                param_open: false,
+                had_unclosed: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.select_cuda_backend(),
+            self.select_metal_backend(),
+            self.obj_read_key(),
+            self.obj_read_colon(),
+            self.obj_read_value_scalar(),
+            self.obj_read_comma(),
+            self.arr_push_nested(),
+            self.arr_comma(),
+            self.arr_close(),
+            self.obj_close(),
+            self.reset_schema(),
+            self.open_wrapped_tool_call(),
+            self.open_bare_function_call(),
+            self.begin_parameter(),
+            self.close_parameter(),
+            self.close_tool_call(),
+            self.eos_with_truncated_param(),
+        }
+    }
+
+    fn inv_state_domain(self) -> Bool {
+        (self.backend == 0 || self.backend == 1)
+            && self.stack_depth >= 0
+            && self.stack_depth <= MAX_STACK_DEPTH
+            && self.obj_stage >= 0
+            && self.obj_stage <= 4
+            && self.arr_stage >= 0
+            && self.arr_stage <= 2
+            && self.required_seen >= 0
+            && self.required_seen <= REQUIRED_KEYS
+            && self.open_call_kind >= 0
+            && self.open_call_kind <= 2
+            && (!self.param_open || self.open_call_kind != 0)
+    }
+
+    fn inv_done_implies_empty_stack(self) -> Bool {
+        !self.schema_done || self.stack_depth == 0
+    }
+
+    fn inv_object_requires_all_keys_before_close(self) -> Bool {
+        !self.missing_req_closed
+    }
+
+    fn inv_no_bare_function_xml_leak(self) -> Bool {
+        !self.bare_xml_leaked
+    }
+
+    fn inv_truncated_call_never_executes(self) -> Bool {
+        !self.truncated_executed
+    }
+
+    fn always_can_finish_cleanly() -> Temporal {
+        always(possibly(|s: State| s.schema_done && s.open_call_kind == 0))
+    }
+}
+
+model schema_and_tool_guards_bounded {
+    const MAX_STACK_DEPTH = 2;
+    const REQUIRED_KEYS = 2;
+    const BUG_BARE_FUNCTION_XML_LEAK = false;
+    const BUG_OBJECT_CLOSE_MISSING_REQUIRED = false;
+    const BUG_DONE_WITH_NONEMPTY_STACK = false;
+    const BUG_EXECUTE_TRUNCATED_CALL = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_state_domain,
+        State::inv_done_implies_empty_stack,
+        State::inv_object_requires_all_keys_before_close,
+        State::inv_no_bare_function_xml_leak,
+        State::inv_truncated_call_never_executes,
+    ];
+    deadlock = false;
+}
+
+model schema_and_tool_guards_liveness {
+    ..schema_and_tool_guards_bounded;
+    properties = [State::always_can_finish_cleanly];
+}
+
+model bug_bare_function_xml_leak {
+    ..schema_and_tool_guards_bounded;
+    const BUG_BARE_FUNCTION_XML_LEAK = true;
+    invariants = [State::inv_no_bare_function_xml_leak];
+    expect = invariant(State::inv_no_bare_function_xml_leak);
+}
+
+model bug_object_close_missing_required {
+    ..schema_and_tool_guards_bounded;
+    const BUG_OBJECT_CLOSE_MISSING_REQUIRED = true;
+    invariants = [State::inv_object_requires_all_keys_before_close];
+    expect = invariant(State::inv_object_requires_all_keys_before_close);
+}
+
+model bug_done_with_nonempty_stack {
+    ..schema_and_tool_guards_bounded;
+    const BUG_DONE_WITH_NONEMPTY_STACK = true;
+    invariants = [State::inv_done_implies_empty_stack];
+    expect = invariant(State::inv_done_implies_empty_stack);
+}
+
+model bug_execute_truncated_call {
+    ..schema_and_tool_guards_bounded;
+    const BUG_EXECUTE_TRUNCATED_CALL = true;
+    invariants = [State::inv_truncated_call_never_executes];
+    expect = invariant(State::inv_truncated_call_never_executes);
+}
+
+model unbounded_schema_and_tool_guards_proof {
+    const BUG_BARE_FUNCTION_XML_LEAK = false;
+    const BUG_OBJECT_CLOSE_MISSING_REQUIRED = false;
+    const BUG_DONE_WITH_NONEMPTY_STACK = false;
+    const BUG_EXECUTE_TRUNCATED_CALL = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_state_domain,
+        State::inv_done_implies_empty_stack,
+        State::inv_object_requires_all_keys_before_close,
+        State::inv_no_bare_function_xml_leak,
+        State::inv_truncated_call_never_executes,
+    ];
+    deadlock = false;
+}

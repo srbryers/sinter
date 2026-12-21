@@ -1,15 +1,16 @@
 // Formal specification of Sinter's lossless speculative decoding lifecycle
-// (DFlash2 / MTP / PromptLookup draft -> verify -> accept -> KV/ring rollback
-//  in `src/speculate.rs`, `src/dflash2.rs`, `src/mtp.rs`, `src/server.rs`).
+// (DFlash2 / MTP `SpecPlan::{Abort, Linear, RootSplit, Depth1Split}` / `PromptLookup`
+//  draft -> verify -> accept -> KV/DeltaNet CoW rollback in
+//  `src/speculate.rs`, `src/dflash2.rs`, `src/mtp.rs`, `src/qwen4.rs`, `src/model.rs`, `src/server.rs`).
 //
-// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// Proves via bounded exhaustive exploration, temporal liveness, AND unbounded Z3 SMT induction:
 // 1. Accepted draft tokens never exceed drafted tokens (per-step and cumulative).
 // 2. After commit + rollback, GPU KV / DeltaNet / DFlash2 ring position equals
 //    exact `committed_pos` (never advancing past accepted + bonus token).
-// 3. `committed_pos` and `kv_pos` never exceed `MAX_SEQ`.
+// 3. `committed_pos` and `kv_pos` never exceed `MAX_SEQ` across linear AND tree `SpecPlan` modes.
 // 4. Active `JsonSchemaGuard` / `ToolCallGuard` draft prefix filtering prevents
 //    invalid tokens from entering verification.
-// 5. Four can-fail bug controls prove each defect violates its invariant immediately.
+// 5. Five can-fail bug controls prove each defect violates its invariant immediately.
 
 const MAX_DRAFT_K: Int;
 const MAX_SEQ: Int;
@@ -19,16 +20,19 @@ const BUG_ALLOW_ACCEPT_GT_DRAFT: Bool;
 const BUG_ALLOW_KV_POS_MISMATCH: Bool;
 const BUG_ALLOW_GUARD_BYPASS: Bool;
 const BUG_ALLOW_SEQ_OVERFLOW: Bool;
+const BUG_TREE_PLAN_EXCEEDS_SEQ: Bool;
 
 fn valid_config() -> Bool {
-    MAX_DRAFT_K >= 1
+    MAX_DRAFT_K >= 2
         && MAX_DRAFT_K <= 16
-        && MAX_SEQ >= 3
+        && MAX_SEQ >= 4
         && MAX_SEQ <= 1048576
 }
 
+// spec_plan (`SpecPlan`): 0 = Abort, 1 = Linear(k), 2 = RootSplit, 3 = Depth1Split
 struct State {
     phase: Int,            // 0 = Idle, 1 = Drafted, 2 = VerifiedPendingCommit
+    spec_plan: Int,        // 0 = Abort, 1 = Linear, 2 = RootSplit, 3 = Depth1Split
     committed_pos: Int,    // exact committed target token count
     kv_pos: Int,           // GPU KV / DeltaNet / DFlash2 ring cursor
     draft_k: Int,          // current round drafted width (0 when Idle)
@@ -42,6 +46,7 @@ impl State {
     action init() -> State {
         State {
             phase: 0,
+            spec_plan: 0,
             committed_pos: 0,
             kv_pos: 0,
             draft_k: 0,
@@ -59,6 +64,7 @@ impl State {
         State {
             ..self,
             phase: 1,
+            spec_plan: 1,
             draft_k: k,
             pending_accept: 0,
             guard_violations: if BUG_ALLOW_GUARD_BYPASS {
@@ -66,6 +72,20 @@ impl State {
             } else {
                 self.guard_violations
             },
+        }
+    }
+
+    // SpecPlan::RootSplit / Depth1Split (2-branch B=4 tree with max path length 2)
+    action propose_tree_plan(self) -> State {
+        require self.phase == 0;
+        require BUG_TREE_PLAN_EXCEEDS_SEQ || self.committed_pos + 3 <= MAX_SEQ;
+        let plan_kind = if self.committed_pos % 2 == 0 { 2 } else { 3 };
+        State {
+            ..self,
+            phase: 1,
+            spec_plan: plan_kind,
+            draft_k: 2,
+            pending_accept: 0,
         }
     }
 
@@ -112,6 +132,7 @@ impl State {
         State {
             ..self,
             phase: 0,
+            spec_plan: 0,
             committed_pos: next_committed,
             kv_pos: next_kv,
             draft_k: 0,
@@ -126,6 +147,7 @@ impl State {
         require BUG_ALLOW_SEQ_OVERFLOW || self.committed_pos < MAX_SEQ;
         State {
             ..self,
+            spec_plan: 0,
             committed_pos: self.committed_pos + 1,
             kv_pos: self.kv_pos + 1,
         }
@@ -134,6 +156,7 @@ impl State {
     action next(self) -> State {
         any {
             self.propose_draft(),
+            self.propose_tree_plan(),
             self.verify_accept_none(),
             self.verify_accept_partial(),
             self.verify_accept_all(),
@@ -143,7 +166,12 @@ impl State {
     }
 
     fn inv_phase_valid(self) -> Bool {
-        self.phase >= 0 && self.phase <= 2
+        self.phase >= 0
+            && self.phase <= 2
+            && self.spec_plan >= 0
+            && self.spec_plan <= 3
+            && (self.phase != 0 || self.spec_plan == 0)
+            && (self.phase == 0 || self.spec_plan >= 1)
     }
 
     fn inv_draft_bounds(self) -> Bool {
@@ -175,16 +203,21 @@ impl State {
     fn inv_guard_fidelity(self) -> Bool {
         self.guard_violations == 0
     }
+
+    fn always_can_commit_to_idle() -> Temporal {
+        always(possibly(|s: State| s.phase == 0))
+    }
 }
 
 // 1. Bounded exhaustive model
 model speculative_decode_bounded {
     const MAX_DRAFT_K = 2;
-    const MAX_SEQ = 4;
+    const MAX_SEQ = 5;
     const BUG_ALLOW_ACCEPT_GT_DRAFT = false;
     const BUG_ALLOW_KV_POS_MISMATCH = false;
     const BUG_ALLOW_GUARD_BYPASS = false;
     const BUG_ALLOW_SEQ_OVERFLOW = false;
+    const BUG_TREE_PLAN_EXCEEDS_SEQ = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -197,6 +230,11 @@ model speculative_decode_bounded {
         State::inv_guard_fidelity,
     ];
     deadlock = false;
+}
+
+model speculative_decode_liveness {
+    ..speculative_decode_bounded;
+    properties = [State::always_can_commit_to_idle];
 }
 
 // 2. Can-fail bug controls
@@ -228,12 +266,20 @@ model bug_seq_overflow {
     expect = invariant(State::inv_seq_bounded);
 }
 
+model bug_tree_plan_exceeds_seq {
+    ..speculative_decode_bounded;
+    const BUG_TREE_PLAN_EXCEEDS_SEQ = true;
+    invariants = [State::inv_draft_bounds];
+    expect = invariant(State::inv_draft_bounds);
+}
+
 // 3. Unbounded SMT induction proof
 model unbounded_speculative_decode_proof {
     const BUG_ALLOW_ACCEPT_GT_DRAFT = false;
     const BUG_ALLOW_KV_POS_MISMATCH = false;
     const BUG_ALLOW_GUARD_BYPASS = false;
     const BUG_ALLOW_SEQ_OVERFLOW = false;
+    const BUG_TREE_PLAN_EXCEEDS_SEQ = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];

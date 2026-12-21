@@ -118,6 +118,102 @@ fn try_cli_download(cli: &str, repo_id: &str) -> bool {
     matches!(status, Ok(s) if s.success())
 }
 
+/// Compute the sibling temporary `.part` path for an atomic download destination.
+fn atomic_part_path(dst: &Path) -> Result<PathBuf, String> {
+    let fname = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("Invalid download destination path `{}`", dst.display()))?;
+    let mut part = dst.to_path_buf();
+    part.set_file_name(format!("{fname}.part"));
+    Ok(part)
+}
+
+/// Remove a temporary `.part` file if present, logging any unexpected removal error.
+fn cleanup_part_file(part: &Path) {
+    if part.exists() {
+        if let Err(e) = std::fs::remove_file(part) {
+            eprintln!(
+                "[sinter] Warning: failed removing temporary download file {}: {e}",
+                part.display()
+            );
+        }
+    }
+}
+
+/// Atomically download a file into `dst` by writing to a sibling `<dst>.part`, verifying the
+/// fetcher succeeds AND produces a non-empty file, and atomically renaming `<dst>.part` -> `dst`.
+/// On any failure (fetcher error, non-empty check failure, or rename failure), `<dst>.part` is
+/// removed and `dst` is never created or corrupted.
+fn download_file_atomic<F>(dst: &Path, fetch_to_part: F) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    let part = atomic_part_path(dst)?;
+    if let Err(err) = fetch_to_part(&part) {
+        cleanup_part_file(&part);
+        return Err(err);
+    }
+    let meta = match std::fs::metadata(&part) {
+        Ok(m) => m,
+        Err(e) => {
+            cleanup_part_file(&part);
+            return Err(format!(
+                "Downloaded temp file {} is missing after transfer: {e}",
+                part.display()
+            ));
+        }
+    };
+    if meta.len() == 0 {
+        cleanup_part_file(&part);
+        return Err(format!(
+            "Downloaded file for {} was empty (0 bytes); refusing to finalize",
+            dst.display()
+        ));
+    }
+    if let Err(e) = std::fs::rename(&part, dst) {
+        cleanup_part_file(&part);
+        return Err(format!(
+            "Failed atomically finalizing {} -> {}: {e}",
+            part.display(),
+            dst.display()
+        ));
+    }
+    Ok(())
+}
+
+fn download_file_atomic_with_curl(
+    url: &str,
+    dst: &Path,
+    hf_tok: Option<&str>,
+) -> Result<(), String> {
+    download_file_atomic(dst, |part| {
+        let mut cmd = Command::new("curl");
+        cmd.args(["-fSL", "--progress-bar", "-o"]).arg(part);
+        if let Some(tok) = hf_tok {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                cmd.args(["-H", &format!("Authorization: Bearer {trimmed}")]);
+            }
+        }
+        cmd.arg(url);
+        let st = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("Failed to run curl for {url}: {e}"))?;
+        if !st.success() {
+            return Err(format!("Download failed for {url} (exit {st})"));
+        }
+        Ok(())
+    })
+}
+
 /// Download a Hugging Face repo into the standard HF Hub cache (`$HF_HOME/hub` or `~/.cache/huggingface/hub`).
 /// Uses `hf` / `huggingface-cli` when installed, or falls back to macOS built-in `curl` with resumable transfers.
 pub fn ensure_hf_repo(repo_id: &str) -> Result<PathBuf, String> {
@@ -199,21 +295,12 @@ pub fn ensure_hf_repo(repo_id: &str) -> Result<PathBuf, String> {
     let total = files.len();
     for (idx, fname) in files.iter().enumerate() {
         let dst = snap_dir.join(fname);
+        if dst.is_file() && std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false) {
+            continue;
+        }
         let url = format!("https://huggingface.co/{repo_id}/resolve/{sha}/{fname}");
         eprintln!("[sinter] ({}/{}) Downloading {fname} ...", idx + 1, total);
-        let mut cmd = Command::new("curl");
-        cmd.args(["-fL", "-C", "-", "--progress-bar", "-o"]);
-        cmd.arg(&dst);
-        if let Some(ref tok) = hf_tok {
-            cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
-        }
-        cmd.arg(&url);
-        let st = cmd
-            .status()
-            .map_err(|e| format!("Failed to run curl for {fname}: {e}"))?;
-        if !st.success() {
-            return Err(format!("Download failed for {url} (exit {st})"));
-        }
+        download_file_atomic_with_curl(&url, &dst, hf_tok.as_deref())?;
     }
 
     std::fs::write(refs_dir.join("main"), sha)
@@ -246,29 +333,13 @@ pub fn ensure_hf_gguf(repo_id: &str, filename: &str) -> Result<PathBuf, String> 
     if dst.is_file() && std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0) > 1024 {
         return Ok(dst);
     }
-    let tmp = snap_dir.join(format!("{safe_name}.part"));
     let url = format!("https://huggingface.co/{repo_id}/resolve/main/{filename}");
     eprintln!("[sinter] Downloading GGUF {repo_id}:{filename} -> {} ...", dst.display());
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fSL", "-C", "-", "--progress-bar", "-o"])
-        .arg(&tmp)
-        .arg(&url);
-    if let Ok(tok) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN")) {
-        if !tok.trim().is_empty() {
-            cmd.args(["-H", &format!("Authorization: Bearer {}", tok.trim())]);
-        }
-    }
-    let status = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| format!("Failed running curl for {url}: {e}"))?;
-    if !status.success() {
-        return Err(format!("Failed downloading {url} (curl exit {status})"));
-    }
-    std::fs::rename(&tmp, &dst)
-        .map_err(|e| format!("Failed finalizing {}: {e}", dst.display()))?;
+    let hf_tok = std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    download_file_atomic_with_curl(&url, &dst, hf_tok.as_deref())?;
     Ok(dst)
 }
 
@@ -1290,5 +1361,59 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA *./sinter-v0.29
         assert_eq!(hdr["t.scales"]["dtype"], "BF16");
         let payload_len = raw.len() - 8 - hlen;
         assert_eq!(payload_len, hdr["t.weight"]["data_offsets"][1].as_u64().unwrap() as usize);
+    }
+
+    #[test]
+    fn atomic_part_download_leaves_no_corrupt_final_file_on_failure_or_empty_payload() {
+        let base = std::env::temp_dir().join(format!(
+            "sinter-atomic-dl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Failed mid-transfer download writes partial garbage to .part then returns Err:
+        //    must clean up .part and NEVER create final .safetensors file.
+        let fail_dst = base.join("model-00001-of-00002.safetensors");
+        let fail_part = atomic_part_path(&fail_dst).unwrap();
+        let err = download_file_atomic(&fail_dst, |part| {
+            assert_eq!(part, fail_part.as_path());
+            std::fs::write(part, b"truncated-corrupt-bytes").unwrap();
+            Err("simulated curl exit 18".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated curl exit 18"));
+        assert!(!fail_dst.exists(), "failed download must not leave corrupt final file");
+        assert!(!fail_part.exists(), "failed download must remove .part file");
+
+        // 2. Zero-byte payload (exit 0 with empty file) must be rejected and cleaned up.
+        let empty_dst = base.join("empty.safetensors");
+        let empty_part = atomic_part_path(&empty_dst).unwrap();
+        let err = download_file_atomic(&empty_dst, |part| {
+            std::fs::write(part, b"").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("empty"));
+        assert!(!empty_dst.exists(), "empty download must not finalize");
+        assert!(!empty_part.exists(), "empty .part must be removed");
+
+        // 3. Successful non-empty transfer atomically renames .part -> final destination.
+        let ok_dst = base.join("nested").join("weights.safetensors");
+        let ok_part = atomic_part_path(&ok_dst).unwrap();
+        download_file_atomic(&ok_dst, |part| {
+            assert_eq!(part, ok_part.as_path());
+            assert!(!ok_dst.exists(), "final path must not exist before atomic rename");
+            std::fs::write(part, b"valid-safetensors-payload").unwrap();
+            Ok(())
+        })
+        .expect("successful atomic download");
+        assert!(!ok_part.exists(), ".part should be moved away on success");
+        assert_eq!(std::fs::read(&ok_dst).unwrap(), b"valid-safetensors-payload");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

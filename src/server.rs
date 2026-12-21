@@ -31,9 +31,10 @@ use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
 use crate::nemochonk::{NemoChonkEngine, NEMOCHONK_MAX_BATCH_SLOTS, NEMOCHONK_MAX_SPEC_B};
 use crate::nemotron_h::{NemotronHEngine, NEMOTRON_H_MAX_BATCH_SLOTS, NEMOTRON_H_MAX_SPEC_B};
 use crate::output_contract::{
-    chat_stream_final_chunk, chat_stream_usage_chunk, chat_usage_json, openai_error_body,
-    openai_error_for_status, openai_error_response, responses_sse_error_payload,
-    CompletionTimings, StreamOptions,
+    chat_stream_final_chunk, chat_stream_usage_chunk, chat_usage_json, extract_tool_param_types,
+    openai_error_body, openai_error_for_status, openai_error_response, resolve_tool_finish_reason,
+    responses_sse_error_payload, CompletionTimings, ParsedToolCall, ResponsesSseTranslator,
+    SinterJson, StreamOptions, ToolCallStreamParser,
 };
 use crate::qwen4::{Qwen4Engine, Qwen4LoopOptions, QWEN4_MAX_BATCH_SLOTS, QWEN4_MAX_SPEC_B};
 use crate::sampler::{Sampler, SamplingParams};
@@ -635,6 +636,8 @@ fn match_registered_model_idx(models: &[RegisteredModel], req_model: Option<&str
     0
 }
 
+const ACTIVE_MODEL_NONE: usize = usize::MAX;
+
 struct StatusMetrics {
     initializing: AtomicBool,
     load_failed: AtomicBool,
@@ -652,6 +655,147 @@ struct StatusMetrics {
     idle_unload_override_secs: AtomicU64,
     residency_pinned: AtomicBool,
     active_model_idx: AtomicUsize,
+}
+
+impl StatusMetrics {
+    fn active_model_idx_opt(&self) -> Option<usize> {
+        if !self.loaded.load(Ordering::Relaxed) {
+            return None;
+        }
+        let idx = self.active_model_idx.load(Ordering::Relaxed);
+        if idx == ACTIVE_MODEL_NONE {
+            None
+        } else {
+            Some(idx)
+        }
+    }
+}
+
+/// Canonical `LoadModel` transition helper shared between the GPU worker loop and unit tests.
+/// Ensures rollback safety: if loading the target model fails after unloading the previous model,
+/// `loaded_model_idx`, `active_model_idx`, `loaded`, and `residency_pinned` remain strictly
+/// consistent (`None` / `false`), never pointing to a nonexistent or unloaded model.
+#[allow(clippy::too_many_arguments)]
+fn execute_load_model_cmd<E, U, L>(
+    eng_slot: &mut Option<E>,
+    loaded_model_idx: &mut Option<usize>,
+    target_idx: usize,
+    pin_hot: Option<bool>,
+    idle_override: Option<u64>,
+    metrics: &StatusMetrics,
+    mut unload_fn: U,
+    mut load_fn: L,
+) -> Result<(bool, u64), String>
+where
+    U: FnMut(&mut Option<E>, &mut Option<usize>),
+    L: FnMut(&mut Option<E>, usize) -> Result<(), String>,
+{
+    if let Some(secs) = idle_override {
+        metrics
+            .idle_unload_override_secs
+            .store(secs, Ordering::Relaxed);
+    }
+    let already_loaded = eng_slot.is_some() && *loaded_model_idx == Some(target_idx);
+    let t0 = Instant::now();
+    if already_loaded {
+        if let Some(pin) = pin_hot {
+            metrics.residency_pinned.store(pin, Ordering::Relaxed);
+        }
+        return Ok((true, 0u64));
+    }
+    if eng_slot.is_some() || loaded_model_idx.is_some() {
+        unload_fn(eng_slot, loaded_model_idx);
+    }
+    *loaded_model_idx = None;
+    metrics.loaded.store(false, Ordering::Relaxed);
+    metrics
+        .active_model_idx
+        .store(ACTIVE_MODEL_NONE, Ordering::Relaxed);
+    metrics.residency_pinned.store(false, Ordering::Relaxed);
+
+    match load_fn(eng_slot, target_idx) {
+        Ok(()) => {
+            *loaded_model_idx = Some(target_idx);
+            metrics
+                .active_model_idx
+                .store(target_idx, Ordering::Relaxed);
+            metrics.loaded.store(true, Ordering::Relaxed);
+            metrics.load_failed.store(false, Ordering::Release);
+            if let Some(pin) = pin_hot {
+                metrics.residency_pinned.store(pin, Ordering::Relaxed);
+            }
+            Ok((false, t0.elapsed().as_millis() as u64))
+        }
+        Err(e) => {
+            *eng_slot = None;
+            *loaded_model_idx = None;
+            metrics
+                .active_model_idx
+                .store(ACTIVE_MODEL_NONE, Ordering::Relaxed);
+            metrics.loaded.store(false, Ordering::Relaxed);
+            metrics.residency_pinned.store(false, Ordering::Relaxed);
+            Err(e)
+        }
+    }
+}
+
+/// Canonical `HoldGpu` handoff transition helper shared between the GPU worker loop and unit tests.
+/// Clears `loaded_model_idx`, `active_model_idx`, `loaded`, and `residency_pinned` before notifying
+/// the media caller, waits for GPU release (after media weights are unloaded), and cleanly restores
+/// a hot-pinned model (or stays cleanly unloaded/unpinned if restore fails or model was not pinned).
+fn execute_hold_gpu_cmd<E, U, N, W, L>(
+    eng_slot: &mut Option<E>,
+    loaded_model_idx: &mut Option<usize>,
+    metrics: &StatusMetrics,
+    mut unload_fn: U,
+    notify_unloaded_fn: N,
+    wait_release_fn: W,
+    mut reload_fn: L,
+) where
+    U: FnMut(&mut Option<E>, &mut Option<usize>),
+    N: FnOnce(),
+    W: FnOnce(),
+    L: FnMut(&mut Option<E>, usize) -> Result<(), String>,
+{
+    let prev_idx = *loaded_model_idx;
+    let was_pinned = metrics.loaded.load(Ordering::Relaxed)
+        && metrics.residency_pinned.load(Ordering::Relaxed);
+
+    unload_fn(eng_slot, loaded_model_idx);
+    *loaded_model_idx = None;
+    metrics
+        .active_model_idx
+        .store(ACTIVE_MODEL_NONE, Ordering::Relaxed);
+    metrics.loaded.store(false, Ordering::Relaxed);
+    metrics.residency_pinned.store(false, Ordering::Relaxed);
+
+    notify_unloaded_fn();
+    wait_release_fn();
+
+    if was_pinned {
+        if let Some(idx) = prev_idx {
+            match reload_fn(eng_slot, idx) {
+                Ok(()) => {
+                    *loaded_model_idx = Some(idx);
+                    metrics.active_model_idx.store(idx, Ordering::Relaxed);
+                    metrics.loaded.store(true, Ordering::Relaxed);
+                    metrics.residency_pinned.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[sinter/media] Failed restoring hot-pinned model idx={idx} after GPU handoff: {e}"
+                    );
+                    *eng_slot = None;
+                    *loaded_model_idx = None;
+                    metrics
+                        .active_model_idx
+                        .store(ACTIVE_MODEL_NONE, Ordering::Relaxed);
+                    metrics.loaded.store(false, Ordering::Relaxed);
+                    metrics.residency_pinned.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -699,8 +843,8 @@ impl AppState {
         let guard = self.models.read().unwrap_or_else(|e| e.into_inner());
         let idx = self
             .metrics
-            .active_model_idx
-            .load(Ordering::Relaxed)
+            .active_model_idx_opt()
+            .unwrap_or(0)
             .min(guard.len().saturating_sub(1));
         guard[idx].clone()
     }
@@ -3354,7 +3498,7 @@ fn spawn_gpu_worker(
         .name("sinter-gpu-worker".into())
         .spawn(move || {
             let mut engine: Option<SinterEngine> = None;
-            let mut loaded_model_idx: usize = 0;
+            let mut loaded_model_idx: Option<usize> = None;
             let mut prefix_cache: VecDeque<(Arc<StateSnapshot>, bool)> =
                 VecDeque::with_capacity(PREFIX_CACHE_SLOTS + SYS_PREFIX_CACHE_SLOTS);
             let disk_cache = cfg
@@ -3608,10 +3752,11 @@ fn spawn_gpu_worker(
             };
 
             let unload_model = |eng_slot: &mut Option<SinterEngine>,
+                                loaded_idx: &mut Option<usize>,
                                 cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
                                 bank: &mut SessionNgramBank,
                                 metrics: &StatusMetrics| {
-                if eng_slot.is_some() || !cache.is_empty() {
+                if eng_slot.is_some() || !cache.is_empty() || loaded_idx.is_some() {
                     let before = current_phys_footprint_bytes();
                     objc2::rc::autoreleasepool(|_| {
                         *eng_slot = None;
@@ -3633,7 +3778,12 @@ fn spawn_gpu_worker(
                     unsafe {
                         let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
                     }
+                    *loaded_idx = None;
                     metrics.loaded.store(false, Ordering::Relaxed);
+                    metrics
+                        .active_model_idx
+                        .store(ACTIVE_MODEL_NONE, Ordering::Relaxed);
+                    metrics.residency_pinned.store(false, Ordering::Relaxed);
                     metrics.vision_loaded.store(false, Ordering::Relaxed);
                     metrics.weight_bytes.store(0, Ordering::Relaxed);
                     metrics.prefix_cache_entries.store(0, Ordering::Relaxed);
@@ -3671,9 +3821,20 @@ fn spawn_gpu_worker(
             };
 
             if !cfg.lazy_load {
-                if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
-                    eprintln!("[sinter] Initial model load failed: {e}");
-                    metrics.load_failed.store(true, Ordering::Release);
+                match load_model(&mut engine, 0, &metrics) {
+                    Ok(()) => {
+                        loaded_model_idx = Some(0);
+                    }
+                    Err(e) => {
+                        eprintln!("[sinter] Initial model load failed: {e}");
+                        loaded_model_idx = None;
+                        metrics
+                            .active_model_idx
+                            .store(ACTIVE_MODEL_NONE, Ordering::Relaxed);
+                        metrics.loaded.store(false, Ordering::Relaxed);
+                        metrics.residency_pinned.store(false, Ordering::Relaxed);
+                        metrics.load_failed.store(true, Ordering::Release);
+                    }
                 }
                 metrics.initializing.store(false, Ordering::Release);
             } else {
@@ -3689,32 +3850,37 @@ fn spawn_gpu_worker(
                     && pending_embeds.is_empty()
                 {
                     if !pending_unloads.is_empty() {
-                        metrics.residency_pinned.store(false, Ordering::Relaxed);
-                        unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                        unload_model(
+                            &mut engine,
+                            &mut loaded_model_idx,
+                            &mut prefix_cache,
+                            &mut session_bank,
+                            &metrics,
+                        );
                         let rss = current_phys_footprint_bytes();
                         for reply in pending_unloads.drain(..) {
                             deliver_reply(reply, rss, "control");
                         }
                     }
                     if let Some((target_idx, pin_hot, idle_override, reply)) = pending_loads.pop_front() {
-                        if let Some(secs) = idle_override {
-                            metrics.idle_unload_override_secs.store(secs, Ordering::Relaxed);
-                        }
-                        if let Some(pin) = pin_hot {
-                            metrics.residency_pinned.store(pin, Ordering::Relaxed);
-                        }
-                        let already_loaded = engine.is_some() && loaded_model_idx == target_idx;
-                        let t0 = Instant::now();
-                        let res = if already_loaded {
-                            Ok((true, 0u64))
-                        } else {
-                            if engine.is_some() {
-                                unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                            }
-                            loaded_model_idx = target_idx;
-                            load_model(&mut engine, loaded_model_idx, &metrics)
-                                .map(|()| (false, t0.elapsed().as_millis() as u64))
-                        };
+                        let res = execute_load_model_cmd(
+                            &mut engine,
+                            &mut loaded_model_idx,
+                            target_idx,
+                            pin_hot,
+                            idle_override,
+                            &metrics,
+                            |eng_slot, lidx| {
+                                unload_model(
+                                    eng_slot,
+                                    lidx,
+                                    &mut prefix_cache,
+                                    &mut session_bank,
+                                    &metrics,
+                                );
+                            },
+                            |eng_slot, idx| load_model(eng_slot, idx, &metrics),
+                        );
                         last_active = Instant::now();
                         metrics
                             .last_activity_epoch_ms
@@ -3723,23 +3889,52 @@ fn spawn_gpu_worker(
                         continue;
                     }
                     if let Some((unloaded_tx, release_rx)) = pending_gpu_holds.pop_front() {
-                        unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                        let rss = current_phys_footprint_bytes();
-                        deliver_reply(unloaded_tx, rss, "media_handoff");
-                        if release_rx.blocking_recv().is_err() {
-                            // Media handler dropped guard (completed or aborted); resume worker.
-                        }
+                        execute_hold_gpu_cmd(
+                            &mut engine,
+                            &mut loaded_model_idx,
+                            &metrics,
+                            |eng_slot, lidx| {
+                                unload_model(
+                                    eng_slot,
+                                    lidx,
+                                    &mut prefix_cache,
+                                    &mut session_bank,
+                                    &metrics,
+                                );
+                            },
+                            || {
+                                let rss = current_phys_footprint_bytes();
+                                deliver_reply(unloaded_tx, rss, "media_handoff");
+                            },
+                            || {
+                                if release_rx.blocking_recv().is_err() {
+                                    // Media handler dropped guard (completed or aborted); resume worker.
+                                }
+                            },
+                            |eng_slot, idx| load_model(eng_slot, idx, &metrics),
+                        );
                         continue;
                     }
                     if !pending_warmups.is_empty() {
-                        let already_loaded = engine.is_some();
-                        let t0 = Instant::now();
-                        let res = if already_loaded {
-                            Ok((true, 0u64))
-                        } else {
-                            load_model(&mut engine, loaded_model_idx, &metrics)
-                                .map(|()| (false, t0.elapsed().as_millis() as u64))
-                        };
+                        let target = loaded_model_idx.unwrap_or(0);
+                        let res = execute_load_model_cmd(
+                            &mut engine,
+                            &mut loaded_model_idx,
+                            target,
+                            None,
+                            None,
+                            &metrics,
+                            |eng_slot, lidx| {
+                                unload_model(
+                                    eng_slot,
+                                    lidx,
+                                    &mut prefix_cache,
+                                    &mut session_bank,
+                                    &metrics,
+                                );
+                            },
+                            |eng_slot, idx| load_model(eng_slot, idx, &metrics),
+                        );
                         last_active = Instant::now();
                         metrics
                             .last_activity_epoch_ms
@@ -3749,14 +3944,25 @@ fn spawn_gpu_worker(
                         }
                     }
                     if rx_disconnected {
-                        unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                        unload_model(
+                            &mut engine,
+                            &mut loaded_model_idx,
+                            &mut prefix_cache,
+                            &mut session_bank,
+                            &metrics,
+                        );
                         break;
                     }
                     let poll = Duration::from_secs(2);
                     match rx.recv_timeout(poll) {
                         Ok(WorkerCmd::Unload(reply)) => {
-                            metrics.residency_pinned.store(false, Ordering::Relaxed);
-                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                            unload_model(
+                                &mut engine,
+                                &mut loaded_model_idx,
+                                &mut prefix_cache,
+                                &mut session_bank,
+                                &metrics,
+                            );
                             deliver_reply(reply, current_phys_footprint_bytes(), "control");
                             continue;
                         }
@@ -3766,24 +3972,24 @@ fn spawn_gpu_worker(
                             idle_unload_secs,
                             reply_tx,
                         }) => {
-                            if let Some(secs) = idle_unload_secs {
-                                metrics.idle_unload_override_secs.store(secs, Ordering::Relaxed);
-                            }
-                            if let Some(pin) = pin_hot {
-                                metrics.residency_pinned.store(pin, Ordering::Relaxed);
-                            }
-                            let already_loaded = engine.is_some() && loaded_model_idx == model_idx;
-                            let t0 = Instant::now();
-                            let res = if already_loaded {
-                                Ok((true, 0u64))
-                            } else {
-                                if engine.is_some() {
-                                    unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                                }
-                                loaded_model_idx = model_idx;
-                                load_model(&mut engine, loaded_model_idx, &metrics)
-                                    .map(|()| (false, t0.elapsed().as_millis() as u64))
-                            };
+                            let res = execute_load_model_cmd(
+                                &mut engine,
+                                &mut loaded_model_idx,
+                                model_idx,
+                                pin_hot,
+                                idle_unload_secs,
+                                &metrics,
+                                |eng_slot, lidx| {
+                                    unload_model(
+                                        eng_slot,
+                                        lidx,
+                                        &mut prefix_cache,
+                                        &mut session_bank,
+                                        &metrics,
+                                    );
+                                },
+                                |eng_slot, idx| load_model(eng_slot, idx, &metrics),
+                            );
                             last_active = Instant::now();
                             metrics
                                 .last_activity_epoch_ms
@@ -3792,22 +3998,55 @@ fn spawn_gpu_worker(
                             continue;
                         }
                         Ok(WorkerCmd::HoldGpu { unloaded, release }) => {
-                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                            deliver_reply(unloaded, current_phys_footprint_bytes(), "media_handoff");
-                            if release.blocking_recv().is_err() {
-                                // Media handler dropped guard; resume worker.
-                            }
+                            execute_hold_gpu_cmd(
+                                &mut engine,
+                                &mut loaded_model_idx,
+                                &metrics,
+                                |eng_slot, lidx| {
+                                    unload_model(
+                                        eng_slot,
+                                        lidx,
+                                        &mut prefix_cache,
+                                        &mut session_bank,
+                                        &metrics,
+                                    );
+                                },
+                                || {
+                                    deliver_reply(
+                                        unloaded,
+                                        current_phys_footprint_bytes(),
+                                        "media_handoff",
+                                    );
+                                },
+                                || {
+                                    if release.blocking_recv().is_err() {
+                                        // Media handler dropped guard; resume worker.
+                                    }
+                                },
+                                |eng_slot, idx| load_model(eng_slot, idx, &metrics),
+                            );
                             continue;
                         }
                         Ok(WorkerCmd::Warmup(reply)) => {
-                            let already_loaded = engine.is_some();
-                            let t0 = Instant::now();
-                            let res = if already_loaded {
-                                Ok((true, 0u64))
-                            } else {
-                                load_model(&mut engine, loaded_model_idx, &metrics)
-                                    .map(|()| (false, t0.elapsed().as_millis() as u64))
-                            };
+                            let target = loaded_model_idx.unwrap_or(0);
+                            let res = execute_load_model_cmd(
+                                &mut engine,
+                                &mut loaded_model_idx,
+                                target,
+                                None,
+                                None,
+                                &metrics,
+                                |eng_slot, lidx| {
+                                    unload_model(
+                                        eng_slot,
+                                        lidx,
+                                        &mut prefix_cache,
+                                        &mut session_bank,
+                                        &metrics,
+                                    );
+                                },
+                                |eng_slot, idx| load_model(eng_slot, idx, &metrics),
+                            );
                             last_active = Instant::now();
                             metrics
                                 .last_activity_epoch_ms
@@ -3845,12 +4084,24 @@ fn spawn_gpu_worker(
                                     last_active.elapsed().as_secs(),
                                     effective_idle
                                 );
-                                unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                                unload_model(
+                                    &mut engine,
+                                    &mut loaded_model_idx,
+                                    &mut prefix_cache,
+                                    &mut session_bank,
+                                    &metrics,
+                                );
                             }
                             continue;
                         }
                         Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
+                            unload_model(
+                                &mut engine,
+                                &mut loaded_model_idx,
+                                &mut prefix_cache,
+                                &mut session_bank,
+                                &metrics,
+                            );
                             break;
                         }
                     }
@@ -3919,14 +4170,16 @@ fn spawn_gpu_worker(
                         let Some(sjob) = pending_scores.pop_front() else {
                             break;
                         };
-                        if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
+                        let score_idx = loaded_model_idx.unwrap_or(0);
+                        if let Err(e) = load_model(&mut engine, score_idx, &metrics) {
                             deliver_reply(sjob.reply_tx, Err(e), "score");
                             continue;
                         }
+                        loaded_model_idx = Some(score_idx);
                         let eng = engine.as_mut().unwrap();
                         let score_tok = {
                             let guard = models.read().unwrap_or_else(|e| e.into_inner());
-                            guard[loaded_model_idx].tokenizer.clone()
+                            guard[score_idx].tokenizer.clone()
                         };
                         let res = execute_metal_score_job(
                             slot_id,
@@ -3948,10 +4201,12 @@ fn spawn_gpu_worker(
                         let Some(ejob) = pending_embeds.pop_front() else {
                             break;
                         };
-                        if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
+                        let embed_idx = loaded_model_idx.unwrap_or(0);
+                        if let Err(e) = load_model(&mut engine, embed_idx, &metrics) {
                             deliver_reply(ejob.reply_tx, Err(e), "embed");
                             continue;
                         }
+                        loaded_model_idx = Some(embed_idx);
                         let eng = engine.as_mut().unwrap();
                         let res = match eng {
                             SinterEngine::Dense(de) => de.embed_tokens_batch(&ejob.inputs),
@@ -3966,9 +4221,10 @@ fn spawn_gpu_worker(
                     // Admit waiting requests up to `max_batch` (multimodal image requests run solo on slot 0,
                     // and requests targeting a different registered model wait for active slots to drain before hot-swapping).
                     while active.len() + prefilling.len() < max_batch {
+                        let cur_idx = loaded_model_idx.unwrap_or(0);
                         let cur_max_batch = {
                             let guard = models.read().unwrap_or_else(|e| e.into_inner());
-                            guard[loaded_model_idx].max_batch.min(max_batch)
+                            guard[cur_idx].max_batch.min(max_batch)
                         };
                         if active.len() + prefilling.len() >= cur_max_batch {
                             break;
@@ -3979,7 +4235,7 @@ fn spawn_gpu_worker(
                             break;
                         }
                         if (!active.is_empty() || !prefilling.is_empty())
-                            && pending_jobs.front().is_some_and(|j| !j.images.is_empty() || j.model_idx != loaded_model_idx)
+                            && pending_jobs.front().is_some_and(|j| !j.images.is_empty() || loaded_model_idx != Some(j.model_idx))
                         {
                             break;
                         }
@@ -3989,25 +4245,37 @@ fn spawn_gpu_worker(
                         if job.event_tx.is_closed() {
                             continue;
                         }
-                        if job.model_idx != loaded_model_idx {
-                            {
+                        if loaded_model_idx != Some(job.model_idx) {
+                            if let Some(prev_idx) = loaded_model_idx {
                                 let guard = models.read().unwrap_or_else(|e| e.into_inner());
                                 eprintln!(
                                     "[sinter] Switching active model: {} -> {}",
-                                    guard[loaded_model_idx].model_id,
+                                    guard[prev_idx].model_id,
                                     guard[job.model_idx].model_id
                                 );
                             }
-                            unload_model(&mut engine, &mut prefix_cache, &mut session_bank, &metrics);
-                            loaded_model_idx = job.model_idx;
+                            unload_model(
+                                &mut engine,
+                                &mut loaded_model_idx,
+                                &mut prefix_cache,
+                                &mut session_bank,
+                                &metrics,
+                            );
                         }
-                        if let Err(e) = load_model(&mut engine, loaded_model_idx, &metrics) {
+                        if let Err(e) = load_model(&mut engine, job.model_idx, &metrics) {
+                            loaded_model_idx = None;
+                            metrics
+                                .active_model_idx
+                                .store(ACTIVE_MODEL_NONE, Ordering::Relaxed);
+                            metrics.loaded.store(false, Ordering::Relaxed);
+                            metrics.residency_pinned.store(false, Ordering::Relaxed);
                             emit_gen_event(&job.event_tx, GenEvent::Error(e));
                             continue;
                         }
+                        loaded_model_idx = Some(job.model_idx);
                         let active_reg = {
                             let guard = models.read().unwrap_or_else(|e| e.into_inner());
-                            guard[loaded_model_idx].clone()
+                            guard[job.model_idx].clone()
                         };
                         let slot_cap = active_reg.max_batch.min(max_batch);
                         let Some(slot_id) = pick_free_slot(&active, &prefilling, slot_cap) else {
@@ -4093,9 +4361,10 @@ fn spawn_gpu_worker(
                     }
 
                     let eng = engine.as_mut().unwrap();
+                    let active_tok_idx = loaded_model_idx.unwrap_or(0);
                     let tokenizer_arc = {
                         let guard = models.read().unwrap_or_else(|e| e.into_inner());
-                        guard[loaded_model_idx].tokenizer.clone()
+                        guard[active_tok_idx].tokenizer.clone()
                     };
                     let tokenizer = &tokenizer_arc;
                     let eos_ids = eng.eos_token_ids().to_vec();
@@ -4740,16 +5009,16 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
         let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
         guard.clone()
     };
-    let active_idx = st.metrics.active_model_idx.load(Ordering::Relaxed);
+    let active_idx = st.metrics.active_model_idx_opt();
     if let Some(sinter_obj) = body.pointer_mut("/data/0/sinter").and_then(Value::as_object_mut) {
-        sinter_obj.insert("loaded".to_string(), Value::Bool(loaded && active_idx == 0));
-        sinter_obj.insert("residency".to_string(), json!(if loaded && active_idx == 0 { st.current_residency() } else { "cold" }));
-        sinter_obj.insert("pinned".to_string(), Value::Bool(loaded && active_idx == 0 && st.metrics.residency_pinned.load(Ordering::Relaxed)));
+        sinter_obj.insert("loaded".to_string(), Value::Bool(loaded && active_idx == Some(0)));
+        sinter_obj.insert("residency".to_string(), json!(if loaded && active_idx == Some(0) { st.current_residency() } else { "cold" }));
+        sinter_obj.insert("pinned".to_string(), Value::Bool(loaded && active_idx == Some(0) && st.metrics.residency_pinned.load(Ordering::Relaxed)));
     }
     if registered_snapshot.len() > 1 {
         if let Some(arr) = body.get_mut("data").and_then(Value::as_array_mut) {
             for m in registered_snapshot.iter().skip(1) {
-                let m_loaded = loaded && active_idx == m.idx;
+                let m_loaded = loaded && active_idx == Some(m.idx);
                 let m_pinned = m_loaded && st.metrics.residency_pinned.load(Ordering::Relaxed);
                 let m_effort_caps = crate::config::model_effort_capabilities_with_budget(
                     m.thinking_default,
@@ -4792,12 +5061,11 @@ struct ModelResidencyRequest {
 
 fn build_catalog_overlay(st: &AppState) -> crate::catalog::ActiveResidencyOverlay {
     let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
-    let active_idx = st
+    let active_model_id = st
         .metrics
-        .active_model_idx
-        .load(Ordering::Relaxed)
-        .min(guard.len().saturating_sub(1));
-    let active_model_id = guard.get(active_idx).map(|m| m.model_id.clone());
+        .active_model_idx_opt()
+        .and_then(|i| guard.get(i))
+        .map(|m| m.model_id.clone());
     let mut registered_ids = std::collections::HashSet::new();
     let mut registered_dirs = std::collections::HashMap::new();
     for m in guard.iter() {
@@ -5189,7 +5457,7 @@ async fn resolve_and_load_catalog_model(
 
 async fn handle_models_load(
     State(st): State<AppState>,
-    Json(req): Json<ModelLoadRequest>,
+    SinterJson(req): SinterJson<ModelLoadRequest>,
 ) -> Response {
     let residency_lower = req
         .residency
@@ -5210,7 +5478,7 @@ async fn handle_models_load(
 
 async fn handle_models_residency(
     State(st): State<AppState>,
-    Json(req): Json<ModelResidencyRequest>,
+    SinterJson(req): SinterJson<ModelResidencyRequest>,
 ) -> Response {
     let mode = req.residency.trim().to_ascii_lowercase();
     match mode.as_str() {
@@ -5410,9 +5678,92 @@ async fn acquire_gpu_handoff(st: &AppState) -> Result<(GpuHoldGuard, u64), Respo
     }
 }
 
+const IMAGE_CORESIDE_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB KV/activation/OS safety margin
+
+fn estimate_image_model_gpu_bytes(model: Option<&str>, recipe: Option<&str>) -> u64 {
+    let hint = model
+        .or(recipe)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if hint.contains("klein") || hint.contains("flux") || hint.contains("sd15") {
+        12 * 1024 * 1024 * 1024
+    } else {
+        // Conservative estimate covering Qwen-Image 2.1 (~16 GiB) / SDXL / unknown diffusion weights.
+        16 * 1024 * 1024 * 1024
+    }
+}
+
+/// Decide whether still-image generation can safely co-reside alongside Sinter's loaded LLM
+/// without triggering a GPU handoff. Requires >= 64 GiB unified RAM AND that
+/// `active_llm_bytes + estimated_image_bytes + safety_headroom <= working_set_bytes`.
+fn can_coreside_image_generation(
+    phys_ram_gb: u64,
+    working_set_bytes: u64,
+    active_llm_bytes: u64,
+    estimated_image_bytes: u64,
+) -> bool {
+    if phys_ram_gb < 64 || working_set_bytes == 0 {
+        return false;
+    }
+    let needed = active_llm_bytes
+        .saturating_add(estimated_image_bytes)
+        .saturating_add(IMAGE_CORESIDE_HEADROOM_BYTES);
+    needed <= working_set_bytes
+}
+
+/// Run a GPU-held media job inside a cancellation-safe background task that owns both the
+/// serialized `media_lock` and `GpuHoldGuard`. If the HTTP client disconnects (Axum drops this
+/// future mid-poll), the background task receives cancellation, ALWAYS executes `unload().await`
+/// (`unload_media_models`) to completion, and ONLY THEN drops `GpuHoldGuard` (releasing Sinter's
+/// GPU worker) and `media_lock` — preventing unified-RAM OOM from premature LLM reload.
+async fn run_cancel_safe_gpu_held_job<T, J, JFut, U, UFut>(
+    media_lock: tokio::sync::OwnedMutexGuard<()>,
+    hold_guard: GpuHoldGuard,
+    job: J,
+    unload: U,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    J: FnOnce() -> JFut + Send + 'static,
+    JFut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    U: FnOnce() -> UFut + Send + 'static,
+    UFut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let (res_tx, res_rx) = oneshot::channel::<Result<T, String>>();
+    tokio::spawn(async move {
+        let _media_lock = media_lock;
+        let _hold_guard = hold_guard;
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_rx => {
+                eprintln!("[sinter/media] Media request cancelled mid-flight; unloading media weights before releasing GPU");
+                None
+            }
+            res = job() => Some(res),
+        };
+        // Unconditionally release heavy media weights BEFORE dropping `_hold_guard`
+        // (which wakes Sinter's GPU worker) and `_media_lock`.
+        unload().await;
+        drop(_hold_guard);
+        drop(_media_lock);
+        if let Some(res) = outcome {
+            if res_tx.send(res).is_err() {
+                eprintln!("[sinter/media] HTTP client disconnected before receiving media response");
+            }
+        }
+    });
+    let _cancel_on_drop = cancel_tx;
+    match res_rx.await {
+        Ok(res) => res,
+        Err(_) => Err("Media generation task terminated unexpectedly".to_string()),
+    }
+}
+
 async fn handle_images_generations(
     State(st): State<AppState>,
-    Json(req): Json<crate::media::ImageGenRequest>,
+    SinterJson(req): SinterJson<crate::media::ImageGenRequest>,
 ) -> Response {
     let Some(ref media_cfg) = st.media_backend else {
         return openai_error_response(
@@ -5423,15 +5774,29 @@ async fn handle_images_generations(
         );
     };
     let _media_lock = st.media_gpu_lock.lock().await;
-    // On high-memory Apple Silicon hosts (>= 64 GiB unified RAM), Qwen4 (~28 GB) and
-    // image models (FLUX.3 Klein ~10 GB, Qwen-Image 2.1 ~16 GB) fit comfortably
-    // co-resident with 45+ GiB headroom, avoiding a ~15-20s unload/reload penalty on
-    // every still image. Heavy video models still trigger full GPU handoff.
+    // Co-reside still-image generation ONLY on >= 64 GiB hosts where active LLM weights +
+    // estimated image model + safety headroom fit inside the actual Metal working-set budget.
     let phys_ram_gb = crate::device::detect_physical_ram_gb(0);
-    let _hold_guard = if phys_ram_gb >= 64 {
+    let working_set_bytes = st.working_set_bytes();
+    let active_llm_bytes = if st.metrics.loaded.load(Ordering::Relaxed) {
+        st.metrics.weight_bytes.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let est_img_bytes =
+        estimate_image_model_gpu_bytes(req.model.as_deref(), req.recipe.as_deref());
+    let _hold_guard = if can_coreside_image_generation(
+        phys_ram_gb,
+        working_set_bytes,
+        active_llm_bytes,
+        est_img_bytes,
+    ) {
         eprintln!(
-            "[sinter/media] Running image generation co-resident with Qwen4 ({} GiB unified RAM)",
-            phys_ram_gb
+            "[sinter/media] Running image generation co-resident (ram={} GiB, working_set={:.1} GiB, llm={:.1} GiB, est_img={:.1} GiB)",
+            phys_ram_gb,
+            working_set_bytes as f64 / 1_073_741_824.0,
+            active_llm_bytes as f64 / 1_073_741_824.0,
+            est_img_bytes as f64 / 1_073_741_824.0,
         );
         None
     } else {
@@ -5440,9 +5805,11 @@ async fn handle_images_generations(
             Err(resp) => return resp,
         };
         eprintln!(
-            "[sinter/media] Handed GPU to {} for image generation (sinter phys={:.2} GB)",
+            "[sinter/media] Handed GPU to {} for image generation (sinter phys={:.2} GB, working_set={:.1} GiB, llm={:.1} GiB)",
             media_cfg.base_url,
-            unloaded_rss as f64 / 1e9
+            unloaded_rss as f64 / 1e9,
+            working_set_bytes as f64 / 1_073_741_824.0,
+            active_llm_bytes as f64 / 1_073_741_824.0,
         );
         Some(guard)
     };
@@ -5459,7 +5826,7 @@ async fn handle_images_generations(
 
 async fn handle_videos_generations(
     State(st): State<AppState>,
-    Json(req): Json<crate::media::VideoGenRequest>,
+    SinterJson(req): SinterJson<crate::media::VideoGenRequest>,
 ) -> Response {
     let Some(ref media_cfg) = st.media_backend else {
         return openai_error_response(
@@ -5469,8 +5836,8 @@ async fn handle_videos_generations(
             "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)",
         );
     };
-    let _media_lock = st.media_gpu_lock.lock().await;
-    let (_hold_guard, unloaded_rss) = match acquire_gpu_handoff(&st).await {
+    let media_lock = Arc::clone(&st.media_gpu_lock).lock_owned().await;
+    let (hold_guard, unloaded_rss) = match acquire_gpu_handoff(&st).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -5479,11 +5846,17 @@ async fn handle_videos_generations(
         media_cfg.base_url,
         unloaded_rss as f64 / 1e9
     );
-    let res = crate::media::run_video_generation(media_cfg, req).await;
-    // Release heavy video weights (~37-47 GB) on sd-server before returning the GPU
-    // to Sinter so reloading Qwen4 + co-resident image models never exceeds the
-    // Apple Silicon wired GPU working-set limit (~78 GB on 96 GB hosts).
-    crate::media::unload_media_models(media_cfg).await;
+    let job_cfg = media_cfg.clone();
+    let unload_cfg = media_cfg.clone();
+    let res = run_cancel_safe_gpu_held_job(
+        media_lock,
+        hold_guard,
+        move || async move { crate::media::run_video_generation(&job_cfg, req).await },
+        move || async move {
+            crate::media::unload_media_models(&unload_cfg).await;
+        },
+    )
+    .await;
     match res {
         Ok(val) => Json(val).into_response(),
         Err(e) => openai_error_response(
@@ -5840,7 +6213,7 @@ async fn maybe_compact_request_messages(
 
 async fn handle_score(
     State(st): State<AppState>,
-    Json(req): Json<ScoreHttpRequest>,
+    SinterJson(req): SinterJson<ScoreHttpRequest>,
 ) -> Response {
     let explicit_main = req
         .model
@@ -5861,7 +6234,7 @@ async fn handle_score(
 
 async fn handle_compact(
     State(st): State<AppState>,
-    Json(req): Json<CompactHttpRequest>,
+    SinterJson(req): SinterJson<CompactHttpRequest>,
 ) -> Response {
     let embed_info = st.embed_sidecar.as_ref().map(|es| {
         (
@@ -5901,7 +6274,7 @@ async fn handle_compact(
 
 async fn handle_embeddings(
     State(st): State<AppState>,
-    Json(req): Json<EmbeddingHttpRequest>,
+    SinterJson(req): SinterJson<EmbeddingHttpRequest>,
 ) -> Response {
     let explicit_main = req
         .model
@@ -5923,7 +6296,7 @@ async fn handle_embeddings(
 
 async fn handle_chat_completions(
     State(st): State<AppState>,
-    Json(req): Json<ChatCompletionRequest>,
+    SinterJson(req): SinterJson<ChatCompletionRequest>,
 ) -> Response {
     let reg = match resolve_or_register_chat_model(&st, req.model.as_deref()).await {
         Ok(r) => r,
@@ -6434,7 +6807,7 @@ async fn handle_chat_completions(
 
 async fn handle_completions(
     State(st): State<AppState>,
-    Json(req): Json<CompletionRequest>,
+    SinterJson(req): SinterJson<CompletionRequest>,
 ) -> Response {
     let prompt_tokens = match st.tokenizer.encode(&req.prompt) {
         Ok(ids) => ids,
@@ -6668,7 +7041,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         max_batch,
         idle_unload_override_secs: AtomicU64::new(cfg.idle_unload_secs),
         residency_pinned: AtomicBool::new(false),
-        active_model_idx: AtomicUsize::new(0),
+        active_model_idx: AtomicUsize::new(ACTIVE_MODEL_NONE),
     });
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
@@ -6850,386 +7223,10 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
 // OpenAI Tool-Call Streaming & Batch Parser (Qwen XML + JSON <tool_call>)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedToolCall {
-    index: usize,
-    id: String,
-    name: String,
-    arguments: String,
-}
-
-type ToolParamTypes = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
-
-fn extract_tool_param_types(tools: &[Value]) -> ToolParamTypes {
-    let mut out = ToolParamTypes::new();
-    for tool in tools {
-        let func = tool.get("function").unwrap_or(tool);
-        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let mut pmap = std::collections::HashMap::new();
-        if let Some(props) = func
-            .get("parameters")
-            .and_then(|p| p.get("properties"))
-            .and_then(|p| p.as_object())
-        {
-            for (pname, pdef) in props {
-                if let Some(ty) = pdef.get("type").and_then(|t| t.as_str()) {
-                    pmap.insert(pname.clone(), ty.to_ascii_lowercase());
-                }
-            }
-        }
-        out.insert(name.to_string(), pmap);
-    }
-    out
-}
-
-fn strip_single_outer_newlines(s: &str) -> &str {
-    let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
-    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
-}
-
-/// Single-pass XML entity decoder for Qwen XML `<parameter=...>` payloads.
-/// Qwen4 frequently encodes `<` / `>` / `&` as `&lt;` / `&gt;` / `&amp;` inside
-/// XML parameter bodies (e.g. Rust generics `State<AppState>` or shell `<<'EOF'`).
-/// Leaves raw `&` (such as `a && b`) untouched and avoids double-unescaping `&amp;lt;`.
-fn unescape_xml_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(rem) = after.strip_prefix("&lt;") {
-            out.push('<');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&gt;") {
-            out.push('>');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&quot;") {
-            out.push('"');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&apos;") {
-            out.push('\'');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&amp;") {
-            out.push('&');
-            rest = rem;
-        } else {
-            out.push('&');
-            rest = &after[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn coerce_param_value(raw: &str, schema_type: Option<&str>) -> Value {
-    let stripped = strip_single_outer_newlines(raw);
-    let val = unescape_xml_entities(stripped);
-    match schema_type {
-        Some("string") => Value::String(val),
-        Some("integer") | Some("number") | Some("boolean") | Some("array") | Some("object") | Some("null") => {
-            serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| Value::String(val))
-        }
-        _ => {
-            let trimmed = val.trim();
-            if trimmed == "true"
-                || trimmed == "false"
-                || trimmed == "null"
-                || trimmed.starts_with('{')
-                || trimmed.starts_with('[')
-                || trimmed.parse::<i64>().is_ok()
-                || trimmed.parse::<f64>().is_ok()
-            {
-                serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(val))
-            } else {
-                Value::String(val)
-            }
-        }
-    }
-}
-
-fn parse_tool_call_body(body: &str, param_types: &ToolParamTypes) -> Option<(String, String)> {
-    let trimmed = body.trim();
-    if let Some(fn_start) = trimmed.find("<function=") {
-        let after_fn = &trimmed[fn_start + "<function=".len()..];
-        let gt_idx = after_fn.find('>')?;
-        let name = after_fn[..gt_idx].trim().to_string();
-        if name.is_empty() {
-            return None;
-        }
-        let rest = &after_fn[gt_idx + 1..];
-        let params_region = rest.find("</function>").map(|i| &rest[..i]).unwrap_or(rest);
-
-        let schema_map = param_types.get(&name);
-        let mut args_map = serde_json::Map::new();
-        let mut cursor = params_region;
-        while let Some(p_start) = cursor.find("<parameter=") {
-            let after_p = &cursor[p_start + "<parameter=".len()..];
-            let Some(p_gt) = after_p.find('>') else {
-                break;
-            };
-            let pname = after_p[..p_gt].trim().to_string();
-            let val_rest = &after_p[p_gt + 1..];
-            let (raw_val, next_cursor) = if let Some(p_end) = val_rest.find("</parameter>") {
-                (&val_rest[..p_end], &val_rest[p_end + "</parameter>".len()..])
-            } else {
-                (val_rest, "")
-            };
-            if !pname.is_empty() {
-                let stype = schema_map.and_then(|m| m.get(&pname)).map(|s| s.as_str());
-                args_map.insert(pname, coerce_param_value(raw_val, stype));
-            }
-            cursor = next_cursor;
-        }
-        let args_json = serde_json::to_string(&Value::Object(args_map)).ok()?;
-        return Some((name, args_json));
-    }
-
-    // Legacy Qwen2.5/Qwen3 JSON inside <tool_call>{"name": ..., "arguments": ...}</tool_call>
-    if trimmed.starts_with('{') {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
-            let name = obj.get("name").and_then(|v| v.as_str())?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let args_json = match obj.get("arguments") {
-                Some(Value::String(s)) => s.clone(),
-                Some(v) => serde_json::to_string(v).ok()?,
-                None => "{}".to_string(),
-            };
-            return Some((name, args_json));
-        }
-    }
-
-    None
-}
-
-fn longest_tag_prefix_suffix(s: &str, tag: &str) -> usize {
-    let max_len = s.len().min(tag.len().saturating_sub(1));
-    for len in (1..=max_len).rev() {
-        if s.is_char_boundary(s.len() - len) && s.ends_with(&tag[..len]) {
-            return len;
-        }
-    }
-    0
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenCallKind {
-    ToolCall,
-    BareFunction,
-}
-
-struct ToolCallStreamParser {
-    pending: String,
-    in_call: Option<OpenCallKind>,
-    emitted_non_ws_content: bool,
-    had_unclosed_tool_call: bool,
-    next_index: usize,
-    call_prefix: String,
-    param_types: ToolParamTypes,
-}
-
-impl ToolCallStreamParser {
-    const OPEN_TAG: &'static str = "<tool_call>";
-    const CLOSE_TAG: &'static str = "</tool_call>";
-    const FN_OPEN_TAG: &'static str = "<function=";
-    const FN_CLOSE_TAG: &'static str = "</function>";
-
-    fn new(req_id: &str, param_types: ToolParamTypes) -> Self {
-        let short = req_id.trim_start_matches("chatcmpl-");
-        Self {
-            pending: String::new(),
-            in_call: None,
-            emitted_non_ws_content: false,
-            had_unclosed_tool_call: false,
-            next_index: 0,
-            call_prefix: short.chars().take(12).collect(),
-            param_types,
-        }
-    }
-
-    fn emitted_tool_calls(&self) -> usize {
-        self.next_index
-    }
-
-    fn had_unclosed_tool_call(&self) -> bool {
-        self.had_unclosed_tool_call
-    }
-
-    fn find_next_open(s: &str) -> Option<(usize, OpenCallKind)> {
-        match (s.find(Self::OPEN_TAG), s.find(Self::FN_OPEN_TAG)) {
-            (Some(a), Some(b)) => {
-                if a <= b {
-                    Some((a, OpenCallKind::ToolCall))
-                } else {
-                    Some((b, OpenCallKind::BareFunction))
-                }
-            }
-            (Some(a), None) => Some((a, OpenCallKind::ToolCall)),
-            (None, Some(b)) => Some((b, OpenCallKind::BareFunction)),
-            (None, None) => None,
-        }
-    }
-
-    fn push(&mut self, chunk: &str) -> (String, Vec<ParsedToolCall>) {
-        self.pending.push_str(chunk);
-        let mut emit_content = String::new();
-        let mut emit_calls = Vec::new();
-
-        loop {
-            match self.in_call {
-                None => {
-                    if let Some((start, kind)) = Self::find_next_open(&self.pending) {
-                        let before = &self.pending[..start];
-                        if self.emitted_non_ws_content || !before.trim().is_empty() {
-                            let piece = before.trim_end_matches(['\n', '\r']);
-                            if !piece.is_empty() {
-                                emit_content.push_str(piece);
-                                if !piece.trim().is_empty() {
-                                    self.emitted_non_ws_content = true;
-                                }
-                            }
-                        }
-                        match kind {
-                            OpenCallKind::ToolCall => {
-                                self.pending.drain(..start + Self::OPEN_TAG.len());
-                            }
-                            OpenCallKind::BareFunction => {
-                                self.pending.drain(..start);
-                            }
-                        }
-                        self.in_call = Some(kind);
-                    } else {
-                        let hold = longest_tag_prefix_suffix(&self.pending, Self::OPEN_TAG)
-                            .max(longest_tag_prefix_suffix(&self.pending, Self::FN_OPEN_TAG));
-                        let safe_end = self.pending.len() - hold;
-                        if safe_end > 0 {
-                            let safe = &self.pending[..safe_end];
-                            if self.next_index > 0 && !self.emitted_non_ws_content && safe.trim().is_empty() {
-                                self.pending.drain(..safe_end);
-                            } else if !self.emitted_non_ws_content && self.next_index == 0 && safe.trim().is_empty() {
-                                break;
-                            } else {
-                                emit_content.push_str(safe);
-                                if !safe.trim().is_empty() {
-                                    self.emitted_non_ws_content = true;
-                                }
-                                self.pending.drain(..safe_end);
-                            }
-                        }
-                        break;
-                    }
-                }
-                Some(OpenCallKind::ToolCall) => {
-                    if let Some(end) = self.pending.find(Self::CLOSE_TAG) {
-                        let body = self.pending[..end].to_string();
-                        self.pending.drain(..end + Self::CLOSE_TAG.len());
-                        self.in_call = None;
-                        if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
-                            let idx = self.next_index;
-                            self.next_index += 1;
-                            emit_calls.push(ParsedToolCall {
-                                index: idx,
-                                id: format!("call_{}_{}", self.call_prefix, idx),
-                                name,
-                                arguments,
-                            });
-                        } else {
-                            emit_content.push_str(Self::OPEN_TAG);
-                            emit_content.push_str(&body);
-                            emit_content.push_str(Self::CLOSE_TAG);
-                            self.emitted_non_ws_content = true;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                Some(OpenCallKind::BareFunction) => {
-                    if let Some(end) = self.pending.find(Self::FN_CLOSE_TAG) {
-                        let body = self.pending[..end + Self::FN_CLOSE_TAG.len()].to_string();
-                        self.pending.drain(..end + Self::FN_CLOSE_TAG.len());
-                        self.in_call = None;
-                        if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
-                            let idx = self.next_index;
-                            self.next_index += 1;
-                            emit_calls.push(ParsedToolCall {
-                                index: idx,
-                                id: format!("call_{}_{}", self.call_prefix, idx),
-                                name,
-                                arguments,
-                            });
-                        } else {
-                            emit_content.push_str(&body);
-                            self.emitted_non_ws_content = true;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-
-        (emit_content, emit_calls)
-    }
-
-    fn finish(&mut self) -> (String, Vec<ParsedToolCall>) {
-        let mut emit_content = String::new();
-        let mut emit_calls = Vec::new();
-        if let Some(kind) = self.in_call.take() {
-            let body = std::mem::take(&mut self.pending);
-            // Recover an EOS-truncated tool call ONLY if `</function>` closed or all `<parameter=...>`
-            // tags closed (no unclosed `<parameter=` after the final `</parameter>`). Never silently
-            // execute a half-written parameter value truncated mid-stream!
-            let all_params_closed = match body.rfind("</parameter>") {
-                Some(last_close) => !body[last_close + "</parameter>".len()..].contains("<parameter="),
-                None => false,
-            };
-            if body.contains(Self::FN_CLOSE_TAG) || all_params_closed {
-                if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
-                    let idx = self.next_index;
-                    self.next_index += 1;
-                    emit_calls.push(ParsedToolCall {
-                        index: idx,
-                        id: format!("call_{}_{}", self.call_prefix, idx),
-                        name,
-                        arguments,
-                    });
-                    return (emit_content, emit_calls);
-                }
-            }
-            self.had_unclosed_tool_call = true;
-            if kind == OpenCallKind::ToolCall {
-                emit_content.push_str(Self::OPEN_TAG);
-            }
-            emit_content.push_str(&body);
-        } else if !self.pending.is_empty() {
-            let tail = std::mem::take(&mut self.pending);
-            if self.next_index == 0 || !tail.trim().is_empty() {
-                emit_content.push_str(&tail);
-            }
-        }
-        (emit_content, emit_calls)
-    }
-}
-
-fn resolve_tool_finish_reason(finish_reason: &str, parser: &ToolCallStreamParser) -> String {
-    if parser.had_unclosed_tool_call() {
-        "length".to_string()
-    } else if parser.emitted_tool_calls() > 0 && finish_reason == "stop" {
-        "tool_calls".to_string()
-    } else {
-        finish_reason.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tool_call_tests {
     use super::*;
+    use crate::output_contract::ToolParamTypes;
 
     #[test]
     fn parses_qwen_xml_tool_calls_streaming_char_by_char() {
@@ -7911,7 +7908,7 @@ fn anthropic_stop_reason(finish_reason: &str, had_tool_calls: bool) -> &'static 
 
 async fn handle_anthropic_count_tokens(
     State(st): State<AppState>,
-    Json(req): Json<AnthropicMessagesRequest>,
+    SinterJson(req): SinterJson<AnthropicMessagesRequest>,
 ) -> Response {
     let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref(), st.thinking_default);
     let mut chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
@@ -7977,7 +7974,7 @@ async fn handle_anthropic_count_tokens(
 
 async fn handle_anthropic_messages(
     State(st): State<AppState>,
-    Json(req): Json<AnthropicMessagesRequest>,
+    SinterJson(req): SinterJson<AnthropicMessagesRequest>,
 ) -> Response {
     let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref(), st.thinking_default);
     let mut chat_msgs = convert_anthropic_messages(req.system.as_ref(), &req.messages);
@@ -8817,7 +8814,7 @@ fn extract_responses_response_format(text_cfg: Option<&Value>) -> Option<Value> 
 
 async fn handle_openai_responses(
     State(st): State<AppState>,
-    Json(req): Json<OpenAiResponsesRequest>,
+    SinterJson(req): SinterJson<OpenAiResponsesRequest>,
 ) -> Response {
     let mut messages = match convert_responses_input_to_messages(
         req.instructions.as_deref(),
@@ -9054,11 +9051,7 @@ async fn handle_openai_responses(
             } else {
                 None
             };
-            let mut full_reasoning = String::new();
-            let mut full_text = String::new();
-            let mut emitted_calls: Vec<ParsedToolCall> = Vec::new();
-            let mut next_output_index: usize = 0;
-            let mut msg_output_index: Option<usize> = None;
+            let mut translator = ResponsesSseTranslator::new(&resp_id, msg_item_id, rs_item_id);
 
             loop {
                 let ev = tokio::select! {
@@ -9071,21 +9064,15 @@ async fn handle_openai_responses(
                 };
                 match ev {
                     GenEvent::Delta { reasoning, content } => {
-                        if !reasoning.is_empty() {
-                            full_reasoning.push_str(&reasoning);
-                            if !send_ev(
-                                &sse_tx,
-                                "response.reasoning_summary_text.delta",
-                                json!({
-                                    "type": "response.reasoning_summary_text.delta",
-                                    "item_id": rs_item_id,
-                                    "output_index": 0,
-                                    "summary_index": 0,
-                                    "delta": reasoning
-                                }),
-                            ) {
+                        let mut disconnected = false;
+                        for (ev_name, payload) in translator.emit_reasoning_delta(&reasoning) {
+                            if !send_ev(&sse_tx, ev_name, payload) {
+                                disconnected = true;
                                 break;
                             }
+                        }
+                        if disconnected {
+                            break;
                         }
                         let (emit_content, emit_calls) = if let Some(parser) = tc_parser.as_mut() {
                             if content.is_empty() {
@@ -9096,127 +9083,28 @@ async fn handle_openai_responses(
                         } else {
                             (content, Vec::new())
                         };
-                        if !emit_content.is_empty() {
-                            let idx = match msg_output_index {
-                                Some(i) => i,
-                                None => {
-                                    let i = next_output_index;
-                                    next_output_index += 1;
-                                    msg_output_index = Some(i);
-                                    if !send_ev(
-                                        &sse_tx,
-                                        "response.output_item.added",
-                                        json!({
-                                            "type": "response.output_item.added",
-                                            "output_index": i,
-                                            "item": {
-                                                "id": msg_item_id,
-                                                "type": "message",
-                                                "status": "in_progress",
-                                                "role": "assistant",
-                                                "content": []
-                                            }
-                                        }),
-                                    ) {
-                                        break;
-                                    }
-                                    if !send_ev(
-                                        &sse_tx,
-                                        "response.content_part.added",
-                                        json!({
-                                            "type": "response.content_part.added",
-                                            "item_id": msg_item_id,
-                                            "output_index": i,
-                                            "content_index": 0,
-                                            "part": {"type": "output_text", "text": "", "annotations": []}
-                                        }),
-                                    ) {
-                                        break;
-                                    }
-                                    i
-                                }
-                            };
-                            full_text.push_str(&emit_content);
-                            if !send_ev(
-                                &sse_tx,
-                                "response.output_text.delta",
-                                json!({
-                                    "type": "response.output_text.delta",
-                                    "item_id": msg_item_id,
-                                    "output_index": idx,
-                                    "content_index": 0,
-                                    "delta": emit_content
-                                }),
-                            ) {
+                        for (ev_name, payload) in translator.emit_text_delta(&emit_content) {
+                            if !send_ev(&sse_tx, ev_name, payload) {
+                                disconnected = true;
                                 break;
                             }
                         }
+                        if disconnected {
+                            break;
+                        }
                         for tc in emit_calls {
-                            let fc_idx = next_output_index;
-                            next_output_index += 1;
-                            let fc_id = format!("fc_{}_{}", resp_id, tc.index);
-                            if !send_ev(
-                                &sse_tx,
-                                "response.output_item.added",
-                                json!({
-                                    "type": "response.output_item.added",
-                                    "output_index": fc_idx,
-                                    "item": {
-                                        "id": fc_id,
-                                        "type": "function_call",
-                                        "status": "in_progress",
-                                        "call_id": tc.id,
-                                        "name": tc.name,
-                                        "arguments": ""
-                                    }
-                                }),
-                            ) {
+                            for (ev_name, payload) in translator.emit_function_call(tc) {
+                                if !send_ev(&sse_tx, ev_name, payload) {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                            if disconnected {
                                 break;
                             }
-                            if !send_ev(
-                                &sse_tx,
-                                "response.function_call_arguments.delta",
-                                json!({
-                                    "type": "response.function_call_arguments.delta",
-                                    "item_id": fc_id,
-                                    "output_index": fc_idx,
-                                    "delta": tc.arguments
-                                }),
-                            ) {
-                                break;
-                            }
-                            if !send_ev(
-                                &sse_tx,
-                                "response.function_call_arguments.done",
-                                json!({
-                                    "type": "response.function_call_arguments.done",
-                                    "item_id": fc_id,
-                                    "output_index": fc_idx,
-                                    "arguments": tc.arguments
-                                }),
-                            ) {
-                                break;
-                            }
-                            let done_item = json!({
-                                "id": fc_id,
-                                "type": "function_call",
-                                "status": "completed",
-                                "call_id": tc.id,
-                                "name": tc.name,
-                                "arguments": tc.arguments
-                            });
-                            if !send_ev(
-                                &sse_tx,
-                                "response.output_item.done",
-                                json!({
-                                    "type": "response.output_item.done",
-                                    "output_index": fc_idx,
-                                    "item": done_item
-                                }),
-                            ) {
-                                break;
-                            }
-                            emitted_calls.push(tc);
+                        }
+                        if disconnected {
+                            break;
                         }
                     }
                     GenEvent::Done {
@@ -9231,137 +9119,27 @@ async fn handle_openai_responses(
                             if parser.had_unclosed_tool_call() {
                                 finish_reason = "length".to_string();
                             }
-                            if !tail_text.is_empty() {
-                                let idx = match msg_output_index {
-                                    Some(i) => i,
-                                    None => {
-                                        let i = next_output_index;
-                                        next_output_index += 1;
-                                        msg_output_index = Some(i);
-                                        let _ = send_ev(
-                                            &sse_tx,
-                                            "response.output_item.added",
-                                            json!({
-                                                "type": "response.output_item.added",
-                                                "output_index": i,
-                                                "item": {
-                                                    "id": msg_item_id,
-                                                    "type": "message",
-                                                    "status": "in_progress",
-                                                    "role": "assistant",
-                                                    "content": []
-                                                }
-                                            }),
-                                        );
-                                        i
-                                    }
-                                };
-                                full_text.push_str(&tail_text);
-                                let _ = send_ev(
-                                    &sse_tx,
-                                    "response.output_text.delta",
-                                    json!({
-                                        "type": "response.output_text.delta",
-                                        "item_id": msg_item_id,
-                                        "output_index": idx,
-                                        "content_index": 0,
-                                        "delta": tail_text
-                                    }),
-                                );
+                            for (ev_name, payload) in translator.emit_text_delta(&tail_text) {
+                                if !send_ev(&sse_tx, ev_name, payload) {
+                                    break;
+                                }
                             }
                             for tc in tail_calls {
-                                let fc_idx = next_output_index;
-                                next_output_index += 1;
-                                let fc_id = format!("fc_{}_{}", resp_id, tc.index);
-                                let done_item = json!({
-                                    "id": fc_id,
-                                    "type": "function_call",
-                                    "status": "completed",
-                                    "call_id": tc.id,
-                                    "name": tc.name,
-                                    "arguments": tc.arguments
-                                });
-                                let _ = send_ev(
-                                    &sse_tx,
-                                    "response.output_item.done",
-                                    json!({
-                                        "type": "response.output_item.done",
-                                        "output_index": fc_idx,
-                                        "item": done_item
-                                    }),
-                                );
-                                emitted_calls.push(tc);
+                                for (ev_name, payload) in translator.emit_function_call(tc) {
+                                    if !send_ev(&sse_tx, ev_name, payload) {
+                                        break;
+                                    }
+                                }
                             }
                         }
 
-                        if let Some(idx) = msg_output_index {
-                            let _ = send_ev(
-                                &sse_tx,
-                                "response.output_text.done",
-                                json!({
-                                    "type": "response.output_text.done",
-                                    "item_id": msg_item_id,
-                                    "output_index": idx,
-                                    "content_index": 0,
-                                    "text": full_text
-                                }),
-                            );
-                            let _ = send_ev(
-                                &sse_tx,
-                                "response.content_part.done",
-                                json!({
-                                    "type": "response.content_part.done",
-                                    "item_id": msg_item_id,
-                                    "output_index": idx,
-                                    "content_index": 0,
-                                    "part": {"type": "output_text", "text": full_text, "annotations": []}
-                                }),
-                            );
-                            let _ = send_ev(
-                                &sse_tx,
-                                "response.output_item.done",
-                                json!({
-                                    "type": "response.output_item.done",
-                                    "output_index": idx,
-                                    "item": {
-                                        "id": msg_item_id,
-                                        "type": "message",
-                                        "status": "completed",
-                                        "role": "assistant",
-                                        "content": [{"type": "output_text", "text": full_text, "annotations": []}]
-                                    }
-                                }),
-                            );
+                        for (ev_name, payload) in translator.close_open_message() {
+                            if !send_ev(&sse_tx, ev_name, payload) {
+                                break;
+                            }
                         }
 
-                        let mut final_output = Vec::new();
-                        if !full_reasoning.is_empty() {
-                            final_output.push(json!({
-                                "id": rs_item_id,
-                                "type": "reasoning",
-                                "status": "completed",
-                                "summary": [{"type": "summary_text", "text": full_reasoning}]
-                            }));
-                        }
-                        if !full_text.is_empty() || emitted_calls.is_empty() {
-                            final_output.push(json!({
-                                "id": msg_item_id,
-                                "type": "message",
-                                "status": "completed",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": full_text, "annotations": []}]
-                            }));
-                        }
-                        for tc in &emitted_calls {
-                            final_output.push(json!({
-                                "id": format!("fc_{}_{}", resp_id, tc.index),
-                                "type": "function_call",
-                                "status": "completed",
-                                "call_id": tc.id,
-                                "name": tc.name,
-                                "arguments": tc.arguments
-                            }));
-                        }
+                        let final_output = translator.final_output_items();
                         let status = if finish_reason == "length" { "incomplete" } else { "completed" };
                         let usage = json!({
                             "input_tokens": prompt_tokens,
@@ -9371,12 +9149,17 @@ async fn handle_openai_responses(
                         });
                         let mut final_resp = base_resp(status, Value::Array(final_output), Some(usage));
                         if let Some(obj) = final_resp.as_object_mut() {
-                            obj.insert("output_text".into(), json!(full_text));
+                            obj.insert("output_text".into(), json!(translator.full_text));
                         }
+                        let ev_name = if finish_reason == "length" {
+                            "response.incomplete"
+                        } else {
+                            "response.completed"
+                        };
                         let _ = send_ev(
                             &sse_tx,
-                            "response.completed",
-                            json!({"type": "response.completed", "response": final_resp}),
+                            ev_name,
+                            json!({"type": ev_name, "response": final_resp}),
                         );
                         break;
                     }
@@ -10318,5 +10101,240 @@ mod models_api_tests {
         assert_eq!(sse_err["error"]["type"], json!("server_error"));
         assert_eq!(sse_err["error"]["code"], json!("inference_error"));
         assert_eq!(sse_err["error"]["message"], json!("kv limit"));
+    }
+
+    #[test]
+    fn video_generation_cancel_mid_poll_unloads_media_before_releasing_gpu() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let media_lock_arc = Arc::new(tokio::sync::Mutex::new(()));
+            let media_lock = Arc::clone(&media_lock_arc).lock_owned().await;
+            let (release_tx, mut release_rx) = oneshot::channel::<()>();
+            let hold_guard = GpuHoldGuard {
+                release_tx: Some(release_tx),
+            };
+
+            let (job_entered_tx, job_entered_rx) = oneshot::channel::<()>();
+            let (unload_started_tx, unload_started_rx) = oneshot::channel::<()>();
+            let (allow_unload_finish_tx, allow_unload_finish_rx) = oneshot::channel::<()>();
+            let unload_completed = Arc::new(AtomicBool::new(false));
+            let unload_completed_bg = Arc::clone(&unload_completed);
+
+            // Spawn the caller task simulating `handle_videos_generations`
+            let caller = tokio::spawn(async move {
+                run_cancel_safe_gpu_held_job(
+                    media_lock,
+                    hold_guard,
+                    move || async move {
+                        let _ = job_entered_tx.send(());
+                        // Simulate long-running `poll_sdcpp_job` waiting for video frames.
+                        std::future::pending::<Result<Value, String>>().await
+                    },
+                    move || async move {
+                        let _ = unload_started_tx.send(());
+                        let _ = allow_unload_finish_rx.await;
+                        unload_completed_bg.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await
+            });
+
+            // Wait until video poll is actively in-flight, then simulate HTTP client disconnect!
+            job_entered_rx.await.expect("video job entered");
+            caller.abort();
+            let _ = caller.await;
+
+            // Cancel MUST trigger `unload_media_models` while STILL holding Sinter's GPU worker!
+            tokio::time::timeout(Duration::from_secs(2), unload_started_rx)
+                .await
+                .expect("unload started timeout")
+                .expect("unload started signal");
+
+            assert!(
+                !unload_completed.load(Ordering::SeqCst),
+                "unload should still be in progress"
+            );
+            assert!(
+                matches!(release_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                "GPU worker MUST NOT be released while media weights are still unloading"
+            );
+            assert!(
+                media_lock_arc.try_lock().is_err(),
+                "media_gpu_lock MUST remain held until media unload completes"
+            );
+
+            // Allow `unload_media_models` to finish -> GPU worker + lock release strictly AFTER.
+            allow_unload_finish_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), release_rx)
+                .await
+                .expect("gpu release timeout")
+                .expect("gpu release signal");
+            assert!(
+                unload_completed.load(Ordering::SeqCst),
+                "unload MUST finish before GPU release"
+            );
+        });
+    }
+
+    #[test]
+    fn load_model_failure_after_unload_and_hold_gpu_maintain_strict_residency_consistency() {
+        let make_metrics = || StatusMetrics {
+            initializing: AtomicBool::new(false),
+            load_failed: AtomicBool::new(false),
+            loaded: AtomicBool::new(false),
+            vision_loaded: AtomicBool::new(false),
+            metal3_backend: AtomicBool::new(false),
+            weight_bytes: AtomicU64::new(0),
+            prefix_cache_entries: AtomicUsize::new(0),
+            prefix_cache_bytes: AtomicU64::new(0),
+            disk_prefix_cache_hits: AtomicU64::new(0),
+            last_activity_epoch_ms: AtomicU64::new(0),
+            requests_served: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
+            max_batch: 2,
+            idle_unload_override_secs: AtomicU64::new(0),
+            residency_pinned: AtomicBool::new(false),
+            active_model_idx: AtomicUsize::new(ACTIVE_MODEL_NONE),
+        };
+
+        let metrics = make_metrics();
+        let mut engine: Option<usize> = None;
+        let mut loaded_idx: Option<usize> = None;
+
+        // 1. Load model 0 pinned hot -> consistent loaded/pinned/active state.
+        let r0 = execute_load_model_cmd(
+            &mut engine,
+            &mut loaded_idx,
+            0,
+            Some(true),
+            Some(600),
+            &metrics,
+            |e, l| {
+                *e = None;
+                *l = None;
+            },
+            |e, idx| {
+                *e = Some(idx);
+                Ok(())
+            },
+        );
+        assert!(r0.is_ok());
+        assert_eq!(engine, Some(0));
+        assert_eq!(loaded_idx, Some(0));
+        assert!(metrics.loaded.load(Ordering::Relaxed));
+        assert_eq!(metrics.active_model_idx_opt(), Some(0));
+        assert!(metrics.residency_pinned.load(Ordering::Relaxed));
+
+        // 2. Switch to model 1 with pin_hot=true where load fails AFTER unloading model 0:
+        //    loaded_idx, active_model_idx, loaded, and residency_pinned MUST all roll back cleanly.
+        let r1 = execute_load_model_cmd(
+            &mut engine,
+            &mut loaded_idx,
+            1,
+            Some(true),
+            None,
+            &metrics,
+            |e, l| {
+                *e = None;
+                *l = None;
+            },
+            |_e, _idx| Err("corrupt safetensors header".to_string()),
+        );
+        assert!(r1.is_err());
+        assert_eq!(engine, None);
+        assert_eq!(loaded_idx, None);
+        assert!(!metrics.loaded.load(Ordering::Relaxed));
+        assert_eq!(metrics.active_model_idx_opt(), None);
+        assert!(!metrics.residency_pinned.load(Ordering::Relaxed));
+
+        // 3. Reload model 0 pinned hot, then exercise HoldGpu:
+        //    pin & active_model_idx MUST be cleared during handoff and restored cleanly afterward.
+        execute_load_model_cmd(
+            &mut engine,
+            &mut loaded_idx,
+            0,
+            Some(true),
+            None,
+            &metrics,
+            |e, l| {
+                *e = None;
+                *l = None;
+            },
+            |e, idx| {
+                *e = Some(idx);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let mut saw_unloaded_during_hold = false;
+        execute_hold_gpu_cmd(
+            &mut engine,
+            &mut loaded_idx,
+            &metrics,
+            |e, l| {
+                *e = None;
+                *l = None;
+            },
+            || {
+                assert!(!metrics.loaded.load(Ordering::Relaxed));
+                assert_eq!(metrics.active_model_idx_opt(), None);
+                assert!(!metrics.residency_pinned.load(Ordering::Relaxed));
+                saw_unloaded_during_hold = true;
+            },
+            || {},
+            |e, idx| {
+                *e = Some(idx);
+                Ok(())
+            },
+        );
+        assert!(saw_unloaded_during_hold);
+        assert_eq!(engine, Some(0));
+        assert_eq!(loaded_idx, Some(0));
+        assert!(metrics.loaded.load(Ordering::Relaxed));
+        assert_eq!(metrics.active_model_idx_opt(), Some(0));
+        assert!(metrics.residency_pinned.load(Ordering::Relaxed));
+
+        // 4. HoldGpu where hot-pin restore fails -> stays cleanly unloaded and unpinned!
+        execute_hold_gpu_cmd(
+            &mut engine,
+            &mut loaded_idx,
+            &metrics,
+            |e, l| {
+                *e = None;
+                *l = None;
+            },
+            || {},
+            || {},
+            |_e, _idx| Err("OOM during reload".to_string()),
+        );
+        assert_eq!(engine, None);
+        assert_eq!(loaded_idx, None);
+        assert!(!metrics.loaded.load(Ordering::Relaxed));
+        assert_eq!(metrics.active_model_idx_opt(), None);
+        assert!(!metrics.residency_pinned.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn image_coresidency_checks_working_set_budget_on_high_memory_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 32 GiB host: never co-resides even if working set is large
+        assert!(!can_coreside_image_generation(32, 24 * GIB, 8 * GIB, 12 * GIB));
+        // 64 GiB host with 48 GiB Metal working set + 28 GiB Qwen4 + 16 GiB Qwen-Image + 8 GiB headroom = 52 GiB > 48 GiB -> MUST hand off!
+        assert!(!can_coreside_image_generation(64, 48 * GIB, 28 * GIB, 16 * GIB));
+        // 96 GiB host with 72 GiB Metal working set + 58 GiB NemoChonk + 16 GiB image = 82 GiB > 72 GiB -> MUST hand off!
+        assert!(!can_coreside_image_generation(96, 72 * GIB, 58 * GIB, 16 * GIB));
+        // 96 GiB host with 72 GiB Metal working set + 28 GiB Qwen4 + 16 GiB image + 8 GiB headroom = 52 GiB <= 72 GiB -> safe to co-reside!
+        assert!(can_coreside_image_generation(96, 72 * GIB, 28 * GIB, 16 * GIB));
+        // 64 GiB host with 48 GiB working set + cold (0 GiB) LLM + 16 GiB image + 8 GiB headroom = 24 GiB <= 48 GiB -> safe!
+        assert!(can_coreside_image_generation(64, 48 * GIB, 0, 16 * GIB));
+        // Budget estimation differentiates smaller flux/klein vs larger default image models.
+        assert!(
+            estimate_image_model_gpu_bytes(Some("flux3-klein"), None)
+                < estimate_image_model_gpu_bytes(Some("qwen-image-2.1"), None)
+        );
     }
 }

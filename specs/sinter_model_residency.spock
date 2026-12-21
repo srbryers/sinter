@@ -1,22 +1,36 @@
-// Formal specification of Sinter's dynamic model residency & GPU memory-budget controller
-// (`src/catalog.rs` & `handle_models_load` / `handle_models_residency` in `src/server.rs`).
+// Formal specification of Sinter's dynamic model residency, GPU memory-budget controller,
+// `LoadModel` failure rollback safety, `GpuHoldGuard` cancel-safe video handoff, and
+// `>= 64 GiB` image co-residency budget enforcement
+// (`src/catalog.rs`, `execute_load_model_cmd`, `execute_hold_gpu_cmd`,
+// `run_cancel_safe_gpu_held_job`, `can_coreside_image_generation` in `src/server.rs`).
 //
-// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
-// 1. GPU weights never exceed `WORKING_SET_GB` (zero double-allocation OOM during hot-swap).
+// Proves via bounded exhaustive exploration, temporal liveness, AND unbounded Z3 SMT induction:
+// 1. GPU weights (`active_model_gb + media_gb`) never exceed `WORKING_SET_GB` (zero double-alloc
+//    OOM during hot-swap, image co-residency, or cancelled video generation).
 // 2. A model pinned `hot` (`residency == 2`) is NEVER silently evicted by idle-unload ticks.
 // 3. A `warm` model (`residency == 1`) transitions cleanly to `cold` (`residency == 0`, 0 GB) on idle expiry.
 // 4. Oversized models (`model_gb > WORKING_SET_GB`) are rejected without unloading the live model.
-// 5. Three can-fail bug controls prove each defect violates its invariant immediately.
+// 5. Failed `LoadModel` after unloading leaves `active_model_idx == -1` (None), `residency == 0`,
+//    and `pinned == false` (strict rollback consistency).
+// 6. Mid-poll video cancellation ALWAYS unloads media weights (`media_gb == 0`) BEFORE releasing
+//    `GpuHoldGuard` to allow LLM reload.
+// 7. Six can-fail bug controls prove each defect violates its invariant immediately.
 
 const WORKING_SET_GB: Int;
 const MODEL_SMALL_GB: Int;
 const MODEL_LARGE_GB: Int;
 const MODEL_OVERSIZED_GB: Int;
+const IMAGE_MODEL_GB: Int;
+const VIDEO_MODEL_GB: Int;
+const HEADROOM_GB: Int;
 
 // Can-fail bug-injection switches (all false in sound models)
 const BUG_SKIP_UNLOAD_BEFORE_SWAP: Bool;
 const BUG_IDLE_EVICT_HOT_PINNED: Bool;
 const BUG_SKIP_BUDGET_CHECK: Bool;
+const BUG_LOAD_FAIL_STALE_ACTIVE: Bool;
+const BUG_VIDEO_CANCEL_EARLY_RELEASE: Bool;
+const BUG_CORESIDE_SKIP_BUDGET: Bool;
 
 fn valid_config() -> Bool {
     WORKING_SET_GB >= 24
@@ -27,13 +41,27 @@ fn valid_config() -> Bool {
         && MODEL_LARGE_GB <= WORKING_SET_GB
         && MODEL_SMALL_GB + MODEL_LARGE_GB > WORKING_SET_GB
         && MODEL_OVERSIZED_GB > WORKING_SET_GB
+        && IMAGE_MODEL_GB >= 8
+        && IMAGE_MODEL_GB <= 20
+        && VIDEO_MODEL_GB >= 32
+        && VIDEO_MODEL_GB <= WORKING_SET_GB
+        && HEADROOM_GB >= 4
+        && HEADROOM_GB <= 16
+        && MODEL_LARGE_GB + IMAGE_MODEL_GB > WORKING_SET_GB
+        && MODEL_SMALL_GB + VIDEO_MODEL_GB > WORKING_SET_GB
 }
 
 // residency: 0 = cold, 1 = warm (idle TTL active), 2 = hot (pinned, immune to idle unload)
+// active_model_idx: -1 = None, 0 = small, 1 = large
+// gpu_held_for_media: true while GpuHoldGuard holds Sinter's GPU worker
 struct State {
     residency: Int,
+    active_model_idx: Int,
     active_model_gb: Int,
+    media_gb: Int,
     allocated_gb: Int,
+    gpu_held_for_media: Bool,
+    restore_pin_idx: Int,
     hot_evictions: Int,
     peak_allocated_gb: Int,
 }
@@ -42,23 +70,30 @@ impl State {
     action init() -> State {
         State {
             residency: 0,
+            active_model_idx: -1,
             active_model_gb: 0,
+            media_gb: 0,
             allocated_gb: 0,
+            gpu_held_for_media: false,
+            restore_pin_idx: -1,
             hot_evictions: 0,
             peak_allocated_gb: 0,
         }
     }
 
     action load_small_warm(self) -> State {
+        require !self.gpu_held_for_media
+            && (self.media_gb == 0 || MODEL_SMALL_GB + self.media_gb <= WORKING_SET_GB);
         let next_alloc = if BUG_SKIP_UNLOAD_BEFORE_SWAP {
             self.allocated_gb + MODEL_SMALL_GB
         } else {
-            MODEL_SMALL_GB
+            MODEL_SMALL_GB + self.media_gb
         };
         let next_peak = if next_alloc > self.peak_allocated_gb { next_alloc } else { self.peak_allocated_gb };
         State {
             ..self,
             residency: 1,
+            active_model_idx: 0,
             active_model_gb: MODEL_SMALL_GB,
             allocated_gb: next_alloc,
             peak_allocated_gb: next_peak,
@@ -66,6 +101,7 @@ impl State {
     }
 
     action load_large_hot(self) -> State {
+        require !self.gpu_held_for_media && self.media_gb == 0;
         let next_alloc = if BUG_SKIP_UNLOAD_BEFORE_SWAP {
             self.allocated_gb + MODEL_LARGE_GB
         } else {
@@ -75,13 +111,37 @@ impl State {
         State {
             ..self,
             residency: 2,
+            active_model_idx: 1,
             active_model_gb: MODEL_LARGE_GB,
             allocated_gb: next_alloc,
             peak_allocated_gb: next_peak,
         }
     }
 
+    // LoadModel target fails after unloading old model -> must roll back cleanly to cold/None/unpinned
+    action load_target_fails_after_unload(self) -> State {
+        require !self.gpu_held_for_media && self.media_gb == 0;
+        if BUG_LOAD_FAIL_STALE_ACTIVE {
+            State {
+                ..self,
+                residency: 2,
+                active_model_idx: 1,
+                active_model_gb: 0,
+                allocated_gb: 0,
+            }
+        } else {
+            State {
+                ..self,
+                residency: 0,
+                active_model_idx: -1,
+                active_model_gb: 0,
+                allocated_gb: 0,
+            }
+        }
+    }
+
     action try_load_oversized(self) -> State {
+        require !self.gpu_held_for_media;
         if BUG_SKIP_BUDGET_CHECK {
             let next_peak = if MODEL_OVERSIZED_GB > self.peak_allocated_gb {
                 MODEL_OVERSIZED_GB
@@ -91,6 +151,7 @@ impl State {
             State {
                 ..self,
                 residency: 1,
+                active_model_idx: 1,
                 active_model_gb: MODEL_OVERSIZED_GB,
                 allocated_gb: MODEL_OVERSIZED_GB,
                 peak_allocated_gb: next_peak,
@@ -101,8 +162,119 @@ impl State {
         }
     }
 
+    // Still-image co-residency check on >= 64 GiB host
+    action try_coreside_image(self) -> State {
+        require !self.gpu_held_for_media && self.media_gb == 0;
+        if self.active_model_gb + IMAGE_MODEL_GB + HEADROOM_GB <= WORKING_SET_GB
+            || BUG_CORESIDE_SKIP_BUDGET
+        {
+            let next_alloc = self.active_model_gb + IMAGE_MODEL_GB;
+            let next_peak = if next_alloc > self.peak_allocated_gb {
+                next_alloc
+            } else {
+                self.peak_allocated_gb
+            };
+            State {
+                ..self,
+                media_gb: IMAGE_MODEL_GB,
+                allocated_gb: next_alloc,
+                peak_allocated_gb: next_peak,
+            }
+        } else {
+            // Budget exceeded: refuse co-residency (caller must take full GPU handoff)
+            self
+        }
+    }
+
+    action finish_coreside_image(self) -> State {
+        require !self.gpu_held_for_media && self.media_gb == IMAGE_MODEL_GB;
+        State {
+            ..self,
+            media_gb: 0,
+            allocated_gb: self.active_model_gb,
+        }
+    }
+
+    // HoldGpu handoff for heavy video generation: unloads LLM + clears pin before loading video
+    action begin_video_gpu_handoff(self) -> State {
+        require !self.gpu_held_for_media && self.media_gb == 0;
+        let saved_pin = if self.residency == 2 { self.active_model_idx } else { -1 };
+        let next_peak = if VIDEO_MODEL_GB > self.peak_allocated_gb {
+            VIDEO_MODEL_GB
+        } else {
+            self.peak_allocated_gb
+        };
+        State {
+            ..self,
+            residency: 0,
+            active_model_idx: -1,
+            active_model_gb: 0,
+            media_gb: VIDEO_MODEL_GB,
+            allocated_gb: VIDEO_MODEL_GB,
+            gpu_held_for_media: true,
+            restore_pin_idx: saved_pin,
+            peak_allocated_gb: next_peak,
+        }
+    }
+
+    // Video completes or HTTP client cancels mid-poll:
+    // Sound path unloads media weights (media_gb -> 0) BEFORE releasing GpuHoldGuard.
+    // Bug path drops GpuHoldGuard while video weights still occupy unified RAM!
+    action finish_or_cancel_video_handoff(self) -> State {
+        require self.gpu_held_for_media;
+        if BUG_VIDEO_CANCEL_EARLY_RELEASE {
+            State {
+                ..self,
+                gpu_held_for_media: false,
+                restore_pin_idx: -1,
+            }
+        } else if self.restore_pin_idx == 1 {
+            let next_peak = if MODEL_LARGE_GB > self.peak_allocated_gb {
+                MODEL_LARGE_GB
+            } else {
+                self.peak_allocated_gb
+            };
+            State {
+                ..self,
+                residency: 2,
+                active_model_idx: 1,
+                active_model_gb: MODEL_LARGE_GB,
+                media_gb: 0,
+                allocated_gb: MODEL_LARGE_GB,
+                gpu_held_for_media: false,
+                restore_pin_idx: -1,
+                peak_allocated_gb: next_peak,
+            }
+        } else if self.restore_pin_idx == 0 {
+            let next_peak = if MODEL_SMALL_GB > self.peak_allocated_gb {
+                MODEL_SMALL_GB
+            } else {
+                self.peak_allocated_gb
+            };
+            State {
+                ..self,
+                residency: 2,
+                active_model_idx: 0,
+                active_model_gb: MODEL_SMALL_GB,
+                media_gb: 0,
+                allocated_gb: MODEL_SMALL_GB,
+                gpu_held_for_media: false,
+                restore_pin_idx: -1,
+                peak_allocated_gb: next_peak,
+            }
+        } else {
+            State {
+                ..self,
+                media_gb: 0,
+                allocated_gb: 0,
+                gpu_held_for_media: false,
+                restore_pin_idx: -1,
+            }
+        }
+    }
+
     action pin_hot(self) -> State {
-        require self.residency == 1;
+        require !self.gpu_held_for_media && self.residency == 1;
         State {
             ..self,
             residency: 2,
@@ -110,7 +282,7 @@ impl State {
     }
 
     action unpin_to_warm(self) -> State {
-        require self.residency == 2;
+        require !self.gpu_held_for_media && self.residency == 2;
         State {
             ..self,
             residency: 1,
@@ -118,19 +290,22 @@ impl State {
     }
 
     action idle_tick_expire(self) -> State {
+        require !self.gpu_held_for_media;
         if self.residency == 1 {
             State {
                 ..self,
                 residency: 0,
+                active_model_idx: -1,
                 active_model_gb: 0,
-                allocated_gb: 0,
+                allocated_gb: self.media_gb,
             }
         } else if self.residency == 2 && BUG_IDLE_EVICT_HOT_PINNED {
             State {
                 ..self,
                 residency: 0,
+                active_model_idx: -1,
                 active_model_gb: 0,
-                allocated_gb: 0,
+                allocated_gb: self.media_gb,
                 hot_evictions: self.hot_evictions + 1,
             }
         } else {
@@ -140,11 +315,13 @@ impl State {
     }
 
     action explicit_unload_cold(self) -> State {
+        require !self.gpu_held_for_media;
         State {
             ..self,
             residency: 0,
+            active_model_idx: -1,
             active_model_gb: 0,
-            allocated_gb: 0,
+            allocated_gb: self.media_gb,
         }
     }
 
@@ -152,7 +329,12 @@ impl State {
         any {
             self.load_small_warm(),
             self.load_large_hot(),
+            self.load_target_fails_after_unload(),
             self.try_load_oversized(),
+            self.try_coreside_image(),
+            self.finish_coreside_image(),
+            self.begin_video_gpu_handoff(),
+            self.finish_or_cancel_video_handoff(),
             self.pin_hot(),
             self.unpin_to_warm(),
             self.idle_tick_expire(),
@@ -164,6 +346,7 @@ impl State {
         self.allocated_gb >= 0
             && self.allocated_gb <= WORKING_SET_GB
             && self.peak_allocated_gb <= WORKING_SET_GB
+            && self.active_model_gb + self.media_gb <= WORKING_SET_GB
     }
 
     fn inv_hot_pin_never_idle_evicted(self) -> Bool {
@@ -171,22 +354,47 @@ impl State {
     }
 
     fn inv_cold_holds_zero_bytes(self) -> Bool {
-        self.residency != 0 || (self.allocated_gb == 0 && self.active_model_gb == 0)
+        (self.residency != 0 || (self.active_model_gb == 0 && self.active_model_idx == -1))
+            && (self.residency == 0 || (self.active_model_gb > 0 && self.active_model_idx >= 0))
+    }
+
+    fn inv_video_exclusive_while_loaded(self) -> Bool {
+        (self.media_gb != VIDEO_MODEL_GB || self.gpu_held_for_media)
+            && (!self.gpu_held_for_media || (self.residency == 0 && self.active_model_gb == 0 && self.active_model_idx == -1))
     }
 
     fn inv_residency_domain(self) -> Bool {
-        self.residency >= 0 && self.residency <= 2
+        self.residency >= 0
+            && self.residency <= 2
+            && self.active_model_idx >= -1
+            && self.active_model_idx <= 1
+            && self.restore_pin_idx >= -1
+            && self.restore_pin_idx <= 1
+            && self.active_model_gb >= 0
+            && self.media_gb >= 0
+            && (self.media_gb == 0 || self.media_gb == IMAGE_MODEL_GB || self.media_gb == VIDEO_MODEL_GB)
+            && (self.allocated_gb == self.active_model_gb + self.media_gb)
+    }
+
+    fn always_can_return_cold() -> Temporal {
+        always(possibly(|s: State| s.residency == 0 && s.media_gb == 0 && !s.gpu_held_for_media))
     }
 }
 
 model residency_bounded {
-    const WORKING_SET_GB = 80;
+    const WORKING_SET_GB = 72;
     const MODEL_SMALL_GB = 24;
-    const MODEL_LARGE_GB = 60;
+    const MODEL_LARGE_GB = 58;
     const MODEL_OVERSIZED_GB = 120;
+    const IMAGE_MODEL_GB = 16;
+    const VIDEO_MODEL_GB = 50;
+    const HEADROOM_GB = 8;
     const BUG_SKIP_UNLOAD_BEFORE_SWAP = false;
     const BUG_IDLE_EVICT_HOT_PINNED = false;
     const BUG_SKIP_BUDGET_CHECK = false;
+    const BUG_LOAD_FAIL_STALE_ACTIVE = false;
+    const BUG_VIDEO_CANCEL_EARLY_RELEASE = false;
+    const BUG_CORESIDE_SKIP_BUDGET = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -194,9 +402,15 @@ model residency_bounded {
         State::inv_memory_within_working_set,
         State::inv_hot_pin_never_idle_evicted,
         State::inv_cold_holds_zero_bytes,
+        State::inv_video_exclusive_while_loaded,
         State::inv_residency_domain,
     ];
     deadlock = false;
+}
+
+model residency_liveness {
+    ..residency_bounded;
+    properties = [State::always_can_return_cold];
 }
 
 model bug_skip_unload_before_swap {
@@ -220,10 +434,34 @@ model bug_skip_budget_check {
     expect = invariant(State::inv_memory_within_working_set);
 }
 
+model bug_load_failure_leaves_stale_active_or_pin {
+    ..residency_bounded;
+    const BUG_LOAD_FAIL_STALE_ACTIVE = true;
+    invariants = [State::inv_cold_holds_zero_bytes];
+    expect = invariant(State::inv_cold_holds_zero_bytes);
+}
+
+model bug_video_cancel_releases_gpu_before_media_unload {
+    ..residency_bounded;
+    const BUG_VIDEO_CANCEL_EARLY_RELEASE = true;
+    invariants = [State::inv_video_exclusive_while_loaded];
+    expect = invariant(State::inv_video_exclusive_while_loaded);
+}
+
+model bug_coreside_image_skips_working_set_budget {
+    ..residency_bounded;
+    const BUG_CORESIDE_SKIP_BUDGET = true;
+    invariants = [State::inv_memory_within_working_set];
+    expect = invariant(State::inv_memory_within_working_set);
+}
+
 model unbounded_residency_proof {
     const BUG_SKIP_UNLOAD_BEFORE_SWAP = false;
     const BUG_IDLE_EVICT_HOT_PINNED = false;
     const BUG_SKIP_BUDGET_CHECK = false;
+    const BUG_LOAD_FAIL_STALE_ACTIVE = false;
+    const BUG_VIDEO_CANCEL_EARLY_RELEASE = false;
+    const BUG_CORESIDE_SKIP_BUDGET = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -231,6 +469,7 @@ model unbounded_residency_proof {
         State::inv_memory_within_working_set,
         State::inv_hot_pin_never_idle_evicted,
         State::inv_cold_holds_zero_bytes,
+        State::inv_video_exclusive_while_loaded,
         State::inv_residency_domain,
     ];
     deadlock = false;

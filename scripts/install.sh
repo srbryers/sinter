@@ -53,9 +53,12 @@ tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
 install -m 755 "${TMP_DIR}/sinter" "${INSTALL_DIR}/sinter"
 
-# Ensure local ad-hoc signature is valid on Apple Silicon
+# Preserve real Developer ID signatures on Apple Silicon; never overwrite a valid signature with ad-hoc.
 if [ "$OS" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - "${INSTALL_DIR}/sinter" >/dev/null 2>&1 || true
+  if ! codesign --verify --strict "${INSTALL_DIR}/sinter" >/dev/null 2>&1; then
+    echo "warning: downloaded sinter binary had no valid macOS signature; applying local ad-hoc signature" >&2
+    codesign --force --sign - "${INSTALL_DIR}/sinter" >/dev/null 2>&1 || true
+  fi
 fi
 
 echo ""

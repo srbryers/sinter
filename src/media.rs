@@ -474,7 +474,7 @@ pub fn probe_sd_architecture(path: &Path) -> String {
     if fname_lower.contains("minimax") || fname_lower.contains("mmh3") || fname_lower.contains("10eros") {
         return "minimax_h3".to_string();
     }
-    if fname_lower.contains("sdxl") || fname_lower.contains("pony") {
+    if fname_lower.contains("sdxl") {
         return "sdxl".to_string();
     }
     if fname_lower.contains("sd15") || fname_lower.contains("sd1.5") {
@@ -2587,7 +2587,7 @@ mod tests {
         assert!(normalize_control_type("nonsense").is_err());
 
         // Automatic recipe upgrade: sdxl-checkpoint -> sdxl-controlnet, sd1-checkpoint -> sd1-controlnet
-        let mut sdxl_block = json!({"recipe": "sdxl-checkpoint", "models": {"model": "checkpoints/Pony.safetensors"}});
+        let mut sdxl_block = json!({"recipe": "sdxl-checkpoint", "models": {"model": "checkpoints/sdxl_base_1.0.safetensors"}});
         apply_controlnet_to_model_block(&mut sdxl_block, "sdxl", &matched.path, false).unwrap();
         assert_eq!(sdxl_block["recipe"], "sdxl-controlnet");
         assert_eq!(sdxl_block["models"]["control_net"], matched.path);

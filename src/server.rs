@@ -4967,7 +4967,17 @@ async fn handle_media_models(State(st): State<AppState>) -> Json<Value> {
         "supports_media_handoff": st.media_backend.is_some(),
         "data": snapshot.models,
         "loras": snapshot.loras,
+        "controlnets": snapshot.controlnets,
         "recipes": recipes,
+    }))
+}
+
+async fn handle_media_controlnets(State(st): State<AppState>) -> Json<Value> {
+    let snapshot = resolve_media_catalog_cached(&st).await;
+    Json(json!({
+        "object": "list",
+        "supports_media_handoff": st.media_backend.is_some(),
+        "data": snapshot.controlnets,
     }))
 }
 
@@ -5016,6 +5026,10 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
             sinter_obj.insert("supports_media_handoff".to_string(), Value::Bool(true));
             sinter_obj.insert("media_models".to_string(), json!(media_catalog.models));
             sinter_obj.insert("media_loras".to_string(), json!(media_catalog.loras));
+            sinter_obj.insert(
+                "media_controlnets".to_string(),
+                json!(media_catalog.controlnets),
+            );
             sinter_obj.insert(
                 "media_recipes".to_string(),
                 json!(crate::recipes::recipe_catalog_entries()),
@@ -5152,6 +5166,7 @@ async fn handle_models_catalog(State(st): State<AppState>) -> Json<Value> {
         "models": models,
         "media_models": media_catalog.models,
         "media_loras": media_catalog.loras,
+        "media_controlnets": media_catalog.controlnets,
         "media_recipes": crate::recipes::recipe_catalog_entries(),
         "scan_roots": scan_roots,
     }))
@@ -7206,6 +7221,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/images/generations", post(handle_images_generations))
             .route("/v1/videos/generations", post(handle_videos_generations))
             .route("/v1/media/models", get(handle_media_models))
+            .route("/v1/media/controlnets", get(handle_media_controlnets))
             .route("/v1/media/recipes", get(handle_media_recipes))
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);

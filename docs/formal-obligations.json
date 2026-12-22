@@ -653,14 +653,14 @@
     "src/dflash2.rs": "0ed7fc1772bd8f20072232afae58384c0bfed4b073230d812ae9e91af785f952",
     "src/download.rs": "25c02fd0bb001d1525bc5df3f8a9bf2b6dd9cff1c19a5c8fb8e5d974cb0c3109",
     "src/main.rs": "0d31ee49b4ec5d22588c4619ccdfde305f54475d13025aa2cde117ff82774c89",
-    "src/media.rs": "d33d6fc1f40117d155c8fe2c81196db50a5095342fbd5deb7f61b1b009e15bf6",
+    "src/media.rs": "79f0200f038167307050ecfe490a9939e1be7715eafaf706d3f2107f9ab32684",
     "src/model.rs": "ae26f4235990af468a0293092bc30657a2f840093796a21b761116dcb132984d",
     "src/mtp.rs": "ad86104be4df1660c65e642fe3fd3358da9574066b18ba2bcad91891bb9264cc",
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
     "src/output_contract.rs": "03db737af7384166755b3e2683c3d58bc3831c7466abbb9322a63b7cbbb8db7d",
     "src/qwen4.rs": "6a7c5ed23fa82311da2df08dc281d6c6f82e85389599f7591745a3a3fcb87b35",
     "src/schema_guard.rs": "8f2f42410c0ba081edaf042fb8451fd27cd8afccef8136b9b58ecf5485fd0073",
-    "src/server.rs": "ab749a3bf6edbf3d8fa03a9d31b847d020348f9d73e4681158e338d511283be2",
+    "src/server.rs": "ac5604a79185cfc0af29c9e1dbc83a47517ff6b520fd8007751cb76e6a3afd23",
     "src/speculate.rs": "142f0fe6ad3efced445e47574e01636e9f1e04c719d901142d10edd20a1fa17d",
     "src/tokenizer.rs": "3fc41817a60d682ab8a4729e1563fec410dc881ab3cfebb6d3ee0f282cd7dbaa"
   }

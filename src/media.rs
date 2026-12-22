@@ -59,10 +59,27 @@ pub struct MediaLoraInfo {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaControlNetInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub architecture: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatible_with: Vec<String>,
+    #[serde(default)]
+    pub is_union: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_control_types: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MediaCatalogSnapshot {
     pub models: Vec<MediaModelInfo>,
     pub loras: Vec<MediaLoraInfo>,
+    pub controlnets: Vec<MediaControlNetInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -120,6 +137,18 @@ pub struct ImageGenRequest {
     pub loras: Option<Vec<LoraRequest>>,
     #[serde(default)]
     pub force_lora_compat: bool,
+    #[serde(default, alias = "controlnet")]
+    pub control_net: Option<String>,
+    #[serde(default)]
+    pub control_image: Option<String>,
+    #[serde(default)]
+    pub control_strength: Option<f32>,
+    #[serde(default)]
+    pub control_type: Option<String>,
+    #[serde(default)]
+    pub canny_preprocess: Option<bool>,
+    #[serde(default)]
+    pub force_control_net_compat: bool,
     #[serde(default)]
     pub model_override: Option<Value>,
 }
@@ -239,6 +268,8 @@ fn normalize_lookup_key(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("sd/diffusion_models/"))
         .or_else(|| trimmed.strip_prefix("loras/"))
         .or_else(|| trimmed.strip_prefix("sd/loras/"))
+        .or_else(|| trimmed.strip_prefix("controlnet/"))
+        .or_else(|| trimmed.strip_prefix("sd/controlnet/"))
         .unwrap_or(trimmed);
     let no_ext = stripped
         .strip_suffix(".safetensors")
@@ -247,6 +278,164 @@ fn normalize_lookup_key(raw: &str) -> String {
         .or_else(|| stripped.strip_suffix(".pt"))
         .unwrap_or(stripped);
     no_ext.to_ascii_lowercase()
+}
+
+pub const CONTROLNET_UNION_BASE_TYPES: &[&str] = &[
+    "openpose", "depth", "scribble", "canny", "normal", "segment",
+];
+pub const CONTROLNET_UNION_PROMAX_TYPES: &[&str] = &[
+    "openpose", "depth", "scribble", "canny", "normal", "segment", "tile", "repaint",
+];
+
+/// Normalize a ControlNet condition type (for SDXL ControlNet Union / ProMax) to
+/// `sd-server`'s canonical string, accepting common aliases matching `sd-cli`.
+pub fn normalize_control_type(raw: &str) -> Result<String, String> {
+    let key = raw.trim().to_ascii_lowercase();
+    let canonical = match key.as_str() {
+        "openpose" | "pose" => "openpose",
+        "depth" => "depth",
+        "scribble" | "hed" | "softedge" | "lineart" | "sketch" => "scribble",
+        "canny" | "edge" | "edges" => "canny",
+        "normal" => "normal",
+        "segment" | "seg" | "segmentation" => "segment",
+        "tile" => "tile",
+        "repaint" | "inpaint" | "outpaint" => "repaint",
+        other => {
+            return Err(format!(
+                "Unsupported control_type `{other}`. Valid types: {}",
+                CONTROLNET_UNION_PROMAX_TYPES.join(", ")
+            ));
+        }
+    };
+    Ok(canonical.to_string())
+}
+
+/// Fast header-only probe (<1 ms) for ControlNet safetensors/GGUF files.
+/// Returns `(architecture, is_union, supported_control_types)`.
+pub fn probe_controlnet_metadata(path: &Path) -> (String, bool, Vec<String>) {
+    let fname_lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if fname_lower.ends_with(".safetensors") {
+        if let Ok(hdr) = read_safetensors_header(path) {
+            if let Some(obj) = hdr.as_object() {
+                let mut is_union = false;
+                let mut union_types_count: u64 = 0;
+                let mut has_sdxl_cue = false;
+                let mut has_sd15_cue = false;
+                let mut attn2_ctx_dim: Option<u64> = None;
+
+                for (k, v) in obj {
+                    if k == "__metadata__" {
+                        continue;
+                    }
+                    if k.contains("task_embedding") {
+                        is_union = true;
+                        has_sdxl_cue = true;
+                        if let Some(shape) = v.get("shape").and_then(Value::as_array) {
+                            if let Some(n) = shape.first().and_then(Value::as_u64) {
+                                union_types_count = union_types_count.max(n);
+                            }
+                        }
+                    }
+                    if k.contains("control_add_embedding.linear_1") && k.ends_with(".weight") {
+                        is_union = true;
+                        has_sdxl_cue = true;
+                        if let Some(shape) = v.get("shape").and_then(Value::as_array) {
+                            if let Some(in_dim) = shape.get(1).and_then(Value::as_u64) {
+                                if in_dim >= 256 {
+                                    union_types_count = union_types_count.max(in_dim / 256);
+                                }
+                            }
+                        }
+                    }
+                    if k.contains("label_emb") || k.contains("add_embedding") || k.contains("transformer_blocks.2") {
+                        has_sdxl_cue = true;
+                    }
+                    if k.contains("down_blocks.0.attentions") || k.contains("input_blocks.1.1") {
+                        has_sd15_cue = true;
+                    }
+                    if attn2_ctx_dim.is_none()
+                        && k.contains("attn2")
+                        && k.contains("to_k")
+                        && k.ends_with(".weight")
+                    {
+                        if let Some(shape) = v.get("shape").and_then(Value::as_array) {
+                            if let Some(dim) = shape.get(1).and_then(Value::as_u64) {
+                                if dim == 2048 || dim == 768 || dim == 1024 {
+                                    attn2_ctx_dim = Some(dim);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let arch = if attn2_ctx_dim == Some(2048) || (has_sdxl_cue && attn2_ctx_dim != Some(768)) {
+                    "sdxl".to_string()
+                } else if attn2_ctx_dim == Some(768) || has_sd15_cue {
+                    "sd15".to_string()
+                } else {
+                    probe_sd_architecture(path)
+                };
+
+                let supported = if is_union {
+                    let list = if union_types_count >= 8 || fname_lower.contains("promax") {
+                        CONTROLNET_UNION_PROMAX_TYPES
+                    } else {
+                        CONTROLNET_UNION_BASE_TYPES
+                    };
+                    list.iter().map(|s| (*s).to_string()).collect()
+                } else {
+                    Vec::new()
+                };
+                if arch != "unknown" || is_union {
+                    return (arch, is_union, supported);
+                }
+            }
+        }
+    }
+
+    let is_union = fname_lower.contains("union") || fname_lower.contains("promax");
+    let arch = if is_union || fname_lower.contains("sdxl") || fname_lower.contains("_xl") || fname_lower.contains("-xl") {
+        "sdxl".to_string()
+    } else if fname_lower.contains("sd15")
+        || fname_lower.contains("sd1.5")
+        || fname_lower.contains("control_v11")
+    {
+        "sd15".to_string()
+    } else {
+        probe_sd_architecture(path)
+    };
+    let supported = if is_union {
+        let list = if fname_lower.contains("promax") {
+            CONTROLNET_UNION_PROMAX_TYPES
+        } else {
+            CONTROLNET_UNION_BASE_TYPES
+        };
+        list.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    (arch, is_union, supported)
+}
+
+fn read_safetensors_header(path: &Path) -> Result<Value, String> {
+    use std::io::Read;
+    let mut file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| format!("header length read failed: {e}"))?;
+    let hdr_len = u64::from_le_bytes(len_buf);
+    if hdr_len == 0 || hdr_len > 16 * 1024 * 1024 {
+        return Err("header length out of bounds".to_string());
+    }
+    let read_cap = (hdr_len as usize).min(8 * 1024 * 1024);
+    let mut hdr_buf = vec![0u8; read_cap];
+    file.read_exact(&mut hdr_buf)
+        .map_err(|e| format!("header read failed: {e}"))?;
+    serde_json::from_slice(&hdr_buf).map_err(|e| format!("header json parse failed: {e}"))
 }
 
 /// Fast header-only probe (<1 ms, reads only safetensors JSON header up to 8 MiB,
@@ -432,6 +621,286 @@ pub fn is_lora_compatible_with_model(lora_arch: &str, model_arch: &str) -> bool 
     lora_compatible_architectures(lora_arch)
         .iter()
         .any(|a| a == model_arch)
+}
+
+pub fn is_controlnet_compatible_with_model(cn_arch: &str, model_arch: &str) -> bool {
+    if cn_arch == "unknown" || model_arch == "unknown" || model_arch == "custom" {
+        return true;
+    }
+    cn_arch == model_arch
+}
+
+/// Decode a base64 / data-URL / local-file control image, optionally apply built-in
+/// Canny edge detection (3-channel RGB PNG), and return a base64 payload for `sd-server`.
+pub fn resolve_control_image_payload(raw: &str, run_canny: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("control_image is empty".to_string());
+    }
+
+    let is_data_url = trimmed.starts_with("data:");
+    let file_candidate = !is_data_url && trimmed.len() <= 1024 && !trimmed.contains('\n');
+    let raw_bytes: Option<Vec<u8>> = if file_candidate && Path::new(trimmed).is_file() {
+        Some(
+            fs::read(trimmed)
+                .map_err(|e| format!("Failed reading control_image file `{trimmed}`: {e}"))?,
+        )
+    } else if run_canny {
+        let b64_part = if let Some(idx) = trimmed.find("base64,") {
+            &trimmed[idx + "base64,".len()..]
+        } else {
+            trimmed
+        };
+        let cleaned: String = b64_part.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|e| format!("Failed decoding control_image base64 for canny_preprocess: {e}"))?;
+        Some(bytes)
+    } else {
+        None
+    };
+
+    if run_canny {
+        let bytes = raw_bytes.ok_or_else(|| "Missing control_image bytes for Canny".to_string())?;
+        let png = canny_preprocess_png(&bytes)?;
+        return Ok(base64::engine::general_purpose::STANDARD.encode(&png));
+    }
+
+    if let Some(bytes) = raw_bytes {
+        Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// Pure-Rust Canny edge detector producing a 3-channel RGB PNG (white edges on black)
+/// suitable for SD 1.5 / SDXL / FLUX Canny ControlNets without external Python preprocessors.
+pub fn canny_preprocess_png(img_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use image::{ImageBuffer, ImageFormat, Rgb};
+    use std::io::Cursor;
+
+    let decoded = image::load_from_memory(img_bytes)
+        .map_err(|e| format!("Failed to decode control_image for Canny preprocessing: {e}"))?;
+    let gray = decoded.to_luma8();
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    if w < 3 || h < 3 {
+        return Err(format!("control_image too small for Canny preprocessing ({w}x{h})"));
+    }
+
+    // 1. 5x5 Gaussian blur (sigma ~1.4)
+    const KERNEL: [[f32; 5]; 5] = [
+        [2.0, 4.0, 5.0, 4.0, 2.0],
+        [4.0, 9.0, 12.0, 9.0, 4.0],
+        [5.0, 12.0, 15.0, 12.0, 5.0],
+        [4.0, 9.0, 12.0, 9.0, 4.0],
+        [2.0, 4.0, 5.0, 4.0, 2.0],
+    ];
+    let mut blur = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for ky in 0..5usize {
+                let sy = (y as isize + ky as isize - 2).clamp(0, (h - 1) as isize) as usize;
+                for kx in 0..5usize {
+                    let sx = (x as isize + kx as isize - 2).clamp(0, (w - 1) as isize) as usize;
+                    acc += gray.get_pixel(sx as u32, sy as u32).0[0] as f32 * KERNEL[ky][kx];
+                }
+            }
+            blur[y * w + x] = acc / 159.0;
+        }
+    }
+
+    // 2. Sobel gradients + orientation
+    let mut mag = vec![0.0f32; w * h];
+    let mut dir = vec![0u8; w * h];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let p = |xx: usize, yy: usize| blur[yy * w + xx];
+            let gx = -p(x - 1, y - 1) + p(x + 1, y - 1) - 2.0 * p(x - 1, y) + 2.0 * p(x + 1, y)
+                - p(x - 1, y + 1)
+                + p(x + 1, y + 1);
+            let gy = -p(x - 1, y - 1) - 2.0 * p(x, y - 1) - p(x + 1, y - 1) + p(x - 1, y + 1)
+                + 2.0 * p(x, y + 1)
+                + p(x + 1, y + 1);
+            let m = (gx * gx + gy * gy).sqrt();
+            mag[y * w + x] = m;
+            let mut angle = gy.atan2(gx).to_degrees();
+            if angle < 0.0 {
+                angle += 180.0;
+            }
+            dir[y * w + x] = if !(22.5..157.5).contains(&angle) {
+                0
+            } else if angle < 67.5 {
+                1
+            } else if angle < 112.5 {
+                2
+            } else {
+                3
+            };
+        }
+    }
+
+    // 3. Non-maximum suppression
+    let mut nms = vec![0.0f32; w * h];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let idx = y * w + x;
+            let m = mag[idx];
+            let (n1, n2) = match dir[idx] {
+                0 => (mag[idx - 1], mag[idx + 1]),
+                1 => (mag[(y - 1) * w + (x + 1)], mag[(y + 1) * w + (x - 1)]),
+                2 => (mag[(y - 1) * w + x], mag[(y + 1) * w + x]),
+                _ => (mag[(y - 1) * w + (x - 1)], mag[(y + 1) * w + (x + 1)]),
+            };
+            if m >= n1 && m >= n2 {
+                nms[idx] = m;
+            }
+        }
+    }
+
+    // 4. Double-threshold hysteresis (classic OpenCV-like 100 / 200 scale on 0..255 luma)
+    const LOW_T: f32 = 50.0;
+    const HIGH_T: f32 = 120.0;
+    let mut state = vec![0u8; w * h]; // 0=none, 1=weak, 2=strong
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..w * h {
+        if nms[i] >= HIGH_T {
+            state[i] = 2;
+            stack.push(i);
+        } else if nms[i] >= LOW_T {
+            state[i] = 1;
+        }
+    }
+    while let Some(idx) = stack.pop() {
+        let y = idx / w;
+        let x = idx % w;
+        if y == 0 || y + 1 >= h || x == 0 || x + 1 >= w {
+            continue;
+        }
+        for dy in -1isize..=1 {
+            for dx in -1isize..=1 {
+                if dy == 0 && dx == 0 {
+                    continue;
+                }
+                let ni = ((y as isize + dy) as usize) * w + ((x as isize + dx) as usize);
+                if state[ni] == 1 {
+                    state[ni] = 2;
+                    stack.push(ni);
+                }
+            }
+        }
+    }
+
+    let mut out_img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w as u32, h as u32);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if state[y * w + x] == 2 { 255u8 } else { 0u8 };
+            out_img.put_pixel(x as u32, y as u32, Rgb([v, v, v]));
+        }
+    }
+    let mut png_buf = Cursor::new(Vec::new());
+    out_img
+        .write_to(&mut png_buf, ImageFormat::Png)
+        .map_err(|e| format!("Failed encoding Canny PNG: {e}"))?;
+    Ok(png_buf.into_inner())
+}
+
+fn resolve_control_net_from_catalog(
+    requested: &str,
+    model_arch: &str,
+    force_compat: bool,
+    catalog_controlnets: &[MediaControlNetInfo],
+) -> Result<MediaControlNetInfo, String> {
+    let raw = requested.trim();
+    let want_raw = raw.to_ascii_lowercase();
+    let want_norm = normalize_lookup_key(raw);
+
+    let Some(matched) = catalog_controlnets.iter().find(|cn| {
+        cn.path.to_ascii_lowercase() == want_raw
+            || cn.name.to_ascii_lowercase() == want_raw
+            || cn.id.to_ascii_lowercase() == want_raw
+            || format!("controlnet/{}", cn.name).to_ascii_lowercase() == want_raw
+            || format!("sd/{}", cn.path).to_ascii_lowercase() == want_raw
+            || normalize_lookup_key(&cn.path) == want_norm
+            || normalize_lookup_key(&cn.name) == want_norm
+    }) else {
+        let available: Vec<String> = catalog_controlnets
+            .iter()
+            .map(|c| format!("{} ({})", c.id, c.architecture))
+            .collect();
+        return Err(format!(
+            "ControlNet `{raw}` not found in sd-server (place ControlNet weights in /Volumes/Vault/models/sd/controlnet/). Installed ControlNets: {}",
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.join(", ")
+            }
+        ));
+    };
+
+    if !force_compat && !is_controlnet_compatible_with_model(&matched.architecture, model_arch) {
+        let compat: Vec<String> = catalog_controlnets
+            .iter()
+            .filter(|c| is_controlnet_compatible_with_model(&c.architecture, model_arch))
+            .map(|c| c.id.clone())
+            .collect();
+        return Err(format!(
+            "ControlNet `{}` is built for `{}` and is incompatible with `{}` target model. Compatible ControlNets for `{}`: {}",
+            matched.id,
+            matched.architecture,
+            model_arch,
+            model_arch,
+            if compat.is_empty() {
+                "none installed".to_string()
+            } else {
+                compat.join(", ")
+            }
+        ));
+    }
+
+    Ok(matched.clone())
+}
+
+/// Upgrade an SDXL or SD 1.5 `model_block` to its ControlNet recipe and attach the
+/// resolved `control_net` model slot.
+fn apply_controlnet_to_model_block(
+    model_block: &mut Value,
+    model_arch: &str,
+    cn_path: &str,
+    has_model_override: bool,
+) -> Result<(), String> {
+    if has_model_override {
+        if let Some(models) = model_block.get_mut("models").and_then(Value::as_object_mut) {
+            models
+                .entry("control_net".to_string())
+                .or_insert_with(|| Value::String(cn_path.to_string()));
+        }
+        return Ok(());
+    }
+
+    let recipe = model_block
+        .get("recipe")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let new_recipe = match (recipe.as_str(), model_arch) {
+        ("sdxl-checkpoint" | "sdxl-controlnet", _) | (_, "sdxl") => "sdxl-controlnet",
+        ("sd1-checkpoint" | "sd1-controlnet", _) | (_, "sd15") => "sd1-controlnet",
+        _ => {
+            return Err(format!(
+                "ControlNet weights (`{cn_path}`) cannot be attached to `{recipe}` (architecture `{model_arch}`). Separate ControlNet weights are supported on SDXL and SD 1.5 checkpoints (or pass `model_override`)."
+            ));
+        }
+    };
+
+    model_block["recipe"] = Value::String(new_recipe.to_string());
+    if !model_block.get("models").is_some_and(Value::is_object) {
+        model_block["models"] = json!({});
+    }
+    if let Some(models) = model_block.get_mut("models").and_then(Value::as_object_mut) {
+        models.insert("control_net".to_string(), Value::String(cn_path.to_string()));
+    }
+    Ok(())
 }
 
 fn resolve_image_preset(model_name: Option<&str>) -> Result<ImagePreset, String> {
@@ -1007,7 +1476,7 @@ pub async fn run_image_generation(
     let applied_recipe = crate::recipes::resolve_and_apply_recipe(&mut req)?;
     let mut cached_files: Option<Value> = None;
 
-    let preset = if let Some(ov) = req.model_override {
+    let mut preset = if let Some(ov) = req.model_override.clone() {
         ImagePreset {
             canonical_name: req.model.clone().unwrap_or_else(|| "custom".to_string()),
             architecture: "custom".to_string(),
@@ -1099,6 +1568,101 @@ pub async fn run_image_generation(
         Vec::new()
     };
 
+    let requested_cn = req
+        .control_net
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let requested_ctrl_img = req
+        .control_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let run_canny = req.canny_preprocess.unwrap_or(false);
+    let mut normalized_ctrl_type = match req
+        .control_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_ty) => Some(normalize_control_type(raw_ty)?),
+        None => None,
+    };
+
+    let mut applied_controlnet: Option<MediaControlNetInfo> = None;
+    if let Some(ref cn_name) = requested_cn {
+        if requested_ctrl_img.is_none() {
+            return Err(format!(
+                "ControlNet `{cn_name}` requires `control_image` (base64, data URL, or local image path)"
+            ));
+        }
+        let files_val = match cached_files {
+            Some(ref v) => Some(v.clone()),
+            None => fetch_sd_model_files(cfg, false).await.ok(),
+        };
+        let catalog_cns = media_controlnets_from_sd(files_val.as_ref());
+        let matched_cn = match resolve_control_net_from_catalog(
+            cn_name,
+            &preset.architecture,
+            req.force_control_net_compat,
+            &catalog_cns,
+        ) {
+            Ok(cn) => cn,
+            Err(_) => {
+                let refreshed = fetch_sd_model_files(cfg, true).await.ok();
+                let refreshed_cns = media_controlnets_from_sd(refreshed.as_ref());
+                resolve_control_net_from_catalog(
+                    cn_name,
+                    &preset.architecture,
+                    req.force_control_net_compat,
+                    &refreshed_cns,
+                )?
+            }
+        };
+
+        if matched_cn.is_union {
+            if normalized_ctrl_type.is_none() && run_canny {
+                normalized_ctrl_type = Some("canny".to_string());
+            }
+            let Some(ref ct) = normalized_ctrl_type else {
+                return Err(format!(
+                    "ControlNet `{}` is an SDXL ControlNet Union model and requires `control_type` (supported: {})",
+                    matched_cn.id,
+                    matched_cn.supported_control_types.join(", ")
+                ));
+            };
+            if !matched_cn.supported_control_types.is_empty()
+                && !matched_cn.supported_control_types.iter().any(|t| t == ct)
+            {
+                return Err(format!(
+                    "control_type `{ct}` is not supported by ControlNet `{}` (supported: {})",
+                    matched_cn.id,
+                    matched_cn.supported_control_types.join(", ")
+                ));
+            }
+        }
+
+        apply_controlnet_to_model_block(
+            &mut preset.model_block,
+            &preset.architecture,
+            &matched_cn.path,
+            req.model_override.is_some(),
+        )?;
+        applied_controlnet = Some(matched_cn);
+    }
+
+    let resolved_control_image = match requested_ctrl_img {
+        Some(ref raw_img) => Some(resolve_control_image_payload(raw_img, run_canny)?),
+        None => None,
+    };
+    let control_strength = req
+        .control_strength
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 2.0))
+        .unwrap_or(0.9);
+
     let mut sample_params = json!({
         "sample_method": method,
         "sample_steps": steps,
@@ -1144,6 +1708,13 @@ pub async fn run_image_generation(
     if let Some(refs) = req.ref_images {
         if !refs.is_empty() {
             payload["ref_images"] = json!(refs);
+        }
+    }
+    if let Some(ref ctrl_b64) = resolved_control_image {
+        payload["control_image"] = Value::String(ctrl_b64.clone());
+        payload["control_strength"] = json!(control_strength);
+        if let Some(ref ct) = normalized_ctrl_type {
+            payload["control_type"] = Value::String(ct.clone());
         }
     }
 
@@ -1200,6 +1771,22 @@ pub async fn run_image_generation(
     });
     if let Some(recipe_name) = applied_recipe {
         resp["recipe"] = Value::String(recipe_name);
+    }
+    if let Some(cn) = applied_controlnet {
+        resp["control_net"] = json!({
+            "id": cn.id,
+            "path": cn.path,
+            "architecture": cn.architecture,
+            "strength": control_strength,
+            "control_type": normalized_ctrl_type,
+            "canny_preprocess": run_canny,
+        });
+    } else if resolved_control_image.is_some() {
+        resp["control_net"] = json!({
+            "strength": control_strength,
+            "control_type": normalized_ctrl_type,
+            "canny_preprocess": run_canny,
+        });
     }
     Ok(resp)
 }
@@ -1703,9 +2290,66 @@ pub fn media_loras_from_sd(
     out
 }
 
+pub fn media_controlnets_from_sd(files_val: Option<&Value>) -> Vec<MediaControlNetInfo> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Some(arr) = files_val
+        .and_then(|v| v.get("files"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+
+    for entry in arr {
+        if entry.get("category").and_then(Value::as_str) != Some("controlnet") {
+            continue;
+        }
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let file_id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("controlnet/{name}"));
+        let stem = name
+            .trim_end_matches(".safetensors")
+            .trim_end_matches(".gguf")
+            .trim_end_matches(".ckpt")
+            .trim_end_matches(".pt")
+            .to_string();
+        if !seen.insert(stem.to_ascii_lowercase()) {
+            continue;
+        }
+        let disk_path = entry.get("path").and_then(Value::as_str).unwrap_or(name);
+        let p = Path::new(disk_path);
+        let size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let (arch, is_union, supported_control_types) = probe_controlnet_metadata(p);
+        let compatible_with = match arch.as_str() {
+            "sdxl" => vec!["sdxl".to_string()],
+            "sd15" => vec!["sd15".to_string()],
+            other if other != "unknown" => vec![other.to_string()],
+            _ => Vec::new(),
+        };
+        out.push(MediaControlNetInfo {
+            id: stem.clone(),
+            name: stem,
+            path: file_id,
+            architecture: arch,
+            compatible_with,
+            is_union,
+            supported_control_types,
+            size_bytes,
+        });
+    }
+
+    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    out
+}
+
 pub async fn discover_media_catalog(cfg: &MediaBackendConfig) -> MediaCatalogSnapshot {
     // Refresh sd-server's directory index (fast ~5ms scan, cached for 10s by server.rs)
-    // so newly added checkpoints and LoRAs appear automatically without restarting sd-server.
+    // so newly added checkpoints, LoRAs, and ControlNets appear automatically without restarting sd-server.
     let _ = http_json_request(&cfg.base_url, "POST", "/sdcpp/v1/models/refresh", None, 2).await;
     let files_val = match http_json_request(&cfg.base_url, "GET", "/sdcpp/v1/model-files", None, 2).await {
         Ok((200, val)) => Some(val),
@@ -1717,7 +2361,12 @@ pub async fn discover_media_catalog(cfg: &MediaBackendConfig) -> MediaCatalogSna
     };
     let models = media_models_from_sd_files(files_val.as_ref());
     let loras = media_loras_from_sd(files_val.as_ref(), loras_val.as_ref());
-    MediaCatalogSnapshot { models, loras }
+    let controlnets = media_controlnets_from_sd(files_val.as_ref());
+    MediaCatalogSnapshot {
+        models,
+        loras,
+        controlnets,
+    }
 }
 
 #[cfg(test)]
@@ -1857,6 +2506,119 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sinter-media-test-{}", unix_ms_now()));
         let saved = save_bytes_atomically(&dir, "probe.bin", b"abc123").expect("save");
         assert_eq!(fs::read(&saved).expect("read"), b"abc123");
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn test_controlnet_probing_resolution_recipe_upgrade_and_canny_preprocess() {
+        let dir = std::env::temp_dir().join(format!("sinter-cn-test-{}", unix_ms_now()));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let sdxl_union_promax = write_fake_safetensors(
+            &dir,
+            "controlnet-union-sdxl-1.0-promax.safetensors",
+            &json!({
+                "task_embedding": {"dtype": "F16", "shape": [8, 320], "data_offsets": [0, 0]},
+                "control_add_embedding.linear_1.weight": {"dtype": "F16", "shape": [1280, 2048], "data_offsets": [0, 0]},
+                "down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight": {"dtype": "F16", "shape": [640, 2048], "data_offsets": [0, 0]}
+            }),
+        );
+        let sdxl_union_std = write_fake_safetensors(
+            &dir,
+            "controlnet-union-sdxl-1.0.safetensors",
+            &json!({
+                "task_embedding": {"dtype": "F16", "shape": [6, 320], "data_offsets": [0, 0]},
+                "down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight": {"dtype": "F16", "shape": [640, 2048], "data_offsets": [0, 0]}
+            }),
+        );
+        let sd15_canny = write_fake_safetensors(
+            &dir,
+            "control_v11p_sd15_canny.safetensors",
+            &json!({
+                "control_model.input_blocks.1.1.transformer_blocks.0.attn2.to_k.weight": {"dtype": "F16", "shape": [320, 768], "data_offsets": [0, 0]}
+            }),
+        );
+
+        let (a_pm, u_pm, t_pm) = probe_controlnet_metadata(&sdxl_union_promax);
+        assert_eq!(a_pm, "sdxl");
+        assert!(u_pm);
+        assert_eq!(t_pm.len(), 8);
+        assert!(t_pm.iter().any(|t| t == "tile"));
+        assert!(t_pm.iter().any(|t| t == "repaint"));
+
+        let (a_std, u_std, t_std) = probe_controlnet_metadata(&sdxl_union_std);
+        assert_eq!(a_std, "sdxl");
+        assert!(u_std);
+        assert_eq!(t_std.len(), 6);
+        assert!(!t_std.iter().any(|t| t == "tile"));
+
+        let (a_15, u_15, t_15) = probe_controlnet_metadata(&sd15_canny);
+        assert_eq!(a_15, "sd15");
+        assert!(!u_15);
+        assert!(t_15.is_empty());
+
+        let files_val = json!({
+            "files": [
+                {"category": "controlnet", "id": "controlnet/controlnet-union-sdxl-1.0-promax.safetensors", "name": "controlnet-union-sdxl-1.0-promax.safetensors", "path": sdxl_union_promax.display().to_string()},
+                {"category": "controlnet", "id": "controlnet/control_v11p_sd15_canny.safetensors", "name": "control_v11p_sd15_canny.safetensors", "path": sd15_canny.display().to_string()}
+            ]
+        });
+        let catalog = media_controlnets_from_sd(Some(&files_val));
+        assert_eq!(catalog.len(), 2);
+
+        let matched = resolve_control_net_from_catalog("controlnet-union-sdxl-1.0-promax", "sdxl", false, &catalog)
+            .expect("sdxl union matches sdxl");
+        assert_eq!(matched.path, "controlnet/controlnet-union-sdxl-1.0-promax.safetensors");
+
+        assert!(
+            resolve_control_net_from_catalog("control_v11p_sd15_canny", "sdxl", false, &catalog).is_err(),
+            "sd15 controlnet must be rejected on sdxl without force_control_net_compat"
+        );
+        assert!(
+            resolve_control_net_from_catalog("control_v11p_sd15_canny", "sdxl", true, &catalog).is_ok(),
+            "force_control_net_compat allows override"
+        );
+
+        // Control type normalization + aliases
+        assert_eq!(normalize_control_type("pose").unwrap(), "openpose");
+        assert_eq!(normalize_control_type("SEG").unwrap(), "segment");
+        assert_eq!(normalize_control_type("inpaint").unwrap(), "repaint");
+        assert_eq!(normalize_control_type("edges").unwrap(), "canny");
+        assert!(normalize_control_type("nonsense").is_err());
+
+        // Automatic recipe upgrade: sdxl-checkpoint -> sdxl-controlnet, sd1-checkpoint -> sd1-controlnet
+        let mut sdxl_block = json!({"recipe": "sdxl-checkpoint", "models": {"model": "checkpoints/Pony.safetensors"}});
+        apply_controlnet_to_model_block(&mut sdxl_block, "sdxl", &matched.path, false).unwrap();
+        assert_eq!(sdxl_block["recipe"], "sdxl-controlnet");
+        assert_eq!(sdxl_block["models"]["control_net"], matched.path);
+
+        let mut sd1_block = json!({"recipe": "sd1-checkpoint", "models": {"model": "checkpoints/majicmix7.safetensors"}});
+        apply_controlnet_to_model_block(&mut sd1_block, "sd15", "controlnet/control_v11p_sd15_canny.safetensors", false).unwrap();
+        assert_eq!(sd1_block["recipe"], "sd1-controlnet");
+        assert_eq!(sd1_block["models"]["control_net"], "controlnet/control_v11p_sd15_canny.safetensors");
+
+        let mut flux_block = json!({"recipe": "flux3-klein", "models": {}});
+        assert!(apply_controlnet_to_model_block(&mut flux_block, "flux3_klein", &matched.path, false).is_err());
+
+        // Built-in Canny preprocessor on a 32x32 black/white step-edge PNG
+        let mut src_img = image::RgbImage::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let c = if x >= 16 { 255u8 } else { 0u8 };
+                src_img.put_pixel(x, y, image::Rgb([c, c, c]));
+            }
+        }
+        let img_path = dir.join("step.png");
+        src_img.save(&img_path).expect("save png");
+        let b64_edges = resolve_control_image_payload(&img_path.display().to_string(), true).expect("canny");
+        let edge_bytes = base64::engine::general_purpose::STANDARD.decode(&b64_edges).expect("b64");
+        let edge_img = image::load_from_memory(&edge_bytes).expect("decode edges").to_rgb8();
+        assert_eq!(edge_img.dimensions(), (32, 32));
+        let edge_pixels = edge_img.pixels().filter(|p| p.0[0] == 255).count();
+        assert!(edge_pixels >= 16, "expected strong vertical edge pixels, got {edge_pixels}");
+        assert_eq!(edge_img.get_pixel(2, 16).0, [0, 0, 0], "flat region stays black");
+        assert_eq!(edge_img.get_pixel(29, 16).0, [0, 0, 0], "flat white region stays black");
+
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

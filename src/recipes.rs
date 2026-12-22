@@ -82,6 +82,18 @@ pub struct ImageRecipe {
     /// Default negative prompt baked into the recipe.
     #[serde(default)]
     pub negative_prompt: String,
+    /// Optional default ControlNet adapter name/path (e.g. `"controlnet-union-sdxl-1.0-promax"`).
+    #[serde(default)]
+    pub control_net: String,
+    /// Optional default ControlNet conditioning strength (0.0 = unset, defaults to 0.9).
+    #[serde(default)]
+    pub control_strength: f32,
+    /// Optional default ControlNet condition type (e.g. `"canny"`, `"openpose"`, `"depth"`).
+    #[serde(default)]
+    pub control_type: String,
+    /// Whether to run built-in Canny edge preprocessing on `control_image` by default.
+    #[serde(default)]
+    pub canny_preprocess: bool,
     /// Origin of this recipe (populated by the registry; ignored if absent in JSON).
     #[serde(default = "default_local_source", skip_deserializing)]
     pub source: RecipeSource,
@@ -127,6 +139,10 @@ pub fn flux3_klein() -> ImageRecipe {
         scheduler: "karras".to_string(),
         clip_skip: 0,
         negative_prompt: String::new(),
+        control_net: String::new(),
+        control_strength: 0.0,
+        control_type: String::new(),
+        canny_preprocess: false,
         source: RecipeSource::Builtin,
     }
 }
@@ -146,6 +162,10 @@ pub fn qwen_image_2_1() -> ImageRecipe {
         scheduler: "karras".to_string(),
         clip_skip: 0,
         negative_prompt: String::new(),
+        control_net: String::new(),
+        control_strength: 0.0,
+        control_type: String::new(),
+        canny_preprocess: false,
         source: RecipeSource::Builtin,
     }
 }
@@ -165,6 +185,10 @@ pub fn sdxl_generic() -> ImageRecipe {
         scheduler: "karras".to_string(),
         clip_skip: 2,
         negative_prompt: "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry".to_string(),
+        control_net: String::new(),
+        control_strength: 0.0,
+        control_type: String::new(),
+        canny_preprocess: false,
         source: RecipeSource::Builtin,
     }
 }
@@ -184,6 +208,10 @@ pub fn sd15_generic() -> ImageRecipe {
         scheduler: "karras".to_string(),
         clip_skip: 2,
         negative_prompt: "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry".to_string(),
+        control_net: String::new(),
+        control_strength: 0.0,
+        control_type: String::new(),
+        canny_preprocess: false,
         source: RecipeSource::Builtin,
     }
 }
@@ -255,6 +283,8 @@ pub fn load_local_recipes_from_file(path: &Path) -> Vec<ImageRecipe> {
             r.model = r.model.trim().to_string();
             r.sampler = r.sampler.trim().to_string();
             r.scheduler = r.scheduler.trim().to_string();
+            r.control_net = r.control_net.trim().to_string();
+            r.control_type = r.control_type.trim().to_string();
             r.source = RecipeSource::Local;
             Some(r)
         })
@@ -369,6 +399,34 @@ pub fn apply_recipe_defaults(recipe: &ImageRecipe, req: &mut crate::media::Image
         && !recipe.negative_prompt.is_empty()
     {
         req.negative_prompt = Some(recipe.negative_prompt.clone());
+    }
+
+    // ControlNet defaults: only fill when caller didn't specify them.
+    if req
+        .control_net
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        && !recipe.control_net.is_empty()
+    {
+        req.control_net = Some(recipe.control_net.clone());
+    }
+    if req.control_strength.is_none() && recipe.control_strength > 0.0 {
+        req.control_strength = Some(recipe.control_strength);
+    }
+    if req
+        .control_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        && !recipe.control_type.is_empty()
+    {
+        req.control_type = Some(recipe.control_type.clone());
+    }
+    if req.canny_preprocess.is_none() && recipe.canny_preprocess {
+        req.canny_preprocess = Some(true);
     }
 
     // LoRAs: merge recipe LoRAs + caller LoRAs (deduplicated case-insensitively by name;
@@ -495,6 +553,10 @@ pub fn recipe_to_catalog_entry(recipe: &ImageRecipe) -> Value {
             "name": l.name,
             "weight": l.weight,
         })).collect::<Vec<_>>(),
+        "control_net": if recipe.control_net.is_empty() { Value::Null } else { Value::String(recipe.control_net.clone()) },
+        "control_strength": if recipe.control_strength > 0.0 { json!(recipe.control_strength) } else { Value::Null },
+        "control_type": if recipe.control_type.is_empty() { Value::Null } else { Value::String(recipe.control_type.clone()) },
+        "canny_preprocess": recipe.canny_preprocess,
         "has_negative_prompt": !recipe.negative_prompt.is_empty(),
     })
 }
@@ -536,6 +598,10 @@ mod tests {
             scheduler: "ays".to_string(),
             clip_skip: 2,
             negative_prompt: "blurry, watermark".to_string(),
+            control_net: String::new(),
+            control_strength: 0.0,
+            control_type: String::new(),
+            canny_preprocess: false,
             source: RecipeSource::Local,
         }
     }
@@ -789,5 +855,51 @@ mod tests {
         let local_entry = recipe_to_catalog_entry(&test_recipe_with_lora());
         assert_eq!(local_entry["source"], "local");
         assert_eq!(local_entry["loras"][0]["name"], "detail_tweaker");
+    }
+
+    #[test]
+    fn test_recipe_controlnet_defaults_and_caller_override() {
+        let file = unique_temp_json("controlnet-recipe");
+        std::fs::write(
+            &file,
+            r#"[{
+                "name": "sdxl-canny-pose",
+                "model": "PonyRealism_v2.2_VAE",
+                "control_net": "controlnet-union-sdxl-1.0-promax",
+                "control_strength": 0.85,
+                "control_type": "canny",
+                "canny_preprocess": true
+            }]"#,
+        )
+        .unwrap();
+
+        let mut req = crate::media::ImageGenRequest {
+            prompt: "editorial portrait".to_string(),
+            recipe: Some("sdxl-canny-pose".to_string()),
+            control_image: Some("/tmp/ref.png".to_string()),
+            ..Default::default()
+        };
+        resolve_and_apply_recipe_from_paths(&mut req, &[file.clone()]).unwrap();
+        assert_eq!(req.control_net.as_deref(), Some("controlnet-union-sdxl-1.0-promax"));
+        assert_eq!(req.control_strength, Some(0.85));
+        assert_eq!(req.control_type.as_deref(), Some("canny"));
+        assert_eq!(req.canny_preprocess, Some(true));
+
+        // Caller overrides win
+        let mut req2 = crate::media::ImageGenRequest {
+            prompt: "editorial portrait".to_string(),
+            recipe: Some("sdxl-canny-pose".to_string()),
+            control_image: Some("/tmp/ref.png".to_string()),
+            control_strength: Some(0.5),
+            control_type: Some("openpose".to_string()),
+            canny_preprocess: Some(false),
+            ..Default::default()
+        };
+        resolve_and_apply_recipe_from_paths(&mut req2, &[file.clone()]).unwrap();
+        assert_eq!(req2.control_strength, Some(0.5));
+        assert_eq!(req2.control_type.as_deref(), Some("openpose"));
+        assert_eq!(req2.canny_preprocess, Some(false));
+
+        let _ = std::fs::remove_file(&file);
     }
 }

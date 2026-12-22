@@ -1094,11 +1094,15 @@ impl GgufFile {
             if tpl.contains("<|user|>") && tpl.contains("<|assistant|>") {
                 return ChatFormat::Tulu;
             }
+            if tpl.contains("Reasoning effort is set to ") && tpl.contains("<|im_start|>tool") {
+                return ChatFormat::Qwen4;
+            }
             if tpl.contains("<|im_start|>") {
                 return ChatFormat::QwenChatMl;
             }
         }
         match self.arch() {
+            "qwen4" | "qwen4moe" | "qwen4exp" => ChatFormat::Qwen4,
             "llama" => ChatFormat::Llama3,
             "olmoe" => ChatFormat::Tulu,
             _ => ChatFormat::QwenChatMl,
@@ -1106,6 +1110,9 @@ impl GgufFile {
     }
 
     pub fn detect_thinking_default(&self, chat_format: ChatFormat) -> bool {
+        if chat_format == ChatFormat::Qwen4 {
+            return true;
+        }
         if chat_format != ChatFormat::QwenChatMl {
             return false;
         }

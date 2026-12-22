@@ -2047,6 +2047,7 @@ async fn handle_chat_completions(
         enable_thinking,
         preserve_thinking: false,
         continue_final_message: false,
+        reasoning_effort: req.reasoning_effort.clone(),
     };
     let mut req_messages = req.messages.clone();
     let denied_targets =
@@ -2342,6 +2343,7 @@ async fn handle_anthropic_count_tokens(
         preserve_thinking: false,
         add_generation_prompt: !continue_final,
         continue_final_message: continue_final,
+        reasoning_effort: None,
     };
     let formatted = match apply_chat_template(st.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
@@ -2405,6 +2407,7 @@ async fn handle_anthropic_messages(
         preserve_thinking: false,
         add_generation_prompt: !continue_final,
         continue_final_message: continue_final,
+        reasoning_effort: None,
     };
     let formatted = match apply_chat_template(st.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
@@ -2723,6 +2726,7 @@ async fn handle_openai_responses(
         enable_thinking,
         preserve_thinking: false,
         continue_final_message: false,
+        reasoning_effort: eff.map(|s| s.to_string()),
     };
     let formatted = match apply_chat_template(st.chat_format, &messages, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
@@ -3227,6 +3231,7 @@ pub fn run_cuda_bench_dense(model_path: PathBuf, max_seq: usize) -> Result<(), S
             enable_thinking: false,
             preserve_thinking: false,
             continue_final_message: false,
+            reasoning_effort: None,
         },
     )?;
     let prompt_ids = tok.encode(&prompt_str)?;
@@ -3294,6 +3299,7 @@ pub fn run_cuda_bench_qwen4(
             enable_thinking: false,
             preserve_thinking: false,
             continue_final_message: false,
+            reasoning_effort: None,
         },
     )?;
     let prompt_ids = tok.encode(&prompt_str)?;

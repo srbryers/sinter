@@ -3344,6 +3344,7 @@ impl Qwen36Engine {
                     preserve_thinking: false,
                     add_generation_prompt: true,
                     continue_final_message: false,
+                    reasoning_effort: None,
                 },
             )?;
             let prompt_ids = tok.encode(&prompt_str)?;
@@ -3534,6 +3535,7 @@ impl Qwen36Engine {
                     preserve_thinking: false,
                     add_generation_prompt: true,
                     continue_final_message: false,
+                    reasoning_effort: None,
                 },
             )?;
             let prompt_ids = tok.encode(&prompt_str)?;

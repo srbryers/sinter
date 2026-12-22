@@ -1278,7 +1278,7 @@ mod probe_tests {
 
     #[test]
     fn probe_sd_architecture_detects_known_patterns() {
-        assert_eq!(probe_sd_architecture(Path::new("PonyRealism_v2.2_VAE.safetensors")), "sdxl");
+        assert_eq!(probe_sd_architecture(Path::new("sdxl_base_1.0.safetensors")), "sdxl");
         assert_eq!(probe_sd_architecture(Path::new("Realistic_Vision_V5.1_Hyper_pruned.safetensors")), "unknown");
         assert_eq!(probe_sd_architecture(Path::new("majicmix7.safetensors")), "unknown");
         assert_eq!(probe_sd_architecture(Path::new("flux3-klein.safetensors")), "flux3_klein");
@@ -1293,7 +1293,7 @@ mod probe_tests {
     #[test]
     fn vault_sd_loadable_matches_known_arch() {
         // Known architectures should be loadable
-        let known = probe_sd_architecture(Path::new("PonyRealism_v2.2_VAE.safetensors"));
+        let known = probe_sd_architecture(Path::new("sdxl_base_1.0.safetensors"));
         assert_ne!(known, "unknown");
         
         // Unknown should not be loadable

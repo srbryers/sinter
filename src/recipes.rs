@@ -793,12 +793,12 @@ mod tests {
         let mut req = crate::media::ImageGenRequest {
             prompt: "mountain sunrise".to_string(),
             recipe: Some("sdxl-generic".to_string()),
-            model: Some("PonyRealism_v2.2_VAE".to_string()),
+            model: Some("sdxl_base_1.0".to_string()),
             ..Default::default()
         };
         let applied = resolve_and_apply_recipe_from_paths(&mut req, &empty).unwrap();
         assert_eq!(applied.as_deref(), Some("sdxl-generic"));
-        assert_eq!(req.model.as_deref(), Some("PonyRealism_v2.2_VAE"));
+        assert_eq!(req.model.as_deref(), Some("sdxl_base_1.0"));
         assert_eq!(req.steps, Some(20));
         assert_eq!(req.clip_skip, Some(2));
 
@@ -864,7 +864,7 @@ mod tests {
             &file,
             r#"[{
                 "name": "sdxl-canny-pose",
-                "model": "PonyRealism_v2.2_VAE",
+                "model": "sdxl_base_1.0",
                 "control_net": "controlnet-union-sdxl-1.0-promax",
                 "control_strength": 0.85,
                 "control_type": "canny",

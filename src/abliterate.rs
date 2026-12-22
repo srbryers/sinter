@@ -201,6 +201,7 @@ fn encode_calib_prompt(
         preserve_thinking: false,
         add_generation_prompt: true,
         continue_final_message: false,
+        reasoning_effort: None,
     };
     let formatted = apply_chat_template(fmt, &msgs, None, &opts)?;
     if fmt == ChatFormat::Llama3 {

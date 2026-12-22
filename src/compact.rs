@@ -723,6 +723,7 @@ fn format_tag(chat_format: ChatFormat) -> u8 {
         ChatFormat::Llama3 => 2,
         ChatFormat::Tulu => 3,
         ChatFormat::MistralTekken => 4,
+        ChatFormat::Qwen4 => 5,
     }
 }
 
@@ -818,6 +819,7 @@ pub fn build_score_token_batch(
         preserve_thinking: false,
         add_generation_prompt: true,
         continue_final_message: false,
+        reasoning_effort: None,
     };
     let sys_msg = ChatMessage {
         role: "system".to_string(),
@@ -1313,6 +1315,7 @@ fn estimate_prompt_tokens(
         preserve_thinking: false,
         add_generation_prompt: true,
         continue_final_message: false,
+        reasoning_effort: None,
     };
     if let Ok(rendered) = apply_chat_template(chat_format, messages, tools, &tpl_opts) {
         let ids = if chat_format == ChatFormat::Llama3 {

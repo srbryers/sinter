@@ -33,6 +33,7 @@ pub struct ChatTemplateOptions {
     pub preserve_thinking: bool,
     pub add_generation_prompt: bool,
     pub continue_final_message: bool,
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for ChatTemplateOptions {
@@ -42,6 +43,7 @@ impl Default for ChatTemplateOptions {
             preserve_thinking: false,
             add_generation_prompt: true,
             continue_final_message: false,
+            reasoning_effort: None,
         }
     }
 }
@@ -121,6 +123,7 @@ pub fn extract_message_images(messages: &[ChatMessage]) -> Result<Vec<Vec<u8>>, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFormat {
     QwenChatMl,
+    Qwen4,
     Llama3,
     Tulu,
     MistralTekken,
@@ -142,28 +145,33 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
             }
         }
     }
-    let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) else {
-        return ChatFormat::QwenChatMl;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return ChatFormat::QwenChatMl;
-    };
-    let mt = val
-        .get("model_type")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            val.get("text_config")
-                .and_then(|tc| tc.get("model_type"))
+    if let Ok(text) = std::fs::read_to_string(model_dir.join("config.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            let mt = val
+                .get("model_type")
                 .and_then(|v| v.as_str())
-        });
-    match mt {
-        Some("llama") => ChatFormat::Llama3,
-        Some("olmoe") => ChatFormat::Tulu,
-        Some("mistral_large5") | Some("mistral4") | Some("mistral5") | Some("nemochonk") => {
-            ChatFormat::MistralTekken
+                .or_else(|| {
+                    val.get("text_config")
+                        .and_then(|tc| tc.get("model_type"))
+                        .and_then(|v| v.as_str())
+                });
+            match mt {
+                Some("qwen4" | "qwen4_moe" | "qwen4_moe_text") => return ChatFormat::Qwen4,
+                Some("llama") => return ChatFormat::Llama3,
+                Some("olmoe") => return ChatFormat::Tulu,
+                Some("mistral_large5") | Some("mistral4") | Some("mistral5") | Some("nemochonk") => {
+                    return ChatFormat::MistralTekken;
+                }
+                _ => {}
+            }
         }
-        _ => ChatFormat::QwenChatMl,
     }
+    if let Ok(jinja) = std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
+        if jinja.contains("Reasoning effort is set to ") && jinja.contains("<|im_start|>tool") {
+            return ChatFormat::Qwen4;
+        }
+    }
+    ChatFormat::QwenChatMl
 }
 
 /// Detect whether the checkpoint's chat template enables `<think>` reasoning by default.
@@ -171,7 +179,7 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
 /// Phi-MoE), and non-thinking Qwen3-Coder / Qwen3-Next checkpoints whose template does not
 /// contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6/3.8/4 and Mistral 5 models.
 pub fn detect_thinking_default(model_dir: &Path, chat_format: ChatFormat) -> bool {
-    if chat_format == ChatFormat::MistralTekken {
+    if matches!(chat_format, ChatFormat::MistralTekken | ChatFormat::Qwen4) {
         return true;
     }
     if chat_format != ChatFormat::QwenChatMl {
@@ -541,10 +549,201 @@ pub fn apply_chat_template(
 ) -> Result<String, String> {
     match format {
         ChatFormat::QwenChatMl => apply_qwen36_chat_template(messages, tools, opts),
+        ChatFormat::Qwen4 => apply_qwen4_chat_template(messages, tools, opts),
         ChatFormat::Llama3 => apply_llama3_chat_template(messages, opts),
         ChatFormat::Tulu => apply_tulu_chat_template(messages, opts),
         ChatFormat::MistralTekken => apply_mistral_tekken_chat_template(messages, tools, opts),
     }
+}
+
+fn resolve_qwen4_effort(opts: &ChatTemplateOptions) -> &'static str {
+    if !opts.enable_thinking {
+        return "off";
+    }
+    match opts
+        .reasoning_effort
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("xhigh" | "max") => "xhigh",
+        Some("low" | "minimal") => "low",
+        Some("off" | "none") => "off",
+        _ => "high",
+    }
+}
+
+fn normalize_qwen4_tool_spec(tool: &Value) -> Value {
+    if let Some(obj) = tool.as_object() {
+        if obj.get("type").and_then(|v| v.as_str()) == Some("function") && obj.contains_key("function") {
+            return tool.clone();
+        }
+        if let Some(func) = obj.get("function") {
+            return serde_json::json!({ "type": "function", "function": func });
+        }
+    }
+    serde_json::json!({ "type": "function", "function": tool })
+}
+
+/// Exact Rust implementation of Qwen4's native `chat_template.jinja` / `encoding_qwen4.py`:
+/// - Leading `<|im_start|>system\nReasoning effort is set to {effort}.` (+ `# Tools` when tools exist)
+/// - Separate `<|im_start|>system\n...<|im_end|>\n` for user/developer system prompt
+/// - Native `<|im_start|>tool\n{content}\n<|im_end|>\n` tool turns (no legacy `<tool_response>` wrapper)
+/// - Tight `<think>{reasoning}</think>{content}` assistant turns and `<|im_start|>assistant\n<think>` prompt
+pub fn apply_qwen4_chat_template(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+    let normalized = normalize_chat_messages(messages);
+    let messages = normalized.as_slice();
+    let effort = resolve_qwen4_effort(opts);
+
+    let mut out = String::with_capacity(2048);
+
+    // 1. Mandatory leading system block: reasoning effort + optional tools
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(effort);
+    out.push('.');
+    if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+        out.push_str(
+            "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for tool in tool_list {
+            let norm = normalize_qwen4_tool_spec(tool);
+            out.push_str(&serde_json::to_string(&norm).unwrap_or_default());
+            out.push('\n');
+        }
+        out.push_str(
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+        );
+    }
+    out.push_str("<|im_end|>\n");
+
+    // With preserve_thinking=false, reasoning survives only on and after the last user turn.
+    let last_user_idx: isize = if !opts.preserve_thinking {
+        messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, m)| (m.role == "user").then_some(idx as isize))
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
+
+    let last_idx = messages.len() - 1;
+    let continuing_assistant =
+        opts.continue_final_message && messages[last_idx].role == "assistant";
+
+    for (i, msg) in messages.iter().enumerate() {
+        let raw_content = render_content(&msg.content);
+        match msg.role.as_str() {
+            "system" => {
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&raw_content);
+                out.push_str("<|im_end|>\n");
+            }
+            "user" => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(&raw_content);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                if continuing_assistant && i == last_idx {
+                    out.push_str("<|im_start|>assistant\n");
+                    if raw_content.contains("<think>") {
+                        out.push_str(&raw_content);
+                    } else {
+                        out.push_str("<think></think>");
+                        out.push_str(&raw_content);
+                    }
+                    continue;
+                }
+                let mut content = raw_content.trim().to_string();
+                let mut reasoning = String::new();
+                if let Some(rc) = &msg.reasoning_content {
+                    reasoning = rc.clone();
+                } else if let Some(end_pos) = content.find("</think>") {
+                    let before = &content[..end_pos];
+                    let after = &content[end_pos + "</think>".len()..];
+                    let r = before
+                        .trim_end_matches('\n')
+                        .rsplit("<think>")
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('\n');
+                    reasoning = r.to_string();
+                    content = after.trim().to_string();
+                }
+                let reasoning_out = if !opts.preserve_thinking && (i as isize) < last_user_idx {
+                    ""
+                } else {
+                    reasoning.trim()
+                };
+
+                out.push_str("<|im_start|>assistant\n<think>");
+                out.push_str(reasoning_out);
+                out.push_str("</think>");
+                out.push_str(&content);
+
+                if let Some(tool_calls) = &msg.tool_calls {
+                    for tc_val in tool_calls {
+                        let func = tc_val.get("function").unwrap_or(tc_val);
+                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        out.push_str("<tool_call>\n<function=");
+                        out.push_str(name);
+                        out.push_str(">\n");
+                        if let Some(args_val) = func.get("arguments") {
+                            let parsed_map = match args_val {
+                                Value::Object(m) => Some(m.clone()),
+                                Value::String(s) => {
+                                    serde_json::from_str::<serde_json::Map<String, Value>>(s).ok()
+                                }
+                                _ => None,
+                            };
+                            if let Some(map) = parsed_map {
+                                for (k, v) in map {
+                                    out.push_str("<parameter=");
+                                    out.push_str(&k);
+                                    out.push_str(">\n");
+                                    match v {
+                                        Value::String(s) => out.push_str(&s),
+                                        other => out.push_str(
+                                            &serde_json::to_string(&other).unwrap_or_default(),
+                                        ),
+                                    }
+                                    out.push_str("\n</parameter>\n");
+                                }
+                            }
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                out.push_str("<|im_start|>tool\n");
+                out.push_str(&raw_content);
+                out.push_str("\n<|im_end|>\n");
+            }
+            other => {
+                return Err(format!("Unexpected message role: {other}"));
+            }
+        }
+    }
+
+    if opts.add_generation_prompt && !continuing_assistant {
+        out.push_str("<|im_start|>assistant\n<think>");
+        if effort == "off" {
+            out.push_str("</think>");
+        }
+    }
+
+    Ok(out)
 }
 
 /// Exact Rust implementation of Qwen3.6-35B-A3B's chat_template.jinja.
@@ -857,6 +1056,8 @@ pub struct StreamTextSplitter {
     emitted_bytes: usize,
     in_thinking: bool,
     has_tools: bool,
+    in_tool_call: bool,
+    tool_call_tail: String,
     pending: String,
     skip_leading_newlines: bool,
     in_inline_code_len: usize,
@@ -965,6 +1166,8 @@ impl StreamTextSplitter {
             emitted_bytes: 0,
             in_thinking: started_in_thinking,
             has_tools,
+            in_tool_call: false,
+            tool_call_tail: String::new(),
             pending: String::new(),
             skip_leading_newlines: false,
             in_inline_code_len: 0,
@@ -977,11 +1180,26 @@ impl StreamTextSplitter {
         self.in_thinking
     }
 
+    fn trim_tool_call_tail(&mut self) {
+        if self.tool_call_tail.len() > 24 {
+            let mut start = self.tool_call_tail.len() - 24;
+            while start < self.tool_call_tail.len()
+                && !self.tool_call_tail.is_char_boundary(start)
+            {
+                start += 1;
+            }
+            self.tool_call_tail.drain(..start);
+        }
+    }
+
     /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
         if tok.think_start_id == Some(id) {
             if self.in_thinking {
                 return (String::new(), String::new());
+            }
+            if self.in_tool_call {
+                return self.route_delta("<think>");
             }
             let tag = match tok.inner {
                 InnerTokenizer::Tekken(_) => "[THINK]",
@@ -990,6 +1208,9 @@ impl StreamTextSplitter {
             return self.route_delta(tag);
         }
         if tok.think_end_id == Some(id) {
+            if self.in_tool_call {
+                return self.route_delta("</think>");
+            }
             let tag = match tok.inner {
                 InnerTokenizer::Tekken(_) => "[/THINK]",
                 InnerTokenizer::Hf(_) => "</think>",
@@ -1000,17 +1221,38 @@ impl StreamTextSplitter {
             if self.in_thinking {
                 let reason_tail = std::mem::take(&mut self.pending);
                 self.in_thinking = false;
+                self.in_tool_call = true;
+                self.tool_call_tail.clear();
                 self.skip_leading_newlines = false;
                 self.at_line_start = false;
                 self.in_inline_code_len = 0;
                 self.in_fence = None;
                 return (reason_tail, "<tool_call>".to_string());
             }
-            return self.route_delta("<tool_call>");
+            if self.skip_leading_newlines {
+                let trim_len = self.pending.len() - self.pending.trim_start_matches('\n').len();
+                if trim_len > 0 {
+                    self.pending.drain(..trim_len);
+                }
+                self.skip_leading_newlines = false;
+            }
+            let mut out = std::mem::take(&mut self.pending);
+            out.push_str("<tool_call>");
+            self.in_tool_call = true;
+            self.tool_call_tail.clear();
+            self.at_line_start = false;
+            self.in_inline_code_len = 0;
+            self.in_fence = None;
+            return (String::new(), out);
         }
         if tok.tool_call_end_id == Some(id) {
             if !self.in_thinking {
-                return self.route_delta("</tool_call>");
+                let mut out = std::mem::take(&mut self.pending);
+                out.push_str("</tool_call>");
+                self.in_tool_call = false;
+                self.tool_call_tail.clear();
+                self.at_line_start = false;
+                return (String::new(), out);
             }
             // Special `</tool_call>` inside thinking shouldn't leak raw into reasoning
             return (String::new(), String::new());
@@ -1099,7 +1341,12 @@ impl StreamTextSplitter {
                         self.at_line_start = true;
                     } else {
                         // Keep `<tool_call>` or `<function=` intact in content for ToolCallStreamParser
-                        content.push_str(&self.pending[pos..pos + tag_len]);
+                        let matched = &self.pending[pos..pos + tag_len];
+                        if matched == TOOL_OPEN {
+                            self.in_tool_call = true;
+                            self.tool_call_tail.clear();
+                        }
+                        content.push_str(matched);
                         self.pending.drain(..pos + tag_len);
                         self.skip_leading_newlines = false;
                         self.at_line_start = false;
@@ -1144,6 +1391,24 @@ impl StreamTextSplitter {
                 if emit_len > 0 {
                     reasoning.push_str(&self.pending[..emit_len]);
                     self.pending.drain(..emit_len);
+                }
+                break;
+            }
+
+            // Inside an active `<tool_call>...</tool_call>` block: emit verbatim immediately with
+            // ZERO holdback on `<`, `</`, `` ` ``, or `[` so `ToolCallGuard` stays in strict
+            // token-for-token lockstep and parameter values containing `<think>` or code fences
+            // never corrupt splitter state.
+            if self.in_tool_call {
+                let chunk = std::mem::take(&mut self.pending);
+                self.at_line_start = chunk.ends_with('\n');
+                content.push_str(&chunk);
+                self.tool_call_tail.push_str(&chunk);
+                if self.tool_call_tail.contains("</tool_call>") {
+                    self.in_tool_call = false;
+                    self.tool_call_tail.clear();
+                } else {
+                    self.trim_tool_call_tail();
                 }
                 break;
             }
@@ -1274,16 +1539,35 @@ impl StreamTextSplitter {
                 .iter()
                 .position(|&b| matches!(b, b'<' | b'[' | b'`' | b'\n'));
             let Some(next_idx) = next_idx else {
-                self.at_line_start = self.pending.ends_with('\n');
-                content.push_str(&self.pending);
-                self.pending.clear();
+                let plain = std::mem::take(&mut self.pending);
+                self.at_line_start = plain.ends_with('\n');
+                content.push_str(&plain);
+                if self.has_tools {
+                    self.tool_call_tail.push_str(&plain);
+                    if self.tool_call_tail.contains("<tool_call>") {
+                        self.in_tool_call = true;
+                        self.tool_call_tail.clear();
+                    } else {
+                        self.trim_tool_call_tail();
+                    }
+                }
                 break;
             };
             if next_idx > 0 {
-                let plain = &self.pending[..next_idx];
+                let plain = self.pending[..next_idx].to_string();
                 self.at_line_start = plain.ends_with('\n');
-                content.push_str(plain);
+                content.push_str(&plain);
                 self.pending.drain(..next_idx);
+                if self.has_tools {
+                    self.tool_call_tail.push_str(&plain);
+                    if self.tool_call_tail.contains("<tool_call>") {
+                        self.in_tool_call = true;
+                        self.tool_call_tail.clear();
+                        continue;
+                    } else {
+                        self.trim_tool_call_tail();
+                    }
+                }
             }
 
             match self.pending.as_bytes()[0] {
@@ -1291,6 +1575,10 @@ impl StreamTextSplitter {
                     content.push('\n');
                     self.at_line_start = true;
                     self.pending.drain(..1);
+                    if self.has_tools {
+                        self.tool_call_tail.push('\n');
+                        self.trim_tool_call_tail();
+                    }
                 }
                 b'`' => {
                     let run_len = count_byte_run(self.pending.as_bytes(), 0, b'`');
@@ -1303,7 +1591,13 @@ impl StreamTextSplitter {
                     self.in_inline_code_len = run_len;
                 }
                 b'<' => {
-                    if starts_with_ascii_case_insensitive(&self.pending, THINK_OPEN) {
+                    if self.pending.starts_with(TOOL_OPEN) {
+                        content.push_str(TOOL_OPEN);
+                        self.pending.drain(..TOOL_OPEN.len());
+                        self.in_tool_call = true;
+                        self.tool_call_tail.clear();
+                        self.at_line_start = false;
+                    } else if starts_with_ascii_case_insensitive(&self.pending, THINK_OPEN) {
                         self.pending.drain(..THINK_OPEN.len());
                         self.in_thinking = true;
                         self.skip_leading_newlines = false;
@@ -1319,6 +1613,10 @@ impl StreamTextSplitter {
                         content.push('<');
                         self.at_line_start = false;
                         self.pending.drain(..1);
+                        if self.has_tools {
+                            self.tool_call_tail.push('<');
+                            self.trim_tool_call_tail();
+                        }
                     }
                 }
                 b'[' => {
@@ -1375,6 +1673,7 @@ mod tests {
             preserve_thinking: false,
             add_generation_prompt: false,
             continue_final_message: true,
+            reasoning_effort: None,
         };
 
         let qwen = apply_chat_template(ChatFormat::QwenChatMl, &msgs, None, &opts).unwrap();
@@ -1664,5 +1963,204 @@ mod tests {
             content,
             "Use `<think>` and\n```xml\n<think>foo</think>\n```\nDone"
         );
+    }
+
+    #[test]
+    fn splitter_does_not_hold_back_xml_angle_brackets_inside_tool_call_for_guard_lockstep() {
+        use crate::schema_guard::ToolCallGuard;
+        use std::str::FromStr;
+
+        // Reproduce the exact Qwen4 token boundaries: `<tool_call>`, `\n`, `<`, `function`, `=`,
+        // `recall_memory`, `>`, `\n`, `<`, `parameter`, `=`, `query`, `>`, `\n`, `ws`, `\n`,
+        // `</`, `parameter`, `>`, `\n`, `</`, `function`, `>`, `\n`, `</tool_call>`.
+        // Previously `<` and `</` were buffered as prefixes of `<think>`/`</think>`, leaving
+        // ToolCallGuard desynchronized on the very next token (`function`/`parameter`) and
+        // forcing a duplicate `<`, `{`, or `\n`!
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 12, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 13, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 14, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 15, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Fuse"},
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "Thinking": 0,
+                    "\n": 1,
+                    "<": 2,
+                    "function": 3,
+                    "=": 4,
+                    "recall_memory": 5,
+                    ">": 6,
+                    "parameter": 7,
+                    "query": 8,
+                    "ws-123": 9,
+                    "</": 10,
+                    "```": 11
+                },
+                "unk_token": "Thinking"
+            }
+        });
+        let inner = Tokenizer::from_str(&tok_json.to_string()).unwrap();
+        let tok = QwenTokenizer::from_inner(inner);
+        let id_think_end = tok.think_end_id.expect("</think> special token");
+        let id_tc_open = tok.tool_call_start_id.expect("<tool_call> special token");
+        let id_tc_close = tok.tool_call_end_id.expect("</tool_call> special token");
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "recall_memory",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"]
+                }
+            }
+        })];
+        let mut tg = ToolCallGuard::from_tools(&tools).unwrap();
+        let mut sp = StreamTextSplitter::new_with_tools(true, true);
+
+        // Full token stream: Thinking </think> \n <tool_call> \n < function = recall_memory > \n
+        //   < parameter = query > \n ws-123 \n </ parameter > \n </ function > \n </tool_call>
+        let seq: Vec<u32> = vec![
+            0, id_think_end, 1, id_tc_open, 1, 2, 3, 4, 5, 6, 1, 2, 7, 4, 8, 6, 1, 9, 1, 10, 7, 6,
+            1, 10, 3, 6, 1, id_tc_close,
+        ];
+        let mut full_content = String::new();
+        for &id in &seq {
+            if !sp.in_thinking() && tg.is_inside_tool_call() {
+                let piece = ToolCallGuard::decode_token_piece(&tok, id).unwrap();
+                assert!(
+                    tg.can_accept_inside(&piece),
+                    "ToolCallGuard desynced and rejected valid token id={id} piece={piece:?} after content={full_content:?}"
+                );
+            }
+            let (_r, c) = sp.push(&tok, id);
+            if !c.is_empty() {
+                tg.feed(&c);
+                full_content.push_str(&c);
+            }
+            // Specifically verify `<` (id=2) and `</` (id=10) are emitted immediately inside tool_call
+            if id == 2 || id == 10 {
+                assert!(
+                    !c.is_empty(),
+                    "StreamTextSplitter held back XML token id={id} inside <tool_call>"
+                );
+            }
+        }
+        assert!(!tg.is_inside_tool_call());
+        assert_eq!(
+            full_content,
+            "<tool_call>\n<function=recall_memory>\n<parameter=query>\nws-123\n</parameter>\n</function>\n</tool_call>"
+        );
+
+        // Also verify literal `<think>` and triple-backticks inside tool parameters stay verbatim
+        // in content and never flip the splitter back into thinking or code-fence mode.
+        let mut sp2 = StreamTextSplitter::new_with_tools(false, true);
+        let mut r2 = String::new();
+        let mut c2 = String::new();
+        for piece in [
+            "<tool_call>",
+            "\n",
+            "<",
+            "function=recall_memory>\n<parameter=query>\n",
+            "```md\n<think>literal</think>\n```\n",
+            "</",
+            "parameter>\n</",
+            "function>\n</tool_call>",
+        ] {
+            let (r, c) = sp2.route_delta(piece);
+            if piece == "<" || piece == "</" {
+                assert!(!c.is_empty(), "held back {piece:?} inside literal <tool_call>");
+            }
+            r2.push_str(&r);
+            c2.push_str(&c);
+        }
+        assert!(r2.is_empty(), "tool parameter must not leak into reasoning: {r2:?}");
+        assert!(c2.contains("```md\n<think>literal</think>\n```"));
+    }
+
+    #[test]
+    fn qwen4_chat_template_matches_native_protocol_and_detects_model_type() {
+        let dir = std::env::temp_dir().join(format!("sinter-qwen4-fmt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text"}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_chat_format(&dir), ChatFormat::Qwen4);
+        assert!(detect_thinking_default(&dir, ChatFormat::Qwen4));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(Value::String("You are Mahi.".into())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Check memory".into())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(Value::String(String::new())),
+                reasoning_content: Some("Need memory".into()),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "recall_memory", "arguments": "{\"query\":\"test\"}"}
+                })]),
+                cache_control: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(Value::String(r#"{"hits":[]}"#.into())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            },
+        ];
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "recall_memory", "parameters": {"type": "object"}}
+        })];
+        let opts = ChatTemplateOptions {
+            enable_thinking: true,
+            preserve_thinking: false,
+            add_generation_prompt: true,
+            continue_final_message: false,
+            reasoning_effort: Some("high".into()),
+        };
+        let rendered = apply_chat_template(ChatFormat::Qwen4, &msgs, Some(&tools), &opts).unwrap();
+        assert!(rendered.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n"));
+        assert!(rendered.contains("<|im_end|>\n<|im_start|>system\nYou are Mahi.<|im_end|>\n"));
+        assert!(rendered.contains("<|im_start|>tool\n{\"hits\":[]}\n<|im_end|>\n"));
+        assert!(!rendered.contains("<tool_response>"));
+        assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
+
+        let opts_off = ChatTemplateOptions {
+            enable_thinking: false,
+            reasoning_effort: Some("off".into()),
+            ..opts
+        };
+        let rendered_off =
+            apply_chat_template(ChatFormat::Qwen4, &msgs[..2], None, &opts_off).unwrap();
+        assert!(rendered_off.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
+        assert!(rendered_off.ends_with("<|im_start|>assistant\n<think></think>"));
     }
 }

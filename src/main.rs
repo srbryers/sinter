@@ -1099,6 +1099,7 @@ fn main() {
                 preserve_thinking: false,
                 add_generation_prompt: true,
                 continue_final_message: false,
+                reasoning_effort: None,
             };
             tokenizer::apply_chat_template(
                 tokenizer::detect_chat_format(&model_dir),
@@ -1183,6 +1184,7 @@ fn main() {
                 preserve_thinking: false,
                 add_generation_prompt: true,
                 continue_final_message: false,
+                reasoning_effort: None,
             };
             tokenizer::apply_chat_template(
                 tokenizer::detect_chat_format(&model_dir),

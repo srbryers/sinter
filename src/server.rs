@@ -3165,7 +3165,7 @@ fn step_single_slot_quantum(
             crate::mtp::SpecPlan::Abort
         };
 
-        if (slot.has_active_guard() || slot.splitter.in_thinking())
+        if (slot.has_active_guard() || slot.tool_guard.is_some() || slot.splitter.in_thinking())
             && plan != crate::mtp::SpecPlan::Abort
         {
             let valid_len = slot.accepted_draft_prefix_len(&draft_buf, tokenizer, &eos_ids);
@@ -4481,6 +4481,7 @@ fn spawn_gpu_worker(
                                         let mut emit_list = Vec::with_capacity(toks.len());
                                         let mut matched_all = true;
                                         let mut bonus_or_corr = 0u32;
+                                        let mut bonus_bi = g_start + k_draft;
                                         for j in 0..k_draft {
                                             let bi = g_start + j;
                                             let extra: &[u32] = if slot.apply_rep {
@@ -4501,6 +4502,7 @@ fn spawn_gpu_worker(
                                                 }
                                                 Err(correction) => {
                                                     bonus_or_corr = correction;
+                                                    bonus_bi = bi;
                                                     matched_all = false;
                                                     break;
                                                 }
@@ -4519,16 +4521,31 @@ fn spawn_gpu_worker(
                                                 base_recent,
                                                 extra,
                                             );
+                                            bonus_bi = bi;
+                                        }
+                                        let mut stopped_mid = false;
+                                        for &em in &emit_list {
+                                            if slot.emit_verified(em, &eos_ids, &tokenizer) {
+                                                stopped_mid = true;
+                                                break;
+                                            }
+                                        }
+                                        if !stopped_mid && slot.has_active_guard() {
+                                            bonus_or_corr = slot.constrain_token(
+                                                bonus_or_corr,
+                                                q4.batch_logits_slice(bonus_bi),
+                                                &tokenizer,
+                                                &eos_ids,
+                                            );
                                         }
                                         emit_list.push(bonus_or_corr);
                                         slot.prompt_lookup.observe(&emit_list);
                                         q4.observe_dflash2_tokens_slot(slot.slot_id, &emit_list);
                                         commits.push((slot.slot_id, g_start, accepted_in));
-                                        for &em in &emit_list {
-                                            if slot.emit_verified(em, &eos_ids, &tokenizer) {
-                                                break;
-                                            }
-                                            slot.next_tok = em;
+                                        if !stopped_mid
+                                            && !slot.emit_verified(bonus_or_corr, &eos_ids, &tokenizer)
+                                        {
+                                            slot.next_tok = bonus_or_corr;
                                         }
                                         g_start += toks.len();
                                     }
@@ -6357,6 +6374,7 @@ async fn handle_chat_completions(
         preserve_thinking,
         add_generation_prompt: !continue_final_message,
         continue_final_message,
+        reasoning_effort: effort_str.map(|s| s.to_string()),
     };
 
     let images = match crate::tokenizer::extract_message_images(&messages) {
@@ -6396,7 +6414,7 @@ async fn handle_chat_completions(
             );
         }
     };
-    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
+    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken) {
         false
     } else if continue_final_message && last_is_assistant {
         let last_txt = messages
@@ -6422,6 +6440,7 @@ async fn handle_chat_completions(
         &prompt_tokens,
         enable_thinking,
         preserve_thinking,
+        effort_str,
     );
 
     let model_name = req.model.unwrap_or_else(|| reg.model_id.clone());
@@ -7466,6 +7485,7 @@ fn compute_cache_breakpoints(
     prompt_tokens: &[u32],
     enable_thinking: bool,
     preserve_thinking: bool,
+    reasoning_effort: Option<&str>,
 ) -> Vec<usize> {
     let mut breakpoints = Vec::new();
     let prefix_opts = ChatTemplateOptions {
@@ -7473,6 +7493,7 @@ fn compute_cache_breakpoints(
         preserve_thinking,
         add_generation_prompt: false,
         continue_final_message: false,
+        reasoning_effort: reasoning_effort.map(|s| s.to_string()),
     };
 
     let mut push_lcp_prefix = |slice: &[ChatMessage], min_toks: usize| {
@@ -7944,6 +7965,7 @@ async fn handle_anthropic_count_tokens(
         preserve_thinking: false,
         add_generation_prompt: !continue_final_message,
         continue_final_message,
+        reasoning_effort: None,
     };
     let formatted = match apply_chat_template(st.chat_format, &chat_msgs, openai_tools.as_deref(), &tpl_opts) {
         Ok(s) => s,
@@ -8016,6 +8038,7 @@ async fn handle_anthropic_messages(
         preserve_thinking: false,
         add_generation_prompt: !last_is_assistant,
         continue_final_message: last_is_assistant,
+        reasoning_effort: None,
     };
     let images = match crate::tokenizer::extract_message_images(&chat_msgs) {
         Ok(imgs) => imgs,
@@ -8053,7 +8076,7 @@ async fn handle_anthropic_messages(
         }
     };
     let input_tok_count = prompt_tokens.len();
-    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) {
+    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken) {
         false
     } else if last_is_assistant {
         let last_txt = chat_msgs
@@ -8075,6 +8098,7 @@ async fn handle_anthropic_messages(
         &prompt_tokens,
         enable_thinking,
         false,
+        None,
     );
 
     let model_name = req.model.unwrap_or_else(|| reg.model_id.clone());
@@ -8865,6 +8889,7 @@ async fn handle_openai_responses(
         preserve_thinking,
         add_generation_prompt: true,
         continue_final_message: false,
+        reasoning_effort: effort_str.map(|s| s.to_string()),
     };
 
     let images = match crate::tokenizer::extract_message_images(&messages) {
@@ -8911,7 +8936,7 @@ async fn handle_openai_responses(
         }
     };
 
-    let started_in_thinking = matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::MistralTekken) && enable_thinking;
+    let started_in_thinking = matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken) && enable_thinking;
     let cache_breakpoints = compute_cache_breakpoints(
         reg.chat_format,
         &reg.tokenizer,
@@ -8920,6 +8945,7 @@ async fn handle_openai_responses(
         &prompt_tokens,
         enable_thinking,
         preserve_thinking,
+        effort_str,
     );
 
     let model_name = req.model.unwrap_or_else(|| reg.model_id.clone());

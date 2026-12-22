@@ -3475,6 +3475,7 @@ pub fn run_cuda_bench_qwen4(
                 enable_thinking: false,
                 preserve_thinking: false,
                 continue_final_message: false,
+                reasoning_effort: None,
             },
         )?;
         let code_ids = tok.encode(&code_prompt)?;

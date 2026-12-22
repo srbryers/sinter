@@ -648,7 +648,7 @@
     "src/catalog.rs": "e330cca6272e3e091766d21b04f07bb80b783fec9343b199d3213da649dfb1a0",
     "src/compact.rs": "6599ebd4c94e6a4964755cd2ecf033ccfa8cfafaf5cddef171c348a098fc3ce3",
     "src/config.rs": "14d82f6103c584bf55a2e6ab1294baae2dd4feea9465bef65221913066023bd6",
-    "src/cuda_server.rs": "b3f9ed6acbfcf67aa57430a3ea03af2586f121c294a554ac6ad5041998f5b173",
+    "src/cuda_server.rs": "7558f168ab2ceb2f48dfe1e08e421613a77af7d7e70297c874d73173fdcc2c27",
     "src/device.rs": "10c0104cc4b2d525a32c15e36ad1d34505d8c649cc30876df4ae002800e9828a",
     "src/dflash2.rs": "0ed7fc1772bd8f20072232afae58384c0bfed4b073230d812ae9e91af785f952",
     "src/download.rs": "25c02fd0bb001d1525bc5df3f8a9bf2b6dd9cff1c19a5c8fb8e5d974cb0c3109",

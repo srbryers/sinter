@@ -988,6 +988,7 @@ pub struct ResolvedLlmSpec {
     pub dims: LlmDimOverrides,
     pub weight_names: CompiledWeightNames,
     pub opt: LlmOptProfile,
+    #[allow(dead_code)]
     pub source: SpecSource,
 }
 
@@ -1073,6 +1074,7 @@ pub fn resolve_dim_usize(
 #[derive(Debug, Clone)]
 pub struct ResolvedDiffusionPlan {
     pub spec_name: String,
+    #[allow(dead_code)]
     pub source: SpecSource,
     pub media_kind: String,
     pub architecture: String,

@@ -653,7 +653,7 @@
     "src/dflash2.rs": "0ed7fc1772bd8f20072232afae58384c0bfed4b073230d812ae9e91af785f952",
     "src/download.rs": "25c02fd0bb001d1525bc5df3f8a9bf2b6dd9cff1c19a5c8fb8e5d974cb0c3109",
     "src/main.rs": "0d31ee49b4ec5d22588c4619ccdfde305f54475d13025aa2cde117ff82774c89",
-    "src/media.rs": "3db3d280d3b5a935dee35307c4ccb6a63afa1653e1a1fb2c41b4cf6082f7fb33",
+    "src/media.rs": "8afc88974d6d437023b89cf517640fe1ff0f64fc725548ef300a64a7b22dcf74",
     "src/model.rs": "ae26f4235990af468a0293092bc30657a2f840093796a21b761116dcb132984d",
     "src/mtp.rs": "ad86104be4df1660c65e642fe3fd3358da9574066b18ba2bcad91891bb9264cc",
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",

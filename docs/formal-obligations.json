@@ -858,13 +858,13 @@
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
     "src/output_contract.rs": "03db737af7384166755b3e2683c3d58bc3831c7466abbb9322a63b7cbbb8db7d",
     "src/qwen4.rs": "6a7c5ed23fa82311da2df08dc281d6c6f82e85389599f7591745a3a3fcb87b35",
-    "src/sampler.rs": "157934e54831f4a9a7c4bd938662ca5dc596709d64f2d361d03a6c23d12a238b",
+    "src/sampler.rs": "07f72d9de59e1b46a08c5ec784d0ce4d3d131837b2729d6178000284e67f151e",
     "src/schema_guard.rs": "721866f951bf9018fa2e83f3d62a0439be30b56c48942062c019d0cb8f5242f5",
     "src/server.rs": "db0fa43efc09609210b602dd8eda50d5de177288afdeca552e7b763e50eb2425",
     "src/speculate.rs": "142f0fe6ad3efced445e47574e01636e9f1e04c719d901142d10edd20a1fa17d",
     "src/tekken.rs": "18b6e60e9a3537e4e486f2e246fb492fc92bffb2172082368d9bfb0cecba2d5e",
     "src/tokenizer.rs": "3fc41817a60d682ab8a4729e1563fec410dc881ab3cfebb6d3ee0f282cd7dbaa",
-    "src/vision.rs": "fa43ca9911f290de914c0ddfa941cf4127f5f2b1b75c665c6eeeb1bfe0055e22",
+    "src/vision.rs": "3e48dded32489c26442480735834c3d4512871b2a35fb40466540ae7f4da467b",
     "src/weights.rs": "8d7d10c12580df5c778efc6c49eb30eb626511a9175a04232f721d03dbd56244"
   }
 }

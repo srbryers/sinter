@@ -1270,6 +1270,8 @@ mod tests {
         assert!(n0 > 0.1 && n0 < 100.0, "unexpected vision norm0={n0}");
     }
 
+    /// Spock witness (`specs/sinter_weights_and_vision_safety.spock`): verifies zero-panic
+    /// safetensors header and `data_offsets` bounds containment.
     #[test]
     fn vision_safetensors_rejects_malformed_and_oob_offsets() {
         let dir = std::env::temp_dir().join(format!("sinter-vision-bounds-{}", std::process::id()));

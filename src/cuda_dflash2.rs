@@ -166,13 +166,28 @@ fn scan_safetensors(dir: &Path) -> Result<HashMap<String, TensorEntry>, String> 
     let mut map = HashMap::new();
     for path in files {
         let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file_len = f
+            .metadata()
+            .map_err(|e| format!("metadata {}: {e}", path.display()))?
+            .len();
+        if file_len < 8 {
+            return Err(format!("truncated safetensors header in {}", path.display()));
+        }
         let mut hlen_b = [0u8; 8];
         f.read_exact(&mut hlen_b).map_err(|e| e.to_string())?;
         let hlen = u64::from_le_bytes(hlen_b);
+        let data_start = 8u64
+            .checked_add(hlen)
+            .ok_or_else(|| format!("safetensors header length overflow in {}", path.display()))?;
+        if data_start > file_len || hlen > 64 * 1024 * 1024 {
+            return Err(format!(
+                "invalid safetensors header length {hlen} (file_len={file_len}) in {}",
+                path.display()
+            ));
+        }
         let mut hbuf = vec![0u8; hlen as usize];
         f.read_exact(&mut hbuf).map_err(|e| e.to_string())?;
         let hdr: Value = serde_json::from_slice(&hbuf).map_err(|e| e.to_string())?;
-        let data_start = 8 + hlen;
         if let Some(obj) = hdr.as_object() {
             for (k, v) in obj {
                 if k == "__metadata__" {
@@ -188,15 +203,36 @@ fn scan_safetensors(dir: &Path) -> Result<HashMap<String, TensorEntry>, String> 
                     .get("data_offsets")
                     .and_then(|x| x.as_array())
                     .ok_or_else(|| format!("missing data_offsets for {k}"))?;
-                let s = offs[0].as_u64().unwrap();
-                let e = offs[1].as_u64().unwrap();
+                if offs.len() != 2 {
+                    return Err(format!("invalid data_offsets length for {k} in {}", path.display()));
+                }
+                let s = offs[0]
+                    .as_u64()
+                    .ok_or_else(|| format!("non-integer start offset for {k} in {}", path.display()))?;
+                let e = offs[1]
+                    .as_u64()
+                    .ok_or_else(|| format!("non-integer end offset for {k} in {}", path.display()))?;
+                let span = e
+                    .checked_sub(s)
+                    .ok_or_else(|| format!("reversed data_offsets [{s}, {e}] for {k} in {}", path.display()))?;
+                let end_abs = data_start
+                    .checked_add(e)
+                    .ok_or_else(|| format!("offset overflow for {k} in {}", path.display()))?;
+                if end_abs > file_len {
+                    return Err(format!(
+                        "tensor {k} range [{s}, {e}] exceeds file_len={file_len} in {}",
+                        path.display()
+                    ));
+                }
+                let len = usize::try_from(span)
+                    .map_err(|_| format!("tensor {k} byte length overflows usize in {}", path.display()))?;
                 map.insert(
                     k.clone(),
                     TensorEntry {
                         file: path.clone(),
                         data_start,
                         offset: s,
-                        len: (e - s) as usize,
+                        len,
                         dtype,
                         shape,
                     },
@@ -1769,4 +1805,46 @@ pub fn verify_dflash2_cuda_parity() -> Result<(), String> {
         "[sinter-cuda] DFlash2 CUDA parity PASSED (conv2 max_err={max_conv_err:.2e}, q8_gemm cos={cos:.6}, bilinear_select exact 7/7, lm_head_top16_mma max_err={max_lm_err:.2e} exact 7/7)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spock witness (`specs/sinter_cuda_kernels_and_dflash2.spock`): verifies DFlash2
+    /// safetensors header and `data_offsets` bounds validation rejects malformed/OOB inputs.
+    #[test]
+    fn cuda_dflash2_safetensors_rejects_malformed_and_oob_offsets() {
+        let dir = std::env::temp_dir().join(format!("sinter-dflash2-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let write_st = |hdr: &str, payload: &[u8]| {
+            let p = dir.join("model.safetensors");
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(hdr.as_bytes());
+            bytes.extend_from_slice(payload);
+            std::fs::write(&p, bytes).expect("write test safetensors");
+        };
+
+        write_st(
+            r#"{"draft.w":{"dtype":"F16","shape":[2],"data_offsets":[16,4]}}"#,
+            &[0u8; 32],
+        );
+        assert!(scan_safetensors(&dir).is_err(), "reversed offsets must fail closed");
+
+        write_st(
+            r#"{"draft.w":{"dtype":"F16","shape":[2],"data_offsets":[0,9999]}}"#,
+            &[0u8; 8],
+        );
+        assert!(scan_safetensors(&dir).is_err(), "OOB offsets must fail closed");
+
+        write_st(
+            r#"{"draft.w":{"dtype":"F16","shape":[2],"data_offsets":["bad",4]}}"#,
+            &[0u8; 8],
+        );
+        assert!(scan_safetensors(&dir).is_err(), "non-integer offsets must fail closed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

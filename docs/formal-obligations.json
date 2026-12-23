@@ -805,6 +805,72 @@
         "file": "src/vision.rs",
         "symbol": "vision_safetensors_rejects_malformed_and_oob_offsets"
       }
+    },
+    {
+      "id": "sinter_cuda_kernels_and_dflash2_formal",
+      "kind": "formal",
+      "predicate": "Sinter CUDA driver validates NVRTC flags and kernel names without panicking on NUL bytes, DFlash2 safetensors loader enforces header length and data_offsets containment (s <= e && 8 + hlen + e <= file_len), draft graphs are captured before launch, and Qwen4 CUDA PLE metadata fails closed with Err.",
+      "inputs": [
+        "specs/sinter_cuda_kernels_and_dflash2.spock",
+        "src/cuda.rs",
+        "src/cuda_dflash2.rs",
+        "src/cuda_qwen4.rs"
+      ],
+      "model": {
+        "file": "specs/sinter_cuda_kernels_and_dflash2.spock",
+        "invariant": "State::all_safe",
+        "bounded": "cuda_kernels_dflash2_bounded",
+        "inductive": "unbounded_cuda_kernels_dflash2_proof",
+        "negative": "bug_dflash2_oob_or_uncaptured_graph"
+      },
+      "witness": {
+        "file": "src/cuda_dflash2.rs",
+        "symbol": "cuda_dflash2_safetensors_rejects_malformed_and_oob_offsets"
+      }
+    },
+    {
+      "id": "sinter_nemochonk_and_qwen4_mtp_formal",
+      "kind": "formal",
+      "predicate": "Sinter Nemochonk hybrid GDP/MQA/indexer slots stay isolated and allocated prior to decode, and Qwen4 MTP draft verification keeps accepted count <= drafted count with MTP KV position aligned to main sequence position.",
+      "inputs": [
+        "specs/sinter_nemochonk_and_qwen4_mtp.spock",
+        "src/nemochonk.rs",
+        "src/qwen4_mtp.rs"
+      ],
+      "model": {
+        "file": "specs/sinter_nemochonk_and_qwen4_mtp.spock",
+        "invariant": "State::all_safe",
+        "bounded": "nemochonk_and_mtp_bounded",
+        "inductive": "unbounded_nemochonk_and_mtp_proof",
+        "negative": "bug_mtp_kv_desync_after_reject"
+      },
+      "witness": {
+        "file": "src/nemochonk.rs",
+        "symbol": "metal4_nemochonk_wide_residual_and_clamped_relu2_parity"
+      }
+    },
+    {
+      "id": "sinter_abliterate_recipes_and_bench_formal",
+      "kind": "formal",
+      "predicate": "Sinter abliteration preserves unit-normalized orthogonal refusal direction, recipe resolution performs exact case-insensitive lookup with deterministic local override precedence, and benchmark median_min uses total ordering without panicking on empty or NaN samples.",
+      "inputs": [
+        "specs/sinter_abliterate_recipes_and_bench.spock",
+        "src/abliterate.rs",
+        "src/recipes.rs",
+        "src/bench.rs",
+        "src/bench_cli.rs"
+      ],
+      "model": {
+        "file": "specs/sinter_abliterate_recipes_and_bench.spock",
+        "invariant": "State::all_safe",
+        "bounded": "abliterate_recipes_bench_bounded",
+        "inductive": "unbounded_abliterate_recipes_bench_proof",
+        "negative": "bug_bench_nan_partial_cmp_unwrap"
+      },
+      "witness": {
+        "file": "src/bench.rs",
+        "symbol": "bench_median_min_handles_nan_and_empty_without_panic"
+      }
     }
   ],
   "sha256": {
@@ -822,10 +888,13 @@
     "site/src/lib/canvas-controller.ts": "2c3c8899896fdeb8fa540d8db9c4f33c3febe896bed5ad96a098d41652301a9c",
     "site/src/lib/worker-client.ts": "ac7f4356dfe3a816f10dd1ad17728c199e5a9ca68cf06f93f9e0df918bd2f3bd",
     "site/src/workers/pipeline-render.worker.ts": "dc79fe36dd4d126f328229d803949035d16066050b0096b4f8e757c0b12abcce",
+    "specs/sinter_abliterate_recipes_and_bench.spock": "45db09e50fd08aaf37525b6a8b50ab5a78330ef2d42333574af75861544615ac",
     "specs/sinter_architecture_integrity.spock": "f4be82ae8ea6c9ed249ea3f4d56207cd3b4d1632aa51c01696f58fd8ef3dcb1c",
+    "specs/sinter_cuda_kernels_and_dflash2.spock": "eb58010f22ffe55c5c81c04831293c89d72223f2c77f72c078c5d83e982e23a2",
     "specs/sinter_model_effort_capabilities.spock": "7728bc10dfab9f5437ac874f3dfd5009a83f1f68de811647cc8b9eb7f3c7d29d",
     "specs/sinter_model_residency.spock": "c6c0003efc541443c42fa02e1510562e2e17280ac906ff317d007344cc970f2a",
     "specs/sinter_model_spec_compiler.spock": "42e8c20c07e82821be74b2213307942be450fa261094e416690a62b61144d73e",
+    "specs/sinter_nemochonk_and_qwen4_mtp.spock": "c397c5d345a05b3c0005aaaee94f7226699913231bbad0a2be16abf80d162abc",
     "specs/sinter_nemotron_h_state.spock": "5ac3ebf150ec245768400118d5c10e8effcd0149b99f3ef34a641bef1a92e44a",
     "specs/sinter_output_contract.spock": "98f326431c577c7c2d8d1d91e5e784e27a4bb57e819b7cd9ed62776640d5318c",
     "specs/sinter_prefix_cache_lifecycle.spock": "659edc7b667fa3bba6387b042a48ddeade07233900e1b1ceea798c89b926cfcf",
@@ -837,10 +906,15 @@
     "specs/sinter_sse_protocol_translators.spock": "992fca39dc59487ddbb7e8bc386d30f563ecbf4eb064cd74b35e85380496ffbb",
     "specs/sinter_weights_and_vision_safety.spock": "647012c72d86791d8d3361795567ae22cd2232fcc965e1f0fcd60c4657a95301",
     "src/abliterate.rs": "454f706c90694de6daf15b1a37bfc5d2541162cee0a301eeecc27a31e842513a",
+    "src/bench.rs": "c6e83ec7b1f32af773fabc73da834a84bce7fb71124c48945cecf39b02f8c5b4",
+    "src/bench_cli.rs": "bd342eeace8f26a0de9a79094f2698bf95ceff0c1dce73204f6456d5db2eeec4",
     "src/catalog.rs": "ee8246caac970b8126f28a45ed016070290d856d8de2784cf72c891b21c811b7",
     "src/compact.rs": "6599ebd4c94e6a4964755cd2ecf033ccfa8cfafaf5cddef171c348a098fc3ce3",
     "src/config.rs": "ccdff3bd365867d6f187c5d3fe1892fdb606d3ec58e832f25d3240aae4e49f1c",
+    "src/cuda.rs": "9f28082bed4f52420735afb7c2fb868399cd634adee36561e3151c8d5544b7e4",
     "src/cuda_dense.rs": "4e4c82fa7c8ee30c8993f8fc26fdacdfb85d5d57b3dcc8f9842e08ee5bd2d868",
+    "src/cuda_dflash2.rs": "1748460c9d243a2c31ad005f1bdfb98ddb4520bcbdbd69ab52d232f5709cd45d",
+    "src/cuda_qwen4.rs": "fdea4ff58c18f89986a0545ffca124e8edef8d733b7d6e1e7befde26e2c55a2d",
     "src/cuda_server.rs": "7558f168ab2ceb2f48dfe1e08e421613a77af7d7e70297c874d73173fdcc2c27",
     "src/dense.rs": "2d35a02f0f88500d5174fb321222204b646817ceeb8eb87d90056130481cc4ba",
     "src/device.rs": "10c0104cc4b2d525a32c15e36ad1d34505d8c649cc30876df4ae002800e9828a",
@@ -855,9 +929,12 @@
     "src/model_spec.rs": "07e9ab5378302025ed92cc55b8a98f5a6fcc37f9049bb9630c7b985f6cbd96e8",
     "src/moe.rs": "d0a49d64a14bf0767200b844957e6074ba242d1f29fe132034cd263bd6f118db",
     "src/mtp.rs": "ad86104be4df1660c65e642fe3fd3358da9574066b18ba2bcad91891bb9264cc",
+    "src/nemochonk.rs": "d43b63f0f5fc6295cfa6d6e23043e5b1b23ac5a2f63eefd528a5a34667874cf5",
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
     "src/output_contract.rs": "03db737af7384166755b3e2683c3d58bc3831c7466abbb9322a63b7cbbb8db7d",
     "src/qwen4.rs": "6a7c5ed23fa82311da2df08dc281d6c6f82e85389599f7591745a3a3fcb87b35",
+    "src/qwen4_mtp.rs": "7988f52a96e5c8fb2e8a9cf549f1ac06b2f64206e5fdbf546bee9fc8dc5bd4db",
+    "src/recipes.rs": "a40475dff8894ed1c0b5409e06cca4e45c43d43d71acbe2ad92ce02265214def",
     "src/sampler.rs": "07f72d9de59e1b46a08c5ec784d0ce4d3d131837b2729d6178000284e67f151e",
     "src/schema_guard.rs": "721866f951bf9018fa2e83f3d62a0439be30b56c48942062c019d0cb8f5242f5",
     "src/server.rs": "db0fa43efc09609210b602dd8eda50d5de177288afdeca552e7b763e50eb2425",

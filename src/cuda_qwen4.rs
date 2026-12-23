@@ -356,9 +356,15 @@ impl PleNgramReader {
 
         let mut tables = Vec::with_capacity(table_count);
         for idx in 0..table_count {
-            let wm = st.meta(&format!("{prefix}{idx}.weight")).unwrap();
-            let sm = st.meta(&format!("{prefix}{idx}.scales")).unwrap();
-            let bm = st.meta(&format!("{prefix}{idx}.biases")).unwrap();
+            let wm = st
+                .meta(&format!("{prefix}{idx}.weight"))
+                .ok_or_else(|| format!("missing PLE tensor `{prefix}{idx}.weight`"))?;
+            let sm = st
+                .meta(&format!("{prefix}{idx}.scales"))
+                .ok_or_else(|| format!("missing PLE tensor `{prefix}{idx}.scales`"))?;
+            let bm = st
+                .meta(&format!("{prefix}{idx}.biases"))
+                .ok_or_else(|| format!("missing PLE tensor `{prefix}{idx}.biases`"))?;
             if wm.file_path != sm.file_path || wm.file_path != bm.file_path {
                 return Err(format!("PLE table {idx} split across shards"));
             }

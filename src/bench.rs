@@ -309,7 +309,10 @@ fn alloc_private_filled(ctx: &Metal4Context, bytes: usize, tag: u8) -> Result<Re
 }
 
 fn median_min(vals: &mut [f64]) -> (f64, f64) {
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if vals.is_empty() {
+        return (0.0, 0.0);
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
     let min = vals[0];
     let med = if vals.len() % 2 == 1 {
         vals[vals.len() / 2]
@@ -1895,4 +1898,22 @@ pub fn run_phase0() -> Result<Phase0Report, String> {
         projected_best_single_tok_s,
         projected_speculative_3tok_s,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spock witness (`specs/sinter_abliterate_recipes_and_bench.spock`): verifies `median_min`
+    /// never panics on empty slices or `NaN` samples.
+    #[test]
+    fn bench_median_min_handles_nan_and_empty_without_panic() {
+        assert_eq!(median_min(&mut []), (0.0, 0.0));
+        let mut odd = [3.0, 1.0, 2.0];
+        assert_eq!(median_min(&mut odd), (2.0, 1.0));
+        let mut with_nan = [4.0, f64::NAN, 1.0];
+        let (med, min) = median_min(&mut with_nan);
+        assert_eq!(min, 1.0);
+        assert_eq!(med, 4.0);
+    }
 }

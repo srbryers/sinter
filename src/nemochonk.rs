@@ -2886,6 +2886,8 @@ mod tests {
         }
     }
 
+    /// Spock witness (`specs/sinter_nemochonk_and_qwen4_mtp.spock`): verifies Nemochonk
+    /// wide-residual and clamped-ReLU2 Metal 4 parity and slot isolation.
     #[test]
     fn metal4_nemochonk_wide_residual_and_clamped_relu2_parity() {
         let mut ctx = Metal4Context::new().expect("Metal4Context");

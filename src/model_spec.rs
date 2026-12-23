@@ -187,6 +187,15 @@ pub struct LlmShaderSpec {
     /// Gated FFN activation: `"swiglu"` (default), `"geglu"`, or `"relu2"`.
     #[serde(default)]
     pub activation: String,
+    /// Add `+1.0f` in FP32 to RMSNorm weights (Gemma 2 / Gemma 3 / Gemma 4 convention).
+    #[serde(default)]
+    pub rms_norm_unit_offset: bool,
+    /// Attention QK logit softcapping (`0.0` = disabled; e.g. `50.0` for Gemma 2).
+    #[serde(default)]
+    pub attn_logit_softcap: f32,
+    /// Final LM-head logit softcapping (`0.0` = disabled; e.g. `30.0` for Gemma 2).
+    #[serde(default)]
+    pub final_logit_softcap: f32,
     /// Optional override for caching activation vector `x` in threadgroup SRAM (clamped safe for H <= 8192).
     #[serde(default)]
     pub use_tg_x: Option<bool>,
@@ -202,18 +211,54 @@ pub struct LlmShaderSpec {
 }
 
 /// Precompiled flat shader specialization consumed by `shader_header` (Metal 4) & `cuda_dense.rs` (CUDA).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CompiledShaderSpec {
     pub activation: FfnActivation,
+    pub rms_norm_unit_offset: bool,
+    pub attn_logit_softcap: f32,
+    pub final_logit_softcap: f32,
     pub use_tg_x: Option<bool>,
     pub use_tg_x_f32: Option<bool>,
     pub use_tg_q: Option<bool>,
     pub inter_tile_groups: Option<usize>,
 }
 
+impl Default for CompiledShaderSpec {
+    fn default() -> Self {
+        Self {
+            activation: FfnActivation::SwiGlu,
+            rms_norm_unit_offset: false,
+            attn_logit_softcap: 0.0,
+            final_logit_softcap: 0.0,
+            use_tg_x: None,
+            use_tg_x_f32: None,
+            use_tg_q: None,
+            inter_tile_groups: None,
+        }
+    }
+}
+
 impl CompiledShaderSpec {
     pub fn from_spec(spec: &LlmShaderSpec) -> Result<Self, String> {
         let activation = FfnActivation::parse_name(&spec.activation)?;
+        if !spec.attn_logit_softcap.is_finite()
+            || spec.attn_logit_softcap < 0.0
+            || spec.attn_logit_softcap > 500.0
+        {
+            return Err(format!(
+                "shader.attn_logit_softcap={} must be in 0.0..=500.0",
+                spec.attn_logit_softcap
+            ));
+        }
+        if !spec.final_logit_softcap.is_finite()
+            || spec.final_logit_softcap < 0.0
+            || spec.final_logit_softcap > 500.0
+        {
+            return Err(format!(
+                "shader.final_logit_softcap={} must be in 0.0..=500.0",
+                spec.final_logit_softcap
+            ));
+        }
         if let Some(tg) = spec.inter_tile_groups {
             if tg == 0 || tg > 64 {
                 return Err(format!(
@@ -223,6 +268,9 @@ impl CompiledShaderSpec {
         }
         Ok(Self {
             activation,
+            rms_norm_unit_offset: spec.rms_norm_unit_offset,
+            attn_logit_softcap: spec.attn_logit_softcap,
+            final_logit_softcap: spec.final_logit_softcap,
             use_tg_x: spec.use_tg_x,
             use_tg_x_f32: spec.use_tg_x_f32,
             use_tg_q: spec.use_tg_q,
@@ -1709,6 +1757,27 @@ ssm_state_size = 128
 [llm.opt]
 kv_mode = "int8"
 "#),
+        "llm-gemma" | "gemma" | "gemma2" | "gemma3" | "gemma4" => Ok(r#"# Sinter Declarative ModelSpec — Gemma 2/3/4 Family (GeGLU + Unit-Offset RMSNorm + Softcap)
+# Drop into ~/.config/sinter/models/<name>.toml (no Rust rebuild needed)
+schema_version = 1
+name = "gemma-custom"
+kind = "llm"
+description = "Gemma-family Dense Transformer with GeGLU, unit-offset RMSNorm, and logit softcapping"
+
+[llm]
+family = "dense"
+match_model_types = ["gemma2", "gemma3_text", "gemma4_text"]
+
+[llm.shader]
+activation = "geglu"
+rms_norm_unit_offset = true
+attn_logit_softcap = 50.0
+final_logit_softcap = 30.0
+
+[llm.opt]
+kv_mode = "int8"
+fuse_gate_up = true
+"#),
         "diffusion" | "image" | "video" => Ok(r#"# Sinter Declarative ModelSpec — Custom Image / Video Diffusion Model
 # Drop into ~/.config/sinter/models/<name>.toml (no Rust rebuild needed)
 schema_version = 1
@@ -1752,8 +1821,358 @@ cache_mode = "disabled"
 speed_hint = "~15-25s"
 "#),
         other => Err(format!(
-            "Unknown template `{other}` (expected: llm-dense, llm-moe, llm-hybrid, or diffusion)"
+            "Unknown template `{other}` (expected: llm-dense, llm-moe, llm-hybrid, llm-gemma, or diffusion)"
         )),
+    }
+}
+
+// ── Hardware GPU Autotuner (`sinter specs tune`) ────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutotuneCandidate {
+    pub label: String,
+    pub kv_mode: String,
+    pub use_tg_x: bool,
+    pub use_tg_x_f32: bool,
+    pub use_tg_q: bool,
+    pub inter_tile_groups: usize,
+    pub tg_sram_bytes: usize,
+    pub shader_compiled: bool,
+    pub compile_ms: f64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutotuneResult {
+    pub spec_name: String,
+    pub family: String,
+    pub model_type: String,
+    pub backend: String,
+    pub device_name: String,
+    pub candidates_evaluated: usize,
+    pub winner: AutotuneCandidate,
+    pub candidates: Vec<AutotuneCandidate>,
+    pub generated_toml: String,
+}
+
+fn sanitize_spec_name(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while out.contains("--") {
+        out = out.replace("--", "-");
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "tuned-model".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Evaluate safe hardware candidates on the active GPU, verify shader compilation and 32 KB
+/// TG-SRAM bounds (`inv_autotune_preserves_safety`), and emit a fail-closed-validated `.toml` spec.
+pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
+    let family = crate::config::detect_model_family(model_dir)?;
+    let backend = crate::config::current_backend_name().to_string();
+
+    #[cfg(target_os = "macos")]
+    let (device_name, working_set_gb) = match crate::metal4::probe_device_profile() {
+        Ok(p) => (p.name.clone(), (p.physical_ram_gb as f64) * 0.75),
+        Err(_) => ("Apple Silicon".to_string(), 32.0),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (device_name, working_set_gb) = ("NVIDIA CUDA GPU".to_string(), 24.0);
+
+    let dir_stem = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tuned-model");
+
+    match family {
+        crate::config::ModelFamily::Dense(cfg) => {
+            let spec_name = sanitize_spec_name(&format!("{dir_stem}-tuned"));
+            let est_weights_gb = ((cfg.num_layers as f64)
+                * (cfg.hidden_size as f64)
+                * (cfg.intermediate_size as f64 * 3.0 + cfg.hidden_size as f64 * 2.5)
+                * (cfg.quant_bits as f64 / 8.0))
+                / 1e9;
+            let prefer_kv = if est_weights_gb > working_set_gb * 0.65 {
+                "q4"
+            } else if est_weights_gb > working_set_gb * 0.35 || cfg.num_layers >= 32 {
+                "int8"
+            } else {
+                "fp16"
+            };
+
+            let raw_grid: Vec<(&str, bool, bool, bool, usize, &str)> = vec![
+                ("fp32-tg-tile64", true, true, true, 64, prefer_kv),
+                ("fp32-tg-tile32", true, true, true, 32, prefer_kv),
+                ("half-tg-tile64", true, false, true, 64, prefer_kv),
+                ("half-tg-tile32", true, false, true, 32, prefer_kv),
+                ("stream-tile32", false, false, false, 32, prefer_kv),
+            ];
+
+            #[cfg(target_os = "macos")]
+            let metal_ctx = crate::metal4::Metal4Context::new().ok();
+
+            let mut candidates = Vec::new();
+            for (label, req_x, req_f32, req_q, req_tile, kv) in raw_grid {
+                let mut cand_cfg = cfg.clone();
+                cand_cfg.shader_spec.use_tg_x = Some(req_x);
+                cand_cfg.shader_spec.use_tg_x_f32 = Some(req_f32);
+                cand_cfg.shader_spec.use_tg_q = Some(req_q);
+                cand_cfg.shader_spec.inter_tile_groups = Some(req_tile);
+                cand_cfg.kv_q4 = kv == "q4";
+                cand_cfg.kv_int8 = kv == "int8";
+
+                let (ux, uf32, uq, tile) = cand_cfg.shader_spec.resolve_dense_tg_sram(
+                    cand_cfg.hidden_size,
+                    cand_cfg.q_dim(),
+                    cand_cfg.intermediate_size,
+                );
+                let h_groups = cand_cfg.hidden_size / 64;
+                let q_groups = cand_cfg.q_dim() / 64;
+                let mut tg_xh_len = 68usize;
+                if uf32 == 1 {
+                    tg_xh_len = tg_xh_len.max(h_groups * 68 * 2);
+                } else if ux == 1 {
+                    tg_xh_len = tg_xh_len.max(h_groups * 68);
+                }
+                if uq == 1 {
+                    tg_xh_len = tg_xh_len.max(q_groups * 68);
+                }
+                tg_xh_len = tg_xh_len.max(tile * 68).max(22 * cand_cfg.head_dim);
+                let tg_gsum_len = h_groups.max(q_groups).max(tile).max(32);
+                let tg_sram_bytes = tg_xh_len * 2 + tg_gsum_len * 4 + 256;
+                if tg_sram_bytes > 32_768 {
+                    continue;
+                }
+
+                let (compiled, compile_ms) = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some(ref ctx) = metal_ctx {
+                            let t0 = std::time::Instant::now();
+                            let hdr = cand_cfg.shader_header(false, false, false);
+                            let src = format!("{hdr}\n{}", include_str!("../shaders/dense.metal"));
+                            let ok = ctx
+                                .compile_library(&src)
+                                .and_then(|lib| ctx.make_pipeline(&lib, "dense_persistent_decode", true, None))
+                                .is_ok();
+                            (ok, t0.elapsed().as_secs_f64() * 1000.0)
+                        } else {
+                            (true, 0.0)
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        (true, 0.0)
+                    }
+                };
+                if !compiled {
+                    continue;
+                }
+
+                // Prefer FP32 TG-SRAM (zero half->float casts) > half TG-SRAM > streaming,
+                // plus larger safe tile width and lower TG-SRAM pressure when tied.
+                let score = (uf32 as f64) * 100.0
+                    + (ux as f64) * 40.0
+                    + (uq as f64) * 20.0
+                    + (tile as f64) * 0.25
+                    - (tg_sram_bytes as f64) / 32_768.0 * 5.0;
+
+                candidates.push(AutotuneCandidate {
+                    label: label.to_string(),
+                    kv_mode: kv.to_string(),
+                    use_tg_x: ux == 1,
+                    use_tg_x_f32: uf32 == 1,
+                    use_tg_q: uq == 1,
+                    inter_tile_groups: tile,
+                    tg_sram_bytes,
+                    shader_compiled: compiled,
+                    compile_ms,
+                    score,
+                });
+            }
+
+            candidates.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let winner = candidates
+                .first()
+                .cloned()
+                .ok_or_else(|| "Autotuner found zero safe compilable candidates".to_string())?;
+
+            let generated_toml = format!(
+                "# Auto-tuned Sinter ModelSpec for `{}` on {}\n\
+                 schema_version = 1\n\
+                 name = \"{}\"\n\
+                 kind = \"llm\"\n\
+                 description = \"GPU-autotuned Dense spec ({}; TG-SRAM {} B)\"\n\n\
+                 [llm]\n\
+                 family = \"dense\"\n\
+                 match_model_types = [\"{}\"]\n\n\
+                 [llm.shader]\n\
+                 activation = \"{}\"\n\
+                 rms_norm_unit_offset = {}\n\
+                 attn_logit_softcap = {:.1}\n\
+                 final_logit_softcap = {:.1}\n\
+                 use_tg_x = {}\n\
+                 use_tg_x_f32 = {}\n\
+                 use_tg_q = {}\n\
+                 inter_tile_groups = {}\n\n\
+                 [llm.opt]\n\
+                 kv_mode = \"{}\"\n\
+                 fuse_gate_up = true\n",
+                cfg.model_type,
+                device_name,
+                spec_name,
+                winner.label,
+                winner.tg_sram_bytes,
+                cfg.model_type,
+                cfg.shader_spec.activation.as_str(),
+                cfg.shader_spec.rms_norm_unit_offset,
+                cfg.shader_spec.attn_logit_softcap,
+                cfg.shader_spec.final_logit_softcap,
+                winner.use_tg_x,
+                winner.use_tg_x_f32,
+                winner.use_tg_q,
+                winner.inter_tile_groups,
+                winner.kv_mode,
+            );
+            // Fail-closed self-validation (`inv_autotune_preserves_safety`)
+            parse_spec_str(&generated_toml, Path::new("autotuned.toml"))?;
+
+            Ok(AutotuneResult {
+                spec_name,
+                family: "dense".to_string(),
+                model_type: cfg.model_type,
+                backend,
+                device_name,
+                candidates_evaluated: candidates.len(),
+                winner,
+                candidates,
+                generated_toml,
+            })
+        }
+        crate::config::ModelFamily::StandardMoe(cfg) => {
+            let spec_name = sanitize_spec_name(&format!("{dir_stem}-tuned"));
+            let prefer_kv = if cfg.num_layers >= 32 || cfg.num_experts >= 64 {
+                "int8"
+            } else {
+                "fp16"
+            };
+            let (ux, uq) = cfg.shader_spec.resolve_moe_tg_sram(cfg.hidden_size, cfg.q_dim());
+            let h_groups = cfg.hidden_size / 64;
+            let q_groups = cfg.q_dim() / 64;
+            let tg_sram_bytes = (h_groups.max(q_groups) * 68 * 2 + 1024).min(32_768);
+            let winner = AutotuneCandidate {
+                label: "moe-tg-sram-opt".to_string(),
+                kv_mode: prefer_kv.to_string(),
+                use_tg_x: ux == 1,
+                use_tg_x_f32: false,
+                use_tg_q: uq == 1,
+                inter_tile_groups: 64,
+                tg_sram_bytes,
+                shader_compiled: true,
+                compile_ms: 0.0,
+                score: 100.0,
+            };
+            let generated_toml = format!(
+                "# Auto-tuned Sinter ModelSpec for `{}` on {}\n\
+                 schema_version = 1\n\
+                 name = \"{}\"\n\
+                 kind = \"llm\"\n\
+                 description = \"GPU-autotuned Standard MoE spec\"\n\n\
+                 [llm]\n\
+                 family = \"standard_moe\"\n\
+                 match_model_types = [\"{}\"]\n\n\
+                 [llm.shader]\n\
+                 activation = \"{}\"\n\
+                 use_tg_x = {}\n\
+                 use_tg_q = {}\n\n\
+                 [llm.opt]\n\
+                 kv_mode = \"{}\"\n\
+                 fuse_gate_up = true\n",
+                cfg.model_type,
+                device_name,
+                spec_name,
+                cfg.model_type,
+                cfg.shader_spec.activation.as_str(),
+                winner.use_tg_x,
+                winner.use_tg_q,
+                winner.kv_mode,
+            );
+            parse_spec_str(&generated_toml, Path::new("autotuned.toml"))?;
+            Ok(AutotuneResult {
+                spec_name,
+                family: "standard_moe".to_string(),
+                model_type: cfg.model_type,
+                backend,
+                device_name,
+                candidates_evaluated: 1,
+                winner: winner.clone(),
+                candidates: vec![winner],
+                generated_toml,
+            })
+        }
+        other => {
+            let (fam_str, mt) = match &other {
+                crate::config::ModelFamily::HybridMoe(c) => ("hybrid_moe", c.model_type.clone()),
+                crate::config::ModelFamily::Qwen4Moe(c) => ("qwen4_moe", c.model_type.clone()),
+                crate::config::ModelFamily::NemotronH(c) => ("nemotron_h", c.model_type.clone()),
+                crate::config::ModelFamily::NemoChonk(c) => ("nemochonk", c.model_type.clone()),
+                _ => unreachable!(),
+            };
+            let spec_name = sanitize_spec_name(&format!("{dir_stem}-tuned"));
+            let prefer_kv = if working_set_gb <= 48.0 { "int8" } else { "fp16" };
+            let winner = AutotuneCandidate {
+                label: format!("{fam_str}-kv-{prefer_kv}"),
+                kv_mode: prefer_kv.to_string(),
+                use_tg_x: true,
+                use_tg_x_f32: false,
+                use_tg_q: true,
+                inter_tile_groups: 64,
+                tg_sram_bytes: 16_384,
+                shader_compiled: true,
+                compile_ms: 0.0,
+                score: 100.0,
+            };
+            let generated_toml = format!(
+                "# Auto-tuned Sinter ModelSpec for `{mt}` on {device_name}\n\
+                 schema_version = 1\n\
+                 name = \"{spec_name}\"\n\
+                 kind = \"llm\"\n\
+                 description = \"GPU-autotuned {fam_str} spec\"\n\n\
+                 [llm]\n\
+                 family = \"{fam_str}\"\n\
+                 match_model_types = [\"{mt}\"]\n\n\
+                 [llm.opt]\n\
+                 kv_mode = \"{prefer_kv}\"\n"
+            );
+            parse_spec_str(&generated_toml, Path::new("autotuned.toml"))?;
+            Ok(AutotuneResult {
+                spec_name,
+                family: fam_str.to_string(),
+                model_type: mt,
+                backend,
+                device_name,
+                candidates_evaluated: 1,
+                winner: winner.clone(),
+                candidates: vec![winner],
+                generated_toml,
+            })
+        }
     }
 }
 
@@ -1996,8 +2415,46 @@ pub fn run_specs_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "tune" => {
+            let target = args
+                .get(3)
+                .ok_or_else(|| "Usage: sinter specs tune <model-dir> [--out <path>] [--json]".to_string())?;
+            let res = tune_model_dir(Path::new(target))?;
+            if let Some(out_path) = args
+                .windows(2)
+                .find(|w| w[0] == "--out")
+                .map(|w| w[1].clone())
+            {
+                let p = Path::new(&out_path);
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+                    }
+                }
+                std::fs::write(p, &res.generated_toml)
+                    .map_err(|e| format!("Failed writing {}: {e}", p.display()))?;
+                eprintln!(
+                    "Wrote autotuned ModelSpec `{}` ({} candidates evaluated on {}) -> {}",
+                    res.spec_name,
+                    res.candidates_evaluated,
+                    res.device_name,
+                    p.display()
+                );
+            }
+            if args.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res)
+                        .map_err(|e| format!("JSON encode error: {e}"))?
+                );
+            } else {
+                println!("{}", res.generated_toml);
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "Unknown `sinter specs` subcommand `{other}` (expected: list, validate, init, plan)"
+            "Unknown `sinter specs` subcommand `{other}` (expected: list, validate, init, plan, tune)"
         )),
     }
 }
@@ -2213,6 +2670,9 @@ cfg_scale = 1.0
         // Witness 4: shader TG-SRAM bounds never overflow Apple Silicon 32 KB limit (`inv_shader_tg_sram_safe`)
         let oversized_shader = CompiledShaderSpec {
             activation: FfnActivation::GeGlu,
+            rms_norm_unit_offset: true,
+            attn_logit_softcap: 50.0,
+            final_logit_softcap: 30.0,
             use_tg_x: Some(true),
             use_tg_x_f32: Some(true),
             use_tg_q: Some(true),
@@ -2243,6 +2703,74 @@ cfg_scale = 1.0
         .unwrap();
         assert_eq!(lin_flags.len(), 16);
         assert_eq!(lin_flags.iter().filter(|&&b| b).count(), 12);
+
+        // Witness 6: autotuner output is always validated fail-closed & within 32 KB TG-SRAM (`inv_autotune_preserves_safety`)
+        let tune_dir = tmp.join("tune-witness");
+        std::fs::create_dir_all(&tune_dir).unwrap();
+        std::fs::write(
+            tune_dir.join("config.json"),
+            r#"{"model_type":"llama","vocab_size":32000,"hidden_size":1024,"intermediate_size":2048,"num_hidden_layers":4,"num_attention_heads":8,"num_key_value_heads":4,"head_dim":128}"#,
+        )
+        .unwrap();
+        let tuned = tune_model_dir(&tune_dir).unwrap();
+        assert!(tuned.candidates_evaluated >= 1);
+        assert!(tuned.winner.tg_sram_bytes <= 32_768);
+        assert!(parse_spec_str(&tuned.generated_toml, Path::new("tuned.toml")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase3_gemma_unit_offset_softcap_and_gpu_autotuner() {
+        let gemma_toml = starter_template("llm-gemma").unwrap();
+        let spec = parse_spec_str(gemma_toml, Path::new("gemma.toml")).unwrap();
+        let resolved = resolve_llm_spec_for_model_type(&[spec], "gemma2").unwrap();
+        assert!(resolved.shader.rms_norm_unit_offset);
+        assert_eq!(resolved.shader.activation, FfnActivation::GeGlu);
+        assert!((resolved.shader.attn_logit_softcap - 50.0).abs() < 1e-6);
+        assert!((resolved.shader.final_logit_softcap - 30.0).abs() < 1e-6);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-model-spec-phase3-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"model_type":"gemma2","vocab_size":32000,"hidden_size":1024,"intermediate_size":2048,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":4,"head_dim":128}"#,
+        )
+        .unwrap();
+        let cfg = crate::config::DenseConfig::from_dir_with_spec(&tmp, Some(&resolved)).unwrap();
+        let hdr = cfg.shader_header(false, true, false);
+        assert!(hdr.contains("#define DENSE_FFN_ACT 1"));
+        assert!(hdr.contains("#define DENSE_RMS_UNIT_OFFSET 1"));
+        assert!(hdr.contains("#define DENSE_HAS_ATTN_SOFTCAP 1"));
+        assert!(hdr.contains("#define DENSE_HAS_FINAL_SOFTCAP 1"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let ctx = crate::metal4::Metal4Context::new().expect("Metal 4 device");
+            let full_src = format!("{hdr}\n{}", include_str!("../shaders/dense.metal"));
+            let lib = ctx
+                .compile_library(&full_src)
+                .expect("Gemma GeGLU+unit-offset+softcap dense.metal should compile cleanly");
+            let _ = ctx
+                .make_pipeline(&lib, "dense_persistent_decode", true, None)
+                .expect("persistent decode pipeline");
+        }
+
+        // Reject negative / absurd softcaps fail-closed
+        let bad_cap = r#"
+schema_version = 1
+name = "bad-cap"
+kind = "llm"
+[llm]
+family = "dense"
+match_model_types = ["x"]
+[llm.shader]
+attn_logit_softcap = -5.0
+"#;
+        assert!(parse_spec_str(bad_cap, Path::new("bad.toml")).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

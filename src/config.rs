@@ -362,6 +362,7 @@ impl NemotronHConfig {
         Self::from_json_with_spec(&root, spec)
     }
 
+    #[allow(dead_code)]
     pub fn from_json(root: &Value) -> Result<Self, String> {
         Self::from_json_with_spec(root, None)
     }
@@ -1126,9 +1127,27 @@ impl DenseConfig {
         let weight_names = spec
             .map(|s| s.weight_names.clone())
             .unwrap_or_default();
-        let shader_spec = spec
+        let mut shader_spec = spec
             .map(|s| s.shader)
             .unwrap_or_default();
+        if shader_spec.attn_logit_softcap <= 0.0 {
+            if let Some(c) = tc
+                .get("attn_logit_softcapping")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && v <= 500.0)
+            {
+                shader_spec.attn_logit_softcap = c as f32;
+            }
+        }
+        if shader_spec.final_logit_softcap <= 0.0 {
+            if let Some(c) = tc
+                .get("final_logit_softcapping")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && v <= 500.0)
+            {
+                shader_spec.final_logit_softcap = c as f32;
+            }
+        }
         let opt_profile = spec
             .map(|s| s.opt.clone())
             .unwrap_or_default();
@@ -1286,6 +1305,11 @@ impl DenseConfig {
              #define DENSE_KV_INT8 {}\n\
              #define DENSE_KV_Q4 {}\n\
              #define DENSE_FFN_ACT {}\n\
+             #define DENSE_RMS_UNIT_OFFSET {}\n\
+             #define DENSE_HAS_ATTN_SOFTCAP {}\n\
+             #define DENSE_ATTN_SOFTCAP {:.6}f\n\
+             #define DENSE_HAS_FINAL_SOFTCAP {}\n\
+             #define DENSE_FINAL_SOFTCAP {:.6}f\n\
              #define SB_TYPE {}\n\
              #define SB2_TYPE {}\n\
              constant float DENSE_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
@@ -1314,6 +1338,11 @@ impl DenseConfig {
             if self.kv_int8 && !self.kv_q4 { 1 } else { 0 },
             if self.kv_q4 { 1 } else { 0 },
             self.shader_spec.activation.macro_id(),
+            if self.shader_spec.rms_norm_unit_offset { 1 } else { 0 },
+            if self.shader_spec.attn_logit_softcap > 0.0 { 1 } else { 0 },
+            self.shader_spec.attn_logit_softcap,
+            if self.shader_spec.final_logit_softcap > 0.0 { 1 } else { 0 },
+            self.shader_spec.final_logit_softcap,
             sb_type,
             sb2_type,
             rope_half,
@@ -1576,9 +1605,27 @@ impl StandardMoeConfig {
         let weight_names = spec
             .map(|s| s.weight_names.clone())
             .unwrap_or_default();
-        let shader_spec = spec
+        let mut shader_spec = spec
             .map(|s| s.shader)
             .unwrap_or_default();
+        if shader_spec.attn_logit_softcap <= 0.0 {
+            if let Some(c) = tc
+                .get("attn_logit_softcapping")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && v <= 500.0)
+            {
+                shader_spec.attn_logit_softcap = c as f32;
+            }
+        }
+        if shader_spec.final_logit_softcap <= 0.0 {
+            if let Some(c) = tc
+                .get("final_logit_softcapping")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && v <= 500.0)
+            {
+                shader_spec.final_logit_softcap = c as f32;
+            }
+        }
         let opt_profile = spec
             .map(|s| s.opt.clone())
             .unwrap_or_default();

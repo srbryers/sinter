@@ -951,6 +951,14 @@ fn resolve_image_preset(model_name: Option<&str>) -> Result<ImagePreset, String>
     }
 }
 
+/// Detect Krea2 checkpoints whose filename marks them as INT8 + ConvRot
+/// (e.g. `example_krea2_int8_convrot.safetensors`). These need
+/// the `sd_krea2_int8_convrot` recipe instead of the plain `sd_krea2` one.
+fn is_kera2_convrot_checkpoint(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower.contains("int8") && lower.contains("convrot")
+}
+
 fn resolve_image_checkpoint_from_files(
     requested: &str,
     files_val: &Value,
@@ -991,6 +999,30 @@ fn resolve_image_checkpoint_from_files(
         }
         if arch == "qwen_image" {
             return Some(resolve_image_preset(Some("qwen-image-2.1")));
+        }
+
+        if category == "checkpoints" && arch == "kera2" {
+            let recipe = if is_kera2_convrot_checkpoint(&stem) {
+                "sd_krea2_int8_convrot"
+            } else {
+                "sd_krea2"
+            };
+            return Some(Ok(ImagePreset {
+                canonical_name: stem,
+                architecture: "kera2".to_string(),
+                model_block: json!({
+                    "recipe": recipe,
+                    "models": {
+                        "model": id
+                    }
+                }),
+                default_width: 1024,
+                default_height: 1024,
+                default_steps: 12,
+                default_cfg: 1.0,
+                default_method: "euler",
+                default_cache_mode: "disabled",
+            }));
         }
 
         if category == "checkpoints" && arch == "sdxl" {
@@ -1038,7 +1070,7 @@ fn resolve_image_checkpoint_from_files(
         }
 
         return Some(Err(format!(
-            "Checkpoint `{stem}` (detected architecture `{arch}`) does not have an active sd-server image recipe yet. Runnable image models right now: flux3-klein, qwen-image-2.1, and any installed SDXL or SD 1.5 checkpoint."
+            "Checkpoint `{stem}` (detected architecture `{arch}`) does not have an active sd-server image recipe yet. Runnable image models right now: flux3-klein, qwen-image-2.1, and any installed SDXL, SD 1.5, or Krea2 checkpoint."
         )));
     }
     None
@@ -2372,6 +2404,81 @@ pub async fn discover_media_catalog(cfg: &MediaBackendConfig) -> MediaCatalogSna
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kera2_convrot_checkpoint_detection() {
+        assert!(is_kera2_convrot_checkpoint(
+            "example_krea2_int8_convrot"
+        ));
+        assert!(is_kera2_convrot_checkpoint("some_model_int8_convrot"));
+        assert!(!is_kera2_convrot_checkpoint("example_krea2_fp16"));
+        assert!(!is_kera2_convrot_checkpoint("example_sdxl_ckpt"));
+    }
+
+    #[test]
+    fn kera2_checkpoint_resolves_to_sd_krea2_recipe() {
+        let dir = std::env::temp_dir().join(format!("sinter-kera2-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("checkpoints")).unwrap();
+        let ckpt = write_fake_safetensors(
+            &dir.join("checkpoints"),
+            "example_krea2_int8_convrot.safetensors",
+            &json!({
+                "attn.wk.weight": { "shape": [1] },
+                "double_stream_blocks.0.attn.to_q_k.weight": { "shape": [1] }
+            }),
+        );
+        let files = json!({"files": [{
+            "id": "kera2-ckpt",
+            "name": "example_krea2_int8_convrot.safetensors",
+            "kind": "image_checkpoint",
+            "category": "checkpoints",
+            "path": ckpt.to_str().unwrap(),
+            "source_path": ckpt.to_str().unwrap()
+        }]});
+        let preset = resolve_image_checkpoint_from_files("example_krea2_int8_convrot", &files)
+            .expect("kera2 checkpoint should resolve")
+            .expect("kera2 checkpoint should succeed");
+        assert_eq!(preset.architecture, "kera2");
+        assert_eq!(
+            preset.model_block["recipe"].as_str().unwrap(),
+            "sd_krea2_int8_convrot"
+        );
+        assert_eq!(preset.default_steps, 12);
+        assert_eq!(preset.default_cfg, 1.0);
+        assert_eq!(preset.default_method, "euler");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn non_convrot_kera2_checkpoint_uses_plain_sd_krea2_recipe() {
+        let dir = std::env::temp_dir().join(format!("sinter-kera2-plain-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("checkpoints")).unwrap();
+        let ckpt = write_fake_safetensors(
+            &dir.join("checkpoints"),
+            "example_krea2_fp16.safetensors",
+            &json!({
+                "attn.wk.weight": { "shape": [1] },
+                "double_stream_blocks.0.attn.to_q_k.weight": { "shape": [1] }
+            }),
+        );
+        let files = json!({"files": [{
+            "id": "kera2-plain",
+            "name": "example_krea2_fp16.safetensors",
+            "kind": "image_checkpoint",
+            "category": "checkpoints",
+            "path": ckpt.to_str().unwrap(),
+            "source_path": ckpt.to_str().unwrap()
+        }]});
+        let preset = resolve_image_checkpoint_from_files("example_krea2_fp16", &files)
+            .expect("kera2 checkpoint should resolve")
+            .expect("kera2 checkpoint should succeed");
+        assert_eq!(preset.architecture, "kera2");
+        assert_eq!(
+            preset.model_block["recipe"].as_str().unwrap(),
+            "sd_krea2"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn write_fake_safetensors(dir: &Path, name: &str, header: &Value) -> PathBuf {
         let p = dir.join(name);

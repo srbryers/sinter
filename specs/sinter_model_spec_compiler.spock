@@ -8,17 +8,25 @@
 //    (`inv_user_precedence_preserved`).
 // 3. Backend & companion soundness: a lowered plan is marked runnable only when its
 //    target backend/companions are complete (`inv_runnable_implies_complete`).
-// 4. Three can-fail bug controls prove each defect violates its invariant immediately.
+// 4. Shader TG-SRAM safety: compiled shader specialization NEVER enables FP32 TG-SRAM
+//    or oversized intermediate tiles beyond Apple Silicon's 32 KB threadgroup budget
+//    (`inv_shader_tg_sram_safe`).
+// 5. Hybrid layer schedule soundness: compiled hybrid layer schedule length ALWAYS
+//    matches `num_layers` (`inv_hybrid_pattern_matches_depth`).
+// 6. Five can-fail bug controls prove each defect violates its invariant immediately.
 
 const MAX_SPECS: Int;
+const MAX_TILE_GROUPS: Int;
 
 // Can-fail bug-injection switches (all false in sound models)
 const BUG_ACCEPT_INVALID_SPEC: Bool;
 const BUG_BUILTIN_CLOBBERS_USER: Bool;
 const BUG_RUNNABLE_WITH_MISSING_COMPANION: Bool;
+const BUG_TG_SRAM_OVERFLOW: Bool;
+const BUG_HYBRID_PATTERN_LENGTH_MISMATCH: Bool;
 
 fn valid_config() -> Bool {
-    MAX_SPECS >= 2 && MAX_SPECS <= 16
+    MAX_SPECS >= 2 && MAX_SPECS <= 16 && MAX_TILE_GROUPS == 64
 }
 
 struct State {
@@ -29,6 +37,11 @@ struct State {
     active_is_user: Bool,
     companions_ready: Bool,
     plan_runnable: Bool,
+    hidden_le_4096: Bool,
+    use_tg_x_f32: Bool,
+    inter_tile_groups: Int,
+    num_layers: Int,
+    compiled_pattern_len: Int,
 }
 
 impl State {
@@ -41,6 +54,11 @@ impl State {
             active_is_user: false,
             companions_ready: false,
             plan_runnable: false,
+            hidden_le_4096: true,
+            use_tg_x_f32: true,
+            inter_tile_groups: 32,
+            num_layers: 4,
+            compiled_pattern_len: 4,
         }
     }
 
@@ -54,6 +72,11 @@ impl State {
                 active_is_user: true,
                 companions_ready: self.companions_ready,
                 plan_runnable: self.plan_runnable,
+                hidden_le_4096: self.hidden_le_4096,
+                use_tg_x_f32: self.use_tg_x_f32,
+                inter_tile_groups: self.inter_tile_groups,
+                num_layers: self.num_layers,
+                compiled_pattern_len: self.compiled_pattern_len,
             }
         } else {
             self
@@ -70,6 +93,11 @@ impl State {
                 active_is_user: self.active_is_user,
                 companions_ready: self.companions_ready,
                 plan_runnable: self.plan_runnable,
+                hidden_le_4096: self.hidden_le_4096,
+                use_tg_x_f32: self.use_tg_x_f32,
+                inter_tile_groups: self.inter_tile_groups,
+                num_layers: self.num_layers,
+                compiled_pattern_len: self.compiled_pattern_len,
             }
         } else {
             self
@@ -90,6 +118,11 @@ impl State {
             active_is_user: next_active,
             companions_ready: self.companions_ready,
             plan_runnable: self.plan_runnable,
+            hidden_le_4096: self.hidden_le_4096,
+            use_tg_x_f32: self.use_tg_x_f32,
+            inter_tile_groups: self.inter_tile_groups,
+            num_layers: self.num_layers,
+            compiled_pattern_len: self.compiled_pattern_len,
         }
     }
 
@@ -102,6 +135,11 @@ impl State {
             active_is_user: self.active_is_user,
             companions_ready: true,
             plan_runnable: true,
+            hidden_le_4096: self.hidden_le_4096,
+            use_tg_x_f32: self.use_tg_x_f32,
+            inter_tile_groups: self.inter_tile_groups,
+            num_layers: self.num_layers,
+            compiled_pattern_len: self.compiled_pattern_len,
         }
     }
 
@@ -119,6 +157,53 @@ impl State {
             active_is_user: self.active_is_user,
             companions_ready: false,
             plan_runnable: next_runnable,
+            hidden_le_4096: self.hidden_le_4096,
+            use_tg_x_f32: self.use_tg_x_f32,
+            inter_tile_groups: self.inter_tile_groups,
+            num_layers: self.num_layers,
+            compiled_pattern_len: self.compiled_pattern_len,
+        }
+    }
+
+    action compile_large_hidden_shader(self) -> State {
+        let next_f32 = if BUG_TG_SRAM_OVERFLOW { true } else { false };
+        let next_tile = if BUG_TG_SRAM_OVERFLOW { 96 } else { MAX_TILE_GROUPS };
+        State {
+            valid_user_specs: self.valid_user_specs,
+            invalid_accepted: self.invalid_accepted,
+            has_builtin: self.has_builtin,
+            user_overrode_builtin: self.user_overrode_builtin,
+            active_is_user: self.active_is_user,
+            companions_ready: self.companions_ready,
+            plan_runnable: self.plan_runnable,
+            hidden_le_4096: false,
+            use_tg_x_f32: next_f32,
+            inter_tile_groups: next_tile,
+            num_layers: self.num_layers,
+            compiled_pattern_len: self.compiled_pattern_len,
+        }
+    }
+
+    action compile_hybrid_schedule(self) -> State {
+        let next_layers = if self.num_layers < 8 { self.num_layers + 1 } else { 4 };
+        let next_pat_len = if BUG_HYBRID_PATTERN_LENGTH_MISMATCH {
+            next_layers + 1
+        } else {
+            next_layers
+        };
+        State {
+            valid_user_specs: self.valid_user_specs,
+            invalid_accepted: self.invalid_accepted,
+            has_builtin: self.has_builtin,
+            user_overrode_builtin: self.user_overrode_builtin,
+            active_is_user: self.active_is_user,
+            companions_ready: self.companions_ready,
+            plan_runnable: self.plan_runnable,
+            hidden_le_4096: self.hidden_le_4096,
+            use_tg_x_f32: self.use_tg_x_f32,
+            inter_tile_groups: self.inter_tile_groups,
+            num_layers: next_layers,
+            compiled_pattern_len: next_pat_len,
         }
     }
 
@@ -129,6 +214,8 @@ impl State {
             self.reload_builtins(),
             self.set_companions_ready(),
             self.set_companions_missing(),
+            self.compile_large_hidden_shader(),
+            self.compile_hybrid_schedule(),
         }
     }
 
@@ -146,13 +233,26 @@ impl State {
     fn inv_runnable_implies_complete(self) -> Bool {
         !self.plan_runnable || self.companions_ready
     }
+
+    fn inv_shader_tg_sram_safe(self) -> Bool {
+        (!self.use_tg_x_f32 || self.hidden_le_4096)
+            && self.inter_tile_groups >= 1
+            && self.inter_tile_groups <= MAX_TILE_GROUPS
+    }
+
+    fn inv_hybrid_pattern_matches_depth(self) -> Bool {
+        self.num_layers >= 1 && self.compiled_pattern_len == self.num_layers
+    }
 }
 
 model model_spec_compiler_bounded {
     const MAX_SPECS = 4;
+    const MAX_TILE_GROUPS = 64;
     const BUG_ACCEPT_INVALID_SPEC = false;
     const BUG_BUILTIN_CLOBBERS_USER = false;
     const BUG_RUNNABLE_WITH_MISSING_COMPANION = false;
+    const BUG_TG_SRAM_OVERFLOW = false;
+    const BUG_HYBRID_PATTERN_LENGTH_MISMATCH = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -160,6 +260,8 @@ model model_spec_compiler_bounded {
         State::inv_only_valid_specs_compiled,
         State::inv_user_precedence_preserved,
         State::inv_runnable_implies_complete,
+        State::inv_shader_tg_sram_safe,
+        State::inv_hybrid_pattern_matches_depth,
     ];
     deadlock = false;
 }
@@ -185,10 +287,26 @@ model bug_runnable_with_missing_companion {
     expect = invariant(State::inv_runnable_implies_complete);
 }
 
+model bug_tg_sram_overflow {
+    ..model_spec_compiler_bounded;
+    const BUG_TG_SRAM_OVERFLOW = true;
+    invariants = [State::inv_shader_tg_sram_safe];
+    expect = invariant(State::inv_shader_tg_sram_safe);
+}
+
+model bug_hybrid_pattern_length_mismatch {
+    ..model_spec_compiler_bounded;
+    const BUG_HYBRID_PATTERN_LENGTH_MISMATCH = true;
+    invariants = [State::inv_hybrid_pattern_matches_depth];
+    expect = invariant(State::inv_hybrid_pattern_matches_depth);
+}
+
 model unbounded_model_spec_compiler_proof {
     const BUG_ACCEPT_INVALID_SPEC = false;
     const BUG_BUILTIN_CLOBBERS_USER = false;
     const BUG_RUNNABLE_WITH_MISSING_COMPANION = false;
+    const BUG_TG_SRAM_OVERFLOW = false;
+    const BUG_HYBRID_PATTERN_LENGTH_MISMATCH = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -196,6 +314,8 @@ model unbounded_model_spec_compiler_proof {
         State::inv_only_valid_specs_compiled,
         State::inv_user_precedence_preserved,
         State::inv_runnable_implies_complete,
+        State::inv_shader_tg_sram_safe,
+        State::inv_hybrid_pattern_matches_depth,
     ];
     deadlock = false;
 }

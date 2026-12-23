@@ -46,8 +46,22 @@ inline void grid_barrier(
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 }
 
+#ifndef MOE_FFN_ACT
+#define MOE_FFN_ACT 0
+#endif
+
 inline float silu_f(float x) {
+#if MOE_FFN_ACT == 1
+    // GeGLU (tanh GELU approximation)
+    return 0.5f * x * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)));
+#elif MOE_FFN_ACT == 2
+    // Squared ReLU gated
+    float r = max(x, 0.0f);
+    return r * r;
+#else
+    // SwiGLU (SiLU)
     return x / (1.0f + exp(-x));
+#endif
 }
 
 inline float sigmoid_f(float x) {

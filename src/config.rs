@@ -338,43 +338,100 @@ impl NemotronHConfig {
             .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
         let root: Value = serde_json::from_str(&text)
             .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
-        Self::from_json(&root)
+        let tc = root.get("text_config").unwrap_or(&root);
+        let mt = root
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| tc.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("nemotron_h")
+            .trim()
+            .to_ascii_lowercase();
+        let user_spec = crate::model_spec::lookup_user_llm_spec(&mt);
+        Self::from_json_with_spec(&root, user_spec.as_ref())
+    }
+
+    pub fn from_dir_with_spec(
+        model_dir: &Path,
+        spec: Option<&crate::model_spec::ResolvedLlmSpec>,
+    ) -> Result<Self, String> {
+        let cfg_path = model_dir.join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
+        Self::from_json_with_spec(&root, spec)
     }
 
     pub fn from_json(root: &Value) -> Result<Self, String> {
-        let tc = root.get("text_config").unwrap_or(root);
-        let u = |k: &str, default: usize| -> usize {
+        Self::from_json_with_spec(root, None)
+    }
+
+    pub fn from_json_with_spec(
+        root: &Value,
+        spec: Option<&crate::model_spec::ResolvedLlmSpec>,
+    ) -> Result<Self, String> {
+        let tc = spec
+            .and_then(|s| s.dims.config_section.as_deref())
+            .and_then(|sec| root.get(sec))
+            .or_else(|| root.get("text_config"))
+            .unwrap_or(root);
+        let empty_aliases = std::collections::HashMap::new();
+        let aliases = spec.map(|s| &s.dims.field_aliases).unwrap_or(&empty_aliases);
+        let dims = spec.map(|s| &s.dims);
+        let u = |k: &str, override_val: Option<usize>, default: usize| -> usize {
+            if let Some(ov) = override_val {
+                return ov;
+            }
+            if let Some(alias) = aliases.get(k) {
+                if let Some(v) = root
+                    .get(alias.as_str())
+                    .or_else(|| tc.get(alias.as_str()))
+                    .and_then(|v| v.as_u64())
+                {
+                    return v as usize;
+                }
+            }
             root.get(k)
                 .or_else(|| tc.get(k))
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(default)
         };
-        let f = |k: &str, default: f32| -> f32 {
+        let f = |k: &str, override_val: Option<f32>, default: f32| -> f32 {
+            if let Some(ov) = override_val {
+                return ov;
+            }
             root.get(k)
                 .or_else(|| tc.get(k))
                 .and_then(|v| v.as_f64())
                 .map(|v| v as f32)
                 .unwrap_or(default)
         };
-        let b = |k: &str, default: bool| -> bool {
+        let b = |k: &str, override_val: Option<bool>, default: bool| -> bool {
+            if let Some(ov) = override_val {
+                return ov;
+            }
             root.get(k)
                 .or_else(|| tc.get(k))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(default)
         };
 
-        let hidden_size = u("hidden_size", 2688);
-        let num_attention_heads = u("num_attention_heads", 32);
-        let num_key_value_heads = u("num_key_value_heads", 2);
-        let head_dim = u("head_dim", hidden_size / num_attention_heads.max(1));
-        let num_hidden_layers = u("num_hidden_layers", 52);
+        let hidden_size = u("hidden_size", dims.and_then(|d| d.hidden_size), 2688);
+        let num_attention_heads = u("num_attention_heads", dims.and_then(|d| d.num_attention_heads), 32);
+        let num_key_value_heads = u("num_key_value_heads", dims.and_then(|d| d.num_key_value_heads), 2);
+        let head_dim = u("head_dim", dims.and_then(|d| d.head_dim), hidden_size / num_attention_heads.max(1));
+        let num_hidden_layers = u("num_hidden_layers", dims.and_then(|d| d.num_layers), 52);
 
-        let pattern = root
+        let cfg_pattern = root
             .get("hybrid_override_pattern")
             .or_else(|| tc.get("hybrid_override_pattern"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "nemotron_h config.json missing hybrid_override_pattern".to_string())?;
+            .and_then(|v| v.as_str());
+        let pattern = crate::model_spec::compile_nemotron_h_pattern(
+            spec.map(|s| &s.layers),
+            num_hidden_layers,
+            cfg_pattern,
+        )?;
 
         let mut layers = Vec::with_capacity(pattern.len());
         let mut num_mamba_layers = 0usize;
@@ -434,15 +491,13 @@ impl NemotronHConfig {
         let qcfg = root
             .get("quantization")
             .or_else(|| root.get("quantization_config"));
-        let quant_bits = qcfg
-            .and_then(|q| q.get("bits"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
+        let quant_bits = dims
+            .and_then(|d| d.quant_bits)
+            .or_else(|| qcfg.and_then(|q| q.get("bits")).and_then(|v| v.as_u64()).map(|v| v as usize))
             .unwrap_or(4);
-        let quant_group_size = qcfg
-            .and_then(|q| q.get("group_size"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
+        let quant_group_size = dims
+            .and_then(|d| d.quant_group_size)
+            .or_else(|| qcfg.and_then(|q| q.get("group_size")).and_then(|v| v.as_u64()).map(|v| v as usize))
             .unwrap_or(64);
 
         let (time_step_limit_min, time_step_limit_max) = root
@@ -461,37 +516,44 @@ impl NemotronHConfig {
             })
             .unwrap_or((0.0, f32::INFINITY));
 
+        let model_type = root
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("nemotron_h")
+            .to_string();
+
+        let inter_sz = u("intermediate_size", dims.and_then(|d| d.intermediate_size), 1856);
         Ok(Self {
-            model_type: "nemotron_h".to_string(),
-            vocab_size: u("vocab_size", 131072),
+            model_type,
+            vocab_size: u("vocab_size", dims.and_then(|d| d.vocab_size), 131072),
             hidden_size,
             num_hidden_layers,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
-            rms_norm_eps: f("layer_norm_epsilon", f("norm_eps", 1e-5)),
-            max_position_embeddings: u("max_position_embeddings", 1_048_576),
+            rms_norm_eps: f("layer_norm_epsilon", dims.and_then(|d| d.rms_norm_eps), f("norm_eps", dims.and_then(|d| d.rms_norm_eps), 1e-5)),
+            max_position_embeddings: u("max_position_embeddings", None, 1_048_576),
             eos_token_ids,
             quant_bits,
             quant_group_size,
-            mamba_num_heads: u("mamba_num_heads", 64),
-            mamba_head_dim: u("mamba_head_dim", 64),
-            ssm_state_size: u("ssm_state_size", 128),
-            n_groups: u("n_groups", 8),
-            conv_kernel: u("conv_kernel", 4),
-            use_conv_bias: b("use_conv_bias", true),
+            mamba_num_heads: u("mamba_num_heads", dims.and_then(|d| d.mamba_num_heads), 64),
+            mamba_head_dim: u("mamba_head_dim", dims.and_then(|d| d.mamba_head_dim), 64),
+            ssm_state_size: u("ssm_state_size", dims.and_then(|d| d.ssm_state_size), 128),
+            n_groups: u("n_groups", dims.and_then(|d| d.n_groups), 8),
+            conv_kernel: u("conv_kernel", dims.and_then(|d| d.conv_kernel), 4),
+            use_conv_bias: b("use_conv_bias", dims.and_then(|d| d.use_conv_bias), true),
             time_step_limit_min,
             time_step_limit_max,
-            intermediate_size: u("intermediate_size", 1856),
-            moe_intermediate_size: u("moe_intermediate_size", u("intermediate_size", 1856)),
-            moe_shared_expert_intermediate_size: u("moe_shared_expert_intermediate_size", 3712),
-            n_routed_experts: u("n_routed_experts", 128),
-            n_shared_experts: u("n_shared_experts", 1),
-            num_experts_per_tok: u("num_experts_per_tok", 6),
-            n_group: u("n_group", 1),
-            topk_group: u("topk_group", 1),
-            norm_topk_prob: b("norm_topk_prob", true),
-            routed_scaling_factor: f("routed_scaling_factor", 2.5),
+            intermediate_size: inter_sz,
+            moe_intermediate_size: u("moe_intermediate_size", dims.and_then(|d| d.moe_intermediate_size), inter_sz),
+            moe_shared_expert_intermediate_size: u("moe_shared_expert_intermediate_size", dims.and_then(|d| d.shared_expert_intermediate_size), 3712),
+            n_routed_experts: u("n_routed_experts", dims.and_then(|d| d.num_experts), 128),
+            n_shared_experts: u("n_shared_experts", dims.and_then(|d| d.n_shared_experts), 1),
+            num_experts_per_tok: u("num_experts_per_tok", dims.and_then(|d| d.top_k), 6),
+            n_group: u("n_group", None, 1),
+            topk_group: u("topk_group", None, 1),
+            norm_topk_prob: b("norm_topk_prob", dims.and_then(|d| d.norm_topk_prob), true),
+            routed_scaling_factor: f("routed_scaling_factor", dims.and_then(|d| d.routed_scaling_factor), 2.5),
             layers,
             num_mamba_layers,
             num_attn_layers,
@@ -568,27 +630,49 @@ pub struct NemoChonkConfig {
 
 impl NemoChonkConfig {
     pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
+        Self::from_dir_with_spec(model_dir, None)
+    }
+
+    pub fn from_dir_with_spec(
+        model_dir: &Path,
+        spec: Option<&crate::model_spec::ResolvedLlmSpec>,
+    ) -> Result<Self, String> {
         let params_path = model_dir.join("params.json");
         let text = std::fs::read_to_string(&params_path)
             .map_err(|e| format!("Failed reading {}: {e}", params_path.display()))?;
         let root: Value = serde_json::from_str(&text)
             .map_err(|e| format!("Invalid {}: {e}", params_path.display()))?;
+        let dims = spec.map(|s| &s.dims);
 
-        let hidden_size = read_usize(&root, "dim", None)?;
-        let vocab_size = read_usize(&root, "vocab_size", Some(262_144))?;
-        let dense_intermediate_size = read_usize(&root, "hidden_dim", Some(hidden_size * 4))?;
-        let num_heads = read_usize(&root, "n_heads", Some(16))?;
-        let num_kv_heads = read_usize(&root, "n_kv_heads", Some(1))?;
-        let head_dim = read_usize(&root, "head_dim", Some(256))?;
-        let rms_norm_eps = root
-            .get("norm_eps")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1e-5) as f32;
+        let hidden_size = dims
+            .and_then(|d| d.hidden_size)
+            .unwrap_or(read_usize(&root, "dim", None)?);
+        let vocab_size = dims
+            .and_then(|d| d.vocab_size)
+            .unwrap_or(read_usize(&root, "vocab_size", Some(262_144))?);
+        let dense_intermediate_size = dims
+            .and_then(|d| d.intermediate_size)
+            .unwrap_or(read_usize(&root, "hidden_dim", Some(hidden_size * 4))?);
+        let num_heads = dims
+            .and_then(|d| d.num_attention_heads)
+            .unwrap_or(read_usize(&root, "n_heads", Some(16))?);
+        let num_kv_heads = dims
+            .and_then(|d| d.num_key_value_heads)
+            .unwrap_or(read_usize(&root, "n_kv_heads", Some(1))?);
+        let head_dim = dims
+            .and_then(|d| d.head_dim)
+            .unwrap_or(read_usize(&root, "head_dim", Some(256))?);
+        let rms_norm_eps = dims
+            .and_then(|d| d.rms_norm_eps)
+            .unwrap_or_else(|| root.get("norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32);
         let max_position_embeddings = read_usize(&root, "max_position_embeddings", Some(1_048_576))?;
-        let clamped_relu2_scale = root
-            .get("squared_relu_tanh_clamp_scale")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(16.0) as f32;
+        let clamped_relu2_scale = dims
+            .and_then(|d| d.clamped_relu2_scale)
+            .unwrap_or_else(|| {
+                root.get("squared_relu_tanh_clamp_scale")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(16.0) as f32
+            });
 
         let wide_res = root
             .get("residual")
@@ -630,10 +714,17 @@ impl NemoChonkConfig {
         let expert_hidden_dim = moe.get("expert_hidden_dim").and_then(|v| v.as_u64()).unwrap_or(4096) as usize;
         let expert_latent_dim = moe.get("expert_latent_dim").and_then(|v| v.as_u64()).unwrap_or(768) as usize;
 
-        let pattern = root
-            .get("hybrid_layer_pattern")
-            .and_then(|v| v.as_str())
+        let pattern_owned = spec
+            .and_then(|s| s.layers.hybrid_pattern.as_deref())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                root.get("hybrid_layer_pattern")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
             .ok_or_else(|| "params.json missing hybrid_layer_pattern".to_string())?;
+        let pattern = pattern_owned.as_str();
 
         let mut blocks: Vec<NemoChonkBlockSpec> = Vec::new();
         let mut num_gdp_layers = 0usize;
@@ -799,6 +890,7 @@ pub struct DenseConfig {
     pub kv_int8: bool,
     pub kv_q4: bool,
     pub weight_names: crate::model_spec::CompiledWeightNames,
+    pub shader_spec: crate::model_spec::CompiledShaderSpec,
     #[allow(dead_code)]
     pub opt_profile: crate::model_spec::LlmOptProfile,
 }
@@ -844,10 +936,22 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
             "standard_moe" => Ok(ModelFamily::StandardMoe(
                 StandardMoeConfig::from_dir_with_spec(model_dir, Some(&user_spec))?,
             )),
-            "qwen4_moe" => Ok(ModelFamily::Qwen4Moe(Qwen4Config::from_dir(model_dir)?)),
-            "nemochonk" => Ok(ModelFamily::NemoChonk(NemoChonkConfig::from_dir(model_dir)?)),
-            "nemotron_h" => Ok(ModelFamily::NemotronH(NemotronHConfig::from_dir(model_dir)?)),
-            "hybrid_moe" => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
+            "qwen4_moe" => Ok(ModelFamily::Qwen4Moe(Qwen4Config::from_dir_with_spec(
+                model_dir,
+                Some(&user_spec),
+            )?)),
+            "nemochonk" => Ok(ModelFamily::NemoChonk(NemoChonkConfig::from_dir_with_spec(
+                model_dir,
+                Some(&user_spec),
+            )?)),
+            "nemotron_h" => Ok(ModelFamily::NemotronH(NemotronHConfig::from_dir_with_spec(
+                model_dir,
+                Some(&user_spec),
+            )?)),
+            "hybrid_moe" => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir_with_spec(
+                model_dir,
+                Some(&user_spec),
+            )?)),
             other => Err(format!(
                 "unsupported_model_type:{mt}: user ModelSpec `{}` targets unsupported family `{other}`",
                 user_spec.spec_name
@@ -1022,6 +1126,9 @@ impl DenseConfig {
         let weight_names = spec
             .map(|s| s.weight_names.clone())
             .unwrap_or_default();
+        let shader_spec = spec
+            .map(|s| s.shader)
+            .unwrap_or_default();
         let opt_profile = spec
             .map(|s| s.opt.clone())
             .unwrap_or_default();
@@ -1049,6 +1156,7 @@ impl DenseConfig {
             kv_int8,
             kv_q4,
             weight_names,
+            shader_spec,
             opt_profile,
         };
         cfg.validate()?;
@@ -1131,14 +1239,13 @@ impl DenseConfig {
 
         let sb_type = if is_f16 { "half" } else { "bfloat" };
         let sb2_type = if is_f16 { "half2" } else { "bfloat2" };
-        let use_tg_x = if self.hidden_size <= 8192 { 1 } else { 0 };
-        let use_tg_x_f32 = if self.hidden_size <= 4096 { 1 } else { 0 };
-        let use_tg_q = if self.q_dim() <= 8192 { 1 } else { 0 };
+        let (use_tg_x, use_tg_x_f32, use_tg_q, i_tile_groups) =
+            self.shader_spec
+                .resolve_dense_tg_sram(self.hidden_size, self.q_dim(), self.intermediate_size);
         let use_tg_inter = 1; // Tiled in chunks of <= 64 groups (8.5 KB) -> fits EVERY model at high occupancy!
         // Bank-conflict-free group stride: 68 elements/group (17 float4 or 17 half4) eliminates 32-way Apple9 TG-SRAM bank conflicts!
         let h_groups = self.hidden_size / 64;
         let q_groups = self.q_dim() / 64;
-        let i_tile_groups = (self.intermediate_size / 64).min(64);
         let mut tg_xh_len = 68usize;
         if use_tg_x_f32 == 1 {
             tg_xh_len = tg_xh_len.max(h_groups * 68 * 2);
@@ -1178,6 +1285,7 @@ impl DenseConfig {
              #define DENSE_QUANT_BITS {}\n\
              #define DENSE_KV_INT8 {}\n\
              #define DENSE_KV_Q4 {}\n\
+             #define DENSE_FFN_ACT {}\n\
              #define SB_TYPE {}\n\
              #define SB2_TYPE {}\n\
              constant float DENSE_ROPE_INV_FREQ[{}] = {{{}\n}};\n",
@@ -1205,6 +1313,7 @@ impl DenseConfig {
             self.quant_bits,
             if self.kv_int8 && !self.kv_q4 { 1 } else { 0 },
             if self.kv_q4 { 1 } else { 0 },
+            self.shader_spec.activation.macro_id(),
             sb_type,
             sb2_type,
             rope_half,
@@ -1264,6 +1373,7 @@ pub struct StandardMoeConfig {
     pub kv_int8: bool,
     pub kv_q4: bool,
     pub weight_names: crate::model_spec::CompiledWeightNames,
+    pub shader_spec: crate::model_spec::CompiledShaderSpec,
     #[allow(dead_code)]
     pub opt_profile: crate::model_spec::LlmOptProfile,
 }
@@ -1466,6 +1576,9 @@ impl StandardMoeConfig {
         let weight_names = spec
             .map(|s| s.weight_names.clone())
             .unwrap_or_default();
+        let shader_spec = spec
+            .map(|s| s.shader)
+            .unwrap_or_default();
         let opt_profile = spec
             .map(|s| s.opt.clone())
             .unwrap_or_default();
@@ -1497,6 +1610,7 @@ impl StandardMoeConfig {
             kv_int8,
             kv_q4,
             weight_names,
+            shader_spec,
             opt_profile,
         };
         cfg.validate()?;
@@ -1607,8 +1721,7 @@ impl StandardMoeConfig {
         } else {
             0
         };
-        let use_tg_x = if self.hidden_size <= 8192 { 1 } else { 0 };
-        let use_tg_q = if self.q_dim() <= 8192 { 1 } else { 0 };
+        let (use_tg_x, use_tg_q) = self.shader_spec.resolve_moe_tg_sram(self.hidden_size, self.q_dim());
         let h_groups = self.hidden_size / 64;
         let q_groups = self.q_dim() / 64;
         let mut tg_xh_len = 68usize;
@@ -1652,6 +1765,7 @@ impl StandardMoeConfig {
              #define MOE_QUANT_BITS {}\n\
              #define MOE_KV_INT8 {}\n\
              #define MOE_KV_Q4 {}\n\
+             #define MOE_FFN_ACT {}\n\
              #if MOE_QUANT_BITS == 8\n\
              #define MOE_GROUP_BYTES 68ul\n\
              #define MOE_W_STRIDE 64ul\n\
@@ -1692,6 +1806,7 @@ impl StandardMoeConfig {
             self.quant_bits,
             if self.kv_int8 && !self.kv_q4 { 1 } else { 0 },
             if self.kv_q4 { 1 } else { 0 },
+            self.shader_spec.activation.macro_id(),
             sb_type,
             sb2_type,
             rope_half,
@@ -1814,6 +1929,13 @@ fn parse_eos_ids(model_dir: &Path, root: &Value, tc: &Value) -> Vec<u32> {
 
 impl ModelConfig {
     pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
+        Self::from_dir_with_spec(model_dir, None)
+    }
+
+    pub fn from_dir_with_spec(
+        model_dir: &Path,
+        spec: Option<&crate::model_spec::ResolvedLlmSpec>,
+    ) -> Result<Self, String> {
         let cfg_path = model_dir.join("config.json");
         let text = std::fs::read_to_string(&cfg_path)
             .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
@@ -1822,7 +1944,14 @@ impl ModelConfig {
 
         // Qwen3.5/3.6 multimodal checkpoints nest language fields under `text_config`;
         // Qwen3-Next text-only checkpoints place them at the top level.
-        let tc = root.get("text_config").unwrap_or(&root);
+        let tc = spec
+            .and_then(|s| s.dims.config_section.as_deref())
+            .and_then(|sec| root.get(sec))
+            .or_else(|| root.get("text_config"))
+            .unwrap_or(&root);
+        let dims = spec.map(|s| &s.dims);
+        let empty_aliases = std::collections::HashMap::new();
+        let aliases = spec.map(|s| &s.dims.field_aliases).unwrap_or(&empty_aliases);
 
         let model_type = root
             .get("model_type")
@@ -1831,18 +1960,23 @@ impl ModelConfig {
             .unwrap_or("qwen3_5_moe")
             .to_string();
 
-        let vocab_size = read_usize(tc, "vocab_size", None)?;
-        let hidden_size = read_usize(tc, "hidden_size", None)?;
-        let num_layers = read_usize(tc, "num_hidden_layers", None)?;
-        let num_experts = read_usize(tc, "num_experts", Some(256))?;
-        let top_k = read_usize(tc, "num_experts_per_tok", Some(8))?;
-        let moe_intermediate_size = read_usize(tc, "moe_intermediate_size", Some(512))?;
-        let shared_expert_intermediate_size =
-            read_usize(tc, "shared_expert_intermediate_size", Some(moe_intermediate_size))?;
+        let vocab_size = crate::model_spec::resolve_dim_usize(tc, "vocab_size", dims.and_then(|d| d.vocab_size), aliases, None)?;
+        let hidden_size = crate::model_spec::resolve_dim_usize(tc, "hidden_size", dims.and_then(|d| d.hidden_size), aliases, None)?;
+        let num_layers = crate::model_spec::resolve_dim_usize(tc, "num_hidden_layers", dims.and_then(|d| d.num_layers), aliases, None)?;
+        let num_experts = crate::model_spec::resolve_dim_usize(tc, "num_experts", dims.and_then(|d| d.num_experts), aliases, Some(256))?;
+        let top_k = crate::model_spec::resolve_dim_usize(tc, "num_experts_per_tok", dims.and_then(|d| d.top_k), aliases, Some(8))?;
+        let moe_intermediate_size = crate::model_spec::resolve_dim_usize(tc, "moe_intermediate_size", dims.and_then(|d| d.moe_intermediate_size), aliases, Some(512))?;
+        let shared_expert_intermediate_size = crate::model_spec::resolve_dim_usize(
+            tc,
+            "shared_expert_intermediate_size",
+            dims.and_then(|d| d.shared_expert_intermediate_size),
+            aliases,
+            Some(moe_intermediate_size),
+        )?;
 
-        let num_attention_heads = read_usize(tc, "num_attention_heads", Some(16))?;
-        let num_key_value_heads = read_usize(tc, "num_key_value_heads", Some(2))?;
-        let head_dim = read_usize(tc, "head_dim", Some(256))?;
+        let num_attention_heads = crate::model_spec::resolve_dim_usize(tc, "num_attention_heads", dims.and_then(|d| d.num_attention_heads), aliases, Some(16))?;
+        let num_key_value_heads = crate::model_spec::resolve_dim_usize(tc, "num_key_value_heads", dims.and_then(|d| d.num_key_value_heads), aliases, Some(2))?;
+        let head_dim = crate::model_spec::resolve_dim_usize(tc, "head_dim", dims.and_then(|d| d.head_dim), aliases, Some(256))?;
 
         let linear_num_key_heads = read_usize(tc, "linear_num_key_heads", Some(16))?;
         let linear_num_value_heads = read_usize(tc, "linear_num_value_heads", Some(32))?;
@@ -1851,17 +1985,12 @@ impl ModelConfig {
         let linear_conv_kernel_dim = read_usize(tc, "linear_conv_kernel_dim", Some(4))?;
 
         let full_attn_interval = read_usize(tc, "full_attention_interval", Some(4))?.max(1);
-        let layer_is_linear: Vec<bool> = if let Some(arr) = tc.get("layer_types").and_then(|v| v.as_array()) {
-            if arr.len() == num_layers {
-                arr.iter()
-                    .map(|v| v.as_str().map(|s| s == "linear_attention").unwrap_or(true))
-                    .collect()
-            } else {
-                (0..num_layers).map(|l| (l + 1) % full_attn_interval != 0).collect()
-            }
-        } else {
-            (0..num_layers).map(|l| (l + 1) % full_attn_interval != 0).collect()
-        };
+        let layer_is_linear = crate::model_spec::compile_linear_full_layer_flags(
+            spec.map(|s| &s.layers),
+            num_layers,
+            tc.get("layer_types").and_then(|v| v.as_array()).map(|v| v.as_slice()),
+            full_attn_interval,
+        )?;
         let num_linear_layers = layer_is_linear.iter().filter(|&&x| x).count();
         let num_full_layers = num_layers - num_linear_layers;
 
@@ -2133,12 +2262,26 @@ pub struct Qwen4Config {
 
 impl Qwen4Config {
     pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
+        Self::from_dir_with_spec(model_dir, None)
+    }
+
+    pub fn from_dir_with_spec(
+        model_dir: &Path,
+        spec: Option<&crate::model_spec::ResolvedLlmSpec>,
+    ) -> Result<Self, String> {
         let cfg_path = model_dir.join("config.json");
         let text = std::fs::read_to_string(&cfg_path)
             .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
         let root: Value = serde_json::from_str(&text)
             .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
-        let tc = root.get("text_config").unwrap_or(&root);
+        let tc = spec
+            .and_then(|s| s.dims.config_section.as_deref())
+            .and_then(|sec| root.get(sec))
+            .or_else(|| root.get("text_config"))
+            .unwrap_or(&root);
+        let dims = spec.map(|s| &s.dims);
+        let empty_aliases = std::collections::HashMap::new();
+        let aliases = spec.map(|s| &s.dims.field_aliases).unwrap_or(&empty_aliases);
 
         let model_type = root
             .get("model_type")
@@ -2147,20 +2290,17 @@ impl Qwen4Config {
             .unwrap_or("qwen4_moe")
             .to_string();
 
-        let vocab_size = read_usize(tc, "vocab_size", Some(248_320))?;
-        let hidden_size = read_usize(tc, "hidden_size", Some(2048))?;
-        let num_layers = read_usize(tc, "num_hidden_layers", Some(40))?;
+        let vocab_size = crate::model_spec::resolve_dim_usize(tc, "vocab_size", dims.and_then(|d| d.vocab_size), aliases, Some(248_320))?;
+        let hidden_size = crate::model_spec::resolve_dim_usize(tc, "hidden_size", dims.and_then(|d| d.hidden_size), aliases, Some(2048))?;
+        let num_layers = crate::model_spec::resolve_dim_usize(tc, "num_hidden_layers", dims.and_then(|d| d.num_layers), aliases, Some(40))?;
         let full_attn_interval = read_usize(tc, "full_attention_interval", Some(4))?;
 
-        let layer_is_linear: Vec<bool> = if let Some(arr) = tc.get("layer_types").and_then(|v| v.as_array()) {
-            arr.iter()
-                .map(|v| v.as_str().unwrap_or("linear_attention") == "linear_attention")
-                .collect()
-        } else {
-            (0..num_layers)
-                .map(|i| (i + 1) % full_attn_interval != 0)
-                .collect()
-        };
+        let layer_is_linear = crate::model_spec::compile_linear_full_layer_flags(
+            spec.map(|s| &s.layers),
+            num_layers,
+            tc.get("layer_types").and_then(|v| v.as_array()).map(|v| v.as_slice()),
+            full_attn_interval,
+        )?;
         let num_linear_layers = layer_is_linear.iter().filter(|&&b| b).count();
         let num_full_layers = layer_is_linear.len().saturating_sub(num_linear_layers);
 

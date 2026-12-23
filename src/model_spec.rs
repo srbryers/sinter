@@ -108,12 +108,157 @@ pub struct LlmSpec {
     /// Optional `config.json` field aliases & default overrides.
     #[serde(default)]
     pub dims: LlmDimOverrides,
+    /// Optional declarative hybrid layer schedule (Mamba-2 / DeltaNet / GDP / Attention / MoE / MLP).
+    #[serde(default)]
+    pub layers: LlmLayersSpec,
+    /// Optional load-time shader specialization (activation function, TG-SRAM tuning).
+    #[serde(default)]
+    pub shader: LlmShaderSpec,
     /// Optional custom tensor name prefixes / projection names (compiled once at load time).
     #[serde(default)]
     pub weights: LlmWeightSpec,
     /// Optional load-time performance / quantization / backend optimization hints.
     #[serde(default)]
     pub opt: LlmOptProfile,
+}
+
+/// Declarative hybrid layer schedule for SSM / Linear-Attention / MoE / Attention architectures.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmLayersSpec {
+    /// Explicit per-layer compact symbol string (e.g. `"MEMEM*E..."` for Nemotron-H,
+    /// `"LLLF..."` for DeltaNet/Qwen4, `"M-E*E..."` for NemoChonk).
+    #[serde(default)]
+    pub hybrid_pattern: Option<String>,
+    /// Compact repeating pattern auto-tiled to `num_hidden_layers` (e.g. `"LLLF"` or `"ME*"`).
+    #[serde(default)]
+    pub repeat_pattern: Option<String>,
+    /// Explicit human-readable per-layer names (e.g. `["mamba2", "moe", "attention", "mlp"]`
+    /// or `["linear_attention", "full_attention"]`).
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    /// Periodic full-attention interval (every N-th layer is full attention; e.g. `4`).
+    #[serde(default)]
+    pub full_attention_interval: Option<usize>,
+}
+
+/// Compile-time FFN gated activation function lowered into Metal 4 & CUDA `#define` macros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FfnActivation {
+    #[default]
+    SwiGlu,
+    GeGlu,
+    ReLu2,
+}
+
+impl FfnActivation {
+    pub fn parse_name(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "swiglu" | "silu" => Ok(FfnActivation::SwiGlu),
+            "geglu" | "gelu" | "gelu_tanh" | "gelu_pytorch_tanh" => Ok(FfnActivation::GeGlu),
+            "relu2" | "relu_squared" | "squared_relu" => Ok(FfnActivation::ReLu2),
+            other => Err(format!(
+                "unsupported activation `{other}` (expected swiglu, geglu, or relu2)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FfnActivation::SwiGlu => "swiglu",
+            FfnActivation::GeGlu => "geglu",
+            FfnActivation::ReLu2 => "relu2",
+        }
+    }
+
+    /// Integer macro constant emitted as `DENSE_FFN_ACT` / `MOE_FFN_ACT`.
+    pub const fn macro_id(self) -> u32 {
+        match self {
+            FfnActivation::SwiGlu => 0,
+            FfnActivation::GeGlu => 1,
+            FfnActivation::ReLu2 => 2,
+        }
+    }
+}
+
+/// User-facing load-time shader specialization parameters (validated fail-closed).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmShaderSpec {
+    /// Gated FFN activation: `"swiglu"` (default), `"geglu"`, or `"relu2"`.
+    #[serde(default)]
+    pub activation: String,
+    /// Optional override for caching activation vector `x` in threadgroup SRAM (clamped safe for H <= 8192).
+    #[serde(default)]
+    pub use_tg_x: Option<bool>,
+    /// Optional override for FP32 pre-scaled `x` in TG-SRAM (clamped safe for H <= 4096).
+    #[serde(default)]
+    pub use_tg_x_f32: Option<bool>,
+    /// Optional override for caching query vector `q` in TG-SRAM (clamped safe for q_dim <= 8192).
+    #[serde(default)]
+    pub use_tg_q: Option<bool>,
+    /// Optional intermediate tile width in 64-element groups (`1..=64`, default `64`).
+    #[serde(default)]
+    pub inter_tile_groups: Option<usize>,
+}
+
+/// Precompiled flat shader specialization consumed by `shader_header` (Metal 4) & `cuda_dense.rs` (CUDA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CompiledShaderSpec {
+    pub activation: FfnActivation,
+    pub use_tg_x: Option<bool>,
+    pub use_tg_x_f32: Option<bool>,
+    pub use_tg_q: Option<bool>,
+    pub inter_tile_groups: Option<usize>,
+}
+
+impl CompiledShaderSpec {
+    pub fn from_spec(spec: &LlmShaderSpec) -> Result<Self, String> {
+        let activation = FfnActivation::parse_name(&spec.activation)?;
+        if let Some(tg) = spec.inter_tile_groups {
+            if tg == 0 || tg > 64 {
+                return Err(format!(
+                    "shader.inter_tile_groups={tg} out of safe Apple Silicon TG-SRAM bounds (expected 1..=64)"
+                ));
+            }
+        }
+        Ok(Self {
+            activation,
+            use_tg_x: spec.use_tg_x,
+            use_tg_x_f32: spec.use_tg_x_f32,
+            use_tg_q: spec.use_tg_q,
+            inter_tile_groups: spec.inter_tile_groups,
+        })
+    }
+
+    /// Resolve safe Dense Metal 4 TG-SRAM specialization flags, strictly enforcing 32 KB hardware bounds
+    /// (`inv_shader_tg_sram_safe` in `specs/sinter_model_spec_compiler.spock`).
+    pub fn resolve_dense_tg_sram(
+        &self,
+        hidden_size: usize,
+        q_dim: usize,
+        intermediate_size: usize,
+    ) -> (usize, usize, usize, usize) {
+        let can_tg_x = hidden_size <= 8192;
+        let can_tg_x_f32 = hidden_size <= 4096;
+        let can_tg_q = q_dim <= 8192;
+        let use_tg_x = usize::from(self.use_tg_x.unwrap_or(can_tg_x) && can_tg_x);
+        let use_tg_x_f32 = usize::from(
+            self.use_tg_x_f32.unwrap_or(can_tg_x_f32) && can_tg_x_f32 && use_tg_x == 1,
+        );
+        let use_tg_q = usize::from(self.use_tg_q.unwrap_or(can_tg_q) && can_tg_q);
+        let max_tile = self.inter_tile_groups.unwrap_or(64).clamp(1, 64);
+        let i_tile_groups = (intermediate_size / 64).clamp(1, max_tile);
+        (use_tg_x, use_tg_x_f32, use_tg_q, i_tile_groups)
+    }
+
+    /// Resolve safe Standard MoE Metal 4 TG-SRAM specialization flags (`inv_shader_tg_sram_safe`).
+    pub fn resolve_moe_tg_sram(&self, hidden_size: usize, q_dim: usize) -> (usize, usize) {
+        let can_tg_x = hidden_size <= 8192;
+        let can_tg_q = q_dim <= 8192;
+        let use_tg_x = usize::from(self.use_tg_x.unwrap_or(can_tg_x) && can_tg_x);
+        let use_tg_q = usize::from(self.use_tg_q.unwrap_or(can_tg_q) && can_tg_q);
+        (use_tg_x, use_tg_q)
+    }
 }
 
 /// Maps non-standard `config.json` field names or supplies explicit defaults/overrides.
@@ -163,6 +308,25 @@ pub struct LlmDimOverrides {
     pub quant_bits: Option<usize>,
     #[serde(default)]
     pub quant_group_size: Option<usize>,
+    // Hybrid SSM / Mamba-2 / NemoChonk overrides
+    #[serde(default)]
+    pub mamba_num_heads: Option<usize>,
+    #[serde(default)]
+    pub mamba_head_dim: Option<usize>,
+    #[serde(default)]
+    pub ssm_state_size: Option<usize>,
+    #[serde(default)]
+    pub n_groups: Option<usize>,
+    #[serde(default)]
+    pub conv_kernel: Option<usize>,
+    #[serde(default)]
+    pub use_conv_bias: Option<bool>,
+    #[serde(default)]
+    pub n_shared_experts: Option<usize>,
+    #[serde(default)]
+    pub routed_scaling_factor: Option<f32>,
+    #[serde(default)]
+    pub clamped_relu2_scale: Option<f32>,
 }
 
 /// Custom safetensors tensor-naming specification (compiled into flat strings at load time).
@@ -665,6 +829,25 @@ fn validate_llm_spec(name: &str, llm: &LlmSpec) -> Result<(), String> {
             llm.opt.dflash_block
         ));
     }
+    // Validate shader specialization fail-closed
+    CompiledShaderSpec::from_spec(&llm.shader)
+        .map_err(|e| format!("spec `{name}`: {e}"))?;
+    // Validate declarative hybrid layer schedule fail-closed
+    if let Some(pat) = llm.layers.repeat_pattern.as_deref() {
+        if pat.trim().is_empty() {
+            return Err(format!("spec `{name}`: llm.layers.repeat_pattern must be non-empty"));
+        }
+    }
+    if let Some(pat) = llm.layers.hybrid_pattern.as_deref() {
+        if pat.trim().is_empty() {
+            return Err(format!("spec `{name}`: llm.layers.hybrid_pattern must be non-empty"));
+        }
+    }
+    if let Some(iv) = llm.layers.full_attention_interval {
+        if iv == 0 {
+            return Err(format!("spec `{name}`: llm.layers.full_attention_interval must be >= 1"));
+        }
+    }
     Ok(())
 }
 
@@ -986,10 +1169,161 @@ pub struct ResolvedLlmSpec {
     pub backends: BackendSupport,
     pub supports_vision: bool,
     pub dims: LlmDimOverrides,
+    pub layers: LlmLayersSpec,
+    pub shader: CompiledShaderSpec,
     pub weight_names: CompiledWeightNames,
     pub opt: LlmOptProfile,
     #[allow(dead_code)]
     pub source: SpecSource,
+}
+
+/// Expand a repeating hybrid pattern cleanly to exactly `num_layers` characters.
+pub fn expand_repeat_pattern(repeat: &str, num_layers: usize) -> Result<String, String> {
+    let clean: Vec<char> = repeat.trim().chars().collect();
+    if clean.is_empty() || num_layers == 0 {
+        return Err("Cannot expand empty hybrid repeat_pattern or zero layers".to_string());
+    }
+    let mut out = String::with_capacity(num_layers);
+    for i in 0..num_layers {
+        out.push(clean[i % clean.len()]);
+    }
+    Ok(out)
+}
+
+/// Compile a Nemotron-H / Mamba-2 hybrid layer pattern from `[llm.layers]` or `config.json`.
+/// Always guarantees output length == `num_layers` (`inv_hybrid_pattern_matches_depth`).
+pub fn compile_nemotron_h_pattern(
+    layers: Option<&LlmLayersSpec>,
+    num_layers: usize,
+    config_pattern: Option<&str>,
+) -> Result<String, String> {
+    if num_layers == 0 {
+        return Err("nemotron_h num_hidden_layers must be >= 1".to_string());
+    }
+    let raw = if let Some(ls) = layers {
+        if let Some(hp) = ls.hybrid_pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            hp.to_string()
+        } else if !ls.layer_types.is_empty() {
+            let mut s = String::with_capacity(ls.layer_types.len());
+            for (idx, item) in ls.layer_types.iter().enumerate() {
+                let ch = match item.trim().to_ascii_lowercase().as_str() {
+                    "m" | "mamba" | "mamba2" | "ssm" => 'M',
+                    "e" | "moe" | "sparse_moe" => 'E',
+                    "*" | "a" | "attn" | "attention" | "gqa" | "full_attention" => '*',
+                    "-" | "mlp" | "dense" | "ffn" => '-',
+                    other => {
+                        return Err(format!(
+                            "Unsupported nemotron_h layer_types[{idx}] `{other}` (expected mamba2, moe, attention, or mlp)"
+                        ));
+                    }
+                };
+                s.push(ch);
+            }
+            s
+        } else if let Some(rp) = ls.repeat_pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            expand_repeat_pattern(rp, num_layers)?
+        } else if let Some(cp) = config_pattern {
+            cp.to_string()
+        } else {
+            return Err("nemotron_h config.json missing hybrid_override_pattern (and no ModelSpec [llm.layers] pattern provided)".to_string());
+        }
+    } else if let Some(cp) = config_pattern {
+        cp.to_string()
+    } else {
+        return Err("nemotron_h config.json missing hybrid_override_pattern".to_string());
+    };
+
+    if raw.chars().count() != num_layers {
+        return Err(format!(
+            "nemotron_h hybrid pattern length {} != num_hidden_layers {}",
+            raw.chars().count(),
+            num_layers
+        ));
+    }
+    Ok(raw)
+}
+
+/// Compile `layer_is_linear: Vec<bool>` for Hybrid DeltaNet / Qwen4 MoE models.
+/// Always guarantees output length == `num_layers` (`inv_hybrid_pattern_matches_depth`).
+pub fn compile_linear_full_layer_flags(
+    layers: Option<&LlmLayersSpec>,
+    num_layers: usize,
+    config_layer_types: Option<&[Value]>,
+    config_interval: usize,
+) -> Result<Vec<bool>, String> {
+    if num_layers == 0 {
+        return Err("Hybrid model num_hidden_layers must be >= 1".to_string());
+    }
+    if let Some(ls) = layers {
+        if let Some(hp) = ls.hybrid_pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if hp.chars().count() != num_layers {
+                return Err(format!(
+                    "ModelSpec llm.layers.hybrid_pattern length {} != num_hidden_layers {}",
+                    hp.chars().count(),
+                    num_layers
+                ));
+            }
+            return parse_linear_full_chars(hp);
+        }
+        if !ls.layer_types.is_empty() {
+            if ls.layer_types.len() != num_layers {
+                return Err(format!(
+                    "ModelSpec llm.layers.layer_types length {} != num_hidden_layers {}",
+                    ls.layer_types.len(),
+                    num_layers
+                ));
+            }
+            let mut flags = Vec::with_capacity(num_layers);
+            for (idx, item) in ls.layer_types.iter().enumerate() {
+                let is_lin = match item.trim().to_ascii_lowercase().as_str() {
+                    "l" | "linear" | "linear_attention" | "deltanet" | "gdn" | "ssm" | "mamba" => true,
+                    "f" | "*" | "full" | "full_attention" | "attention" | "gqa" | "qsa" => false,
+                    other => {
+                        return Err(format!(
+                            "Unsupported hybrid layer_types[{idx}] `{other}` (expected linear_attention or full_attention)"
+                        ));
+                    }
+                };
+                flags.push(is_lin);
+            }
+            return Ok(flags);
+        }
+        if let Some(rp) = ls.repeat_pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let expanded = expand_repeat_pattern(rp, num_layers)?;
+            return parse_linear_full_chars(&expanded);
+        }
+        if let Some(iv) = ls.full_attention_interval {
+            let interval = iv.max(1);
+            return Ok((0..num_layers).map(|l| (l + 1) % interval != 0).collect());
+        }
+    }
+
+    if let Some(arr) = config_layer_types {
+        if arr.len() == num_layers {
+            return Ok(arr
+                .iter()
+                .map(|v| v.as_str().map(|s| s == "linear_attention").unwrap_or(true))
+                .collect());
+        }
+    }
+    let interval = config_interval.max(1);
+    Ok((0..num_layers).map(|l| (l + 1) % interval != 0).collect())
+}
+
+fn parse_linear_full_chars(pat: &str) -> Result<Vec<bool>, String> {
+    let mut out = Vec::with_capacity(pat.len());
+    for (idx, ch) in pat.chars().enumerate() {
+        match ch.to_ascii_uppercase() {
+            'L' | 'D' | 'M' => out.push(true),
+            'F' | '*' | 'A' | 'Q' => out.push(false),
+            other => {
+                return Err(format!(
+                    "Unsupported linear/full hybrid symbol '{other}' at index {idx} (expected L/D/M for linear, F/*/A/Q for full attention)"
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Resolve backend support for a Sinter LLM family name from the canonical table.
@@ -1022,12 +1356,15 @@ pub fn resolve_llm_spec_for_model_type(
                 return None;
             }
             let fam_cap = family_backend_support(&llm.family)?;
+            let shader = CompiledShaderSpec::from_spec(&llm.shader).ok()?;
             Some(ResolvedLlmSpec {
                 spec_name: spec.name.clone(),
                 family: fam_cap.family.to_string(),
                 backends: fam_cap.backends,
                 supports_vision: llm.opt.supports_vision.unwrap_or(fam_cap.supports_vision),
                 dims: llm.dims.clone(),
+                layers: llm.layers.clone(),
+                shader,
                 weight_names: CompiledWeightNames::from_spec(&llm.weights),
                 opt: llm.opt.clone(),
                 source: spec.source,
@@ -1262,6 +1599,14 @@ pub fn specs_catalog_json() -> Value {
                 obj["family"] = Value::String(llm.family.clone());
                 obj["match_model_types"] = json!(llm.match_model_types);
                 obj["kv_mode"] = Value::String(llm.opt.kv_mode.clone());
+                let act = FfnActivation::parse_name(&llm.shader.activation)
+                    .unwrap_or(FfnActivation::SwiGlu);
+                obj["activation"] = Value::String(act.as_str().to_string());
+                if let Some(hp) = &llm.layers.hybrid_pattern {
+                    obj["hybrid_pattern"] = Value::String(hp.clone());
+                } else if let Some(rp) = &llm.layers.repeat_pattern {
+                    obj["repeat_pattern"] = Value::String(rp.clone());
+                }
             }
             if let Some(diff) = &s.diffusion {
                 obj["media_kind"] = Value::String(diff.media_kind.clone());
@@ -1299,6 +1644,13 @@ layers_prefix = "model.layers"
 attn_prefix = "self_attn"
 mlp_prefix = "mlp"
 
+[llm.shader]
+activation = "swiglu"   # swiglu | geglu | relu2
+# Optional Apple Silicon TG-SRAM overrides (clamped fail-closed to 32 KB hardware budget):
+# use_tg_x = true
+# use_tg_x_f32 = true
+# inter_tile_groups = 64
+
 [llm.opt]
 kv_mode = "int8"        # auto | fp16 | int8 | q4
 fuse_gate_up = true
@@ -1325,9 +1677,37 @@ mlp_prefix = "mlp"
 router_gate = "gate"
 shared_expert_prefix = "shared_expert"
 
+[llm.shader]
+activation = "swiglu"   # swiglu | geglu | relu2
+
 [llm.opt]
 kv_mode = "int8"
 fuse_gate_up = true
+"#),
+        "llm-hybrid" | "hybrid" | "nemotron_h" | "hybrid_moe" => Ok(r#"# Sinter Declarative ModelSpec — Custom Hybrid SSM / Linear-Attention + MoE Model
+# Drop into ~/.config/sinter/models/<name>.toml (no Rust rebuild needed)
+schema_version = 1
+name = "my-custom-hybrid"
+kind = "llm"
+description = "Custom hybrid Mamba-2 / DeltaNet + MoE + Attention model compiled onto Sinter"
+
+[llm]
+family = "nemotron_h"   # nemotron_h | hybrid_moe | qwen4_moe | nemochonk
+match_model_types = ["my_custom_hybrid"]
+
+[llm.layers]
+# Supply either an explicit `hybrid_pattern`, a `repeat_pattern` (auto-tiled to num_hidden_layers),
+# or `layer_types = ["mamba2", "moe", "attention", "mlp"]`:
+repeat_pattern = "MEM*E"
+
+[llm.dims]
+# field_aliases = { num_hidden_layers = "n_layer" }
+mamba_num_heads = 64
+mamba_head_dim = 64
+ssm_state_size = 128
+
+[llm.opt]
+kv_mode = "int8"
 "#),
         "diffusion" | "image" | "video" => Ok(r#"# Sinter Declarative ModelSpec — Custom Image / Video Diffusion Model
 # Drop into ~/.config/sinter/models/<name>.toml (no Rust rebuild needed)
@@ -1372,12 +1752,124 @@ cache_mode = "disabled"
 speed_hint = "~15-25s"
 "#),
         other => Err(format!(
-            "Unknown template `{other}` (expected: llm-dense, llm-moe, or diffusion)"
+            "Unknown template `{other}` (expected: llm-dense, llm-moe, llm-hybrid, or diffusion)"
         )),
     }
 }
 
-/// CLI entrypoint for `sinter specs <list|validate|init> ...`.
+/// Inspect any local model directory and emit its compiled load-time execution plan as JSON.
+pub fn compiled_execution_plan_json(model_dir: &Path) -> Result<Value, String> {
+    let family = crate::config::detect_model_family(model_dir)?;
+    let plan = match family {
+        crate::config::ModelFamily::Dense(cfg) => {
+            let (tg_x, tg_f32, tg_q, i_tile) =
+                cfg.shader_spec
+                    .resolve_dense_tg_sram(cfg.hidden_size, cfg.q_dim(), cfg.intermediate_size);
+            json!({
+                "family": "dense",
+                "model_type": cfg.model_type,
+                "summary": cfg.summary_line(),
+                "dims": {
+                    "vocab_size": cfg.vocab_size,
+                    "hidden_size": cfg.hidden_size,
+                    "intermediate_size": cfg.intermediate_size,
+                    "num_layers": cfg.num_layers,
+                    "num_attention_heads": cfg.num_attention_heads,
+                    "num_key_value_heads": cfg.num_key_value_heads,
+                    "head_dim": cfg.head_dim,
+                    "quant_bits": cfg.quant_bits,
+                },
+                "shader": {
+                    "activation": cfg.shader_spec.activation.as_str(),
+                    "use_tg_x": tg_x == 1,
+                    "use_tg_x_f32": tg_f32 == 1,
+                    "use_tg_q": tg_q == 1,
+                    "inter_tile_groups": i_tile,
+                },
+                "kv_mode": if cfg.kv_q4 { "q4" } else if cfg.kv_int8 { "int8" } else { "fp16" },
+                "weights": {
+                    "layers_prefix": cfg.weight_names.layers_prefix,
+                    "attn_prefix": cfg.weight_names.attn_prefix,
+                    "mlp_prefix": cfg.weight_names.dense_mlp_prefix(),
+                }
+            })
+        }
+        crate::config::ModelFamily::StandardMoe(cfg) => {
+            let (tg_x, tg_q) = cfg.shader_spec.resolve_moe_tg_sram(cfg.hidden_size, cfg.q_dim());
+            json!({
+                "family": "standard_moe",
+                "model_type": cfg.model_type,
+                "summary": cfg.summary_line(),
+                "dims": {
+                    "vocab_size": cfg.vocab_size,
+                    "hidden_size": cfg.hidden_size,
+                    "moe_intermediate_size": cfg.moe_intermediate_size,
+                    "shared_expert_intermediate_size": cfg.shared_expert_intermediate_size,
+                    "num_layers": cfg.num_layers,
+                    "num_experts": cfg.num_experts,
+                    "top_k": cfg.top_k,
+                    "quant_bits": cfg.quant_bits,
+                },
+                "shader": {
+                    "activation": cfg.shader_spec.activation.as_str(),
+                    "use_tg_x": tg_x == 1,
+                    "use_tg_q": tg_q == 1,
+                },
+                "kv_mode": if cfg.kv_q4 { "q4" } else if cfg.kv_int8 { "int8" } else { "fp16" },
+                "weights": {
+                    "layers_prefix": cfg.weight_names.layers_prefix,
+                    "router_gate": cfg.weight_names.router_gate,
+                }
+            })
+        }
+        crate::config::ModelFamily::HybridMoe(cfg) => json!({
+            "family": "hybrid_moe",
+            "model_type": cfg.model_type,
+            "summary": cfg.summary_line(),
+            "layers": {
+                "total": cfg.num_layers,
+                "linear_attention": cfg.num_linear_layers,
+                "full_attention": cfg.num_full_layers,
+            },
+            "kv_mode": if cfg.kv_q4 { "q4" } else if cfg.kv_int8 { "int8" } else { "fp16" },
+        }),
+        crate::config::ModelFamily::Qwen4Moe(cfg) => json!({
+            "family": "qwen4_moe",
+            "model_type": cfg.model_type,
+            "summary": cfg.summary_line(),
+            "layers": {
+                "total": cfg.num_layers,
+                "linear_attention": cfg.num_linear_layers,
+                "full_attention": cfg.num_full_layers,
+            },
+            "kv_mode": if cfg.kv_q4 { "q4" } else if cfg.kv_int8 { "int8" } else { "fp16" },
+        }),
+        crate::config::ModelFamily::NemotronH(cfg) => json!({
+            "family": "nemotron_h",
+            "model_type": cfg.model_type,
+            "summary": cfg.summary(),
+            "layers": {
+                "total": cfg.num_hidden_layers,
+                "mamba2": cfg.num_mamba_layers,
+                "attention": cfg.num_attn_layers,
+                "moe": cfg.layers.iter().filter(|l| l.kind == crate::config::NemotronHLayerKind::Moe).count(),
+            },
+        }),
+        crate::config::ModelFamily::NemoChonk(cfg) => json!({
+            "family": "nemochonk",
+            "model_type": cfg.model_type,
+            "summary": cfg.summary(),
+            "layers": {
+                "blocks": cfg.blocks.len(),
+                "gdp": cfg.num_gdp_layers,
+                "sparse_mqa": cfg.num_attn_layers,
+            },
+        }),
+    };
+    Ok(plan)
+}
+
+/// CLI entrypoint for `sinter specs <list|validate|init|plan> ...`.
 pub fn run_specs_cli(args: &[String]) -> Result<(), String> {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
     match sub {
@@ -1476,8 +1968,36 @@ pub fn run_specs_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "plan" => {
+            let target = args
+                .get(3)
+                .ok_or_else(|| "Usage: sinter specs plan <model-dir> [--json]".to_string())?;
+            let plan = compiled_execution_plan_json(Path::new(target))?;
+            if args.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&plan)
+                        .map_err(|e| format!("JSON encode error: {e}"))?
+                );
+            } else {
+                let fam = plan["family"].as_str().unwrap_or("unknown");
+                let summary = plan["summary"].as_str().unwrap_or("");
+                println!("Compiled Sinter execution plan ({fam}):");
+                println!("  {summary}");
+                if let Some(sh) = plan.get("shader") {
+                    println!(
+                        "  shader: activation={} tg_x={} tg_q={} kv={}",
+                        sh["activation"].as_str().unwrap_or("swiglu"),
+                        sh["use_tg_x"].as_bool().unwrap_or(false),
+                        sh["use_tg_q"].as_bool().unwrap_or(false),
+                        plan["kv_mode"].as_str().unwrap_or("fp16")
+                    );
+                }
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "Unknown `sinter specs` subcommand `{other}` (expected: list, validate, init)"
+            "Unknown `sinter specs` subcommand `{other}` (expected: list, validate, init, plan)"
         )),
     }
 }
@@ -1689,6 +2209,147 @@ cfg_scale = 1.0
         // Witness 3: backend capability matches canonical SUPPORTED_ARCHITECTURES table
         let canonical = family_backend_support(&resolved.family).unwrap();
         assert_eq!(resolved.backends, canonical.backends);
+
+        // Witness 4: shader TG-SRAM bounds never overflow Apple Silicon 32 KB limit (`inv_shader_tg_sram_safe`)
+        let oversized_shader = CompiledShaderSpec {
+            activation: FfnActivation::GeGlu,
+            use_tg_x: Some(true),
+            use_tg_x_f32: Some(true),
+            use_tg_q: Some(true),
+            inter_tile_groups: Some(64),
+        };
+        let (tg_x, tg_f32, tg_q, i_tile) = oversized_shader.resolve_dense_tg_sram(8192, 8192, 24576);
+        assert_eq!(tg_x, 1);
+        assert_eq!(tg_f32, 0, "FP32 TG-SRAM must be clamped off when H > 4096");
+        assert_eq!(tg_q, 1);
+        assert!(i_tile <= 64);
+
+        // Witness 5: hybrid layer schedule always equals num_hidden_layers (`inv_hybrid_pattern_matches_depth`)
+        let layers_spec = LlmLayersSpec {
+            repeat_pattern: Some("ME*".to_string()),
+            ..Default::default()
+        };
+        let expanded = compile_nemotron_h_pattern(Some(&layers_spec), 12, None).unwrap();
+        assert_eq!(expanded.len(), 12);
+        let lin_flags = compile_linear_full_layer_flags(
+            Some(&LlmLayersSpec {
+                repeat_pattern: Some("LLLF".to_string()),
+                ..Default::default()
+            }),
+            16,
+            None,
+            4,
+        )
+        .unwrap();
+        assert_eq!(lin_flags.len(), 16);
+        assert_eq!(lin_flags.iter().filter(|&&b| b).count(), 12);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase2_hybrid_pattern_and_shader_specialization_compile_on_metal4() {
+        let hybrid_toml = starter_template("llm-hybrid").unwrap();
+        let hybrid_spec = parse_spec_str(hybrid_toml, Path::new("my-hybrid.toml")).unwrap();
+        let resolved_h = resolve_llm_spec_for_model_type(&[hybrid_spec], "my_custom_hybrid").unwrap();
+        assert_eq!(resolved_h.family, "nemotron_h");
+
+        // Build a synthetic Nemotron-H config without hybrid_override_pattern in config.json —
+        // ModelSpec [llm.layers] repeat_pattern = "MEM*E" supplies it declaratively!
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-model-spec-phase2-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{
+              "model_type": "my_custom_hybrid",
+              "vocab_size": 32000,
+              "hidden_size": 256,
+              "num_hidden_layers": 10,
+              "num_attention_heads": 4,
+              "num_key_value_heads": 2,
+              "head_dim": 64
+            }"#,
+        )
+        .unwrap();
+        let nh = crate::config::NemotronHConfig::from_dir_with_spec(&tmp, Some(&resolved_h)).unwrap();
+        assert_eq!(nh.num_hidden_layers, 10);
+        assert_eq!(nh.layers.len(), 10);
+        assert_eq!(nh.num_mamba_layers, 4);
+        assert_eq!(nh.num_attn_layers, 2);
+        assert_eq!(nh.mamba_num_heads, 64);
+
+        // Test GeGLU & ReLU2 Dense Metal 4 shader compilation
+        let geglu_toml = r#"
+schema_version = 1
+name = "gemma-style"
+kind = "llm"
+[llm]
+family = "dense"
+match_model_types = ["gemma_style"]
+[llm.shader]
+activation = "geglu"
+inter_tile_groups = 32
+[llm.opt]
+kv_mode = "int8"
+"#;
+        let geglu_spec = parse_spec_str(geglu_toml, Path::new("gemma.toml")).unwrap();
+        let geglu_res = resolve_llm_spec_for_model_type(&[geglu_spec], "gemma_style").unwrap();
+        let dense_dir = tmp.join("gemma");
+        std::fs::create_dir_all(&dense_dir).unwrap();
+        std::fs::write(
+            dense_dir.join("config.json"),
+            r#"{
+              "model_type": "gemma_style",
+              "vocab_size": 32000,
+              "hidden_size": 512,
+              "intermediate_size": 1024,
+              "num_hidden_layers": 2,
+              "num_attention_heads": 8,
+              "num_key_value_heads": 4,
+              "head_dim": 64
+            }"#,
+        )
+        .unwrap();
+        let dcfg = crate::config::DenseConfig::from_dir_with_spec(&dense_dir, Some(&geglu_res)).unwrap();
+        let hdr = dcfg.shader_header(false, true, false);
+        assert!(hdr.contains("#define DENSE_FFN_ACT 1"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let ctx = crate::metal4::Metal4Context::new().expect("Metal 4 device");
+            let full_src = format!("{hdr}\n{}", include_str!("../shaders/dense.metal"));
+            let _lib = ctx
+                .compile_library(&full_src)
+                .expect("GeGLU dense.metal shader should compile cleanly on Metal 4");
+        }
+
+        // Invalid activation and oversized inter_tile_groups must fail closed
+        let bad_act = r#"
+schema_version = 1
+name = "bad-act"
+kind = "llm"
+[llm]
+family = "dense"
+match_model_types = ["x"]
+[llm.shader]
+activation = "unknown_act"
+"#;
+        assert!(parse_spec_str(bad_act, Path::new("bad.toml")).is_err());
+
+        let bad_tile = r#"
+schema_version = 1
+name = "bad-tile"
+kind = "llm"
+[llm]
+family = "dense"
+match_model_types = ["x"]
+[llm.shader]
+inter_tile_groups = 128
+"#;
+        assert!(parse_spec_str(bad_tile, Path::new("bad.toml")).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

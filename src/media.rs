@@ -965,6 +965,60 @@ fn find_krea2_llm_id(files_val: &Value) -> Option<String> {
         .or_else(|| find_sd_file_id(files_val, "text_encoders", "qwen3_vl_4b"))
 }
 
+fn probe_sd_tensor_keys(path: &Path) -> Vec<String> {
+    use std::io::Read;
+    let fname_lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !fname_lower.ends_with(".safetensors") {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut len_buf = [0u8; 8];
+    if file.read_exact(&mut len_buf).is_err() {
+        return Vec::new();
+    }
+    let hdr_len = u64::from_le_bytes(len_buf);
+    if hdr_len == 0 || hdr_len > 16 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let read_cap = (hdr_len as usize).min(8 * 1024 * 1024);
+    let mut hdr_buf = vec![0u8; read_cap];
+    if file.read_exact(&mut hdr_buf).is_err() {
+        return Vec::new();
+    }
+    let Ok(hdr) = serde_json::from_slice::<Value>(&hdr_buf) else {
+        return Vec::new();
+    };
+    let Some(obj) = hdr.as_object() else {
+        return Vec::new();
+    };
+    obj.keys()
+        .filter(|k| k.as_str() != "__metadata__")
+        .cloned()
+        .collect()
+}
+
+fn leak_static_str(s: &str, fallback: &'static str) -> &'static str {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "euler" => "euler",
+        "euler_a" => "euler_a",
+        "heun" => "heun",
+        "dpm2" => "dpm2",
+        "dpm++2s_a" => "dpm++2s_a",
+        "dpm++2m" => "dpm++2m",
+        "dpm++2mv2" => "dpm++2mv2",
+        "lcm" => "lcm",
+        "taylorseer" => "taylorseer",
+        "easycache" => "easycache",
+        "disabled" | "" => "disabled",
+        _ => fallback,
+    }
+}
+
 fn resolve_image_checkpoint_from_files(
     requested: &str,
     files_val: &Value,
@@ -972,6 +1026,7 @@ fn resolve_image_checkpoint_from_files(
     let want = normalize_lookup_key(requested);
     let want_raw = requested.trim().to_ascii_lowercase();
     let arr = files_val.get("files")?.as_array()?;
+    let user_specs = crate::model_spec::load_user_specs();
 
     for entry in arr {
         let category = entry.get("category").and_then(Value::as_str).unwrap_or("");
@@ -999,6 +1054,41 @@ fn resolve_image_checkpoint_from_files(
             .trim_end_matches(".gguf")
             .trim_end_matches(".ckpt")
             .to_string();
+
+        // User-defined diffusion ModelSpecs take precedence (can add brand-new architectures or override built-ins).
+        if !user_specs.is_empty() {
+            let tensor_keys = probe_sd_tensor_keys(Path::new(path_str));
+            if let Some(plan) = crate::model_spec::resolve_diffusion_spec_for_file(
+                &user_specs,
+                Some("image"),
+                id,
+                name,
+                category,
+                &arch,
+                &tensor_keys,
+                Some(files_val),
+            ) {
+                if !plan.runnable {
+                    return Some(Err(format!(
+                        "Model `{stem}` matched user ModelSpec `{}` (`{}`), but is missing required components: {}",
+                        plan.spec_name,
+                        plan.sd_recipe,
+                        plan.missing_components.join("; ")
+                    )));
+                }
+                return Some(Ok(ImagePreset {
+                    canonical_name: stem,
+                    architecture: plan.architecture,
+                    model_block: plan.model_block,
+                    default_width: plan.defaults.width,
+                    default_height: plan.defaults.height,
+                    default_steps: plan.defaults.steps,
+                    default_cfg: plan.defaults.cfg_scale,
+                    default_method: leak_static_str(&plan.defaults.sampler, "euler"),
+                    default_cache_mode: leak_static_str(&plan.defaults.cache_mode, "disabled"),
+                }));
+            }
+        }
 
         if arch == "flux3_klein" {
             return Some(resolve_image_preset(Some("flux3-klein")));
@@ -1161,6 +1251,7 @@ fn resolve_video_checkpoint_from_files(
     let want = normalize_lookup_key(requested);
     let want_raw = requested.trim().to_ascii_lowercase();
     let arr = files_val.get("files")?.as_array()?;
+    let user_specs = crate::model_spec::load_user_specs();
 
     for entry in arr {
         let category = entry.get("category").and_then(Value::as_str).unwrap_or("");
@@ -1188,6 +1279,40 @@ fn resolve_video_checkpoint_from_files(
             .trim_end_matches(".gguf")
             .trim_end_matches(".ckpt")
             .to_string();
+
+        if !user_specs.is_empty() {
+            let tensor_keys = probe_sd_tensor_keys(Path::new(path_str));
+            if let Some(plan) = crate::model_spec::resolve_diffusion_spec_for_file(
+                &user_specs,
+                Some("video"),
+                id,
+                name,
+                category,
+                &arch,
+                &tensor_keys,
+                Some(files_val),
+            ) {
+                if !plan.runnable {
+                    return Some(Err(format!(
+                        "Video model `{stem}` matched user ModelSpec `{}` (`{}`), but is missing required components: {}",
+                        plan.spec_name,
+                        plan.sd_recipe,
+                        plan.missing_components.join("; ")
+                    )));
+                }
+                return Some(Ok(VideoPreset {
+                    canonical_name: stem,
+                    architecture: plan.architecture,
+                    model_block: plan.model_block,
+                    default_width: plan.defaults.width,
+                    default_height: plan.defaults.height,
+                    default_frames: plan.defaults.frames.max(1),
+                    default_fps: plan.defaults.fps.max(1),
+                    default_steps: plan.defaults.steps,
+                    default_cfg: plan.defaults.cfg_scale,
+                }));
+            }
+        }
 
         if arch == "ltx25" {
             return Some(resolve_video_preset(Some("ltx-2.5")));
@@ -2124,6 +2249,7 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
         .and_then(|v| find_sd_file_id(v, "vae", "wan"))
         .is_some();
     let has_krea2_llm = files_val.and_then(find_krea2_llm_id).is_some();
+    let user_specs = crate::model_spec::load_user_specs();
 
     // Surface all additional checkpoints and diffusion_models discovered by sd-server.
     if let Some(arr) = files_val
@@ -2138,6 +2264,7 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
             let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or(name);
             let lower = name.to_ascii_lowercase();
             if lower.contains("flux3-image-klein")
                 || lower.contains("qwen_image_2.1")
@@ -2151,6 +2278,54 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
                 .trim_end_matches(".ckpt");
             let path_str = entry.get("path").and_then(Value::as_str).unwrap_or("");
             let arch = probe_sd_architecture(Path::new(path_str));
+
+            if !user_specs.is_empty() {
+                let tensor_keys = probe_sd_tensor_keys(Path::new(path_str));
+                if let Some(plan) = crate::model_spec::resolve_diffusion_spec_for_file(
+                    &user_specs,
+                    None,
+                    id,
+                    name,
+                    category,
+                    &arch,
+                    &tensor_keys,
+                    files_val,
+                ) {
+                    let speed = if plan.defaults.speed_hint.trim().is_empty() {
+                        "~15-30s".to_string()
+                    } else {
+                        plan.defaults.speed_hint.clone()
+                    };
+                    let desc = if plan.runnable {
+                        format!(
+                            "User ModelSpec `{}` ({name}) — recipe `{}`",
+                            plan.spec_name, plan.sd_recipe
+                        )
+                    } else {
+                        format!(
+                            "User ModelSpec `{}` ({name}) — missing companion files",
+                            plan.spec_name
+                        )
+                    };
+                    models.push(MediaModelInfo {
+                        id: stem.to_string(),
+                        label: stem.to_string(),
+                        kind: plan.media_kind,
+                        speed_hint: speed,
+                        description: desc,
+                        installed: true,
+                        architecture: Some(plan.architecture),
+                        recipe: Some(plan.sd_recipe),
+                        default_size: Some(format!(
+                            "{}x{}",
+                            plan.defaults.width, plan.defaults.height
+                        )),
+                        runnable: plan.runnable,
+                        missing_components: plan.missing_components,
+                    });
+                    continue;
+                }
+            }
 
             let (kind, recipe, default_size, speed_hint, description, runnable, missing) =
                 match arch.as_str() {

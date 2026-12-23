@@ -429,9 +429,48 @@ fn classify_hf_snapshot(repo_id: &str, snapshot_dir: &Path) -> SnapshotClassific
         );
     }
 
-    // Strict single-source-of-truth capability lookup from `config.rs` (zero loose ForCausalLM wildcard!).
+    // Strict single-source-of-truth capability lookup: user ModelSpecs first, then built-in `config.rs`.
     let arch_joined = architectures.join(",").to_ascii_lowercase();
     if has_safetensors {
+        if let Some(user_spec) = crate::model_spec::lookup_user_llm_spec(&model_type) {
+            if architectures.is_empty() && !model_type.is_empty() {
+                architectures.push(model_type.clone());
+            }
+            let loadable = user_spec.backends.supported_on_current_platform() && has_tokenizer;
+            let unsupported_reason = if !has_tokenizer {
+                Some("missing_tokenizer_artifacts".to_string())
+            } else if loadable {
+                None
+            } else {
+                Some(format!(
+                    "backend_missing:{}:{}",
+                    current_backend_name(),
+                    user_spec.family
+                ))
+            };
+            let thinking_capable = if let Some(explicit) = user_spec.opt.thinking_capable {
+                loadable && explicit
+            } else if loadable {
+                let chat_format = detect_chat_format(snapshot_dir);
+                detect_thinking_default(snapshot_dir, chat_format)
+            } else {
+                false
+            };
+            return SnapshotClassification {
+                kind: "llm_mlx".to_string(),
+                engine_family: user_spec.family.clone(),
+                model_type: model_type_opt,
+                sinter_loadable: loadable,
+                supported_backends: user_spec.backends,
+                unsupported_reason,
+                vision_capable: user_spec.supports_vision
+                    && (has_vision_config || user_spec.family == "qwen4_moe"),
+                thinking_capable,
+                context_length,
+                quantization: quant_bits,
+                architectures,
+            };
+        }
         if let Some(cap) = lookup_architecture_capability(&model_type) {
             if architectures.is_empty() && !model_type.is_empty() {
                 architectures.push(model_type.clone());

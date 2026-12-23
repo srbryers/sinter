@@ -582,6 +582,8 @@ impl GgufFile {
             quant_group_size: 64,
             kv_int8: false,
             kv_q4: false,
+            weight_names: Default::default(),
+            opt_profile: Default::default(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1081,6 +1083,8 @@ impl GgufFile {
             quant_group_size: 64,
             kv_int8: false,
             kv_q4: false,
+            weight_names: Default::default(),
+            opt_profile: Default::default(),
         };
         cfg.validate()?;
         Ok(cfg)

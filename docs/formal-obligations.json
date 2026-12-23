@@ -619,6 +619,78 @@
         "inductive": "unbounded_gpu_handoff_proof",
         "negative": "canfail_oom_overcommit"
       }
+    },
+    {
+      "id": "model-spec-fail-closed-validation",
+      "kind": "formal",
+      "predicate": "Invalid user ModelSpec files are always rejected fail-closed and never enter the active compiled registry.",
+      "inputs": [
+        "src/model_spec.rs",
+        "src/config.rs",
+        "src/media.rs",
+        "specs/sinter_model_spec_compiler.spock"
+      ],
+      "witness": {
+        "file": "src/model_spec.rs",
+        "symbol": "spock_witness_model_spec_compiler"
+      },
+      "model": {
+        "file": "specs/sinter_model_spec_compiler.spock",
+        "invariant": "State::inv_only_valid_specs_compiled",
+        "bounded": "model_spec_compiler_bounded",
+        "inductive": "unbounded_model_spec_compiler_proof",
+        "negative": "bug_accept_invalid_spec"
+      }
+    },
+    {
+      "id": "model-spec-user-precedence",
+      "kind": "formal",
+      "predicate": "Valid user ModelSpecs deterministically override built-in specs and are never clobbered by built-in reloads.",
+      "inputs": [
+        "src/model_spec.rs",
+        "src/config.rs",
+        "src/catalog.rs",
+        "src/media.rs",
+        "specs/sinter_model_spec_compiler.spock",
+        "src/dense.rs",
+        "src/cuda_dense.rs",
+        "src/moe.rs",
+        "src/gguf.rs",
+        "src/main.rs",
+        "src/server.rs"
+      ],
+      "witness": {
+        "file": "src/model_spec.rs",
+        "symbol": "spock_witness_model_spec_compiler"
+      },
+      "model": {
+        "file": "specs/sinter_model_spec_compiler.spock",
+        "invariant": "State::inv_user_precedence_preserved",
+        "bounded": "model_spec_compiler_bounded",
+        "inductive": "unbounded_model_spec_compiler_proof",
+        "negative": "bug_builtin_clobbers_user"
+      }
+    },
+    {
+      "id": "model-spec-runnable-implies-complete",
+      "kind": "formal",
+      "predicate": "Compiled diffusion ModelSpec plans are marked runnable only when category placement and every required companion file are present.",
+      "inputs": [
+        "src/model_spec.rs",
+        "src/media.rs",
+        "specs/sinter_model_spec_compiler.spock"
+      ],
+      "witness": {
+        "file": "src/model_spec.rs",
+        "symbol": "spock_witness_model_spec_compiler"
+      },
+      "model": {
+        "file": "specs/sinter_model_spec_compiler.spock",
+        "invariant": "State::inv_runnable_implies_complete",
+        "bounded": "model_spec_compiler_bounded",
+        "inductive": "unbounded_model_spec_compiler_proof",
+        "negative": "bug_runnable_with_missing_companion"
+      }
     }
   ],
   "sha256": {
@@ -636,6 +708,7 @@
     "specs/sinter_architecture_integrity.spock": "f4be82ae8ea6c9ed249ea3f4d56207cd3b4d1632aa51c01696f58fd8ef3dcb1c",
     "specs/sinter_model_effort_capabilities.spock": "7728bc10dfab9f5437ac874f3dfd5009a83f1f68de811647cc8b9eb7f3c7d29d",
     "specs/sinter_model_residency.spock": "c6c0003efc541443c42fa02e1510562e2e17280ac906ff317d007344cc970f2a",
+    "specs/sinter_model_spec_compiler.spock": "5eb330bc73b7d9af43b1deb15bf3258fbce1e7170be8c651243faecf881190aa",
     "specs/sinter_nemotron_h_state.spock": "5ac3ebf150ec245768400118d5c10e8effcd0149b99f3ef34a641bef1a92e44a",
     "specs/sinter_output_contract.spock": "98f326431c577c7c2d8d1d91e5e784e27a4bb57e819b7cd9ed62776640d5318c",
     "specs/sinter_prefix_cache_lifecycle.spock": "659edc7b667fa3bba6387b042a48ddeade07233900e1b1ceea798c89b926cfcf",
@@ -645,23 +718,28 @@
     "specs/sinter_speculative_decode.spock": "5b15c4e49e97693831a7a07ec1ae7b4dc98dd49a3f3ca2cb205a365ba01d8d89",
     "specs/sinter_sse_protocol_translators.spock": "992fca39dc59487ddbb7e8bc386d30f563ecbf4eb064cd74b35e85380496ffbb",
     "src/abliterate.rs": "454f706c90694de6daf15b1a37bfc5d2541162cee0a301eeecc27a31e842513a",
-    "src/catalog.rs": "a8e0f0b377f801e8cb9f54c071546f159e1cdd5565d756c4e484aeb590f758c7",
+    "src/catalog.rs": "ee8246caac970b8126f28a45ed016070290d856d8de2784cf72c891b21c811b7",
     "src/compact.rs": "6599ebd4c94e6a4964755cd2ecf033ccfa8cfafaf5cddef171c348a098fc3ce3",
-    "src/config.rs": "14d82f6103c584bf55a2e6ab1294baae2dd4feea9465bef65221913066023bd6",
+    "src/config.rs": "828c5e8498942b4b8c8866f9b908ea10eeae7bbff362d5800a6ce0d4784290ec",
+    "src/cuda_dense.rs": "aa90ac2d7cacf8ee5b7b8ad520238d217a1ce7f4029c89db3d09829b4de41c58",
     "src/cuda_server.rs": "7558f168ab2ceb2f48dfe1e08e421613a77af7d7e70297c874d73173fdcc2c27",
+    "src/dense.rs": "2d35a02f0f88500d5174fb321222204b646817ceeb8eb87d90056130481cc4ba",
     "src/device.rs": "10c0104cc4b2d525a32c15e36ad1d34505d8c649cc30876df4ae002800e9828a",
     "src/dflash2.rs": "0ed7fc1772bd8f20072232afae58384c0bfed4b073230d812ae9e91af785f952",
     "src/download.rs": "25c02fd0bb001d1525bc5df3f8a9bf2b6dd9cff1c19a5c8fb8e5d974cb0c3109",
-    "src/main.rs": "0d31ee49b4ec5d22588c4619ccdfde305f54475d13025aa2cde117ff82774c89",
+    "src/gguf.rs": "63f5818a429a129951c37e51806949048853a1a53dd49dbb88c7c3a17ec7c429",
+    "src/main.rs": "6d488ffeecf756a3d112c8b8c84104aa18e008d84408e4d378cd778171cbd642",
+    "src/media.rs": "87d29bcada21101f094abccaf77e05870c13f1d2678290fd395997092b9b91fb",
     "src/model.rs": "ae26f4235990af468a0293092bc30657a2f840093796a21b761116dcb132984d",
+    "src/model_spec.rs": "c999290b55bfbfd0461ec027521f6463a0b00c432907a30f413b46d412af90cb",
+    "src/moe.rs": "b03fed2f336470020c7563cc36cb4af78296da5baf05dc6ec859d5dea53644dd",
     "src/mtp.rs": "ad86104be4df1660c65e642fe3fd3358da9574066b18ba2bcad91891bb9264cc",
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
     "src/output_contract.rs": "03db737af7384166755b3e2683c3d58bc3831c7466abbb9322a63b7cbbb8db7d",
     "src/qwen4.rs": "6a7c5ed23fa82311da2df08dc281d6c6f82e85389599f7591745a3a3fcb87b35",
     "src/schema_guard.rs": "721866f951bf9018fa2e83f3d62a0439be30b56c48942062c019d0cb8f5242f5",
-    "src/server.rs": "ac5604a79185cfc0af29c9e1dbc83a47517ff6b520fd8007751cb76e6a3afd23",
+    "src/server.rs": "db0fa43efc09609210b602dd8eda50d5de177288afdeca552e7b763e50eb2425",
     "src/speculate.rs": "142f0fe6ad3efced445e47574e01636e9f1e04c719d901142d10edd20a1fa17d",
-    "src/tokenizer.rs": "3fc41817a60d682ab8a4729e1563fec410dc881ab3cfebb6d3ee0f282cd7dbaa",
-    "src/media.rs": "b1680e708a8bfb2304d55a6d6fb7207931c506edb6f8d1a31e247421b09843f5"
+    "src/tokenizer.rs": "3fc41817a60d682ab8a4729e1563fec410dc881ab3cfebb6d3ee0f282cd7dbaa"
   }
 }

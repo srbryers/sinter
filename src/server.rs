@@ -5168,6 +5168,7 @@ async fn handle_models_catalog(State(st): State<AppState>) -> Json<Value> {
         "media_loras": media_catalog.loras,
         "media_controlnets": media_catalog.controlnets,
         "media_recipes": crate::recipes::recipe_catalog_entries(),
+        "model_specs": crate::model_spec::specs_catalog_json(),
         "scan_roots": scan_roots,
     }))
 }

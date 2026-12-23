@@ -1,0 +1,201 @@
+// Formal specification of Sinter's Declarative `ModelSpec` Compiler (`src/model_spec.rs`).
+//
+// Proves via BOTH bounded exhaustive exploration AND unbounded SMT induction that:
+// 1. Fail-closed validation: an invalid user spec is NEVER accepted into the active
+//    compiled registry (`inv_only_valid_specs_compiled`).
+// 2. Deterministic user precedence: once a valid user spec overrides a built-in spec,
+//    resolution always yields the user spec and never silently reverts to the built-in
+//    (`inv_user_precedence_preserved`).
+// 3. Backend & companion soundness: a lowered plan is marked runnable only when its
+//    target backend/companions are complete (`inv_runnable_implies_complete`).
+// 4. Three can-fail bug controls prove each defect violates its invariant immediately.
+
+const MAX_SPECS: Int;
+
+// Can-fail bug-injection switches (all false in sound models)
+const BUG_ACCEPT_INVALID_SPEC: Bool;
+const BUG_BUILTIN_CLOBBERS_USER: Bool;
+const BUG_RUNNABLE_WITH_MISSING_COMPANION: Bool;
+
+fn valid_config() -> Bool {
+    MAX_SPECS >= 2 && MAX_SPECS <= 16
+}
+
+struct State {
+    valid_user_specs: Int,
+    invalid_accepted: Int,
+    has_builtin: Bool,
+    user_overrode_builtin: Bool,
+    active_is_user: Bool,
+    companions_ready: Bool,
+    plan_runnable: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            valid_user_specs: 0,
+            invalid_accepted: 0,
+            has_builtin: true,
+            user_overrode_builtin: false,
+            active_is_user: false,
+            companions_ready: false,
+            plan_runnable: false,
+        }
+    }
+
+    action register_valid_user_spec(self) -> State {
+        if self.valid_user_specs < MAX_SPECS {
+            State {
+                valid_user_specs: self.valid_user_specs + 1,
+                invalid_accepted: self.invalid_accepted,
+                has_builtin: self.has_builtin,
+                user_overrode_builtin: true,
+                active_is_user: true,
+                companions_ready: self.companions_ready,
+                plan_runnable: self.plan_runnable,
+            }
+        } else {
+            self
+        }
+    }
+
+    action submit_invalid_user_spec(self) -> State {
+        if BUG_ACCEPT_INVALID_SPEC {
+            State {
+                valid_user_specs: self.valid_user_specs,
+                invalid_accepted: self.invalid_accepted + 1,
+                has_builtin: self.has_builtin,
+                user_overrode_builtin: self.user_overrode_builtin,
+                active_is_user: self.active_is_user,
+                companions_ready: self.companions_ready,
+                plan_runnable: self.plan_runnable,
+            }
+        } else {
+            self
+        }
+    }
+
+    action reload_builtins(self) -> State {
+        let next_active = if BUG_BUILTIN_CLOBBERS_USER {
+            false
+        } else {
+            self.user_overrode_builtin
+        };
+        State {
+            valid_user_specs: self.valid_user_specs,
+            invalid_accepted: self.invalid_accepted,
+            has_builtin: true,
+            user_overrode_builtin: self.user_overrode_builtin,
+            active_is_user: next_active,
+            companions_ready: self.companions_ready,
+            plan_runnable: self.plan_runnable,
+        }
+    }
+
+    action set_companions_ready(self) -> State {
+        State {
+            valid_user_specs: self.valid_user_specs,
+            invalid_accepted: self.invalid_accepted,
+            has_builtin: self.has_builtin,
+            user_overrode_builtin: self.user_overrode_builtin,
+            active_is_user: self.active_is_user,
+            companions_ready: true,
+            plan_runnable: true,
+        }
+    }
+
+    action set_companions_missing(self) -> State {
+        let next_runnable = if BUG_RUNNABLE_WITH_MISSING_COMPANION {
+            true
+        } else {
+            false
+        };
+        State {
+            valid_user_specs: self.valid_user_specs,
+            invalid_accepted: self.invalid_accepted,
+            has_builtin: self.has_builtin,
+            user_overrode_builtin: self.user_overrode_builtin,
+            active_is_user: self.active_is_user,
+            companions_ready: false,
+            plan_runnable: next_runnable,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.register_valid_user_spec(),
+            self.submit_invalid_user_spec(),
+            self.reload_builtins(),
+            self.set_companions_ready(),
+            self.set_companions_missing(),
+        }
+    }
+
+    fn inv_only_valid_specs_compiled(self) -> Bool {
+        self.invalid_accepted == 0
+            && self.valid_user_specs >= 0
+            && self.valid_user_specs <= MAX_SPECS
+    }
+
+    fn inv_user_precedence_preserved(self) -> Bool {
+        (!self.user_overrode_builtin || self.active_is_user)
+            && (self.valid_user_specs == 0 || self.user_overrode_builtin)
+    }
+
+    fn inv_runnable_implies_complete(self) -> Bool {
+        !self.plan_runnable || self.companions_ready
+    }
+}
+
+model model_spec_compiler_bounded {
+    const MAX_SPECS = 4;
+    const BUG_ACCEPT_INVALID_SPEC = false;
+    const BUG_BUILTIN_CLOBBERS_USER = false;
+    const BUG_RUNNABLE_WITH_MISSING_COMPANION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_only_valid_specs_compiled,
+        State::inv_user_precedence_preserved,
+        State::inv_runnable_implies_complete,
+    ];
+    deadlock = false;
+}
+
+model bug_accept_invalid_spec {
+    ..model_spec_compiler_bounded;
+    const BUG_ACCEPT_INVALID_SPEC = true;
+    invariants = [State::inv_only_valid_specs_compiled];
+    expect = invariant(State::inv_only_valid_specs_compiled);
+}
+
+model bug_builtin_clobbers_user {
+    ..model_spec_compiler_bounded;
+    const BUG_BUILTIN_CLOBBERS_USER = true;
+    invariants = [State::inv_user_precedence_preserved];
+    expect = invariant(State::inv_user_precedence_preserved);
+}
+
+model bug_runnable_with_missing_companion {
+    ..model_spec_compiler_bounded;
+    const BUG_RUNNABLE_WITH_MISSING_COMPANION = true;
+    invariants = [State::inv_runnable_implies_complete];
+    expect = invariant(State::inv_runnable_implies_complete);
+}
+
+model unbounded_model_spec_compiler_proof {
+    const BUG_ACCEPT_INVALID_SPEC = false;
+    const BUG_BUILTIN_CLOBBERS_USER = false;
+    const BUG_RUNNABLE_WITH_MISSING_COMPANION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_config];
+    invariants = [
+        State::inv_only_valid_specs_compiled,
+        State::inv_user_precedence_preserved,
+        State::inv_runnable_implies_complete,
+    ];
+    deadlock = false;
+}

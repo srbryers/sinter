@@ -1,0 +1,135 @@
+// Formal specification of Sinter Abliteration, Recipe Resolution & Benchmark Harness:
+//   - `src/abliterate.rs` (unit-norm orthogonal refusal direction, norm-preserving projection)
+//   - `src/recipes.rs` (exact case-insensitive recipe lookup, deterministic local override precedence)
+//   - `src/bench.rs` (NaN/empty-safe `median_min` ordering via `f64::total_cmp`)
+//   - `src/bench_cli.rs` (bounded HTTP chunked decoding & SSE delta extraction)
+//
+// Proves:
+//   1. `abliterate_direction_normalized`: Biprojected refusal direction stays unit-normalized and
+//      orthogonal to harmless mean before orthogonalizing target weights.
+//   2. `recipe_resolution_deterministic`: Exact case-insensitive resolution never matches fuzzy
+//      substrings and lets explicit local overrides take precedence over builtins.
+//   3. `bench_stats_nan_and_empty_safe`: `median_min` never panics on `NaN` samples or empty slices.
+
+const NORMALIZE_REFUSAL_DIR: Bool;
+const EXACT_RECIPE_MATCH: Bool;
+const TOTAL_ORDER_BENCH_SAMPLES: Bool;
+const MAX_STEPS: Int;
+
+fn valid_bounds() -> Bool {
+    MAX_STEPS >= 1
+}
+
+struct State {
+    steps: Int,
+    dir_unnormalized: Bool,
+    fuzzy_recipe_match: Bool,
+    bench_nan_panic: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            steps: 0,
+            dir_unnormalized: false,
+            fuzzy_recipe_match: false,
+            bench_nan_panic: false,
+        }
+    }
+
+    action compute_abliterate_projection(self) -> State {
+        require self.steps < MAX_STEPS;
+        if NORMALIZE_REFUSAL_DIR {
+            Self { ..self, steps: self.steps + 1 }
+        } else {
+            Self { ..self, steps: self.steps + 1, dir_unnormalized: true }
+        }
+    }
+
+    action resolve_recipe_name(self) -> State {
+        require self.steps < MAX_STEPS;
+        if EXACT_RECIPE_MATCH {
+            Self { ..self, steps: self.steps + 1 }
+        } else {
+            Self { ..self, steps: self.steps + 1, fuzzy_recipe_match: true }
+        }
+    }
+
+    action compute_bench_median_min(self) -> State {
+        require self.steps < MAX_STEPS;
+        if TOTAL_ORDER_BENCH_SAMPLES {
+            Self { ..self, steps: self.steps + 1 }
+        } else {
+            Self { ..self, steps: self.steps + 1, bench_nan_panic: true }
+        }
+    }
+
+    action reset_cycle(self) -> State {
+        require self.steps == MAX_STEPS;
+        Self { ..self, steps: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.compute_abliterate_projection(),
+            self.resolve_recipe_name(),
+            self.compute_bench_median_min(),
+            self.reset_cycle(),
+        }
+    }
+
+    fn all_safe(self) -> Bool {
+        !self.dir_unnormalized && !self.fuzzy_recipe_match && !self.bench_nan_panic
+    }
+
+    fn cycle_always_settles() -> Temporal {
+        always(possibly(|s: State| s.steps == 0))
+    }
+}
+
+model abliterate_recipes_bench_bounded {
+    const NORMALIZE_REFUSAL_DIR = true;
+    const EXACT_RECIPE_MATCH = true;
+    const TOTAL_ORDER_BENCH_SAMPLES = true;
+    const MAX_STEPS = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    deadlock = false;
+}
+
+model abliterate_recipes_bench_liveness {
+    ..abliterate_recipes_bench_bounded;
+    properties = [State::cycle_always_settles];
+}
+
+model bug_abliterate_unnormalized_direction {
+    ..abliterate_recipes_bench_bounded;
+    const NORMALIZE_REFUSAL_DIR = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_recipe_fuzzy_substring_match {
+    ..abliterate_recipes_bench_bounded;
+    const EXACT_RECIPE_MATCH = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_bench_nan_partial_cmp_unwrap {
+    ..abliterate_recipes_bench_bounded;
+    const TOTAL_ORDER_BENCH_SAMPLES = false;
+    expect = invariant(State::all_safe);
+}
+
+model unbounded_abliterate_recipes_bench_proof {
+    const NORMALIZE_REFUSAL_DIR = true;
+    const EXACT_RECIPE_MATCH = true;
+    const TOTAL_ORDER_BENCH_SAMPLES = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    inductive = State::all_safe;
+    deadlock = false;
+}

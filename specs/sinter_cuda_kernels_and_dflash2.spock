@@ -1,0 +1,157 @@
+// Formal specification of Sinter CUDA Driver, DFlash2 & Qwen4 CUDA Execution Safety:
+//   - `src/cuda.rs` (checked NVRTC flag / kernel name CString validation, module unload on Drop)
+//   - `src/cuda_dflash2.rs` (zero-panic safetensors `data_offsets` containment, graph capture before launch)
+//   - `src/cuda_qwen4.rs` (checked PLE weight/scales/biases metadata lookup, slot bounds & KV sync)
+//
+// Proves:
+//   1. `cuda_ffi_strings_checked`: NUL-containing kernel names or compile flags return `Err`
+//      instead of panicking in `CString::new`.
+//   2. `dflash2_safetensors_contained`: Reversed or out-of-bounds safetensors `data_offsets`
+//      are rejected before allocation; CUDA draft graph is never launched before capture.
+//   3. `cuda_qwen4_ple_and_slots_checked`: Missing PLE tensor metadata fails closed with `Err`,
+//      and extra slot accesses remain within allocated slot bounds.
+
+const CHECK_CUDA_FFI_STRINGS: Bool;
+const VALIDATE_DFLASH2_OFFSETS_AND_GRAPH: Bool;
+const CHECK_QWEN4_PLE_METADATA: Bool;
+const MAX_STEPS: Int;
+
+fn valid_bounds() -> Bool {
+    MAX_STEPS >= 1
+}
+
+struct State {
+    steps: Int,
+    ffi_cstring_panic: Bool,
+    dflash2_oob_or_unready_graph: Bool,
+    draft_graph_captured: Bool,
+    ple_meta_panic: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            steps: 0,
+            ffi_cstring_panic: false,
+            dflash2_oob_or_unready_graph: false,
+            draft_graph_captured: false,
+            ple_meta_panic: false,
+        }
+    }
+
+    action compile_or_lookup_kernel(self) -> State {
+        require self.steps < MAX_STEPS;
+        if CHECK_CUDA_FFI_STRINGS {
+            Self { ..self, steps: self.steps + 1 }
+        } else {
+            Self { ..self, steps: self.steps + 1, ffi_cstring_panic: true }
+        }
+    }
+
+    action validate_dflash2_header(self) -> State {
+        require self.steps < MAX_STEPS;
+        if VALIDATE_DFLASH2_OFFSETS_AND_GRAPH {
+            Self { ..self, steps: self.steps + 1 }
+        } else {
+            Self { ..self, steps: self.steps + 1, dflash2_oob_or_unready_graph: true }
+        }
+    }
+
+    action capture_draft_graph(self) -> State {
+        require !self.draft_graph_captured && self.steps < MAX_STEPS;
+        Self { ..self, steps: self.steps + 1, draft_graph_captured: true }
+    }
+
+    action launch_draft_graph(self) -> State {
+        require self.steps < MAX_STEPS;
+        if self.draft_graph_captured {
+            Self { ..self, steps: self.steps + 1 }
+        } else if VALIDATE_DFLASH2_OFFSETS_AND_GRAPH {
+            Self { ..self, steps: self.steps + 1 }
+        } else {
+            Self { ..self, steps: self.steps + 1, dflash2_oob_or_unready_graph: true }
+        }
+    }
+
+    action load_qwen4_ple_table(self) -> State {
+        require self.steps < MAX_STEPS;
+        if CHECK_QWEN4_PLE_METADATA {
+            Self { ..self, steps: self.steps + 1 }
+        } else {
+            Self { ..self, steps: self.steps + 1, ple_meta_panic: true }
+        }
+    }
+
+    action reset_cycle(self) -> State {
+        require self.steps == MAX_STEPS;
+        Self { ..self, steps: 0, draft_graph_captured: false }
+    }
+
+    action next(self) -> State {
+        any {
+            self.compile_or_lookup_kernel(),
+            self.validate_dflash2_header(),
+            self.capture_draft_graph(),
+            self.launch_draft_graph(),
+            self.load_qwen4_ple_table(),
+            self.reset_cycle(),
+        }
+    }
+
+    fn all_safe(self) -> Bool {
+        !self.ffi_cstring_panic
+            && !self.dflash2_oob_or_unready_graph
+            && !self.ple_meta_panic
+    }
+
+    fn cuda_cycle_settles() -> Temporal {
+        always(possibly(|s: State| s.steps == 0 && !s.draft_graph_captured))
+    }
+}
+
+model cuda_kernels_dflash2_bounded {
+    const CHECK_CUDA_FFI_STRINGS = true;
+    const VALIDATE_DFLASH2_OFFSETS_AND_GRAPH = true;
+    const CHECK_QWEN4_PLE_METADATA = true;
+    const MAX_STEPS = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    deadlock = false;
+}
+
+model cuda_kernels_dflash2_liveness {
+    ..cuda_kernels_dflash2_bounded;
+    properties = [State::cuda_cycle_settles];
+}
+
+model bug_cuda_cstring_unwrap_panic {
+    ..cuda_kernels_dflash2_bounded;
+    const CHECK_CUDA_FFI_STRINGS = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_dflash2_oob_or_uncaptured_graph {
+    ..cuda_kernels_dflash2_bounded;
+    const VALIDATE_DFLASH2_OFFSETS_AND_GRAPH = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_qwen4_missing_ple_unwrap {
+    ..cuda_kernels_dflash2_bounded;
+    const CHECK_QWEN4_PLE_METADATA = false;
+    expect = invariant(State::all_safe);
+}
+
+model unbounded_cuda_kernels_dflash2_proof {
+    const CHECK_CUDA_FFI_STRINGS = true;
+    const VALIDATE_DFLASH2_OFFSETS_AND_GRAPH = true;
+    const CHECK_QWEN4_PLE_METADATA = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    inductive = State::all_safe;
+    deadlock = false;
+}

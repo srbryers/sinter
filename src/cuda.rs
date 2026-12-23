@@ -405,7 +405,10 @@ impl CudaContext {
         for f in extra_flags {
             owned_flags.push((*f).to_string());
         }
-        let c_flags: Vec<CString> = owned_flags.iter().map(|s| CString::new(s.as_str()).unwrap()).collect();
+        let c_flags: Vec<CString> = owned_flags
+            .iter()
+            .map(|s| CString::new(s.as_str()).map_err(|e| format!("invalid NVRTC flag `{s}`: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
         let ptr_flags: Vec<*const c_char> = c_flags.iter().map(|s| s.as_ptr()).collect();
 
         let compile_rc = unsafe { (nvrtc.nvrtcCompileProgram)(prog, ptr_flags.len() as c_int, ptr_flags.as_ptr()) };
@@ -593,7 +596,7 @@ unsafe impl Sync for CudaModule {}
 impl CudaModule {
     pub fn function(&self, name: &str) -> Result<CudaFunction, String> {
         let api = cuda_api()?;
-        let c_name = CString::new(name).unwrap();
+        let c_name = CString::new(name).map_err(|e| format!("invalid CUDA function name `{name}`: {e}"))?;
         let mut func: CUfunction = ptr::null_mut();
         cu_check(api, unsafe { (api.cuModuleGetFunction)(&mut func, self.module, c_name.as_ptr()) }, name)?;
         Ok(CudaFunction { func })

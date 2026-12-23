@@ -236,6 +236,46 @@ __device__ __forceinline__ float f16_row_dot_smem(
     return acc;
 }
 
+#ifndef DENSE_RMS_UNIT_OFFSET
+#define DENSE_RMS_UNIT_OFFSET 0
+#endif
+#ifndef DENSE_HAS_ATTN_SOFTCAP
+#define DENSE_HAS_ATTN_SOFTCAP 0
+#endif
+#ifndef DENSE_ATTN_SOFTCAP
+#define DENSE_ATTN_SOFTCAP 0.0f
+#endif
+#ifndef DENSE_HAS_FINAL_SOFTCAP
+#define DENSE_HAS_FINAL_SOFTCAP 0
+#endif
+#ifndef DENSE_FINAL_SOFTCAP
+#define DENSE_FINAL_SOFTCAP 0.0f
+#endif
+
+__device__ __forceinline__ float norm_w_f32(float w) {
+#if DENSE_RMS_UNIT_OFFSET
+    return 1.0f + w;
+#else
+    return w;
+#endif
+}
+
+__device__ __forceinline__ float apply_attn_softcap_f32(float s) {
+#if DENSE_HAS_ATTN_SOFTCAP
+    return DENSE_ATTN_SOFTCAP * tanhf(s / DENSE_ATTN_SOFTCAP);
+#else
+    return s;
+#endif
+}
+
+__device__ __forceinline__ float apply_final_softcap_f32(float v) {
+#if DENSE_HAS_FINAL_SOFTCAP
+    return DENSE_FINAL_SOFTCAP * tanhf(v / DENSE_FINAL_SOFTCAP);
+#else
+    return v;
+#endif
+}
+
 __device__ __forceinline__ void block_rmsnorm_to_buf(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -269,7 +309,7 @@ __device__ __forceinline__ void block_rmsnorm_to_buf(
     __syncthreads();
     float inv = reduce_smem[0];
     for (unsigned int i = tid; i < n; i += blockDim.x) {
-        dst[i] = x[i] * inv * w[i];
+        dst[i] = x[i] * inv * norm_w_f32(w[i]);
     }
 }
 
@@ -442,7 +482,7 @@ __global__ void dense_forward_persistent(
                     }
                     float inv = rsqrtf(__shfl_sync(0xffffffffU, sq, 0) / (float)HEAD_DIM + RMS_EPS);
                     for (unsigned int d = lane; d < HEAD_DIM; d += 32) {
-                        vec[d] = vec[d] * inv * norm_w[d];
+                        vec[d] = vec[d] * inv * norm_w_f32(norm_w[d]);
                     }
                 }
                 // Apply NeoX half-split RoPE to [0..ROTARY_DIM)
@@ -513,7 +553,7 @@ __global__ void dense_forward_persistent(
                             for (int off = 16; off > 0; off >>= 1) {
                                 score += __shfl_down_sync(0xffffffffU, score, off);
                             }
-                            score = __shfl_sync(0xffffffffU, score, 0);
+                            score = apply_attn_softcap_f32(__shfl_sync(0xffffffffU, score, 0));
 
                             float m_new = fmaxf(m_local, score);
                             float alpha = expf(m_local - m_new);
@@ -614,7 +654,7 @@ __global__ void dense_forward_persistent(
                             for (int off = 16; off > 0; off >>= 1) {
                                 score += __shfl_down_sync(0xffffffffU, score, off);
                             }
-                            score = __shfl_sync(0xffffffffU, score, 0);
+                            score = apply_attn_softcap_f32(__shfl_sync(0xffffffffU, score, 0));
 
                             float m_new = fmaxf(m_local, score);
                             float alpha = expf(m_local - m_new);
@@ -774,6 +814,7 @@ __global__ void dense_forward_persistent(
                     ? f16_row_dot_smem(model.lm_head_f16, svec, r, HIDDEN_SIZE, lane)
                     : q4_row_dot_smem_fp32(model.lm_head_q4.w_u4, model.lm_head_q4.sb, svec, r, HIDDEN_SIZE, lane);
                 if (lane == 0) {
+                    v = apply_final_softcap_f32(v);
                     sc.logits[r] = v;
                     if (v > blk_max) {
                         blk_max = v;
@@ -1063,7 +1104,7 @@ __global__ void prefill_qk_norm_rope_kv_batch(
         }
         float inv = rsqrtf(__shfl_sync(0xffffffffU, sq, 0) / (float)HEAD_DIM + RMS_EPS);
         for (unsigned int d = lane; d < HEAD_DIM; d += 32) {
-            vec[d] = vec[d] * inv * norm_w[d];
+            vec[d] = vec[d] * inv * norm_w_f32(norm_w[d]);
         }
     }
     for (unsigned int d = lane; d < ROTARY_HALF; d += 32) {
@@ -1201,7 +1242,7 @@ __global__ void prefill_gqa_causal_attn_batch(
                 for (unsigned int di = 0; di < elems_per_lane; ++di) sc0 = fmaf(q_reg0[di], k_val[di], sc0);
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) sc0 += __shfl_down_sync(0xffffffffU, sc0, off);
-                sc0 = __shfl_sync(0xffffffffU, sc0, 0);
+                sc0 = apply_attn_softcap_f32(__shfl_sync(0xffffffffU, sc0, 0));
                 float m_new = fmaxf(m0, sc0);
                 float alpha = expf(m0 - m_new);
                 float p = expf(sc0 - m_new);
@@ -1216,7 +1257,7 @@ __global__ void prefill_gqa_causal_attn_batch(
                 for (unsigned int di = 0; di < elems_per_lane; ++di) sc1 = fmaf(q_reg1[di], k_val[di], sc1);
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) sc1 += __shfl_down_sync(0xffffffffU, sc1, off);
-                sc1 = __shfl_sync(0xffffffffU, sc1, 0);
+                sc1 = apply_attn_softcap_f32(__shfl_sync(0xffffffffU, sc1, 0));
                 float m_new = fmaxf(m1, sc1);
                 float alpha = expf(m1 - m_new);
                 float p = expf(sc1 - m_new);
@@ -1293,6 +1334,7 @@ __global__ void dense_lm_head_cooperative(
             ? f16_row_dot_smem(model.lm_head_f16, svec, r, HIDDEN_SIZE, lane)
             : q4_row_dot_smem_fp32(model.lm_head_q4.w_u4, model.lm_head_q4.sb, svec, r, HIDDEN_SIZE, lane);
         if (lane == 0) {
+            v = apply_final_softcap_f32(v);
             sc.logits[r] = v;
             if (v > blk_max) { blk_max = v; blk_idx = r; }
         }
@@ -1366,7 +1408,7 @@ __global__ void prefill_qk_norm_rope_kv_tree(
         }
         float inv = rsqrtf(__shfl_sync(0xffffffffU, sq, 0) / (float)HEAD_DIM + RMS_EPS);
         for (unsigned int d = lane; d < HEAD_DIM; d += 32) {
-            vec[d] = vec[d] * inv * norm_w[d];
+            vec[d] = vec[d] * inv * norm_w_f32(norm_w[d]);
         }
     }
     for (unsigned int d = lane; d < ROTARY_HALF; d += 32) {
@@ -1515,7 +1557,7 @@ __global__ void prefill_gqa_causal_attn_tree(
                     for (unsigned int di = 0; di < elems_per_lane; ++di) sc0 = fmaf(q_reg0[di], k_val[di], sc0);
                     #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) sc0 += __shfl_down_sync(0xffffffffU, sc0, off);
-                    sc0 = __shfl_sync(0xffffffffU, sc0, 0);
+                    sc0 = apply_attn_softcap_f32(__shfl_sync(0xffffffffU, sc0, 0));
                     float m_new = fmaxf(m0, sc0);
                     float alpha = expf(m0 - m_new);
                     float p = expf(sc0 - m_new);
@@ -1530,7 +1572,7 @@ __global__ void prefill_gqa_causal_attn_tree(
                     for (unsigned int di = 0; di < elems_per_lane; ++di) sc1 = fmaf(q_reg1[di], k_val[di], sc1);
                     #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) sc1 += __shfl_down_sync(0xffffffffU, sc1, off);
-                    sc1 = __shfl_sync(0xffffffffU, sc1, 0);
+                    sc1 = apply_attn_softcap_f32(__shfl_sync(0xffffffffU, sc1, 0));
                     float m_new = fmaxf(m1, sc1);
                     float alpha = expf(m1 - m_new);
                     float p = expf(sc1 - m_new);
@@ -1600,7 +1642,7 @@ __global__ void dense_lm_subset_batch(
             ? f16_row_dot_smem(model.lm_head_f16, x_norm_smem, r, HIDDEN_SIZE, lane)
             : q4_row_dot_smem_fp32(model.lm_head_q4.w_u4, model.lm_head_q4.sb, x_norm_smem, r, HIDDEN_SIZE, lane);
         if (lane == 0) {
-            out_logits[(size_t)c * k_vocab + k] = v;
+            out_logits[(size_t)c * k_vocab + k] = apply_final_softcap_f32(v);
         }
     }
     (void)red;

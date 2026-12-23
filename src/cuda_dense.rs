@@ -456,7 +456,12 @@ impl DenseCudaEngine {
              #define RMS_EPS {:.9e}f\n\
              #define SMEM_VEC_CAP {}U\n\
              #define MAX_ATTN_SPLITS {}U\n\
-             #define DENSE_FFN_ACT {}\n",
+             #define DENSE_FFN_ACT {}\n\
+             #define DENSE_RMS_UNIT_OFFSET {}\n\
+             #define DENSE_HAS_ATTN_SOFTCAP {}\n\
+             #define DENSE_ATTN_SOFTCAP {:.6}f\n\
+             #define DENSE_HAS_FINAL_SOFTCAP {}\n\
+             #define DENSE_FINAL_SOFTCAP {:.6}f\n",
             cfg.hidden_size,
             cfg.intermediate_size,
             cfg.num_layers,
@@ -470,6 +475,11 @@ impl DenseCudaEngine {
             smem_vec_cap,
             MAX_ATTN_SPLITS,
             cfg.shader_spec.activation.macro_id(),
+            if cfg.shader_spec.rms_norm_unit_offset { 1 } else { 0 },
+            if cfg.shader_spec.attn_logit_softcap > 0.0 { 1 } else { 0 },
+            cfg.shader_spec.attn_logit_softcap,
+            if cfg.shader_spec.final_logit_softcap > 0.0 { 1 } else { 0 },
+            cfg.shader_spec.final_logit_softcap,
         );
         let full_src = format!("{header}\n{DENSE_CU_SRC}");
         let module = ctx.compile_cu("dense.cu", &full_src, &[])?;

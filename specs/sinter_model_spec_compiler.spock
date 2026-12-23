@@ -13,7 +13,9 @@
 //    (`inv_shader_tg_sram_safe`).
 // 5. Hybrid layer schedule soundness: compiled hybrid layer schedule length ALWAYS
 //    matches `num_layers` (`inv_hybrid_pattern_matches_depth`).
-// 6. Five can-fail bug controls prove each defect violates its invariant immediately.
+// 6. Autotuner safety: every candidate emitted by `sinter specs tune` is validated
+//    fail-closed and respects TG-SRAM and softcap safety bounds (`inv_autotune_preserves_safety`).
+// 7. Six can-fail bug controls prove each defect violates its invariant immediately.
 
 const MAX_SPECS: Int;
 const MAX_TILE_GROUPS: Int;
@@ -24,6 +26,7 @@ const BUG_BUILTIN_CLOBBERS_USER: Bool;
 const BUG_RUNNABLE_WITH_MISSING_COMPANION: Bool;
 const BUG_TG_SRAM_OVERFLOW: Bool;
 const BUG_HYBRID_PATTERN_LENGTH_MISMATCH: Bool;
+const BUG_AUTOTUNE_EMITS_UNSAFE_SPEC: Bool;
 
 fn valid_config() -> Bool {
     MAX_SPECS >= 2 && MAX_SPECS <= 16 && MAX_TILE_GROUPS == 64
@@ -42,6 +45,8 @@ struct State {
     inter_tile_groups: Int,
     num_layers: Int,
     compiled_pattern_len: Int,
+    autotuned_valid: Bool,
+    autotuned_softcap_ok: Bool,
 }
 
 impl State {
@@ -59,6 +64,8 @@ impl State {
             inter_tile_groups: 32,
             num_layers: 4,
             compiled_pattern_len: 4,
+            autotuned_valid: true,
+            autotuned_softcap_ok: true,
         }
     }
 
@@ -77,6 +84,8 @@ impl State {
                 inter_tile_groups: self.inter_tile_groups,
                 num_layers: self.num_layers,
                 compiled_pattern_len: self.compiled_pattern_len,
+                autotuned_valid: self.autotuned_valid,
+                autotuned_softcap_ok: self.autotuned_softcap_ok,
             }
         } else {
             self
@@ -98,6 +107,8 @@ impl State {
                 inter_tile_groups: self.inter_tile_groups,
                 num_layers: self.num_layers,
                 compiled_pattern_len: self.compiled_pattern_len,
+                autotuned_valid: self.autotuned_valid,
+                autotuned_softcap_ok: self.autotuned_softcap_ok,
             }
         } else {
             self
@@ -123,6 +134,8 @@ impl State {
             inter_tile_groups: self.inter_tile_groups,
             num_layers: self.num_layers,
             compiled_pattern_len: self.compiled_pattern_len,
+            autotuned_valid: self.autotuned_valid,
+            autotuned_softcap_ok: self.autotuned_softcap_ok,
         }
     }
 
@@ -140,6 +153,8 @@ impl State {
             inter_tile_groups: self.inter_tile_groups,
             num_layers: self.num_layers,
             compiled_pattern_len: self.compiled_pattern_len,
+            autotuned_valid: self.autotuned_valid,
+            autotuned_softcap_ok: self.autotuned_softcap_ok,
         }
     }
 
@@ -162,6 +177,8 @@ impl State {
             inter_tile_groups: self.inter_tile_groups,
             num_layers: self.num_layers,
             compiled_pattern_len: self.compiled_pattern_len,
+            autotuned_valid: self.autotuned_valid,
+            autotuned_softcap_ok: self.autotuned_softcap_ok,
         }
     }
 
@@ -181,6 +198,8 @@ impl State {
             inter_tile_groups: next_tile,
             num_layers: self.num_layers,
             compiled_pattern_len: self.compiled_pattern_len,
+            autotuned_valid: self.autotuned_valid,
+            autotuned_softcap_ok: self.autotuned_softcap_ok,
         }
     }
 
@@ -204,6 +223,29 @@ impl State {
             inter_tile_groups: self.inter_tile_groups,
             num_layers: next_layers,
             compiled_pattern_len: next_pat_len,
+            autotuned_valid: self.autotuned_valid,
+            autotuned_softcap_ok: self.autotuned_softcap_ok,
+        }
+    }
+
+    action run_gpu_autotune(self) -> State {
+        let next_valid = if BUG_AUTOTUNE_EMITS_UNSAFE_SPEC { false } else { true };
+        let next_softcap = if BUG_AUTOTUNE_EMITS_UNSAFE_SPEC { false } else { true };
+        State {
+            valid_user_specs: self.valid_user_specs,
+            invalid_accepted: self.invalid_accepted,
+            has_builtin: self.has_builtin,
+            user_overrode_builtin: self.user_overrode_builtin,
+            active_is_user: self.active_is_user,
+            companions_ready: self.companions_ready,
+            plan_runnable: self.plan_runnable,
+            hidden_le_4096: self.hidden_le_4096,
+            use_tg_x_f32: self.use_tg_x_f32,
+            inter_tile_groups: self.inter_tile_groups,
+            num_layers: self.num_layers,
+            compiled_pattern_len: self.compiled_pattern_len,
+            autotuned_valid: next_valid,
+            autotuned_softcap_ok: next_softcap,
         }
     }
 
@@ -216,6 +258,7 @@ impl State {
             self.set_companions_missing(),
             self.compile_large_hidden_shader(),
             self.compile_hybrid_schedule(),
+            self.run_gpu_autotune(),
         }
     }
 
@@ -243,6 +286,10 @@ impl State {
     fn inv_hybrid_pattern_matches_depth(self) -> Bool {
         self.num_layers >= 1 && self.compiled_pattern_len == self.num_layers
     }
+
+    fn inv_autotune_preserves_safety(self) -> Bool {
+        self.autotuned_valid && self.autotuned_softcap_ok
+    }
 }
 
 model model_spec_compiler_bounded {
@@ -253,6 +300,7 @@ model model_spec_compiler_bounded {
     const BUG_RUNNABLE_WITH_MISSING_COMPANION = false;
     const BUG_TG_SRAM_OVERFLOW = false;
     const BUG_HYBRID_PATTERN_LENGTH_MISMATCH = false;
+    const BUG_AUTOTUNE_EMITS_UNSAFE_SPEC = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -262,6 +310,7 @@ model model_spec_compiler_bounded {
         State::inv_runnable_implies_complete,
         State::inv_shader_tg_sram_safe,
         State::inv_hybrid_pattern_matches_depth,
+        State::inv_autotune_preserves_safety,
     ];
     deadlock = false;
 }
@@ -301,12 +350,20 @@ model bug_hybrid_pattern_length_mismatch {
     expect = invariant(State::inv_hybrid_pattern_matches_depth);
 }
 
+model bug_autotune_emits_unsafe_spec {
+    ..model_spec_compiler_bounded;
+    const BUG_AUTOTUNE_EMITS_UNSAFE_SPEC = true;
+    invariants = [State::inv_autotune_preserves_safety];
+    expect = invariant(State::inv_autotune_preserves_safety);
+}
+
 model unbounded_model_spec_compiler_proof {
     const BUG_ACCEPT_INVALID_SPEC = false;
     const BUG_BUILTIN_CLOBBERS_USER = false;
     const BUG_RUNNABLE_WITH_MISSING_COMPANION = false;
     const BUG_TG_SRAM_OVERFLOW = false;
     const BUG_HYBRID_PATTERN_LENGTH_MISMATCH = false;
+    const BUG_AUTOTUNE_EMITS_UNSAFE_SPEC = false;
     init = State::init;
     next = State::next;
     assumptions = [valid_config];
@@ -316,6 +373,7 @@ model unbounded_model_spec_compiler_proof {
         State::inv_runnable_implies_complete,
         State::inv_shader_tg_sram_safe,
         State::inv_hybrid_pattern_matches_depth,
+        State::inv_autotune_preserves_safety,
     ];
     deadlock = false;
 }

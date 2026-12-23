@@ -623,30 +623,34 @@ impl MoeWeights {
             shard_paths.push(path);
         }
 
+        let wn = &cfg.weight_names;
         let norm_loc = tensor_locs
-            .get("model.norm.weight")
-            .ok_or("Missing `model.norm.weight` in MoE checkpoint")?;
+            .get(wn.final_norm.as_str())
+            .ok_or_else(|| format!("Missing `{}` in MoE checkpoint", wn.final_norm))?;
         let sb_dtype = norm_loc.dtype.clone();
         if sb_dtype != "BF16" && sb_dtype != "F16" {
             return Err(format!("Unsupported scale/norm dtype `{sb_dtype}` (expected BF16 or F16)"));
         }
         let is_f16 = sb_dtype == "F16";
 
-        let has_qk_norm = tensor_locs.contains_key("model.layers.0.self_attn.q_norm.weight")
-            && tensor_locs.contains_key("model.layers.0.self_attn.k_norm.weight");
-        let has_qkv_bias = tensor_locs.contains_key("model.layers.0.self_attn.q_proj.bias")
-            || tensor_locs.contains_key("model.layers.0.self_attn.k_proj.bias")
-            || tensor_locs.contains_key("model.layers.0.self_attn.v_proj.bias");
+        let l0 = wn.layer_prefix(0);
+        let has_qk_norm = tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.q_norm))
+            && tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.k_norm));
+        let has_qkv_bias = tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.q_proj))
+            || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.k_proj))
+            || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.v_proj));
 
-        let mlp_key = if tensor_locs.contains_key("model.layers.0.block_sparse_mlp.gate.weight") {
+        let mlp_key = if let Some(explicit) = wn.mlp_prefix.as_deref() {
+            explicit
+        } else if tensor_locs.contains_key(&format!("{l0}.block_sparse_mlp.{}.weight", wn.router_gate)) {
             "block_sparse_mlp"
         } else {
             "mlp"
         };
         let has_shared_expert = cfg.shared_expert_intermediate_size > 0
-            && tensor_locs.contains_key(&format!("model.layers.0.{mlp_key}.shared_expert.gate_proj.weight"));
+            && tensor_locs.contains_key(&format!("{l0}.{mlp_key}.{}.{}.weight", wn.shared_expert_prefix, wn.gate_proj));
         let has_shared_gate = has_shared_expert
-            && tensor_locs.contains_key(&format!("model.layers.0.{mlp_key}.shared_expert_gate.weight"));
+            && tensor_locs.contains_key(&format!("{l0}.{mlp_key}.{}.weight", wn.shared_expert_gate));
 
         let pack_lib = ctx.compile_library(PACK_SHADER)?;
         let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
@@ -822,19 +826,21 @@ impl MoeWeights {
         let mut private_arenas = Vec::with_capacity(1 + (cfg.num_layers + layers_per_arena - 1) / layers_per_arena);
         let mut total_weight_bytes = 0u64;
 
-        // Pass 0: embed_tokens, model.norm.weight, lm_head
+        // Pass 0: embed_tokens, final_norm, lm_head
+        let layer_prefix_dot = format!("{}.", wn.layers_prefix);
         let (embed_tokens, final_norm, lm_head) = {
             let top_names: Vec<String> = tensor_locs
                 .keys()
-                .filter(|k| !k.contains(".layers."))
+                .filter(|k| !k.starts_with(&layer_prefix_dot))
                 .cloned()
                 .collect();
             let (stage_buf, tensor_map) = stage_batch(ctx, &top_names)?;
             let mut planner = ArenaPlanner::new();
-            let embed_ref = planner.plan_q4(find_q4(&tensor_map, "model.embed_tokens", &sb_dtype, v, h)?);
-            let final_norm_off = planner.plan_raw(require_tensor(&tensor_map, "model.norm.weight", &sb_dtype, &[h])?);
-            let lm_head_ref = if !cfg.tie_word_embeddings && tensor_map.contains_key("lm_head.weight") {
-                planner.plan_q4(find_q4(&tensor_map, "lm_head", &sb_dtype, v, h)?)
+            let embed_ref = planner.plan_q4(find_q4(&tensor_map, &wn.embed_tokens, &sb_dtype, v, h)?);
+            let final_norm_off = planner.plan_raw(require_tensor(&tensor_map, &wn.final_norm, &sb_dtype, &[h])?);
+            let lm_head_w_key = format!("{}.weight", wn.lm_head);
+            let lm_head_ref = if !cfg.tie_word_embeddings && tensor_map.contains_key(&lm_head_w_key) {
+                planner.plan_q4(find_q4(&tensor_map, &wn.lm_head, &sb_dtype, v, h)?)
             } else {
                 embed_ref
             };
@@ -878,7 +884,7 @@ impl MoeWeights {
             let chunk_end = (chunk_start + layers_per_arena).min(cfg.num_layers);
             let chunk_len = chunk_end - chunk_start;
             let prefixes: Vec<String> = (chunk_start..chunk_end)
-                .map(|l| format!("model.layers.{l}."))
+                .map(|l| format!("{}.", wn.layer_prefix(l)))
                 .collect();
             let batch_names: Vec<String> = tensor_locs
                 .keys()
@@ -893,7 +899,7 @@ impl MoeWeights {
             let router_base_gpu = router_stage.gpuAddress();
 
             // Check if experts are stored individually (`experts.0.*`) instead of stacked `switch_mlp.*`
-            let sample_mp = format!("model.layers.{chunk_start}.{mlp_key}");
+            let sample_mp = format!("{}.{mlp_key}", wn.layer_prefix(chunk_start));
             let needs_stack = !tensor_map.contains_key(&format!("{sample_mp}.switch_mlp.gate_proj.weight"))
                 && !tensor_map.contains_key(&format!("{sample_mp}.switch_mlp.w1.weight"));
             let mut stack_buf_opt: Option<Retained<ProtocolObject<dyn MTLBuffer>>> = None;
@@ -914,24 +920,25 @@ impl MoeWeights {
             let mut layer_plans = Vec::with_capacity(chunk_len);
 
             for (local_idx, l) in (chunk_start..chunk_end).enumerate() {
-                let lp = format!("model.layers.{l}");
-                let in_ln = planner.plan_raw(require_tensor(&tensor_map, &format!("{lp}.input_layernorm.weight"), &sb_dtype, &[h])?);
-                let post_ln = planner.plan_raw(require_tensor(&tensor_map, &format!("{lp}.post_attention_layernorm.weight"), &sb_dtype, &[h])?);
-                let q = planner.plan_q4(find_q4(&tensor_map, &format!("{lp}.self_attn.q_proj"), &sb_dtype, q_dim, h)?);
-                let k = planner.plan_q4(find_q4(&tensor_map, &format!("{lp}.self_attn.k_proj"), &sb_dtype, kv_dim, h)?);
-                let vp = planner.plan_q4(find_q4(&tensor_map, &format!("{lp}.self_attn.v_proj"), &sb_dtype, kv_dim, h)?);
-                let o = planner.plan_q4(find_q4(&tensor_map, &format!("{lp}.self_attn.o_proj"), &sb_dtype, h, q_dim)?);
+                let lp = wn.layer_prefix(l);
+                let ap = format!("{lp}.{}", wn.attn_prefix);
+                let in_ln = planner.plan_raw(require_tensor(&tensor_map, &format!("{lp}.{}", wn.input_layernorm), &sb_dtype, &[h])?);
+                let post_ln = planner.plan_raw(require_tensor(&tensor_map, &format!("{lp}.{}", wn.post_attention_layernorm), &sb_dtype, &[h])?);
+                let q = planner.plan_q4(find_q4(&tensor_map, &format!("{ap}.{}", wn.q_proj), &sb_dtype, q_dim, h)?);
+                let k = planner.plan_q4(find_q4(&tensor_map, &format!("{ap}.{}", wn.k_proj), &sb_dtype, kv_dim, h)?);
+                let vp = planner.plan_q4(find_q4(&tensor_map, &format!("{ap}.{}", wn.v_proj), &sb_dtype, kv_dim, h)?);
+                let o = planner.plan_q4(find_q4(&tensor_map, &format!("{ap}.{}", wn.o_proj), &sb_dtype, h, q_dim)?);
 
-                let q_bias = tensor_map.get(&format!("{lp}.self_attn.q_proj.bias")).map(|t| planner.plan_raw(t));
-                let k_bias = tensor_map.get(&format!("{lp}.self_attn.k_proj.bias")).map(|t| planner.plan_raw(t));
-                let v_bias = tensor_map.get(&format!("{lp}.self_attn.v_proj.bias")).map(|t| planner.plan_raw(t));
+                let q_bias = tensor_map.get(&format!("{ap}.{}.bias", wn.q_proj)).map(|t| planner.plan_raw(t));
+                let k_bias = tensor_map.get(&format!("{ap}.{}.bias", wn.k_proj)).map(|t| planner.plan_raw(t));
+                let v_bias = tensor_map.get(&format!("{ap}.{}.bias", wn.v_proj)).map(|t| planner.plan_raw(t));
                 let q_norm = if has_qk_norm {
-                    Some(planner.plan_raw(require_tensor(&tensor_map, &format!("{lp}.self_attn.q_norm.weight"), &sb_dtype, &[hd])?))
+                    Some(planner.plan_raw(require_tensor(&tensor_map, &format!("{ap}.{}", wn.q_norm), &sb_dtype, &[hd])?))
                 } else {
                     None
                 };
                 let k_norm = if has_qk_norm {
-                    Some(planner.plan_raw(require_tensor(&tensor_map, &format!("{lp}.self_attn.k_norm.weight"), &sb_dtype, &[hd])?))
+                    Some(planner.plan_raw(require_tensor(&tensor_map, &format!("{ap}.{}", wn.k_norm), &sb_dtype, &[hd])?))
                 } else {
                     None
                 };
@@ -942,11 +949,11 @@ impl MoeWeights {
                 let r_slice = unsafe {
                     std::slice::from_raw_parts_mut(router_base_ptr.add(r_off) as *mut u16, router_rows * h)
                 };
-                convert_router_to_f16(&tensor_map, &format!("{mp}.gate"), num_exp, h, &mut r_slice[..num_exp * h])?;
+                convert_router_to_f16(&tensor_map, &format!("{mp}.{}", wn.router_gate), num_exp, h, &mut r_slice[..num_exp * h])?;
                 if has_shared_gate {
                     convert_router_to_f16(
                         &tensor_map,
-                        &format!("{mp}.shared_expert_gate"),
+                        &format!("{mp}.{}", wn.shared_expert_gate),
                         1,
                         h,
                         &mut r_slice[num_exp * h..(num_exp + 1) * h],
@@ -1013,9 +1020,9 @@ impl MoeWeights {
                 let sw_dn = planner.plan_q4(raw_sw_d);
 
                 let (sh_gu, sh_dn) = if has_shared_expert {
-                    let g = find_q4(&tensor_map, &format!("{mp}.shared_expert.gate_proj"), &sb_dtype, sh_dim, h)?;
-                    let u = find_q4(&tensor_map, &format!("{mp}.shared_expert.up_proj"), &sb_dtype, sh_dim, h)?;
-                    let d = find_q4(&tensor_map, &format!("{mp}.shared_expert.down_proj"), &sb_dtype, h, sh_dim)?;
+                    let g = find_q4(&tensor_map, &format!("{mp}.{}.{}", wn.shared_expert_prefix, wn.gate_proj), &sb_dtype, sh_dim, h)?;
+                    let u = find_q4(&tensor_map, &format!("{mp}.{}.{}", wn.shared_expert_prefix, wn.up_proj), &sb_dtype, sh_dim, h)?;
+                    let d = find_q4(&tensor_map, &format!("{mp}.{}.{}", wn.shared_expert_prefix, wn.down_proj), &sb_dtype, h, sh_dim)?;
                     (Some(planner.plan_q4_gate_up(g, u).0), Some(planner.plan_q4(d).0))
                 } else {
                     (None, None)
@@ -1714,8 +1721,13 @@ impl MoeEngine {
             let weights = MoeWeights::load(&mut ctx, model_dir, &cfg)?;
             (cfg, weights)
         };
-        cfg.kv_int8 = kv_int8 && !kv_q4;
-        cfg.kv_q4 = kv_q4;
+        if kv_q4 {
+            cfg.kv_q4 = true;
+            cfg.kv_int8 = false;
+        } else if kv_int8 {
+            cfg.kv_int8 = true;
+            cfg.kv_q4 = false;
+        }
 
         let hdr = cfg.shader_header(
             weights.is_f16,
@@ -3124,6 +3136,8 @@ mod tests {
                 quant_group_size: 64,
                 kv_int8: false,
                 kv_q4: false,
+                weight_names: Default::default(),
+                opt_profile: Default::default(),
             };
             cfg.validate().expect("cfg.validate");
             let hdr = cfg.shader_header(false, qkn, false, qkvb, has_sh, has_shg);

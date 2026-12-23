@@ -1,0 +1,1860 @@
+//! Declarative `ModelSpec` compiler for Sinter (LLM + Diffusion).
+//!
+//! Allows users to add, customize, and optimize new LLM and image/video diffusion
+//! architectures via `.toml` or `.json` spec files without core Rust changes,
+//! while compiling down to Sinter's zero-overhead fused Metal 4 / CUDA engines
+//! and `sd-server` pipelines at model load time.
+//!
+//! Formally verified in `specs/sinter_model_spec_compiler.spock`.
+//!
+//! # Sources & Precedence (deterministic, later overrides earlier by `name`)
+//! 1. Built-in Sinter specs (compiled in).
+//! 2. `~/.config/sinter/models/*.{toml,json}` (sorted lexicographically).
+//! 3. `/Volumes/Vault/models/sinter-models/*.{toml,json}` (sorted lexicographically).
+//!    - If `SINTER_MODELS_DIR` is set and non-empty, ONLY that directory (or colon-separated
+//!      directories) is scanned for user specs (ideal for isolated tests & CI).
+//!
+//! # Zero Hot-Loop Overhead (`SL-07`)
+//! All parsing, validation, field remapping, tensor-name template compilation, and
+//! optimization profile lowering run strictly ONCE during model discovery / load.
+//! GPU decode/prefill hot loops consume only precompiled flat structs.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::config::{ArchitectureCapability, BackendSupport, SUPPORTED_ARCHITECTURES};
+
+pub const MODEL_SPEC_SCHEMA_VERSION: u32 = 1;
+
+// ── Origin & Top-Level Spec Schema ──────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpecSource {
+    Builtin,
+    User,
+}
+
+impl SpecSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpecSource::Builtin => "builtin",
+            SpecSource::User => "user",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelSpecKind {
+    Llm,
+    Diffusion,
+}
+
+impl ModelSpecKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelSpecKind::Llm => "llm",
+            ModelSpecKind::Diffusion => "diffusion",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSpec {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub name: String,
+    pub kind: ModelSpecKind,
+    #[serde(default)]
+    pub description: String,
+    /// LLM architecture & optimization configuration (required when `kind = "llm"`).
+    #[serde(default)]
+    pub llm: Option<LlmSpec>,
+    /// Diffusion (image/video) architecture & companion configuration (required when `kind = "diffusion"`).
+    #[serde(default)]
+    pub diffusion: Option<DiffusionSpec>,
+    /// Populated by registry loader; ignored when deserializing user files.
+    #[serde(default = "default_user_source", skip_deserializing)]
+    pub source: SpecSource,
+    /// Filesystem path of user spec file, if loaded from disk.
+    #[serde(default, skip_deserializing)]
+    pub source_path: Option<String>,
+}
+
+fn default_schema_version() -> u32 {
+    MODEL_SPEC_SCHEMA_VERSION
+}
+
+fn default_user_source() -> SpecSource {
+    SpecSource::User
+}
+
+// ── LLM Spec Schema ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmSpec {
+    /// Target Sinter execution family: `dense`, `standard_moe`, `hybrid_moe`,
+    /// `qwen4_moe`, `nemochonk`, or `nemotron_h`.
+    pub family: String,
+    /// Case-insensitive Hugging Face `config.json` `model_type` values matched by this spec.
+    #[serde(default)]
+    pub match_model_types: Vec<String>,
+    /// Optional architecture class names (e.g. `["Gemma4ForCausalLM"]`).
+    #[serde(default)]
+    pub match_architectures: Vec<String>,
+    /// Optional `config.json` field aliases & default overrides.
+    #[serde(default)]
+    pub dims: LlmDimOverrides,
+    /// Optional custom tensor name prefixes / projection names (compiled once at load time).
+    #[serde(default)]
+    pub weights: LlmWeightSpec,
+    /// Optional load-time performance / quantization / backend optimization hints.
+    #[serde(default)]
+    pub opt: LlmOptProfile,
+}
+
+/// Maps non-standard `config.json` field names or supplies explicit defaults/overrides.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmDimOverrides {
+    /// Optional nested sub-object key in `config.json` (defaults to `text_config` if present, else root).
+    #[serde(default)]
+    pub config_section: Option<String>,
+    /// Map canonical Sinter dim field (e.g. `"num_layers"`, `"num_experts"`, `"top_k"`,
+    /// `"intermediate_size"`, `"moe_intermediate_size"`, `"head_dim"`) -> JSON key name in `config.json`.
+    #[serde(default)]
+    pub field_aliases: HashMap<String, String>,
+    /// Explicit fallback / override values when `config.json` omits or needs overriding.
+    #[serde(default)]
+    pub vocab_size: Option<usize>,
+    #[serde(default)]
+    pub hidden_size: Option<usize>,
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub moe_intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub shared_expert_intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub num_layers: Option<usize>,
+    #[serde(default)]
+    pub num_attention_heads: Option<usize>,
+    #[serde(default)]
+    pub num_key_value_heads: Option<usize>,
+    #[serde(default)]
+    pub head_dim: Option<usize>,
+    #[serde(default)]
+    pub num_experts: Option<usize>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub norm_topk_prob: Option<bool>,
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
+    #[serde(default)]
+    pub rms_norm_eps: Option<f32>,
+    #[serde(default)]
+    pub tie_word_embeddings: Option<bool>,
+    #[serde(default)]
+    pub quant_bits: Option<usize>,
+    #[serde(default)]
+    pub quant_group_size: Option<usize>,
+}
+
+/// Custom safetensors tensor-naming specification (compiled into flat strings at load time).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmWeightSpec {
+    #[serde(default)]
+    pub embed_tokens: Option<String>,
+    #[serde(default)]
+    pub final_norm: Option<String>,
+    #[serde(default)]
+    pub lm_head: Option<String>,
+    /// Prefix before `.{layer_idx}` (default: `"model.layers"`).
+    #[serde(default)]
+    pub layers_prefix: Option<String>,
+    /// Relative tensor name under `{layers_prefix}.{l}.` (default: `"input_layernorm.weight"`).
+    #[serde(default)]
+    pub input_layernorm: Option<String>,
+    /// Relative tensor name under `{layers_prefix}.{l}.` (default: `"post_attention_layernorm.weight"`).
+    #[serde(default)]
+    pub post_attention_layernorm: Option<String>,
+    /// Attention submodule prefix (default: `"self_attn"`).
+    #[serde(default)]
+    pub attn_prefix: Option<String>,
+    #[serde(default)]
+    pub q_proj: Option<String>,
+    #[serde(default)]
+    pub k_proj: Option<String>,
+    #[serde(default)]
+    pub v_proj: Option<String>,
+    #[serde(default)]
+    pub o_proj: Option<String>,
+    #[serde(default)]
+    pub q_norm: Option<String>,
+    #[serde(default)]
+    pub k_norm: Option<String>,
+    /// MLP / MoE submodule prefix (default: `"mlp"`, or auto-detect `"block_sparse_mlp"` for MoE).
+    #[serde(default)]
+    pub mlp_prefix: Option<String>,
+    #[serde(default)]
+    pub gate_proj: Option<String>,
+    #[serde(default)]
+    pub up_proj: Option<String>,
+    #[serde(default)]
+    pub down_proj: Option<String>,
+    /// MoE router tensor stem under `{layers_prefix}.{l}.{mlp_prefix}.` (default: `"gate"`).
+    #[serde(default)]
+    pub router_gate: Option<String>,
+    /// Optional shared expert prefix under `{mlp_prefix}` (default: `"shared_expert"`).
+    #[serde(default)]
+    pub shared_expert_prefix: Option<String>,
+    /// Optional shared expert gate stem under `{mlp_prefix}` (default: `"shared_expert_gate"`).
+    #[serde(default)]
+    pub shared_expert_gate: Option<String>,
+}
+
+/// Precompiled flat tensor naming table for Dense & MoE engines (zero runtime parsing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledWeightNames {
+    pub embed_tokens: String,
+    pub final_norm: String,
+    pub lm_head: String,
+    pub layers_prefix: String,
+    pub input_layernorm: String,
+    pub post_attention_layernorm: String,
+    pub attn_prefix: String,
+    pub q_proj: String,
+    pub k_proj: String,
+    pub v_proj: String,
+    pub o_proj: String,
+    pub q_norm: String,
+    pub k_norm: String,
+    pub mlp_prefix: Option<String>,
+    pub gate_proj: String,
+    pub up_proj: String,
+    pub down_proj: String,
+    pub router_gate: String,
+    pub shared_expert_prefix: String,
+    pub shared_expert_gate: String,
+}
+
+impl Default for CompiledWeightNames {
+    fn default() -> Self {
+        Self {
+            embed_tokens: "model.embed_tokens".to_string(),
+            final_norm: "model.norm.weight".to_string(),
+            lm_head: "lm_head".to_string(),
+            layers_prefix: "model.layers".to_string(),
+            input_layernorm: "input_layernorm.weight".to_string(),
+            post_attention_layernorm: "post_attention_layernorm.weight".to_string(),
+            attn_prefix: "self_attn".to_string(),
+            q_proj: "q_proj".to_string(),
+            k_proj: "k_proj".to_string(),
+            v_proj: "v_proj".to_string(),
+            o_proj: "o_proj".to_string(),
+            q_norm: "q_norm.weight".to_string(),
+            k_norm: "k_norm.weight".to_string(),
+            mlp_prefix: None,
+            gate_proj: "gate_proj".to_string(),
+            up_proj: "up_proj".to_string(),
+            down_proj: "down_proj".to_string(),
+            router_gate: "gate".to_string(),
+            shared_expert_prefix: "shared_expert".to_string(),
+            shared_expert_gate: "shared_expert_gate".to_string(),
+        }
+    }
+}
+
+impl CompiledWeightNames {
+    pub fn from_spec(spec: &LlmWeightSpec) -> Self {
+        let mut out = Self::default();
+        if let Some(v) = spec.embed_tokens.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.embed_tokens = v.to_string();
+        }
+        if let Some(v) = spec.final_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.final_norm = v.to_string();
+        }
+        if let Some(v) = spec.lm_head.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.lm_head = v.to_string();
+        }
+        if let Some(v) = spec.layers_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.layers_prefix = v.to_string();
+        }
+        if let Some(v) = spec.input_layernorm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.input_layernorm = v.to_string();
+        }
+        if let Some(v) = spec.post_attention_layernorm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.post_attention_layernorm = v.to_string();
+        }
+        if let Some(v) = spec.attn_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.attn_prefix = v.to_string();
+        }
+        if let Some(v) = spec.q_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.q_proj = v.to_string();
+        }
+        if let Some(v) = spec.k_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.k_proj = v.to_string();
+        }
+        if let Some(v) = spec.v_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.v_proj = v.to_string();
+        }
+        if let Some(v) = spec.o_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.o_proj = v.to_string();
+        }
+        if let Some(v) = spec.q_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.q_norm = v.to_string();
+        }
+        if let Some(v) = spec.k_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.k_norm = v.to_string();
+        }
+        if let Some(v) = spec.mlp_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.mlp_prefix = Some(v.to_string());
+        }
+        if let Some(v) = spec.gate_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.gate_proj = v.to_string();
+        }
+        if let Some(v) = spec.up_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.up_proj = v.to_string();
+        }
+        if let Some(v) = spec.down_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.down_proj = v.to_string();
+        }
+        if let Some(v) = spec.router_gate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.router_gate = v.to_string();
+        }
+        if let Some(v) = spec.shared_expert_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.shared_expert_prefix = v.to_string();
+        }
+        if let Some(v) = spec.shared_expert_gate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.shared_expert_gate = v.to_string();
+        }
+        out
+    }
+
+    pub fn layer_prefix(&self, layer_idx: usize) -> String {
+        format!("{}.{layer_idx}", self.layers_prefix)
+    }
+
+    pub fn dense_mlp_prefix(&self) -> &str {
+        self.mlp_prefix.as_deref().unwrap_or("mlp")
+    }
+}
+
+/// Per-model load-time optimization profile (honored by Metal 4 & CUDA engines).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmOptProfile {
+    /// Preferred KV cache precision when caller leaves KV mode on auto:
+    /// `"auto"`, `"fp16"`, `"int8"`, or `"q4"`.
+    #[serde(default = "default_kv_mode")]
+    pub kv_mode: String,
+    /// Fuse gate+up MLP weights during arena packing (default: `true`).
+    #[serde(default = "default_true")]
+    pub fuse_gate_up: bool,
+    /// Optional preferred prefill chunk size (`0` = engine default).
+    #[serde(default)]
+    pub prefill_chunk_size: usize,
+    /// Optional preferred speculative / DFlash draft block width (`0` = engine default).
+    #[serde(default)]
+    pub dflash_block: usize,
+    /// Optional explicit override for thinking/reasoning capability in catalog discovery.
+    #[serde(default)]
+    pub thinking_capable: Option<bool>,
+    /// Optional explicit override for vision capability in catalog discovery.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+}
+
+fn default_kv_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for LlmOptProfile {
+    fn default() -> Self {
+        Self {
+            kv_mode: "auto".to_string(),
+            fuse_gate_up: true,
+            prefill_chunk_size: 0,
+            dflash_block: 0,
+            thinking_capable: None,
+            supports_vision: None,
+        }
+    }
+}
+
+// ── Diffusion (Image & Video) Spec Schema ───────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffusionCompanionSpec {
+    /// Target key inside `sd-server` `model.models` object (e.g. `"llm"`, `"vae"`, `"t5xxl"`, `"audio_vae"`).
+    pub slot: String,
+    /// `sd-server` file category (e.g. `"text_encoders"`, `"vae"`, `"clip"`, `"controlnet"`).
+    pub category: String,
+    /// Case-insensitive substrings; first file in `category` matching any needle satisfies this slot.
+    #[serde(default)]
+    pub any_contains: Vec<String>,
+    /// Whether this companion is strictly required before running (default: `true`).
+    #[serde(default = "default_true")]
+    pub required: bool,
+    /// Human-readable hint shown in `missing_components` and error messages when absent.
+    #[serde(default)]
+    pub missing_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffusionDefaults {
+    #[serde(default = "default_img_dim")]
+    pub width: u32,
+    #[serde(default = "default_img_dim")]
+    pub height: u32,
+    #[serde(default = "default_steps")]
+    pub steps: u32,
+    #[serde(default = "default_cfg")]
+    pub cfg_scale: f32,
+    #[serde(default = "default_sampler")]
+    pub sampler: String,
+    #[serde(default = "default_cache_mode")]
+    pub cache_mode: String,
+    /// Video defaults (ignored for `media_kind = "image"`).
+    #[serde(default = "default_video_frames")]
+    pub frames: u32,
+    #[serde(default = "default_video_fps")]
+    pub fps: u32,
+    #[serde(default)]
+    pub speed_hint: String,
+}
+
+fn default_img_dim() -> u32 {
+    1024
+}
+fn default_steps() -> u32 {
+    20
+}
+fn default_cfg() -> f32 {
+    3.5
+}
+fn default_sampler() -> String {
+    "euler".to_string()
+}
+fn default_cache_mode() -> String {
+    "disabled".to_string()
+}
+fn default_video_frames() -> u32 {
+    33
+}
+fn default_video_fps() -> u32 {
+    16
+}
+
+impl Default for DiffusionDefaults {
+    fn default() -> Self {
+        Self {
+            width: default_img_dim(),
+            height: default_img_dim(),
+            steps: default_steps(),
+            cfg_scale: default_cfg(),
+            sampler: default_sampler(),
+            cache_mode: default_cache_mode(),
+            frames: default_video_frames(),
+            fps: default_video_fps(),
+            speed_hint: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffusionSpec {
+    /// `"image"` or `"video"`.
+    pub media_kind: String,
+    /// Canonical architecture identifier (e.g. `"kera2"`, `"hidream"`, `"chroma"`, `"wan22"`).
+    pub architecture: String,
+    /// Match files whose probed safetensors architecture equals any of these tags (case-insensitive).
+    #[serde(default)]
+    pub match_arch: Vec<String>,
+    /// Require ALL of these case-insensitive substrings in the filename stem (empty = match any stem).
+    #[serde(default)]
+    pub match_filename_all: Vec<String>,
+    /// Match if ANY of these case-insensitive substrings appear in the filename stem (empty = no restriction).
+    #[serde(default)]
+    pub match_filename_any: Vec<String>,
+    /// Optional safetensors header key prefixes to fingerprint brand-new architectures declaratively.
+    #[serde(default)]
+    pub match_tensor_prefixes: Vec<String>,
+    /// Real `sd-server` recipe name (e.g. `"krea2-turbo"`, `"krea2-raw"`, `"flux3-klein"`, `"wan21-i2v"`).
+    pub sd_recipe: String,
+    /// Required `sd-server` category (`"diffusion_models"` or `"checkpoints"`).
+    #[serde(default = "default_diffusion_category")]
+    pub required_category: String,
+    /// Slot key in `sd-server` `model.models` for the primary weight file (`"diffusion_model"` or `"model"`).
+    #[serde(default)]
+    pub primary_slot: String,
+    /// Required or optional companion files (text encoders, VAEs, audio VAEs, etc.).
+    #[serde(default)]
+    pub companions: Vec<DiffusionCompanionSpec>,
+    /// Default inference & optimization parameters (dimensions, steps, CFG, sampler, cache_mode).
+    #[serde(default)]
+    pub defaults: DiffusionDefaults,
+    /// Optional higher priority wins when multiple specs match the same file (user specs always beat built-ins).
+    #[serde(default)]
+    pub priority: i32,
+}
+
+fn default_diffusion_category() -> String {
+    "diffusion_models".to_string()
+}
+
+impl DiffusionSpec {
+    pub fn effective_primary_slot(&self) -> &str {
+        let trimmed = self.primary_slot.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else if self.required_category == "checkpoints" {
+            "model"
+        } else {
+            "diffusion_model"
+        }
+    }
+}
+
+// ── Fail-Closed Validation ──────────────────────────────────────────────────
+
+pub const VALID_LLM_FAMILIES: &[&str] = &[
+    "dense",
+    "standard_moe",
+    "hybrid_moe",
+    "qwen4_moe",
+    "nemochonk",
+    "nemotron_h",
+];
+
+pub const VALID_COMPANION_CATEGORIES: &[&str] = &[
+    "text_encoders",
+    "vae",
+    "clip",
+    "controlnet",
+    "diffusion_models",
+    "checkpoints",
+    "loras",
+];
+
+impl ModelSpec {
+    /// Strict fail-closed validation. Invalid specs are rejected before lowering or registry insertion.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != MODEL_SPEC_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schema_version {} (expected {})",
+                self.schema_version, MODEL_SPEC_SCHEMA_VERSION
+            ));
+        }
+        let name = self.name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err(format!(
+                "invalid spec name `{}` (must be non-empty ASCII alphanumeric, '-', '_', or '.')",
+                self.name
+            ));
+        }
+
+        match self.kind {
+            ModelSpecKind::Llm => {
+                if self.diffusion.is_some() {
+                    return Err(format!(
+                        "spec `{name}` has kind=\"llm\" and must not define a [diffusion] section"
+                    ));
+                }
+                let Some(llm) = &self.llm else {
+                    return Err(format!("spec `{name}` has kind=\"llm\" but is missing [llm]"));
+                };
+                validate_llm_spec(name, llm)
+            }
+            ModelSpecKind::Diffusion => {
+                if self.llm.is_some() {
+                    return Err(format!(
+                        "spec `{name}` has kind=\"diffusion\" and must not define an [llm] section"
+                    ));
+                }
+                let Some(diff) = &self.diffusion else {
+                    return Err(format!(
+                        "spec `{name}` has kind=\"diffusion\" but is missing [diffusion]"
+                    ));
+                };
+                validate_diffusion_spec(name, diff)
+            }
+        }
+    }
+}
+
+fn validate_llm_spec(name: &str, llm: &LlmSpec) -> Result<(), String> {
+    let fam = llm.family.trim().to_ascii_lowercase();
+    if !VALID_LLM_FAMILIES.contains(&fam.as_str()) {
+        return Err(format!(
+            "spec `{name}`: unsupported llm.family `{}` (expected one of: {})",
+            llm.family,
+            VALID_LLM_FAMILIES.join(", ")
+        ));
+    }
+    if llm.match_model_types.is_empty()
+        || llm.match_model_types.iter().any(|s| s.trim().is_empty())
+    {
+        return Err(format!(
+            "spec `{name}`: llm.match_model_types must contain at least one non-empty model_type"
+        ));
+    }
+    if let Some(bits) = llm.dims.quant_bits {
+        if !matches!(bits, 3 | 4 | 8) {
+            return Err(format!(
+                "spec `{name}`: llm.dims.quant_bits={bits} is invalid (expected 3, 4, or 8)"
+            ));
+        }
+    }
+    if let Some(gs) = llm.dims.quant_group_size {
+        if !matches!(gs, 32 | 64 | 128) {
+            return Err(format!(
+                "spec `{name}`: llm.dims.quant_group_size={gs} is invalid (expected 32, 64, or 128)"
+            ));
+        }
+    }
+    if let Some(prf) = llm.dims.partial_rotary_factor {
+        if !prf.is_finite() || prf <= 0.0 || prf > 1.0 {
+            return Err(format!(
+                "spec `{name}`: llm.dims.partial_rotary_factor={prf} must be in (0.0, 1.0]"
+            ));
+        }
+    }
+    if let Some(eps) = llm.dims.rms_norm_eps {
+        if !eps.is_finite() || eps <= 0.0 || eps > 0.1 {
+            return Err(format!(
+                "spec `{name}`: llm.dims.rms_norm_eps={eps} must be in (0.0, 0.1]"
+            ));
+        }
+    }
+    if let (Some(ne), Some(tk)) = (llm.dims.num_experts, llm.dims.top_k) {
+        if ne == 0 || tk == 0 || tk > ne {
+            return Err(format!(
+                "spec `{name}`: invalid MoE routing dims (num_experts={ne}, top_k={tk})"
+            ));
+        }
+    }
+    let kv = llm.opt.kv_mode.trim().to_ascii_lowercase();
+    if !matches!(kv.as_str(), "auto" | "fp16" | "int8" | "q4") {
+        return Err(format!(
+            "spec `{name}`: llm.opt.kv_mode `{}` invalid (expected auto, fp16, int8, or q4)",
+            llm.opt.kv_mode
+        ));
+    }
+    if llm.opt.prefill_chunk_size > 16_384 {
+        return Err(format!(
+            "spec `{name}`: llm.opt.prefill_chunk_size={} exceeds 16384",
+            llm.opt.prefill_chunk_size
+        ));
+    }
+    if llm.opt.dflash_block > 32 {
+        return Err(format!(
+            "spec `{name}`: llm.opt.dflash_block={} exceeds 32",
+            llm.opt.dflash_block
+        ));
+    }
+    Ok(())
+}
+
+fn validate_diffusion_spec(name: &str, diff: &DiffusionSpec) -> Result<(), String> {
+    let mk = diff.media_kind.trim().to_ascii_lowercase();
+    if mk != "image" && mk != "video" {
+        return Err(format!(
+            "spec `{name}`: diffusion.media_kind `{}` invalid (expected \"image\" or \"video\")",
+            diff.media_kind
+        ));
+    }
+    if diff.architecture.trim().is_empty() {
+        return Err(format!("spec `{name}`: diffusion.architecture must be non-empty"));
+    }
+    if diff.match_arch.is_empty()
+        && diff.match_filename_all.is_empty()
+        && diff.match_filename_any.is_empty()
+        && diff.match_tensor_prefixes.is_empty()
+    {
+        return Err(format!(
+            "spec `{name}`: diffusion spec must specify at least one matcher (match_arch, match_filename_all, match_filename_any, or match_tensor_prefixes)"
+        ));
+    }
+    if diff.sd_recipe.trim().is_empty() {
+        return Err(format!("spec `{name}`: diffusion.sd_recipe must be non-empty"));
+    }
+    if diff.required_category != "diffusion_models" && diff.required_category != "checkpoints" {
+        return Err(format!(
+            "spec `{name}`: diffusion.required_category `{}` invalid (expected \"diffusion_models\" or \"checkpoints\")",
+            diff.required_category
+        ));
+    }
+    if diff.defaults.width == 0 || diff.defaults.width % 8 != 0 || diff.defaults.width > 8192 {
+        return Err(format!(
+            "spec `{name}`: diffusion.defaults.width={} must be a positive multiple of 8 <= 8192",
+            diff.defaults.width
+        ));
+    }
+    if diff.defaults.height == 0 || diff.defaults.height % 8 != 0 || diff.defaults.height > 8192 {
+        return Err(format!(
+            "spec `{name}`: diffusion.defaults.height={} must be a positive multiple of 8 <= 8192",
+            diff.defaults.height
+        ));
+    }
+    if diff.defaults.steps == 0 || diff.defaults.steps > 200 {
+        return Err(format!(
+            "spec `{name}`: diffusion.defaults.steps={} must be in 1..=200",
+            diff.defaults.steps
+        ));
+    }
+    if !diff.defaults.cfg_scale.is_finite()
+        || diff.defaults.cfg_scale < 0.0
+        || diff.defaults.cfg_scale > 30.0
+    {
+        return Err(format!(
+            "spec `{name}`: diffusion.defaults.cfg_scale={} must be in 0.0..=30.0",
+            diff.defaults.cfg_scale
+        ));
+    }
+    for (idx, comp) in diff.companions.iter().enumerate() {
+        if comp.slot.trim().is_empty() {
+            return Err(format!(
+                "spec `{name}`: diffusion.companions[{idx}].slot must be non-empty"
+            ));
+        }
+        if !VALID_COMPANION_CATEGORIES.contains(&comp.category.as_str()) {
+            return Err(format!(
+                "spec `{name}`: diffusion.companions[{idx}].category `{}` invalid (expected one of: {})",
+                comp.category,
+                VALID_COMPANION_CATEGORIES.join(", ")
+            ));
+        }
+        if comp.any_contains.is_empty()
+            || comp.any_contains.iter().any(|s| s.trim().is_empty())
+        {
+            return Err(format!(
+                "spec `{name}`: diffusion.companions[{idx}].any_contains must contain at least one non-empty substring"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ── File Parsing & Directory Loader ─────────────────────────────────────────
+
+/// Parse a single `.toml` or `.json` ModelSpec file and validate it fail-closed.
+pub fn parse_spec_str(text: &str, path_hint: &Path) -> Result<ModelSpec, String> {
+    let ext = path_hint
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut spec: ModelSpec = if ext == "json" || text.trim_start().starts_with('{') {
+        serde_json::from_str(text)
+            .map_err(|e| format!("Invalid JSON ModelSpec `{}`: {e}", path_hint.display()))?
+    } else {
+        toml::from_str(text)
+            .map_err(|e| format!("Invalid TOML ModelSpec `{}`: {e}", path_hint.display()))?
+    };
+    spec.source = SpecSource::User;
+    spec.source_path = Some(path_hint.display().to_string());
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// Read and validate a single spec file from disk.
+pub fn load_spec_file(path: &Path) -> Result<ModelSpec, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read ModelSpec `{}`: {e}", path.display()))?;
+    parse_spec_str(&text, path)
+}
+
+/// Default directories searched for user ModelSpecs.
+/// When `SINTER_MODELS_DIR` is set and non-empty, ONLY those colon-separated directories are scanned.
+pub fn default_user_spec_dirs() -> Vec<PathBuf> {
+    if let Ok(explicit) = std::env::var("SINTER_MODELS_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+    }
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join(".config/sinter/models"));
+        }
+    }
+    dirs.push(PathBuf::from("/Volumes/Vault/models/sinter-models"));
+    dirs
+}
+
+/// Load all valid user specs from the provided directories in deterministic lexicographical order.
+/// Invalid files emit a clear stderr warning and are skipped (fail-closed per file, never poison valid specs).
+pub fn load_user_specs_from_dirs(dirs: &[PathBuf]) -> Vec<ModelSpec> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.is_file()
+                    && matches!(
+                        p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                        Some("toml") | Some("json")
+                    )
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            match load_spec_file(&f) {
+                Ok(spec) => out.push(spec),
+                Err(err) => {
+                    eprintln!("[sinter/model_spec] Skipping invalid user spec {}: {err}", f.display());
+                }
+            }
+        }
+    }
+    out
+}
+
+// ── Built-in Reference Specs ────────────────────────────────────────────────
+
+/// Built-in declarative specs shipped with Sinter (users can override any by matching `name`
+/// or add entirely new models in `~/.config/sinter/models/`).
+pub fn builtin_specs() -> Vec<ModelSpec> {
+    vec![
+        ModelSpec {
+            schema_version: MODEL_SPEC_SCHEMA_VERSION,
+            name: "krea2-turbo".to_string(),
+            kind: ModelSpecKind::Diffusion,
+            description: "Krea 2 Turbo / INT8 ConvRot fast 8-step image generation".to_string(),
+            llm: None,
+            diffusion: Some(DiffusionSpec {
+                media_kind: "image".to_string(),
+                architecture: "kera2".to_string(),
+                match_arch: vec!["kera2".to_string(), "krea2".to_string()],
+                match_filename_all: vec![],
+                match_filename_any: vec!["turbo".to_string(), "convrot".to_string()],
+                match_tensor_prefixes: vec![],
+                sd_recipe: "krea2-turbo".to_string(),
+                required_category: "diffusion_models".to_string(),
+                primary_slot: "diffusion_model".to_string(),
+                companions: vec![
+                    DiffusionCompanionSpec {
+                        slot: "llm".to_string(),
+                        category: "text_encoders".to_string(),
+                        any_contains: vec![
+                            "qwen3vl-4b".to_string(),
+                            "qwen3-vl-4b".to_string(),
+                            "qwen3_vl_4b".to_string(),
+                        ],
+                        required: true,
+                        missing_hint: "Qwen3-VL 4B text encoder in text_encoders/".to_string(),
+                    },
+                    DiffusionCompanionSpec {
+                        slot: "vae".to_string(),
+                        category: "vae".to_string(),
+                        any_contains: vec!["wan".to_string()],
+                        required: true,
+                        missing_hint: "Wan 2.1 VAE (wan_2.1_vae.safetensors) in vae/".to_string(),
+                    },
+                ],
+                defaults: DiffusionDefaults {
+                    width: 1024,
+                    height: 1024,
+                    steps: 8,
+                    cfg_scale: 1.0,
+                    sampler: "euler".to_string(),
+                    cache_mode: "disabled".to_string(),
+                    frames: 1,
+                    fps: 1,
+                    speed_hint: "~15-25s".to_string(),
+                },
+                priority: 10,
+            }),
+            source: SpecSource::Builtin,
+            source_path: None,
+        },
+        ModelSpec {
+            schema_version: MODEL_SPEC_SCHEMA_VERSION,
+            name: "krea2-raw".to_string(),
+            kind: ModelSpecKind::Diffusion,
+            description: "Krea 2 base 20-step image generation".to_string(),
+            llm: None,
+            diffusion: Some(DiffusionSpec {
+                media_kind: "image".to_string(),
+                architecture: "kera2".to_string(),
+                match_arch: vec!["kera2".to_string(), "krea2".to_string()],
+                match_filename_all: vec![],
+                match_filename_any: vec![],
+                match_tensor_prefixes: vec![],
+                sd_recipe: "krea2-raw".to_string(),
+                required_category: "diffusion_models".to_string(),
+                primary_slot: "diffusion_model".to_string(),
+                companions: vec![
+                    DiffusionCompanionSpec {
+                        slot: "llm".to_string(),
+                        category: "text_encoders".to_string(),
+                        any_contains: vec![
+                            "qwen3vl-4b".to_string(),
+                            "qwen3-vl-4b".to_string(),
+                            "qwen3_vl_4b".to_string(),
+                        ],
+                        required: true,
+                        missing_hint: "Qwen3-VL 4B text encoder in text_encoders/".to_string(),
+                    },
+                    DiffusionCompanionSpec {
+                        slot: "vae".to_string(),
+                        category: "vae".to_string(),
+                        any_contains: vec!["wan".to_string()],
+                        required: true,
+                        missing_hint: "Wan 2.1 VAE (wan_2.1_vae.safetensors) in vae/".to_string(),
+                    },
+                ],
+                defaults: DiffusionDefaults {
+                    width: 1024,
+                    height: 1024,
+                    steps: 20,
+                    cfg_scale: 3.5,
+                    sampler: "euler".to_string(),
+                    cache_mode: "disabled".to_string(),
+                    frames: 1,
+                    fps: 1,
+                    speed_hint: "~25-45s".to_string(),
+                },
+                priority: 5,
+            }),
+            source: SpecSource::Builtin,
+            source_path: None,
+        },
+    ]
+}
+
+/// Merge built-in specs with user specs (user specs always take precedence over built-ins
+/// with the same case-insensitive `name`, and user specs are searched first during matching).
+pub fn merge_specs(builtins: Vec<ModelSpec>, users: Vec<ModelSpec>) -> Vec<ModelSpec> {
+    let mut merged: Vec<ModelSpec> = builtins;
+    for user in users {
+        let key = user.name.to_ascii_lowercase();
+        if let Some(pos) = merged
+            .iter()
+            .position(|existing| existing.name.to_ascii_lowercase() == key)
+        {
+            merged[pos] = user;
+        } else {
+            merged.push(user);
+        }
+    }
+    merged
+}
+
+/// Load the active merged registry (built-ins + user specs from `default_user_spec_dirs()`).
+pub fn load_all_specs() -> Vec<ModelSpec> {
+    let dirs = default_user_spec_dirs();
+    let users = load_user_specs_from_dirs(&dirs);
+    merge_specs(builtin_specs(), users)
+}
+
+/// Load ONLY user specs from `default_user_spec_dirs()` (fast path for overrides).
+pub fn load_user_specs() -> Vec<ModelSpec> {
+    let dirs = default_user_spec_dirs();
+    load_user_specs_from_dirs(&dirs)
+}
+
+// ── LLM Resolution & Load-Time Compilation ──────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLlmSpec {
+    pub spec_name: String,
+    pub family: String,
+    pub backends: BackendSupport,
+    pub supports_vision: bool,
+    pub dims: LlmDimOverrides,
+    pub weight_names: CompiledWeightNames,
+    pub opt: LlmOptProfile,
+    #[allow(dead_code)]
+    pub source: SpecSource,
+}
+
+/// Resolve backend support for a Sinter LLM family name from the canonical table.
+pub fn family_backend_support(family: &str) -> Option<&'static ArchitectureCapability> {
+    let fam = family.trim().to_ascii_lowercase();
+    SUPPORTED_ARCHITECTURES.iter().find(|cap| cap.family == fam)
+}
+
+/// Find the highest-precedence user/merged LLM spec matching a Hugging Face `model_type`.
+pub fn resolve_llm_spec_for_model_type(
+    specs: &[ModelSpec],
+    model_type: &str,
+) -> Option<ResolvedLlmSpec> {
+    let mt = model_type.trim().to_ascii_lowercase();
+    if mt.is_empty() {
+        return None;
+    }
+    // Search user specs first (in reverse order so later files override earlier ones), then built-ins.
+    let find_in = |source: SpecSource| {
+        specs.iter().rev().find_map(|spec| {
+            if spec.source != source || spec.kind != ModelSpecKind::Llm {
+                return None;
+            }
+            let llm = spec.llm.as_ref()?;
+            let matched = llm
+                .match_model_types
+                .iter()
+                .any(|cand| cand.trim().eq_ignore_ascii_case(&mt));
+            if !matched {
+                return None;
+            }
+            let fam_cap = family_backend_support(&llm.family)?;
+            Some(ResolvedLlmSpec {
+                spec_name: spec.name.clone(),
+                family: fam_cap.family.to_string(),
+                backends: fam_cap.backends,
+                supports_vision: llm.opt.supports_vision.unwrap_or(fam_cap.supports_vision),
+                dims: llm.dims.clone(),
+                weight_names: CompiledWeightNames::from_spec(&llm.weights),
+                opt: llm.opt.clone(),
+                source: spec.source,
+            })
+        })
+    };
+    find_in(SpecSource::User).or_else(|| find_in(SpecSource::Builtin))
+}
+
+/// Convenience helper loading user specs from disk and matching `model_type`.
+pub fn lookup_user_llm_spec(model_type: &str) -> Option<ResolvedLlmSpec> {
+    let users = load_user_specs();
+    if users.is_empty() {
+        return None;
+    }
+    resolve_llm_spec_for_model_type(&users, model_type)
+}
+
+/// Helper to read a `usize` field from `config.json` honoring `LlmDimOverrides` explicit values
+/// and custom `field_aliases`.
+pub fn resolve_dim_usize(
+    tc: &Value,
+    canonical_key: &str,
+    explicit_override: Option<usize>,
+    aliases: &HashMap<String, String>,
+    default: Option<usize>,
+) -> Result<usize, String> {
+    if let Some(v) = explicit_override {
+        return Ok(v);
+    }
+    if let Some(alias) = aliases.get(canonical_key) {
+        if let Some(v) = tc.get(alias.as_str()).and_then(|v| v.as_u64()) {
+            return Ok(v as usize);
+        }
+    }
+    if let Some(v) = tc.get(canonical_key).and_then(|v| v.as_u64()) {
+        return Ok(v as usize);
+    }
+    default.ok_or_else(|| format!("Missing `{canonical_key}` in config.json"))
+}
+
+// ── Diffusion Resolution & Companion Lowering ───────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDiffusionPlan {
+    pub spec_name: String,
+    #[allow(dead_code)]
+    pub source: SpecSource,
+    pub media_kind: String,
+    pub architecture: String,
+    pub sd_recipe: String,
+    pub model_block: Value,
+    pub defaults: DiffusionDefaults,
+    pub runnable: bool,
+    pub missing_components: Vec<String>,
+}
+
+fn find_file_in_category(files_val: &Value, category: &str, needles: &[String]) -> Option<String> {
+    let arr = files_val.get("files")?.as_array()?;
+    for needle in needles {
+        let lower = needle.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if let Some(found) = arr.iter().find_map(|entry| {
+            let cat = entry.get("category").and_then(Value::as_str)?;
+            let id = entry.get("id").and_then(Value::as_str)?;
+            if cat == category && id.to_ascii_lowercase().contains(&lower) {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        }) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn diffusion_spec_matches(
+    diff: &DiffusionSpec,
+    probed_arch: &str,
+    stem_lower: &str,
+    tensor_keys: &[String],
+) -> bool {
+    let arch_lower = probed_arch.trim().to_ascii_lowercase();
+    if !diff.match_arch.is_empty()
+        && !diff
+            .match_arch
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(&arch_lower))
+    {
+        // Still allow tensor-prefix fingerprinting when probed_arch is unknown.
+        if diff.match_tensor_prefixes.is_empty()
+            || !diff.match_tensor_prefixes.iter().any(|pfx| {
+                let lp = pfx.to_ascii_lowercase();
+                tensor_keys.iter().any(|k| k.to_ascii_lowercase().starts_with(&lp))
+            })
+        {
+            return false;
+        }
+    }
+    if !diff.match_filename_all.is_empty()
+        && !diff
+            .match_filename_all
+            .iter()
+            .all(|sub| stem_lower.contains(&sub.trim().to_ascii_lowercase()))
+    {
+        return false;
+    }
+    if !diff.match_filename_any.is_empty()
+        && !diff
+            .match_filename_any
+            .iter()
+            .any(|sub| stem_lower.contains(&sub.trim().to_ascii_lowercase()))
+    {
+        return false;
+    }
+    if diff.match_arch.is_empty() && !diff.match_tensor_prefixes.is_empty() {
+        let any_pfx = diff.match_tensor_prefixes.iter().any(|pfx| {
+            let lp = pfx.to_ascii_lowercase();
+            tensor_keys.iter().any(|k| k.to_ascii_lowercase().starts_with(&lp))
+        });
+        if !any_pfx {
+            return false;
+        }
+    }
+    true
+}
+
+/// Match a diffusion model file against loaded `ModelSpec`s (user specs always beat built-ins;
+/// within the same source tier, higher `priority` wins, then later file order).
+pub fn resolve_diffusion_spec_for_file(
+    specs: &[ModelSpec],
+    media_kind_filter: Option<&str>,
+    file_id: &str,
+    file_name: &str,
+    file_category: &str,
+    probed_arch: &str,
+    tensor_keys: &[String],
+    files_val: Option<&Value>,
+) -> Option<ResolvedDiffusionPlan> {
+    let stem = file_name
+        .trim_end_matches(".safetensors")
+        .trim_end_matches(".gguf")
+        .trim_end_matches(".ckpt");
+    let stem_lower = stem.to_ascii_lowercase();
+
+    let mut candidates: Vec<(u8, i32, usize, &ModelSpec, &DiffusionSpec)> = Vec::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        if spec.kind != ModelSpecKind::Diffusion {
+            continue;
+        }
+        let Some(diff) = spec.diffusion.as_ref() else {
+            continue;
+        };
+        if let Some(mk) = media_kind_filter {
+            if !diff.media_kind.eq_ignore_ascii_case(mk) {
+                continue;
+            }
+        }
+        if diffusion_spec_matches(diff, probed_arch, &stem_lower, tensor_keys) {
+            let tier = if spec.source == SpecSource::User { 1 } else { 0 };
+            candidates.push((tier, diff.priority, idx, spec, diff));
+        }
+    }
+    candidates.sort_by_key(|(tier, prio, idx, _, _)| (*tier, *prio, *idx));
+    let (_, _, _, spec, diff) = candidates.pop()?;
+
+    let mut missing = Vec::new();
+    if file_category != diff.required_category {
+        missing.push(format!("move `{file_name}` into `{}/`", diff.required_category));
+    }
+
+    let mut models_obj = serde_json::Map::new();
+    models_obj.insert(
+        diff.effective_primary_slot().to_string(),
+        Value::String(file_id.to_string()),
+    );
+
+    for comp in &diff.companions {
+        let found = files_val.and_then(|fv| find_file_in_category(fv, &comp.category, &comp.any_contains));
+        if let Some(cid) = found {
+            models_obj.insert(comp.slot.clone(), Value::String(cid));
+        } else if comp.required {
+            let hint = if comp.missing_hint.trim().is_empty() {
+                format!("{} ({}) in `{}/`", comp.slot, comp.any_contains.join(" | "), comp.category)
+            } else {
+                comp.missing_hint.clone()
+            };
+            missing.push(hint);
+        }
+    }
+
+    let runnable = missing.is_empty();
+    let model_block = json!({
+        "recipe": diff.sd_recipe,
+        "models": Value::Object(models_obj),
+    });
+
+    Some(ResolvedDiffusionPlan {
+        spec_name: spec.name.clone(),
+        source: spec.source,
+        media_kind: diff.media_kind.to_ascii_lowercase(),
+        architecture: diff.architecture.clone(),
+        sd_recipe: diff.sd_recipe.clone(),
+        model_block,
+        defaults: diff.defaults.clone(),
+        runnable,
+        missing_components: missing,
+    })
+}
+
+// ── Catalog Serialization & CLI Helpers ─────────────────────────────────────
+
+pub fn specs_catalog_json() -> Value {
+    let specs = load_all_specs();
+    let entries: Vec<Value> = specs
+        .iter()
+        .map(|s| {
+            let mut obj = json!({
+                "name": s.name,
+                "kind": s.kind.as_str(),
+                "source": s.source.as_str(),
+                "description": s.description,
+                "schema_version": s.schema_version,
+            });
+            if let Some(p) = &s.source_path {
+                obj["source_path"] = Value::String(p.clone());
+            }
+            if let Some(llm) = &s.llm {
+                obj["family"] = Value::String(llm.family.clone());
+                obj["match_model_types"] = json!(llm.match_model_types);
+                obj["kv_mode"] = Value::String(llm.opt.kv_mode.clone());
+            }
+            if let Some(diff) = &s.diffusion {
+                obj["media_kind"] = Value::String(diff.media_kind.clone());
+                obj["architecture"] = Value::String(diff.architecture.clone());
+                obj["sd_recipe"] = Value::String(diff.sd_recipe.clone());
+                obj["match_arch"] = json!(diff.match_arch);
+            }
+            obj
+        })
+        .collect();
+    Value::Array(entries)
+}
+
+pub fn starter_template(kind: &str) -> Result<&'static str, String> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "llm-dense" | "dense" => Ok(r#"# Sinter Declarative ModelSpec — Custom Dense GQA Transformer
+# Drop into ~/.config/sinter/models/<name>.toml (no Rust rebuild needed)
+schema_version = 1
+name = "my-custom-dense"
+kind = "llm"
+description = "Custom Dense GQA Transformer compiled onto Sinter's Metal 4 + CUDA megakernel"
+
+[llm]
+family = "dense"
+match_model_types = ["my_custom_dense"]
+
+[llm.dims]
+# Remap non-standard config.json field names if needed:
+# field_aliases = { num_layers = "n_layer", hidden_size = "d_model" }
+rms_norm_eps = 1e-6
+
+[llm.weights]
+# Customize only if tensor names differ from standard Hugging Face Llama/Qwen layout:
+layers_prefix = "model.layers"
+attn_prefix = "self_attn"
+mlp_prefix = "mlp"
+
+[llm.opt]
+kv_mode = "int8"        # auto | fp16 | int8 | q4
+fuse_gate_up = true
+prefill_chunk_size = 512
+"#),
+        "llm-moe" | "moe" | "standard_moe" => Ok(r#"# Sinter Declarative ModelSpec — Custom Sparse MoE Transformer
+# Drop into ~/.config/sinter/models/<name>.toml (no Rust rebuild needed)
+schema_version = 1
+name = "my-custom-moe"
+kind = "llm"
+description = "Custom Sparse MoE Transformer compiled onto Sinter's fused MoE engine"
+
+[llm]
+family = "standard_moe"
+match_model_types = ["my_custom_moe"]
+
+[llm.dims]
+# field_aliases = { num_experts = "n_routed_experts", top_k = "num_experts_per_tok" }
+norm_topk_prob = true
+
+[llm.weights]
+layers_prefix = "model.layers"
+mlp_prefix = "mlp"
+router_gate = "gate"
+shared_expert_prefix = "shared_expert"
+
+[llm.opt]
+kv_mode = "int8"
+fuse_gate_up = true
+"#),
+        "diffusion" | "image" | "video" => Ok(r#"# Sinter Declarative ModelSpec — Custom Image / Video Diffusion Model
+# Drop into ~/.config/sinter/models/<name>.toml (no Rust rebuild needed)
+schema_version = 1
+name = "my-custom-diffusion"
+kind = "diffusion"
+description = "Custom diffusion model routed cleanly to sd-server with companion checks"
+
+[diffusion]
+media_kind = "image"               # image | video
+architecture = "my_arch"
+match_arch = ["my_arch"]
+match_filename_any = ["my-model"]
+# Optional safetensors header key prefixes for brand-new architectures:
+# match_tensor_prefixes = ["my_dit.blocks.0."]
+sd_recipe = "krea2-turbo"
+required_category = "diffusion_models"
+primary_slot = "diffusion_model"
+priority = 20
+
+[[diffusion.companions]]
+slot = "llm"
+category = "text_encoders"
+any_contains = ["qwen3vl-4b", "qwen3-vl-4b"]
+required = true
+missing_hint = "Qwen3-VL 4B text encoder in text_encoders/"
+
+[[diffusion.companions]]
+slot = "vae"
+category = "vae"
+any_contains = ["wan"]
+required = true
+missing_hint = "Wan 2.1 VAE (wan_2.1_vae.safetensors) in vae/"
+
+[diffusion.defaults]
+width = 1024
+height = 1024
+steps = 8
+cfg_scale = 1.0
+sampler = "euler"
+cache_mode = "disabled"
+speed_hint = "~15-25s"
+"#),
+        other => Err(format!(
+            "Unknown template `{other}` (expected: llm-dense, llm-moe, or diffusion)"
+        )),
+    }
+}
+
+/// CLI entrypoint for `sinter specs <list|validate|init> ...`.
+pub fn run_specs_cli(args: &[String]) -> Result<(), String> {
+    let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
+    match sub {
+        "list" => {
+            let as_json = args.iter().any(|a| a == "--json");
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&specs_catalog_json())
+                        .map_err(|e| format!("JSON encode error: {e}"))?
+                );
+                return Ok(());
+            }
+            let specs = load_all_specs();
+            println!("Loaded {} Sinter ModelSpec(s):", specs.len());
+            for s in &specs {
+                let detail = match s.kind {
+                    ModelSpecKind::Llm => {
+                        let llm = s.llm.as_ref().unwrap();
+                        format!(
+                            "llm/{} types=[{}] kv={}",
+                            llm.family,
+                            llm.match_model_types.join(","),
+                            llm.opt.kv_mode
+                        )
+                    }
+                    ModelSpecKind::Diffusion => {
+                        let d = s.diffusion.as_ref().unwrap();
+                        format!(
+                            "diffusion/{} arch={} recipe={} {}x{} {}steps",
+                            d.media_kind,
+                            d.architecture,
+                            d.sd_recipe,
+                            d.defaults.width,
+                            d.defaults.height,
+                            d.defaults.steps
+                        )
+                    }
+                };
+                let src = s
+                    .source_path
+                    .as_deref()
+                    .unwrap_or(s.source.as_str());
+                println!("  - {:<24} {:<54} [{}]", s.name, detail, src);
+            }
+            Ok(())
+        }
+        "validate" => {
+            let target = args.get(3).ok_or_else(|| {
+                "Usage: sinter specs validate <file-or-dir>".to_string()
+            })?;
+            let path = Path::new(target);
+            let files: Vec<PathBuf> = if path.is_dir() {
+                let rd = std::fs::read_dir(path)
+                    .map_err(|e| format!("Failed reading directory `{}`: {e}", path.display()))?;
+                let mut list: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|de| de.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && matches!(
+                                p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                                Some("toml") | Some("json")
+                            )
+                    })
+                    .collect();
+                list.sort();
+                list
+            } else {
+                vec![path.to_path_buf()]
+            };
+            if files.is_empty() {
+                return Err(format!("No .toml or .json ModelSpec files found at `{}`", path.display()));
+            }
+            for f in &files {
+                let spec = load_spec_file(f)?;
+                println!("OK  {} ({}, kind={})", f.display(), spec.name, spec.kind.as_str());
+            }
+            Ok(())
+        }
+        "init" => {
+            let kind = args.get(3).map(|s| s.as_str()).unwrap_or("llm-dense");
+            let tpl = starter_template(kind)?;
+            if let Some(out_path) = args.get(4) {
+                let p = Path::new(out_path);
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+                    }
+                }
+                std::fs::write(p, tpl)
+                    .map_err(|e| format!("Failed writing {}: {e}", p.display()))?;
+                println!("Wrote starter `{kind}` ModelSpec to {}", p.display());
+            } else {
+                print!("{tpl}");
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "Unknown `sinter specs` subcommand `{other}` (expected: list, validate, init)"
+        )),
+    }
+}
+
+// ── Unit & Formal Witness Tests ─────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_toml_llm_dense_and_moe_specs() {
+        let dense_toml = starter_template("llm-dense").unwrap();
+        let dense = parse_spec_str(dense_toml, Path::new("custom-dense.toml")).unwrap();
+        assert_eq!(dense.name, "my-custom-dense");
+        assert_eq!(dense.kind, ModelSpecKind::Llm);
+        assert_eq!(dense.source, SpecSource::User);
+        let resolved = resolve_llm_spec_for_model_type(&[dense], "MY_CUSTOM_DENSE").unwrap();
+        assert_eq!(resolved.family, "dense");
+        assert!(resolved.backends.metal4 && resolved.backends.cuda);
+        assert_eq!(resolved.opt.kv_mode, "int8");
+        assert_eq!(resolved.weight_names.layers_prefix, "model.layers");
+
+        let moe_toml = starter_template("llm-moe").unwrap();
+        let moe = parse_spec_str(moe_toml, Path::new("custom-moe.toml")).unwrap();
+        let resolved_moe = resolve_llm_spec_for_model_type(&[moe], "my_custom_moe").unwrap();
+        assert_eq!(resolved_moe.family, "standard_moe");
+        assert_eq!(resolved_moe.weight_names.router_gate, "gate");
+    }
+
+    #[test]
+    fn parses_valid_diffusion_spec_and_resolves_companions() {
+        let diff_toml = starter_template("diffusion").unwrap();
+        let spec = parse_spec_str(diff_toml, Path::new("custom-diff.toml")).unwrap();
+        let files_ok = json!({
+            "files": [
+                { "id": "diffusion_models/my-model-v1.safetensors", "name": "my-model-v1.safetensors", "category": "diffusion_models" },
+                { "id": "text_encoders/Qwen3VL-4B-Instruct-Q8_0.gguf", "name": "Qwen3VL-4B-Instruct-Q8_0.gguf", "category": "text_encoders" },
+                { "id": "vae/wan_2.1_vae.safetensors", "name": "wan_2.1_vae.safetensors", "category": "vae" }
+            ]
+        });
+        let plan = resolve_diffusion_spec_for_file(
+            &[spec.clone()],
+            Some("image"),
+            "diffusion_models/my-model-v1.safetensors",
+            "my-model-v1.safetensors",
+            "diffusion_models",
+            "my_arch",
+            &[],
+            Some(&files_ok),
+        )
+        .expect("custom diffusion spec should match");
+        assert!(plan.runnable);
+        assert!(plan.missing_components.is_empty());
+        assert_eq!(plan.sd_recipe, "krea2-turbo");
+        assert_eq!(plan.model_block["models"]["llm"], "text_encoders/Qwen3VL-4B-Instruct-Q8_0.gguf");
+        assert_eq!(plan.model_block["models"]["vae"], "vae/wan_2.1_vae.safetensors");
+
+        // Missing VAE -> fail-closed non-runnable with clear diagnostic
+        let files_missing = json!({
+            "files": [
+                { "id": "checkpoints/my-model-v1.safetensors", "name": "my-model-v1.safetensors", "category": "checkpoints" }
+            ]
+        });
+        let plan_bad = resolve_diffusion_spec_for_file(
+            &[spec],
+            Some("image"),
+            "checkpoints/my-model-v1.safetensors",
+            "my-model-v1.safetensors",
+            "checkpoints",
+            "my_arch",
+            &[],
+            Some(&files_missing),
+        )
+        .expect("spec should still match and diagnose missing companions");
+        assert!(!plan_bad.runnable);
+        assert_eq!(plan_bad.missing_components.len(), 3);
+    }
+
+    #[test]
+    fn user_spec_overrides_builtin_precedence_deterministically() {
+        let user_override = r#"
+schema_version = 1
+name = "krea2-turbo"
+kind = "diffusion"
+description = "User-tuned Krea 2 Turbo (6 steps)"
+
+[diffusion]
+media_kind = "image"
+architecture = "kera2"
+match_arch = ["kera2"]
+match_filename_any = ["turbo", "convrot"]
+sd_recipe = "krea2-turbo"
+required_category = "diffusion_models"
+primary_slot = "diffusion_model"
+priority = 50
+
+[diffusion.defaults]
+width = 1024
+height = 1024
+steps = 6
+cfg_scale = 1.0
+sampler = "euler"
+cache_mode = "taylorseer"
+"#;
+        let user_spec = parse_spec_str(user_override, Path::new("krea2-turbo.toml")).unwrap();
+        let merged = merge_specs(builtin_specs(), vec![user_spec]);
+        let plan = resolve_diffusion_spec_for_file(
+            &merged,
+            Some("image"),
+            "diffusion_models/BSS_DesireX2_INT8_ConvRot.safetensors",
+            "BSS_DesireX2_INT8_ConvRot.safetensors",
+            "diffusion_models",
+            "kera2",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.source, SpecSource::User);
+        assert_eq!(plan.defaults.steps, 6);
+        assert_eq!(plan.defaults.cache_mode, "taylorseer");
+    }
+
+    #[test]
+    fn fail_closed_validation_rejects_invalid_specs() {
+        let bad_schema = r#"
+schema_version = 99
+name = "bad"
+kind = "llm"
+[llm]
+family = "dense"
+match_model_types = ["x"]
+"#;
+        assert!(parse_spec_str(bad_schema, Path::new("bad.toml")).is_err());
+
+        let bad_family = r#"
+schema_version = 1
+name = "bad-fam"
+kind = "llm"
+[llm]
+family = "alien_transformer"
+match_model_types = ["x"]
+"#;
+        assert!(parse_spec_str(bad_family, Path::new("bad.toml")).is_err());
+
+        let bad_moe_topk = r#"
+schema_version = 1
+name = "bad-moe"
+kind = "llm"
+[llm]
+family = "standard_moe"
+match_model_types = ["x"]
+[llm.dims]
+num_experts = 4
+top_k = 8
+"#;
+        assert!(parse_spec_str(bad_moe_topk, Path::new("bad.toml")).is_err());
+
+        let bad_diff_dim = r#"
+schema_version = 1
+name = "bad-diff"
+kind = "diffusion"
+[diffusion]
+media_kind = "image"
+architecture = "x"
+match_arch = ["x"]
+sd_recipe = "krea2-turbo"
+[diffusion.defaults]
+width = 513
+height = 512
+steps = 8
+cfg_scale = 1.0
+"#;
+        assert!(parse_spec_str(bad_diff_dim, Path::new("bad.toml")).is_err());
+    }
+
+    /// Formal witness bound to `specs/sinter_model_spec_compiler.spock`.
+    /// Verifies:
+    /// 1. Invalid user specs never enter the compiled registry (`inv_only_valid_specs_compiled`).
+    /// 2. Valid user specs always take precedence over built-ins (`inv_user_precedence_preserved`).
+    /// 3. Compiled LLM specs always inherit truthful backend support (`inv_backend_capability_sound`).
+    #[test]
+    fn spock_witness_model_spec_compiler() {
+        // Witness 1: invalid file on disk is skipped fail-closed while valid sibling loads
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-model-spec-witness-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("01-invalid.toml"),
+            "schema_version = 1\nname = \"broken\"\nkind = \"llm\"\n[llm]\nfamily = \"nonexistent\"\nmatch_model_types = [\"broken\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("02-valid.toml"),
+            starter_template("llm-dense").unwrap(),
+        )
+        .unwrap();
+        let loaded = load_user_specs_from_dirs(&[tmp.clone()]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "my-custom-dense");
+
+        // Witness 2: user precedence over built-in
+        let merged = merge_specs(builtin_specs(), loaded.clone());
+        let resolved = resolve_llm_spec_for_model_type(&merged, "my_custom_dense").unwrap();
+        assert_eq!(resolved.source, SpecSource::User);
+
+        // Witness 3: backend capability matches canonical SUPPORTED_ARCHITECTURES table
+        let canonical = family_backend_support(&resolved.family).unwrap();
+        assert_eq!(resolved.backends, canonical.backends);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn user_llm_spec_lowers_custom_config_json_aliases_weights_and_opt() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sinter-model-spec-e2e-llm-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Brand-new dense model with non-standard config.json keys
+        let dense_dir = tmp.join("aurora-dense");
+        std::fs::create_dir_all(&dense_dir).unwrap();
+        std::fs::write(
+            dense_dir.join("config.json"),
+            r#"{
+              "model_type": "aurora_dense_v1",
+              "vocab_size": 32000,
+              "d_model": 512,
+              "d_ff": 1024,
+              "n_layer": 4,
+              "num_attention_heads": 8,
+              "num_key_value_heads": 4,
+              "head_dim": 64
+            }"#,
+        )
+        .unwrap();
+
+        let dense_toml = r#"
+schema_version = 1
+name = "aurora-dense"
+kind = "llm"
+
+[llm]
+family = "dense"
+match_model_types = ["aurora_dense_v1"]
+
+[llm.dims]
+field_aliases = { hidden_size = "d_model", intermediate_size = "d_ff", num_hidden_layers = "n_layer" }
+rms_norm_eps = 1e-5
+
+[llm.weights]
+layers_prefix = "transformer.h"
+attn_prefix = "attn"
+mlp_prefix = "ffn"
+
+[llm.opt]
+kv_mode = "int8"
+fuse_gate_up = true
+"#;
+        let spec = parse_spec_str(dense_toml, Path::new("aurora-dense.toml")).unwrap();
+        let resolved = resolve_llm_spec_for_model_type(&[spec], "aurora_dense_v1").unwrap();
+        let dense_cfg =
+            crate::config::DenseConfig::from_dir_with_spec(&dense_dir, Some(&resolved)).unwrap();
+        assert_eq!(dense_cfg.hidden_size, 512);
+        assert_eq!(dense_cfg.intermediate_size, 1024);
+        assert_eq!(dense_cfg.num_layers, 4);
+        assert!(dense_cfg.kv_int8 && !dense_cfg.kv_q4);
+        assert_eq!(dense_cfg.weight_names.layer_prefix(2), "transformer.h.2");
+        assert_eq!(dense_cfg.weight_names.attn_prefix, "attn");
+        assert_eq!(dense_cfg.weight_names.dense_mlp_prefix(), "ffn");
+
+        // Brand-new MoE model with aliased expert count
+        let moe_dir = tmp.join("aurora-moe");
+        std::fs::create_dir_all(&moe_dir).unwrap();
+        std::fs::write(
+            moe_dir.join("config.json"),
+            r#"{
+              "model_type": "aurora_moe_v1",
+              "vocab_size": 32000,
+              "hidden_size": 512,
+              "moe_intermediate_size": 256,
+              "num_hidden_layers": 2,
+              "num_attention_heads": 8,
+              "num_key_value_heads": 4,
+              "head_dim": 64,
+              "n_routed_experts": 8,
+              "num_experts_per_tok": 2
+            }"#,
+        )
+        .unwrap();
+        let moe_toml = r#"
+schema_version = 1
+name = "aurora-moe"
+kind = "llm"
+
+[llm]
+family = "standard_moe"
+match_model_types = ["aurora_moe_v1"]
+
+[llm.dims]
+field_aliases = { num_experts = "n_routed_experts" }
+
+[llm.weights]
+router_gate = "router"
+
+[llm.opt]
+kv_mode = "q4"
+"#;
+        let moe_spec = parse_spec_str(moe_toml, Path::new("aurora-moe.toml")).unwrap();
+        let moe_resolved = resolve_llm_spec_for_model_type(&[moe_spec], "aurora_moe_v1").unwrap();
+        let moe_cfg =
+            crate::config::StandardMoeConfig::from_dir_with_spec(&moe_dir, Some(&moe_resolved))
+                .unwrap();
+        assert_eq!(moe_cfg.num_experts, 8);
+        assert_eq!(moe_cfg.top_k, 2);
+        assert!(moe_cfg.kv_q4 && !moe_cfg.kv_int8);
+        assert_eq!(moe_cfg.weight_names.router_gate, "router");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn user_diffusion_spec_fingerprints_unknown_arch_via_tensor_prefixes() {
+        let toml = r#"
+schema_version = 1
+name = "hidream-custom"
+kind = "diffusion"
+
+[diffusion]
+media_kind = "image"
+architecture = "hidream_i1"
+match_tensor_prefixes = ["hidream_dit.double_blocks.0."]
+sd_recipe = "hidream-i1-fast"
+required_category = "diffusion_models"
+primary_slot = "diffusion_model"
+
+[[diffusion.companions]]
+slot = "vae"
+category = "vae"
+any_contains = ["flux2_ae", "ae.safetensors"]
+required = true
+missing_hint = "Flux AE VAE in vae/"
+
+[diffusion.defaults]
+width = 1024
+height = 1024
+steps = 16
+cfg_scale = 1.0
+sampler = "euler"
+cache_mode = "taylorseer"
+"#;
+        let spec = parse_spec_str(toml, Path::new("hidream.toml")).unwrap();
+        let files = json!({
+            "files": [
+                { "id": "diffusion_models/hidream_i1_fast.safetensors", "name": "hidream_i1_fast.safetensors", "category": "diffusion_models" },
+                { "id": "vae/flux2_ae.safetensors", "name": "flux2_ae.safetensors", "category": "vae" }
+            ]
+        });
+        let keys = vec!["hidream_dit.double_blocks.0.img_attn.qkv.weight".to_string()];
+        let plan = resolve_diffusion_spec_for_file(
+            &[spec],
+            Some("image"),
+            "diffusion_models/hidream_i1_fast.safetensors",
+            "hidream_i1_fast.safetensors",
+            "diffusion_models",
+            "unknown",
+            &keys,
+            Some(&files),
+        )
+        .expect("tensor prefix fingerprint should match unknown arch");
+        assert!(plan.runnable);
+        assert_eq!(plan.architecture, "hidream_i1");
+        assert_eq!(plan.sd_recipe, "hidream-i1-fast");
+        assert_eq!(plan.defaults.cache_mode, "taylorseer");
+    }
+}

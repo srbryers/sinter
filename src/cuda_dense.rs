@@ -629,21 +629,26 @@ impl DenseCudaEngine {
                 push_q4(&ctx, bufs, total, &w, &sb)
             };
 
-            if st.has("model.embed_tokens.scales") {
-                embed_q4 = load_st_q4("model.embed_tokens", &mut weight_bufs, &mut weight_bytes)?;
+            let wn = &cfg.weight_names;
+            let embed_scales = format!("{}.scales", wn.embed_tokens);
+            let embed_weight = format!("{}.weight", wn.embed_tokens);
+            if st.has(&embed_scales) {
+                embed_q4 = load_st_q4(&wn.embed_tokens, &mut weight_bufs, &mut weight_bytes)?;
                 embed_f16 = 0;
             } else {
-                let f16_e = st.read_f16_bits("model.embed_tokens.weight")?;
+                let f16_e = st.read_f16_bits(&embed_weight)?;
                 embed_f16 = push_u16(&ctx, &mut weight_bufs, &mut weight_bytes, &f16_e)?;
                 embed_q4 = Q4Mat::default();
             }
-            let fn_w = st.read_f32("model.norm.weight")?;
+            let fn_w = st.read_f32(&wn.final_norm)?;
             final_norm_ptr = push_f32(&ctx, &mut weight_bufs, &mut weight_bytes, &fn_w)?;
-            if st.has("lm_head.scales") {
-                lm_head_q4 = load_st_q4("lm_head", &mut weight_bufs, &mut weight_bytes)?;
+            let lm_scales = format!("{}.scales", wn.lm_head);
+            let lm_weight = format!("{}.weight", wn.lm_head);
+            if st.has(&lm_scales) {
+                lm_head_q4 = load_st_q4(&wn.lm_head, &mut weight_bufs, &mut weight_bytes)?;
                 lm_head_f16 = 0;
-            } else if st.has("lm_head.weight") {
-                let f16_l = st.read_f16_bits("lm_head.weight")?;
+            } else if st.has(&lm_weight) {
+                let f16_l = st.read_f16_bits(&lm_weight)?;
                 lm_head_f16 = push_u16(&ctx, &mut weight_bufs, &mut weight_bytes, &f16_l)?;
                 lm_head_q4 = Q4Mat::default();
             } else {
@@ -651,17 +656,20 @@ impl DenseCudaEngine {
                 lm_head_f16 = embed_f16;
             }
 
+            let mlp_pfx = wn.dense_mlp_prefix();
             for l in 0..cfg.num_layers {
-                let p = format!("model.layers.{l}");
-                let in_norm = st.read_f32(&format!("{p}.input_layernorm.weight"))?;
-                let post_norm = st.read_f32(&format!("{p}.post_attention_layernorm.weight"))?;
-                let q_proj = load_st_q4(&format!("{p}.self_attn.q_proj"), &mut weight_bufs, &mut weight_bytes)?;
-                let k_proj = load_st_q4(&format!("{p}.self_attn.k_proj"), &mut weight_bufs, &mut weight_bytes)?;
-                let v_proj = load_st_q4(&format!("{p}.self_attn.v_proj"), &mut weight_bufs, &mut weight_bytes)?;
-                let o_proj = load_st_q4(&format!("{p}.self_attn.o_proj"), &mut weight_bufs, &mut weight_bytes)?;
-                let gate_proj = load_st_q4(&format!("{p}.mlp.gate_proj"), &mut weight_bufs, &mut weight_bytes)?;
-                let up_proj = load_st_q4(&format!("{p}.mlp.up_proj"), &mut weight_bufs, &mut weight_bytes)?;
-                let down_proj = load_st_q4(&format!("{p}.mlp.down_proj"), &mut weight_bufs, &mut weight_bytes)?;
+                let p = wn.layer_prefix(l);
+                let ap = format!("{p}.{}", wn.attn_prefix);
+                let mp = format!("{p}.{mlp_pfx}");
+                let in_norm = st.read_f32(&format!("{p}.{}", wn.input_layernorm))?;
+                let post_norm = st.read_f32(&format!("{p}.{}", wn.post_attention_layernorm))?;
+                let q_proj = load_st_q4(&format!("{ap}.{}", wn.q_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let k_proj = load_st_q4(&format!("{ap}.{}", wn.k_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let v_proj = load_st_q4(&format!("{ap}.{}", wn.v_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let o_proj = load_st_q4(&format!("{ap}.{}", wn.o_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let gate_proj = load_st_q4(&format!("{mp}.{}", wn.gate_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let up_proj = load_st_q4(&format!("{mp}.{}", wn.up_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let down_proj = load_st_q4(&format!("{mp}.{}", wn.down_proj), &mut weight_bufs, &mut weight_bytes)?;
 
                 let opt_f32 = |name: &str, bufs: &mut Vec<CudaBuffer>, total: &mut usize| -> Result<u64, String> {
                     if st.has(name) {
@@ -671,11 +679,11 @@ impl DenseCudaEngine {
                         Ok(0)
                     }
                 };
-                let q_bias = opt_f32(&format!("{p}.self_attn.q_proj.bias"), &mut weight_bufs, &mut weight_bytes)?;
-                let k_bias = opt_f32(&format!("{p}.self_attn.k_proj.bias"), &mut weight_bufs, &mut weight_bytes)?;
-                let v_bias = opt_f32(&format!("{p}.self_attn.v_proj.bias"), &mut weight_bufs, &mut weight_bytes)?;
-                let q_norm = opt_f32(&format!("{p}.self_attn.q_norm.weight"), &mut weight_bufs, &mut weight_bytes)?;
-                let k_norm = opt_f32(&format!("{p}.self_attn.k_norm.weight"), &mut weight_bufs, &mut weight_bytes)?;
+                let q_bias = opt_f32(&format!("{ap}.{}.bias", wn.q_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let k_bias = opt_f32(&format!("{ap}.{}.bias", wn.k_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let v_bias = opt_f32(&format!("{ap}.{}.bias", wn.v_proj), &mut weight_bufs, &mut weight_bytes)?;
+                let q_norm = opt_f32(&format!("{ap}.{}", wn.q_norm), &mut weight_bufs, &mut weight_bytes)?;
+                let k_norm = opt_f32(&format!("{ap}.{}", wn.k_norm), &mut weight_bufs, &mut weight_bytes)?;
 
                 layer_descs.push(DenseLayerDesc {
                     input_norm: push_f32(&ctx, &mut weight_bufs, &mut weight_bytes, &in_norm)?,

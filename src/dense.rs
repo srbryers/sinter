@@ -460,20 +460,22 @@ impl DenseWeights {
             shard_paths.push(path);
         }
 
+        let wn = &cfg.weight_names;
         let norm_loc = tensor_locs
-            .get("model.norm.weight")
-            .ok_or("Missing `model.norm.weight` in dense checkpoint")?;
+            .get(wn.final_norm.as_str())
+            .ok_or_else(|| format!("Missing `{}` in dense checkpoint", wn.final_norm))?;
         let sb_dtype = norm_loc.dtype.clone();
         if sb_dtype != "BF16" && sb_dtype != "F16" {
             return Err(format!("Unsupported scale/norm dtype `{sb_dtype}` (expected BF16 or F16)"));
         }
         let is_f16 = sb_dtype == "F16";
 
-        let has_qk_norm = tensor_locs.contains_key("model.layers.0.self_attn.q_norm.weight")
-            && tensor_locs.contains_key("model.layers.0.self_attn.k_norm.weight");
-        let has_qkv_bias = tensor_locs.contains_key("model.layers.0.self_attn.q_proj.bias")
-            || tensor_locs.contains_key("model.layers.0.self_attn.k_proj.bias")
-            || tensor_locs.contains_key("model.layers.0.self_attn.v_proj.bias");
+        let l0 = wn.layer_prefix(0);
+        let has_qk_norm = tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.q_norm))
+            && tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.k_norm));
+        let has_qkv_bias = tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.q_proj))
+            || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.k_proj))
+            || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.v_proj));
 
         let pack_lib = ctx.compile_library(PACK_SHADER)?;
         let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
@@ -644,19 +646,21 @@ impl DenseWeights {
         let mut private_arenas = Vec::with_capacity(1 + (cfg.num_layers + layers_per_arena - 1) / layers_per_arena);
         let mut total_weight_bytes = 0u64;
 
-        // Pass 0: embed_tokens, model.norm.weight, lm_head
+        // Pass 0: embed_tokens, final_norm, lm_head
+        let layer_prefix_dot = format!("{}.", wn.layers_prefix);
         let (embed_tokens, final_norm, lm_head) = {
             let top_names: Vec<String> = tensor_locs
                 .keys()
-                .filter(|k| !k.contains(".layers."))
+                .filter(|k| !k.starts_with(&layer_prefix_dot))
                 .cloned()
                 .collect();
             let (stage_buf, tensor_map) = stage_batch(ctx, &top_names)?;
             let mut planner = ArenaPlanner::new(1);
-            let embed_ref = planner.plan_q4(0, find_q4(&tensor_map, "model.embed_tokens", &sb_dtype, v, h)?);
-            let final_norm_off = planner.plan_raw(0, require_tensor(&tensor_map, "model.norm.weight", &sb_dtype, &[h])?);
-            let lm_head_ref = if !cfg.tie_word_embeddings && tensor_map.contains_key("lm_head.weight") {
-                planner.plan_q4(0, find_q4(&tensor_map, "lm_head", &sb_dtype, v, h)?)
+            let embed_ref = planner.plan_q4(0, find_q4(&tensor_map, &wn.embed_tokens, &sb_dtype, v, h)?);
+            let final_norm_off = planner.plan_raw(0, require_tensor(&tensor_map, &wn.final_norm, &sb_dtype, &[h])?);
+            let lm_head_w_key = format!("{}.weight", wn.lm_head);
+            let lm_head_ref = if !cfg.tie_word_embeddings && tensor_map.contains_key(&lm_head_w_key) {
+                planner.plan_q4(0, find_q4(&tensor_map, &wn.lm_head, &sb_dtype, v, h)?)
             } else {
                 embed_ref
             };
@@ -693,7 +697,7 @@ impl DenseWeights {
         for chunk_start in (0..cfg.num_layers).step_by(layers_per_arena) {
             let chunk_end = (chunk_start + layers_per_arena).min(cfg.num_layers);
             let prefixes: Vec<String> = (chunk_start..chunk_end)
-                .map(|l| format!("model.layers.{l}."))
+                .map(|l| format!("{}.", wn.layer_prefix(l)))
                 .collect();
             let batch_names: Vec<String> = tensor_locs
                 .keys()
@@ -704,35 +708,38 @@ impl DenseWeights {
 
             let mut planner = ArenaPlanner::new(1);
             let mut layer_plans = Vec::with_capacity(chunk_end - chunk_start);
+            let mlp_pfx = wn.dense_mlp_prefix();
             for l in chunk_start..chunk_end {
-                let lp = format!("model.layers.{l}");
-                let in_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.input_layernorm.weight"), &sb_dtype, &[h])?);
-                let post_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.post_attention_layernorm.weight"), &sb_dtype, &[h])?);
-                let q = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.q_proj"), &sb_dtype, q_dim, h)?);
-                let k = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.k_proj"), &sb_dtype, kv_dim, h)?);
-                let vp = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.v_proj"), &sb_dtype, kv_dim, h)?);
-                let o = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.self_attn.o_proj"), &sb_dtype, h, q_dim)?);
+                let lp = wn.layer_prefix(l);
+                let ap = format!("{lp}.{}", wn.attn_prefix);
+                let mp = format!("{lp}.{mlp_pfx}");
+                let in_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.{}", wn.input_layernorm), &sb_dtype, &[h])?);
+                let post_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.{}", wn.post_attention_layernorm), &sb_dtype, &[h])?);
+                let q = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.q_proj), &sb_dtype, q_dim, h)?);
+                let k = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.k_proj), &sb_dtype, kv_dim, h)?);
+                let vp = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.v_proj), &sb_dtype, kv_dim, h)?);
+                let o = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.o_proj), &sb_dtype, h, q_dim)?);
 
-                let q_bias = tensor_map.get(&format!("{lp}.self_attn.q_proj.bias")).map(|t| planner.plan_raw(0, t));
-                let k_bias = tensor_map.get(&format!("{lp}.self_attn.k_proj.bias")).map(|t| planner.plan_raw(0, t));
-                let v_bias = tensor_map.get(&format!("{lp}.self_attn.v_proj.bias")).map(|t| planner.plan_raw(0, t));
+                let q_bias = tensor_map.get(&format!("{ap}.{}.bias", wn.q_proj)).map(|t| planner.plan_raw(0, t));
+                let k_bias = tensor_map.get(&format!("{ap}.{}.bias", wn.k_proj)).map(|t| planner.plan_raw(0, t));
+                let v_bias = tensor_map.get(&format!("{ap}.{}.bias", wn.v_proj)).map(|t| planner.plan_raw(0, t));
                 let q_norm = if has_qk_norm {
-                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.self_attn.q_norm.weight"), &sb_dtype, &[hd])?))
+                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{ap}.{}", wn.q_norm), &sb_dtype, &[hd])?))
                 } else {
                     None
                 };
                 let k_norm = if has_qk_norm {
-                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.self_attn.k_norm.weight"), &sb_dtype, &[hd])?))
+                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{ap}.{}", wn.k_norm), &sb_dtype, &[hd])?))
                 } else {
                     None
                 };
 
                 let gu = planner.plan_q4_gate_up(
                     0,
-                    find_q4(&tensor_map, &format!("{lp}.mlp.gate_proj"), &sb_dtype, i_dim, h)?,
-                    find_q4(&tensor_map, &format!("{lp}.mlp.up_proj"), &sb_dtype, i_dim, h)?,
+                    find_q4(&tensor_map, &format!("{mp}.{}", wn.gate_proj), &sb_dtype, i_dim, h)?,
+                    find_q4(&tensor_map, &format!("{mp}.{}", wn.up_proj), &sb_dtype, i_dim, h)?,
                 );
-                let dn = planner.plan_q4(0, find_q4(&tensor_map, &format!("{lp}.mlp.down_proj"), &sb_dtype, h, i_dim)?);
+                let dn = planner.plan_q4(0, find_q4(&tensor_map, &format!("{mp}.{}", wn.down_proj), &sb_dtype, h, i_dim)?);
 
                 layer_plans.push(LayerPlan {
                     in_ln,
@@ -1333,8 +1340,13 @@ impl DenseEngine {
             let weights = DenseWeights::load(&mut ctx, model_dir, &cfg)?;
             (cfg, weights)
         };
-        cfg.kv_int8 = kv_int8 && !kv_q4;
-        cfg.kv_q4 = kv_q4;
+        if kv_q4 {
+            cfg.kv_q4 = true;
+            cfg.kv_int8 = false;
+        } else if kv_int8 {
+            cfg.kv_int8 = true;
+            cfg.kv_q4 = false;
+        }
 
         let hdr = cfg.shader_header(weights.is_f16, weights.has_qk_norm, weights.has_qkv_bias);
         let src = format!("{hdr}{DENSE_SHADER}");

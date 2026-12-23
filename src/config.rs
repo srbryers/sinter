@@ -798,6 +798,9 @@ pub struct DenseConfig {
     pub quant_group_size: usize,
     pub kv_int8: bool,
     pub kv_q4: bool,
+    pub weight_names: crate::model_spec::CompiledWeightNames,
+    #[allow(dead_code)]
+    pub opt_profile: crate::model_spec::LlmOptProfile,
 }
 
 pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
@@ -831,6 +834,26 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
     if mt.is_empty() {
         return Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?));
     }
+    // User-defined ModelSpec takes precedence over static built-in capability table.
+    if let Some(user_spec) = crate::model_spec::lookup_user_llm_spec(&mt) {
+        return match user_spec.family.as_str() {
+            "dense" => Ok(ModelFamily::Dense(DenseConfig::from_dir_with_spec(
+                model_dir,
+                Some(&user_spec),
+            )?)),
+            "standard_moe" => Ok(ModelFamily::StandardMoe(
+                StandardMoeConfig::from_dir_with_spec(model_dir, Some(&user_spec))?,
+            )),
+            "qwen4_moe" => Ok(ModelFamily::Qwen4Moe(Qwen4Config::from_dir(model_dir)?)),
+            "nemochonk" => Ok(ModelFamily::NemoChonk(NemoChonkConfig::from_dir(model_dir)?)),
+            "nemotron_h" => Ok(ModelFamily::NemotronH(NemotronHConfig::from_dir(model_dir)?)),
+            "hybrid_moe" => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
+            other => Err(format!(
+                "unsupported_model_type:{mt}: user ModelSpec `{}` targets unsupported family `{other}`",
+                user_spec.spec_name
+            )),
+        };
+    }
     match lookup_architecture_capability(&mt).map(|c| c.family) {
         Some("dense") => Ok(ModelFamily::Dense(DenseConfig::from_dir(model_dir)?)),
         Some("standard_moe") => Ok(ModelFamily::StandardMoe(StandardMoeConfig::from_dir(model_dir)?)),
@@ -839,7 +862,7 @@ pub fn detect_model_family(model_dir: &Path) -> Result<ModelFamily, String> {
         Some("nemotron_h") => Ok(ModelFamily::NemotronH(NemotronHConfig::from_dir(model_dir)?)),
         Some("hybrid_moe") => Ok(ModelFamily::HybridMoe(ModelConfig::from_dir(model_dir)?)),
         _ => Err(format!(
-            "unsupported_model_type:{mt}: Sinter ({}) does not yet implement architecture '{mt}'. Run sinter-arch-radar to generate an architecture support brief or PR.",
+            "unsupported_model_type:{mt}: Sinter ({}) does not yet implement architecture '{mt}'. Add a ~/.config/sinter/models/{mt}.toml ModelSpec or run sinter-arch-radar.",
             current_backend_name()
         )),
     }
@@ -853,6 +876,31 @@ impl DenseConfig {
         let root: Value = serde_json::from_str(&text)
             .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
         let tc = root.get("text_config").unwrap_or(&root);
+        let mt = root
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| tc.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let user_spec = crate::model_spec::lookup_user_llm_spec(&mt);
+        Self::from_dir_with_spec(model_dir, user_spec.as_ref())
+    }
+
+    pub fn from_dir_with_spec(
+        model_dir: &Path,
+        spec: Option<&crate::model_spec::ResolvedLlmSpec>,
+    ) -> Result<Self, String> {
+        let cfg_path = model_dir.join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
+        let tc = spec
+            .and_then(|s| s.dims.config_section.as_deref())
+            .and_then(|sec| root.get(sec))
+            .or_else(|| root.get("text_config"))
+            .unwrap_or(&root);
 
         let model_type = root
             .get("model_type")
@@ -861,21 +909,72 @@ impl DenseConfig {
             .unwrap_or("llama")
             .to_string();
 
-        let vocab_size = read_usize(tc, "vocab_size", None)?;
-        let hidden_size = read_usize(tc, "hidden_size", None)?;
-        let intermediate_size = read_usize(tc, "intermediate_size", None)?;
-        let num_layers = read_usize(tc, "num_hidden_layers", None)?;
-        let num_attention_heads = read_usize(tc, "num_attention_heads", None)?;
-        let num_key_value_heads = read_usize(tc, "num_key_value_heads", Some(num_attention_heads))?;
-        let head_dim = read_usize(tc, "head_dim", Some(hidden_size / num_attention_heads.max(1)))?;
+        let empty_aliases = std::collections::HashMap::new();
+        let aliases = spec.map(|s| &s.dims.field_aliases).unwrap_or(&empty_aliases);
+        let dims = spec.map(|s| &s.dims);
+
+        let vocab_size = crate::model_spec::resolve_dim_usize(
+            tc,
+            "vocab_size",
+            dims.and_then(|d| d.vocab_size),
+            aliases,
+            None,
+        )?;
+        let hidden_size = crate::model_spec::resolve_dim_usize(
+            tc,
+            "hidden_size",
+            dims.and_then(|d| d.hidden_size),
+            aliases,
+            None,
+        )?;
+        let intermediate_size = crate::model_spec::resolve_dim_usize(
+            tc,
+            "intermediate_size",
+            dims.and_then(|d| d.intermediate_size),
+            aliases,
+            None,
+        )?;
+        let num_layers = crate::model_spec::resolve_dim_usize(
+            tc,
+            "num_hidden_layers",
+            dims.and_then(|d| d.num_layers),
+            aliases,
+            None,
+        )?;
+        let num_attention_heads = crate::model_spec::resolve_dim_usize(
+            tc,
+            "num_attention_heads",
+            dims.and_then(|d| d.num_attention_heads),
+            aliases,
+            None,
+        )?;
+        let num_key_value_heads = crate::model_spec::resolve_dim_usize(
+            tc,
+            "num_key_value_heads",
+            dims.and_then(|d| d.num_key_value_heads),
+            aliases,
+            Some(num_attention_heads),
+        )?;
+        let head_dim = crate::model_spec::resolve_dim_usize(
+            tc,
+            "head_dim",
+            dims.and_then(|d| d.head_dim),
+            aliases,
+            Some(hidden_size / num_attention_heads.max(1)),
+        )?;
 
         let rope_params = tc.get("rope_parameters").or_else(|| root.get("rope_parameters"));
-        let rope_theta = rope_params
-            .and_then(|rp| rp.get("rope_theta").and_then(|v| v.as_f64()))
+        let rope_theta = dims
+            .and_then(|d| d.rope_theta)
+            .or_else(|| rope_params.and_then(|rp| rp.get("rope_theta").and_then(|v| v.as_f64())))
             .or_else(|| tc.get("rope_theta").and_then(|v| v.as_f64()))
             .unwrap_or(500_000.0);
-        let partial_rotary_factor = rope_params
-            .and_then(|rp| rp.get("partial_rotary_factor").and_then(|v| v.as_f64()))
+        let partial_rotary_factor = dims
+            .and_then(|d| d.partial_rotary_factor)
+            .or_else(|| {
+                rope_params
+                    .and_then(|rp| rp.get("partial_rotary_factor").and_then(|v| v.as_f64()))
+            })
             .unwrap_or_else(|| read_f64(tc, "partial_rotary_factor", 1.0));
 
         let llama3_rope = tc
@@ -901,20 +1000,34 @@ impl DenseConfig {
                 }
             });
 
-        let rms_norm_eps = read_f64(tc, "rms_norm_eps", 1e-6) as f32;
-        let tie_word_embeddings = tc
-            .get("tie_word_embeddings")
-            .and_then(|v| v.as_bool())
+        let rms_norm_eps = dims
+            .and_then(|d| d.rms_norm_eps)
+            .unwrap_or_else(|| read_f64(tc, "rms_norm_eps", 1e-6) as f32);
+        let tie_word_embeddings = dims
+            .and_then(|d| d.tie_word_embeddings)
+            .or_else(|| tc.get("tie_word_embeddings").and_then(|v| v.as_bool()))
             .unwrap_or(false);
         let eos_token_ids = parse_eos_ids(model_dir, &root, tc);
 
         let quant_obj = root.get("quantization").or_else(|| root.get("quantization_config"));
-        let quant_bits = quant_obj
-            .and_then(|q| q.get("bits").and_then(|v| v.as_u64()))
-            .unwrap_or(4) as usize;
-        let quant_group_size = quant_obj
-            .and_then(|q| q.get("group_size").and_then(|v| v.as_u64()))
-            .unwrap_or(64) as usize;
+        let quant_bits = dims
+            .and_then(|d| d.quant_bits)
+            .or_else(|| quant_obj.and_then(|q| q.get("bits").and_then(|v| v.as_u64())).map(|v| v as usize))
+            .unwrap_or(4);
+        let quant_group_size = dims
+            .and_then(|d| d.quant_group_size)
+            .or_else(|| quant_obj.and_then(|q| q.get("group_size").and_then(|v| v.as_u64())).map(|v| v as usize))
+            .unwrap_or(64);
+
+        let weight_names = spec
+            .map(|s| s.weight_names.clone())
+            .unwrap_or_default();
+        let opt_profile = spec
+            .map(|s| s.opt.clone())
+            .unwrap_or_default();
+        let kv_mode = opt_profile.kv_mode.trim().to_ascii_lowercase();
+        let kv_q4 = kv_mode == "q4";
+        let kv_int8 = kv_mode == "int8";
 
         let cfg = Self {
             model_type,
@@ -933,8 +1046,10 @@ impl DenseConfig {
             eos_token_ids,
             quant_bits,
             quant_group_size,
-            kv_int8: false,
-            kv_q4: false,
+            kv_int8,
+            kv_q4,
+            weight_names,
+            opt_profile,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1148,6 +1263,9 @@ pub struct StandardMoeConfig {
     pub quant_group_size: usize,
     pub kv_int8: bool,
     pub kv_q4: bool,
+    pub weight_names: crate::model_spec::CompiledWeightNames,
+    #[allow(dead_code)]
+    pub opt_profile: crate::model_spec::LlmOptProfile,
 }
 
 impl StandardMoeConfig {
@@ -1158,6 +1276,31 @@ impl StandardMoeConfig {
         let root: Value = serde_json::from_str(&text)
             .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
         let tc = root.get("text_config").unwrap_or(&root);
+        let mt = root
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| tc.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let user_spec = crate::model_spec::lookup_user_llm_spec(&mt);
+        Self::from_dir_with_spec(model_dir, user_spec.as_ref())
+    }
+
+    pub fn from_dir_with_spec(
+        model_dir: &Path,
+        spec: Option<&crate::model_spec::ResolvedLlmSpec>,
+    ) -> Result<Self, String> {
+        let cfg_path = model_dir.join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid {}: {e}", cfg_path.display()))?;
+        let tc = spec
+            .and_then(|s| s.dims.config_section.as_deref())
+            .and_then(|sec| root.get(sec))
+            .or_else(|| root.get("text_config"))
+            .unwrap_or(&root);
 
         let model_type = root
             .get("model_type")
@@ -1166,39 +1309,116 @@ impl StandardMoeConfig {
             .unwrap_or("qwen3_moe")
             .to_string();
 
-        let vocab_size = read_usize(tc, "vocab_size", None)?;
-        let hidden_size = read_usize(tc, "hidden_size", None)?;
-        let num_layers = read_usize(tc, "num_hidden_layers", None)?;
-        let num_attention_heads = read_usize(tc, "num_attention_heads", None)?;
-        let num_key_value_heads = read_usize(tc, "num_key_value_heads", Some(num_attention_heads))?;
-        let head_dim = read_usize(tc, "head_dim", Some(hidden_size / num_attention_heads.max(1)))?;
+        let empty_aliases = std::collections::HashMap::new();
+        let aliases = spec.map(|s| &s.dims.field_aliases).unwrap_or(&empty_aliases);
+        let dims = spec.map(|s| &s.dims);
 
-        let num_experts = tc
-            .get("num_experts")
-            .or_else(|| tc.get("num_local_experts"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
+        let vocab_size = crate::model_spec::resolve_dim_usize(
+            tc,
+            "vocab_size",
+            dims.and_then(|d| d.vocab_size),
+            aliases,
+            None,
+        )?;
+        let hidden_size = crate::model_spec::resolve_dim_usize(
+            tc,
+            "hidden_size",
+            dims.and_then(|d| d.hidden_size),
+            aliases,
+            None,
+        )?;
+        let num_layers = crate::model_spec::resolve_dim_usize(
+            tc,
+            "num_hidden_layers",
+            dims.and_then(|d| d.num_layers),
+            aliases,
+            None,
+        )?;
+        let num_attention_heads = crate::model_spec::resolve_dim_usize(
+            tc,
+            "num_attention_heads",
+            dims.and_then(|d| d.num_attention_heads),
+            aliases,
+            None,
+        )?;
+        let num_key_value_heads = crate::model_spec::resolve_dim_usize(
+            tc,
+            "num_key_value_heads",
+            dims.and_then(|d| d.num_key_value_heads),
+            aliases,
+            Some(num_attention_heads),
+        )?;
+        let head_dim = crate::model_spec::resolve_dim_usize(
+            tc,
+            "head_dim",
+            dims.and_then(|d| d.head_dim),
+            aliases,
+            Some(hidden_size / num_attention_heads.max(1)),
+        )?;
+
+        let num_experts = dims
+            .and_then(|d| d.num_experts)
+            .or_else(|| {
+                aliases
+                    .get("num_experts")
+                    .and_then(|k| tc.get(k.as_str()))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+            })
+            .or_else(|| {
+                tc.get("num_experts")
+                    .or_else(|| tc.get("num_local_experts"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+            })
             .ok_or_else(|| "Missing `num_experts` / `num_local_experts` in MoE config.json".to_string())?;
-        let top_k = read_usize(tc, "num_experts_per_tok", Some(2))?;
-        let moe_intermediate_size = tc
-            .get("moe_intermediate_size")
-            .or_else(|| tc.get("intermediate_size"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
+        let top_k = crate::model_spec::resolve_dim_usize(
+            tc,
+            "num_experts_per_tok",
+            dims.and_then(|d| d.top_k),
+            aliases,
+            Some(2),
+        )?;
+        let moe_intermediate_size = dims
+            .and_then(|d| d.moe_intermediate_size)
+            .or_else(|| {
+                aliases
+                    .get("moe_intermediate_size")
+                    .and_then(|k| tc.get(k.as_str()))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+            })
+            .or_else(|| {
+                tc.get("moe_intermediate_size")
+                    .or_else(|| tc.get("intermediate_size"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+            })
             .ok_or_else(|| "Missing `moe_intermediate_size` / `intermediate_size` in MoE config.json".to_string())?;
-        let shared_expert_intermediate_size = read_usize(tc, "shared_expert_intermediate_size", Some(0))?;
-        let norm_topk_prob = tc
-            .get("norm_topk_prob")
-            .and_then(|v| v.as_bool())
+        let shared_expert_intermediate_size = crate::model_spec::resolve_dim_usize(
+            tc,
+            "shared_expert_intermediate_size",
+            dims.and_then(|d| d.shared_expert_intermediate_size),
+            aliases,
+            Some(0),
+        )?;
+        let norm_topk_prob = dims
+            .and_then(|d| d.norm_topk_prob)
+            .or_else(|| tc.get("norm_topk_prob").and_then(|v| v.as_bool()))
             .unwrap_or(true);
 
         let rope_params = tc.get("rope_parameters").or_else(|| root.get("rope_parameters"));
-        let rope_theta = rope_params
-            .and_then(|rp| rp.get("rope_theta").and_then(|v| v.as_f64()))
+        let rope_theta = dims
+            .and_then(|d| d.rope_theta)
+            .or_else(|| rope_params.and_then(|rp| rp.get("rope_theta").and_then(|v| v.as_f64())))
             .or_else(|| tc.get("rope_theta").and_then(|v| v.as_f64()))
             .unwrap_or(1_000_000.0);
-        let partial_rotary_factor = rope_params
-            .and_then(|rp| rp.get("partial_rotary_factor").and_then(|v| v.as_f64()))
+        let partial_rotary_factor = dims
+            .and_then(|d| d.partial_rotary_factor)
+            .or_else(|| {
+                rope_params
+                    .and_then(|rp| rp.get("partial_rotary_factor").and_then(|v| v.as_f64()))
+            })
             .unwrap_or_else(|| read_f64(tc, "partial_rotary_factor", 1.0));
 
         let llama3_rope = tc
@@ -1224,20 +1444,34 @@ impl StandardMoeConfig {
                 }
             });
 
-        let rms_norm_eps = read_f64(tc, "rms_norm_eps", 1e-6) as f32;
-        let tie_word_embeddings = tc
-            .get("tie_word_embeddings")
-            .and_then(|v| v.as_bool())
+        let rms_norm_eps = dims
+            .and_then(|d| d.rms_norm_eps)
+            .unwrap_or_else(|| read_f64(tc, "rms_norm_eps", 1e-6) as f32);
+        let tie_word_embeddings = dims
+            .and_then(|d| d.tie_word_embeddings)
+            .or_else(|| tc.get("tie_word_embeddings").and_then(|v| v.as_bool()))
             .unwrap_or(false);
         let eos_token_ids = parse_eos_ids(model_dir, &root, tc);
 
         let quant_obj = root.get("quantization").or_else(|| root.get("quantization_config"));
-        let quant_bits = quant_obj
-            .and_then(|q| q.get("bits").and_then(|v| v.as_u64()))
-            .unwrap_or(4) as usize;
-        let quant_group_size = quant_obj
-            .and_then(|q| q.get("group_size").and_then(|v| v.as_u64()))
-            .unwrap_or(64) as usize;
+        let quant_bits = dims
+            .and_then(|d| d.quant_bits)
+            .or_else(|| quant_obj.and_then(|q| q.get("bits").and_then(|v| v.as_u64())).map(|v| v as usize))
+            .unwrap_or(4);
+        let quant_group_size = dims
+            .and_then(|d| d.quant_group_size)
+            .or_else(|| quant_obj.and_then(|q| q.get("group_size").and_then(|v| v.as_u64())).map(|v| v as usize))
+            .unwrap_or(64);
+
+        let weight_names = spec
+            .map(|s| s.weight_names.clone())
+            .unwrap_or_default();
+        let opt_profile = spec
+            .map(|s| s.opt.clone())
+            .unwrap_or_default();
+        let kv_mode = opt_profile.kv_mode.trim().to_ascii_lowercase();
+        let kv_q4 = kv_mode == "q4";
+        let kv_int8 = kv_mode == "int8";
 
         let cfg = Self {
             model_type,
@@ -1260,8 +1494,10 @@ impl StandardMoeConfig {
             eos_token_ids,
             quant_bits,
             quant_group_size,
-            kv_int8: false,
-            kv_q4: false,
+            kv_int8,
+            kv_q4,
+            weight_names,
+            opt_profile,
         };
         cfg.validate()?;
         Ok(cfg)

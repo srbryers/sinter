@@ -28,6 +28,7 @@ mod gguf;
 #[cfg(target_os = "macos")]
 mod lora;
 mod media;
+mod model_spec;
 mod recipes;
 #[cfg(target_os = "macos")]
 mod metal4;
@@ -128,6 +129,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("specs") {
+        if let Err(e) = model_spec::run_specs_cli(&args) {
+            eprintln!("sinter specs failed: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("bench") {
         let mut opts = bench_cli::BenchCliOptions::default();
@@ -542,6 +550,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("specs") {
+        if let Err(e) = model_spec::run_specs_cli(&args) {
+            eprintln!("sinter specs failed: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("bench") {

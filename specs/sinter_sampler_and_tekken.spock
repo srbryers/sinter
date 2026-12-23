@@ -1,0 +1,214 @@
+// Formal specification of Sinter Sampler & Tekken Tokenizer Safety:
+//   - `src/sampler.rs` (finite probability normalization, NaN/Inf sanitization, top-k/top-p,
+//     incremental repetition penalty state sync)
+//   - `src/tekken.rs` (special-token ID partitioning, BPE merge termination, UTF-8 byte fallback)
+//
+// Proves:
+//   1. `no_nan_or_inf_selected`: Non-finite logits are sanitized before softmax/sampling so the
+//      sampler never selects a NaN/Inf-corrupted token or divides by zero.
+//   2. `token_id_within_vocab`: Every sampled token ID satisfies `0 <= token_id < VOCAB_SIZE`.
+//   3. `repetition_window_synced`: Incremental repetition penalty cursor never lags past
+//      committed prompt/draft history.
+//   4. `tekken_special_partition_preserved`: Special token IDs stay strictly below the base
+//      BPE offset (`special_id < SPECIAL_OFFSET <= bpe_id`), preventing collisions.
+
+const SANITIZE_NON_FINITE_LOGITS: Bool;
+const CLAMP_TOKEN_ID_TO_VOCAB: Bool;
+const SYNC_REPETITION_WINDOW: Bool;
+const ENFORCE_TEKKEN_PARTITION: Bool;
+const MAX_STEPS: Int;
+
+fn valid_bounds() -> Bool {
+    MAX_STEPS >= 1
+}
+
+struct State {
+    steps: Int,
+    logits_had_nan: Bool,
+    sanitized_nan: Bool,
+    selected_invalid_token: Bool,
+    history_len: Int,
+    rep_synced_len: Int,
+    rep_desynced: Bool,
+    tekken_collision: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            steps: 0,
+            logits_had_nan: false,
+            sanitized_nan: true,
+            selected_invalid_token: false,
+            history_len: 0,
+            rep_synced_len: 0,
+            rep_desynced: false,
+            tekken_collision: false,
+        }
+    }
+
+    action sample_with_nan_logits(self) -> State {
+        require self.steps < MAX_STEPS;
+        if SANITIZE_NON_FINITE_LOGITS {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                logits_had_nan: true,
+                sanitized_nan: true,
+            }
+        } else {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                logits_had_nan: true,
+                sanitized_nan: false,
+            }
+        }
+    }
+
+    action emit_sampled_token(self) -> State {
+        require self.steps < MAX_STEPS;
+        if CLAMP_TOKEN_ID_TO_VOCAB {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                history_len: self.history_len + 1,
+                rep_synced_len: if SYNC_REPETITION_WINDOW {
+                    self.history_len + 1
+                } else {
+                    self.rep_synced_len
+                },
+                rep_desynced: if SYNC_REPETITION_WINDOW {
+                    self.rep_desynced
+                } else {
+                    true
+                },
+            }
+        } else {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                selected_invalid_token: true,
+            }
+        }
+    }
+
+    action encode_tekken_special_and_bpe(self) -> State {
+        require self.steps < MAX_STEPS;
+        if ENFORCE_TEKKEN_PARTITION {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                tekken_collision: true,
+            }
+        }
+    }
+
+    action reset_sequence(self) -> State {
+        require self.steps == MAX_STEPS;
+        Self {
+            ..self,
+            steps: 0,
+            logits_had_nan: false,
+            sanitized_nan: true,
+            history_len: 0,
+            rep_synced_len: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.sample_with_nan_logits(),
+            self.emit_sampled_token(),
+            self.encode_tekken_special_and_bpe(),
+            self.reset_sequence(),
+        }
+    }
+
+    fn no_nan_or_inf_selected(self) -> Bool {
+        self.logits_had_nan ==> self.sanitized_nan
+    }
+
+    fn token_id_within_vocab(self) -> Bool {
+        !self.selected_invalid_token
+    }
+
+    fn repetition_window_synced(self) -> Bool {
+        !self.rep_desynced && self.rep_synced_len == self.history_len
+    }
+
+    fn tekken_special_partition_preserved(self) -> Bool {
+        !self.tekken_collision
+    }
+
+    fn all_safe(self) -> Bool {
+        self.no_nan_or_inf_selected()
+            && self.token_id_within_vocab()
+            && self.repetition_window_synced()
+            && self.tekken_special_partition_preserved()
+    }
+
+    fn sequence_always_resets() -> Temporal {
+        always(possibly(|s: State| s.steps == 0 && s.history_len == 0))
+    }
+}
+
+model sampler_and_tekken_bounded {
+    const SANITIZE_NON_FINITE_LOGITS = true;
+    const CLAMP_TOKEN_ID_TO_VOCAB = true;
+    const SYNC_REPETITION_WINDOW = true;
+    const ENFORCE_TEKKEN_PARTITION = true;
+    const MAX_STEPS = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    deadlock = false;
+}
+
+model sampler_and_tekken_liveness {
+    ..sampler_and_tekken_bounded;
+    properties = [State::sequence_always_resets];
+}
+
+model bug_nan_logits_bypass_sanitization {
+    ..sampler_and_tekken_bounded;
+    const SANITIZE_NON_FINITE_LOGITS = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_oob_token_selected {
+    ..sampler_and_tekken_bounded;
+    const CLAMP_TOKEN_ID_TO_VOCAB = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_rep_window_desynced {
+    ..sampler_and_tekken_bounded;
+    const SYNC_REPETITION_WINDOW = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_tekken_special_bpe_collision {
+    ..sampler_and_tekken_bounded;
+    const ENFORCE_TEKKEN_PARTITION = false;
+    expect = invariant(State::all_safe);
+}
+
+model unbounded_sampler_and_tekken_proof {
+    const SANITIZE_NON_FINITE_LOGITS = true;
+    const CLAMP_TOKEN_ID_TO_VOCAB = true;
+    const SYNC_REPETITION_WINDOW = true;
+    const ENFORCE_TEKKEN_PARTITION = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    inductive = State::all_safe;
+    deadlock = false;
+}

@@ -246,13 +246,28 @@ fn scan_vision_tensors(path: &Path) -> Result<HashMap<String, TensorLoc>, String
     let mut map = HashMap::new();
     for fpath in files {
         let mut f = File::open(&fpath).map_err(|e| format!("open {}: {e}", fpath.display()))?;
+        let file_len = f
+            .metadata()
+            .map_err(|e| format!("metadata {}: {e}", fpath.display()))?
+            .len();
+        if file_len < 8 {
+            return Err(format!("truncated safetensors header in {}", fpath.display()));
+        }
         let mut hlen_b = [0u8; 8];
         f.read_exact(&mut hlen_b).map_err(|e| e.to_string())?;
         let hlen = u64::from_le_bytes(hlen_b);
+        let data_start = 8u64
+            .checked_add(hlen)
+            .ok_or_else(|| format!("safetensors header length overflow in {}", fpath.display()))?;
+        if data_start > file_len || hlen > 64 * 1024 * 1024 {
+            return Err(format!(
+                "invalid safetensors header length {hlen} (file_len={file_len}) in {}",
+                fpath.display()
+            ));
+        }
         let mut hbuf = vec![0u8; hlen as usize];
         f.read_exact(&mut hbuf).map_err(|e| e.to_string())?;
         let hdr: Value = serde_json::from_slice(&hbuf).map_err(|e| e.to_string())?;
-        let data_start = 8 + hlen;
         if let Some(obj) = hdr.as_object() {
             for (k, v) in obj {
                 if k == "__metadata__" {
@@ -277,15 +292,36 @@ fn scan_vision_tensors(path: &Path) -> Result<HashMap<String, TensorLoc>, String
                     .get("data_offsets")
                     .and_then(|x| x.as_array())
                     .ok_or_else(|| format!("missing data_offsets for {k}"))?;
-                let s = offs[0].as_u64().unwrap();
-                let e = offs[1].as_u64().unwrap();
+                if offs.len() != 2 {
+                    return Err(format!("invalid data_offsets length for {k} in {}", fpath.display()));
+                }
+                let s = offs[0]
+                    .as_u64()
+                    .ok_or_else(|| format!("non-integer start offset for {k} in {}", fpath.display()))?;
+                let e = offs[1]
+                    .as_u64()
+                    .ok_or_else(|| format!("non-integer end offset for {k} in {}", fpath.display()))?;
+                let span = e
+                    .checked_sub(s)
+                    .ok_or_else(|| format!("reversed data_offsets [{s}, {e}] for {k} in {}", fpath.display()))?;
+                let end_abs = data_start
+                    .checked_add(e)
+                    .ok_or_else(|| format!("offset overflow for {k} in {}", fpath.display()))?;
+                if end_abs > file_len {
+                    return Err(format!(
+                        "tensor {k} range [{s}, {e}] exceeds file_len={file_len} in {}",
+                        fpath.display()
+                    ));
+                }
+                let len = usize::try_from(span)
+                    .map_err(|_| format!("tensor {k} byte length overflows usize in {}", fpath.display()))?;
                 map.insert(
                     canonical,
                     TensorLoc {
                         file: fpath.clone(),
                         data_start,
                         offset: s,
-                        len: (e - s) as usize,
+                        len,
                         dtype,
                         shape,
                     },
@@ -1232,5 +1268,53 @@ mod tests {
         assert_eq!(nan_c, 0, "vision output contains NaN");
         assert_eq!(inf_c, 0, "vision output contains Inf");
         assert!(n0 > 0.1 && n0 < 100.0, "unexpected vision norm0={n0}");
+    }
+
+    #[test]
+    fn vision_safetensors_rejects_malformed_and_oob_offsets() {
+        let dir = std::env::temp_dir().join(format!("sinter-vision-bounds-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let write_st = |name: &str, hdr: &str, payload: &[u8]| -> PathBuf {
+            let p = dir.join(name);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(hdr.as_bytes());
+            bytes.extend_from_slice(payload);
+            std::fs::write(&p, bytes).expect("write test safetensors");
+            p
+        };
+
+        // 1. Reversed offsets [16, 4] must return Err, not panic on underflow.
+        let rev = write_st(
+            "reversed.safetensors",
+            r#"{"visual.w":{"dtype":"F16","shape":[2],"data_offsets":[16,4]}}"#,
+            &[0u8; 32],
+        );
+        assert!(scan_vision_tensors(&rev).is_err(), "reversed offsets must fail closed");
+
+        // 2. Out-of-bounds end offset [0, 9999] must return Err, not allocate huge buffer.
+        let oob = write_st(
+            "oob.safetensors",
+            r#"{"visual.w":{"dtype":"F16","shape":[2],"data_offsets":[0,9999]}}"#,
+            &[0u8; 8],
+        );
+        assert!(scan_vision_tensors(&oob).is_err(), "OOB offsets must fail closed");
+
+        // 3. Non-integer offset ["bad", 4] and short array [0] must return Err, not unwrap-panic.
+        let bad_ty = write_st(
+            "badtype.safetensors",
+            r#"{"visual.w":{"dtype":"F16","shape":[2],"data_offsets":["bad",4]}}"#,
+            &[0u8; 8],
+        );
+        assert!(scan_vision_tensors(&bad_ty).is_err(), "non-integer offsets must fail closed");
+
+        let short_arr = write_st(
+            "short.safetensors",
+            r#"{"visual.w":{"dtype":"F16","shape":[2],"data_offsets":[0]}}"#,
+            &[0u8; 8],
+        );
+        assert!(scan_vision_tensors(&short_arr).is_err(), "short offset array must fail closed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

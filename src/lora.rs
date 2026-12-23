@@ -1001,12 +1001,20 @@ pub fn merge_lora_to_dir(
         let mut overrides: HashMap<String, Vec<u8>> = HashMap::new();
 
         for pfx in &matched_prefixes {
-            let pair = adapter.get(pfx).unwrap();
+            let pair = adapter
+                .get(pfx)
+                .ok_or_else(|| format!("missing LoRA adapter for `{pfx}`"))?;
             let wk = format!("{pfx}.weight");
             let sk = format!("{pfx}.scales");
             let bk = format!("{pfx}.biases");
-            let wm = &metas[&wk];
-            let mut w_raw = vec![0u8; wm.end - wm.start];
+            let wm = metas
+                .get(&wk)
+                .ok_or_else(|| format!("missing weight metadata `{wk}`"))?;
+            let w_len = wm
+                .end
+                .checked_sub(wm.start)
+                .ok_or_else(|| format!("invalid tensor offset range for `{wk}`"))?;
+            let mut w_raw = vec![0u8; w_len];
             src_file
                 .read_exact_at(&mut w_raw, (data_start + wm.start) as u64)
                 .map_err(|e| format!("read `{wk}`: {e}"))?;

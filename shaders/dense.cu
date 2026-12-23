@@ -273,8 +273,19 @@ __device__ __forceinline__ void block_rmsnorm_to_buf(
     }
 }
 
+#ifndef DENSE_FFN_ACT
+#define DENSE_FFN_ACT 0
+#endif
+
 __device__ __forceinline__ float silu_f32(float x) {
+#if DENSE_FFN_ACT == 1
+    return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
+#elif DENSE_FFN_ACT == 2
+    float r = fmaxf(x, 0.0f);
+    return r * r;
+#else
     return x / (1.0f + expf(-x));
+#endif
 }
 
 extern "C" {

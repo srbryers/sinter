@@ -583,6 +583,7 @@ impl GgufFile {
             kv_int8: false,
             kv_q4: false,
             weight_names: Default::default(),
+            shader_spec: Default::default(),
             opt_profile: Default::default(),
         };
         cfg.validate()?;
@@ -1084,6 +1085,7 @@ impl GgufFile {
             kv_int8: false,
             kv_q4: false,
             weight_names: Default::default(),
+            shader_spec: Default::default(),
             opt_profile: Default::default(),
         };
         cfg.validate()?;

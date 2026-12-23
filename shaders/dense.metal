@@ -53,8 +53,22 @@ constant float DENSE_ROPE_INV_FREQ[32] = { 1.0f };
 
 constant float4 INV_NIB_POW = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
 
+#ifndef DENSE_FFN_ACT
+#define DENSE_FFN_ACT 0
+#endif
+
 inline float silu_f(float x) {
+#if DENSE_FFN_ACT == 1
+    // GeGLU (tanh GELU approximation — Gemma 2/3/4)
+    return 0.5f * x * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)));
+#elif DENSE_FFN_ACT == 2
+    // Squared ReLU gated (Nemotron / Mistral / Primer)
+    float r = max(x, 0.0f);
+    return r * r;
+#else
+    // SwiGLU (SiLU — Llama / Qwen / Mistral / DeepSeek)
     return x / (1.0f + exp(-x));
+#endif
 }
 
 inline float acc_word_prescaled(uint w, float4 xa, float4 xb) {
@@ -4276,8 +4290,7 @@ kernel void dense_persistent_multi_slot(
                 float gv = simd_sum(ag[bi_idx]);
                 float uv = simd_sum(au[bi_idx]);
                 if (lane == 0u) {
-                    float silu = gv / (1.0f + exp(-gv));
-                    sc.inter[(ulong)bi_idx * DENSE_INTER + row] = silu * uv;
+                    sc.inter[(ulong)bi_idx * DENSE_INTER + row] = silu_f(gv) * uv;
                 }
             }
         }
@@ -4335,7 +4348,7 @@ kernel void dense_persistent_multi_slot(
                             gv += sc.inter[idx];
                             uv += sc.inter_scaled[idx];
                             if (g0 + gc >= DENSE_H_GROUPS) {
-                                sc.inter[idx] = (gv / (1.0f + exp(-gv))) * uv;
+                                sc.inter[idx] = silu_f(gv) * uv;
                             } else {
                                 sc.inter[idx] = gv;
                                 sc.inter_scaled[idx] = uv;

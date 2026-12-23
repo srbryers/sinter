@@ -455,7 +455,8 @@ impl DenseCudaEngine {
              #define VOCAB_SIZE {}U\n\
              #define RMS_EPS {:.9e}f\n\
              #define SMEM_VEC_CAP {}U\n\
-             #define MAX_ATTN_SPLITS {}U\n",
+             #define MAX_ATTN_SPLITS {}U\n\
+             #define DENSE_FFN_ACT {}\n",
             cfg.hidden_size,
             cfg.intermediate_size,
             cfg.num_layers,
@@ -468,6 +469,7 @@ impl DenseCudaEngine {
             cfg.rms_norm_eps,
             smem_vec_cap,
             MAX_ATTN_SPLITS,
+            cfg.shader_spec.activation.macro_id(),
         );
         let full_src = format!("{header}\n{DENSE_CU_SRC}");
         let module = ctx.compile_cu("dense.cu", &full_src, &[])?;

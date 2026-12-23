@@ -505,7 +505,10 @@ fn affine_dequantize(
         }
     }
     let mut out_shape = w_t.shape.clone();
-    *out_shape.last_mut().unwrap() = k;
+    let last = out_shape
+        .last_mut()
+        .ok_or_else(|| "Empty weight tensor shape in affine_dequantize".to_string())?;
+    *last = k;
     Ok((out_shape, out))
 }
 
@@ -564,9 +567,15 @@ fn affine_quantize_q4_g64(shape: &[usize], vals: &[f32]) -> Result<(RawTensor, R
     }
 
     let mut w_shape = shape.to_vec();
-    *w_shape.last_mut().unwrap() = w_cols;
+    let w_last = w_shape
+        .last_mut()
+        .ok_or_else(|| "Empty shape in affine_quantize_q4_g64".to_string())?;
+    *w_last = w_cols;
     let mut s_shape = shape.to_vec();
-    *s_shape.last_mut().unwrap() = groups;
+    let s_last = s_shape
+        .last_mut()
+        .ok_or_else(|| "Empty shape in affine_quantize_q4_g64".to_string())?;
+    *s_last = groups;
 
     Ok((
         RawTensor { dtype: "U32".to_string(), shape: w_shape, data: w_bytes },
@@ -728,7 +737,11 @@ pub fn ensure_qwen4_mtp_repo(repo_id: &str) -> Result<PathBuf, String> {
         if len_bytes.len() != 8 {
             return Err(format!("Short safetensors header length read for {sh}"));
         }
-        let hlen = u64::from_le_bytes(len_bytes[0..8].try_into().unwrap());
+        let hlen_arr: [u8; 8] = len_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("Short safetensors header length read for {sh}"))?;
+        let hlen = u64::from_le_bytes(hlen_arr);
         let hdr_bytes = curl_fetch_bytes(&url, Some((8, 8 + hlen - 1)), hf_tok.as_deref())?;
         let hdr: Value = serde_json::from_slice(&hdr_bytes)
             .map_err(|e| format!("Invalid safetensors header JSON for {sh}: {e}"))?;
@@ -809,7 +822,9 @@ pub fn ensure_qwen4_mtp_repo(repo_id: &str) -> Result<PathBuf, String> {
         .cloned()
         .collect();
     for k in fold_keys {
-        let t = raw_tensors.get(&k).unwrap();
+        let Some(t) = raw_tensors.get(&k) else {
+            continue;
+        };
         let mut vals = read_floats_from_tensor(t)?;
         for v in &mut vals {
             *v += 1.0;
@@ -835,8 +850,14 @@ pub fn ensure_qwen4_mtp_repo(repo_id: &str) -> Result<PathBuf, String> {
             let w = map.get(&format!("{p}.weight")).ok_or_else(|| format!("missing {p}.weight"))?;
             let s = map.get(&format!("{p}.scales")).ok_or_else(|| format!("missing {p}.scales"))?;
             let b = map.get(&format!("{p}.biases")).ok_or_else(|| format!("missing {p}.biases"))?;
-            let w_cols = *w.shape.last().unwrap();
-            let s_cols = *s.shape.last().unwrap();
+            let w_cols = *w
+                .shape
+                .last()
+                .ok_or_else(|| format!("empty shape for {p}.weight"))?;
+            let s_cols = *s
+                .shape
+                .last()
+                .ok_or_else(|| format!("empty shape for {p}.scales"))?;
             let k = qwen4_mtp_k_for_prefix(p, w_cols, s_cols);
             let bits = (w_cols * 32) / k;
             let gs = k / s_cols;
@@ -863,8 +884,14 @@ pub fn ensure_qwen4_mtp_repo(repo_id: &str) -> Result<PathBuf, String> {
     for p in q_prefixes {
         let w = raw_tensors.get(&format!("{p}.weight")).ok_or_else(|| format!("missing {p}.weight"))?;
         let s = raw_tensors.get(&format!("{p}.scales")).ok_or_else(|| format!("missing {p}.scales"))?;
-        let w_cols = *w.shape.last().unwrap();
-        let s_cols = *s.shape.last().unwrap();
+        let w_cols = *w
+            .shape
+            .last()
+            .ok_or_else(|| format!("empty shape for {p}.weight"))?;
+        let s_cols = *s
+            .shape
+            .last()
+            .ok_or_else(|| format!("empty shape for {p}.scales"))?;
         let k = qwen4_mtp_k_for_prefix(&p, w_cols, s_cols);
         let bits = (w_cols * 32) / k;
         let gs = k / s_cols;

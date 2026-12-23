@@ -1292,7 +1292,8 @@ fn main() {
         let mut step_out = vec![step_first];
         let t_step = std::time::Instant::now();
         for _ in 1..gen_len {
-            let nxt = engine.step_persistent_greedy(*step_out.last().unwrap()).expect("step").0;
+            let last_tok = *step_out.last().expect("step_out seeded with first token");
+            let nxt = engine.step_persistent_greedy(last_tok).expect("step").0;
             step_out.push(nxt);
         }
         let step_tps = (gen_len.saturating_sub(1).max(1)) as f64 / t_step.elapsed().as_secs_f64();
@@ -1582,7 +1583,10 @@ fn main() {
         let moe_3bit = args.iter().any(|a| a == "--moe-3bit");
         let mut engine = model::Qwen36Engine::load_with_opts(&model_dir, 2048, moe_3bit).expect("load failed");
         engine.load_mtp(&mtp_dir).expect("load_mtp failed");
-        let m = engine.mtp.as_ref().unwrap();
+        let m = engine
+            .mtp
+            .as_ref()
+            .expect("MTP weights loaded by load_mtp immediately above");
         println!(
             "Mode={} | Base weights={:.3} GB (load {:.2}s) | MTP={:.1} MB ({:.2}s) | Total={:.3} GB",
             if moe_3bit { "3-bit MoE (opt-in)" } else { "4-bit lossless" },

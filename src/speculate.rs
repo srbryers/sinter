@@ -2,6 +2,52 @@ use std::collections::HashMap;
 
 pub const MAX_SPEC_DRAFT: usize = 5;
 
+/// Machine-checked ARM64 admission gate proved against `specs/sinter_kv_slot_gate.law` (UL-20).
+///
+/// Returns `1` iff committing `1 + accepted` tokens from a speculative round of width `draft_len`
+/// at KV position `pos` stays strictly within `max_seq` without signed 64-bit overflow or
+/// `accepted > draft_len`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn sinter_law_spec_step_admitted(
+    pos: i64,
+    draft_len: i64,
+    accepted: i64,
+    max_seq: i64,
+) -> i64 {
+    if pos >= 0
+        && max_seq > 0
+        && pos < max_seq
+        && draft_len >= 0
+        && draft_len <= 16
+        && accepted >= 0
+        && accepted <= draft_len
+        && accepted < max_seq.wrapping_sub(pos)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Safe Rust wrapper around the ARM64-proved speculative KV-slot admission gate.
+#[inline]
+pub fn spec_step_admitted(pos: usize, draft_len: usize, accepted: usize, max_seq: usize) -> bool {
+    let Ok(p) = i64::try_from(pos) else {
+        return false;
+    };
+    let Ok(d) = i64::try_from(draft_len) else {
+        return false;
+    };
+    let Ok(a) = i64::try_from(accepted) else {
+        return false;
+    };
+    let Ok(m) = i64::try_from(max_seq) else {
+        return false;
+    };
+    sinter_law_spec_step_admitted(p, d, a, m) == 1
+}
+
 const SESSION_CAP: usize = 65_536;
 
 /// Cross-request rolling token history (Tier 2) so repeated model phrasing,
@@ -854,5 +900,49 @@ mod tests {
             let chosen = ctrl.choose_k(&confs, max_k);
             assert!(chosen <= max_k, "chosen {chosen} > max_k {max_k}");
         }
+    }
+
+    #[test]
+    fn law_witness_sinter_kv_slot_gate() {
+        // UL-20 executable trace witness for `specs/sinter_kv_slot_gate.law` + `docs/law/sinter_kv_slot_gate.json`.
+        let trace_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/law/sinter_kv_slot_gate.json");
+        let raw = std::fs::read_to_string(&trace_path)
+            .expect("missing docs/law/sinter_kv_slot_gate.json");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).expect("valid JSON array in sinter_kv_slot_gate.json");
+        assert!(rows.len() >= 20, "expected >= 20 trace rows, got {}", rows.len());
+        let mut saw_zero = false;
+        let mut saw_one = false;
+        for (idx, row) in rows.iter().enumerate() {
+            let inputs = row["inputs"].as_array().expect("inputs array");
+            assert_eq!(inputs.len(), 4, "row {idx} must have 4 inputs");
+            let vals: Vec<i64> = inputs
+                .iter()
+                .map(|v| {
+                    let s = v.as_str().expect("hex string");
+                    u64::from_str_radix(s, 16).expect("valid 64-bit hex") as i64
+                })
+                .collect();
+            let expected = u64::from_str_radix(
+                row["result"].as_str().expect("result hex string"),
+                16,
+            )
+            .expect("valid result hex") as i64;
+            let actual = sinter_law_spec_step_admitted(vals[0], vals[1], vals[2], vals[3]);
+            assert_eq!(
+                actual, expected,
+                "row {idx} mismatch for inputs={vals:?}: actual={actual} expected={expected}"
+            );
+            if actual == 0 {
+                saw_zero = true;
+            } else if actual == 1 {
+                saw_one = true;
+            }
+        }
+        assert!(saw_zero && saw_one, "trace must cover both 0 and 1 outcomes");
+        assert!(spec_step_admitted(0, 5, 5, 6));
+        assert!(!spec_step_admitted(0, 5, 5, 5));
+        assert!(!spec_step_admitted(10, 4, 5, 100));
     }
 }

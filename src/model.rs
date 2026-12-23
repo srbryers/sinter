@@ -1585,7 +1585,10 @@ impl Qwen36Engine {
         if tokens.len() > 1 {
             self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
         }
-        self.step_decode(*tokens.last().unwrap())?;
+        let &last_tok = tokens
+            .last()
+            .ok_or_else(|| "extract_last_hidden requires at least 1 token".to_string())?;
+        self.step_decode(last_tok)?;
         Ok(buf_slice::<f32>(&self.scratch.hidden, self.cfg.hidden_size).to_vec())
     }
 
@@ -2535,7 +2538,10 @@ impl Qwen36Engine {
             }
         }
         if last_is_single_logits {
-            let tok = chunks.last().unwrap()[0];
+            let tok = chunks
+                .last()
+                .and_then(|c| c.first().copied())
+                .ok_or_else(|| "empty prefill chunk for final logits".to_string())?;
             let res = self.step_decode_multi_slot(&[(slot, tok)])?;
             let v = self.cfg.vocab_size;
             let src = buf_slice::<f32>(&self.spec_scratch.logits, v).to_vec();
@@ -2586,7 +2592,11 @@ impl Qwen36Engine {
                             meta.state0[bi] = self.dn_states[dn_idx].conv_state.gpuAddress();
                             meta.state1[bi] = self.dn_states[dn_idx].rec_state.gpuAddress();
                         } else {
-                            let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                            let ex = self
+                                .extra_slots
+                                .get(slot - 1)
+                                .and_then(|s| s.as_ref())
+                                .ok_or_else(|| format!("unallocated extra slot {slot} in multi-slot decode"))?;
                             meta.state0[bi] = ex.dn_conv[dn_idx].gpuAddress();
                             meta.state1[bi] = ex.dn_rec[dn_idx].gpuAddress();
                         }
@@ -2594,7 +2604,11 @@ impl Qwen36Engine {
                         meta.state0[bi] = self.kv_caches[fa_idx].k_cache.gpuAddress();
                         meta.state1[bi] = self.kv_caches[fa_idx].v_cache.gpuAddress();
                     } else {
-                        let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                        let ex = self
+                            .extra_slots
+                            .get(slot - 1)
+                            .and_then(|s| s.as_ref())
+                            .ok_or_else(|| format!("unallocated extra slot {slot} in multi-slot KV bind"))?;
                         meta.state0[bi] = ex.kv_caches[fa_idx].k_cache.gpuAddress();
                         meta.state1[bi] = ex.kv_caches[fa_idx].v_cache.gpuAddress();
                     }
@@ -2674,8 +2688,10 @@ impl Qwen36Engine {
                     }
                     m.set_last_h_from_buf(&self.spec_scratch.hidden, bi * HIDDEN_SIZE);
                 }
+            } else if let Some(ex) = self.extra_slots.get_mut(slot - 1).and_then(|s| s.as_mut()) {
+                ex.pos += 1;
             } else {
-                self.extra_slots[slot - 1].as_mut().unwrap().pos += 1;
+                return Err(format!("unallocated extra slot {slot} during pos advance"));
             }
         }
         let ids = buf_slice::<u32>(&self.spec_scratch.argmax_id, b);
@@ -2965,18 +2981,26 @@ impl Qwen36Engine {
         }
         self.flush_mtp_pending()?;
 
-        let has_prev = self.mtp.as_ref().unwrap().has_last_h;
+        let Some(has_prev) = self.mtp.as_ref().map(|m| m.has_last_h) else {
+            return Ok(());
+        };
         let hidden_all = buf_slice::<f32>(&self.pf_scratch.hidden, b * HIDDEN_SIZE).to_vec();
 
         if has_prev {
             // Pair 0: (tokens[0], prev_last_h); pairs 1..b: (tokens[i], hidden[i-1])
             let mut h_pairs = Vec::with_capacity(b * HIDDEN_SIZE);
-            h_pairs.extend_from_slice(&self.mtp.as_ref().unwrap().last_h_cpu);
+            if let Some(m) = self.mtp.as_ref() {
+                h_pairs.extend_from_slice(&m.last_h_cpu);
+            }
             h_pairs.extend_from_slice(&hidden_all[..(b - 1) * HIDDEN_SIZE]);
-            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf_scratch.hidden, (b - 1) * HIDDEN_SIZE);
+            if let Some(m) = self.mtp.as_mut() {
+                m.set_last_h_from_buf(&self.pf_scratch.hidden, (b - 1) * HIDDEN_SIZE);
+            }
             self.mtp_prefill_pairs(tokens, &h_pairs)?;
         } else {
-            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf_scratch.hidden, (b - 1) * HIDDEN_SIZE);
+            if let Some(m) = self.mtp.as_mut() {
+                m.set_last_h_from_buf(&self.pf_scratch.hidden, (b - 1) * HIDDEN_SIZE);
+            }
             if b >= 2 {
                 // Pairs 0..b-1: (tokens[1..b], hidden[0..b-1])
                 self.mtp_prefill_pairs(&tokens[1..], &hidden_all[..(b - 1) * HIDDEN_SIZE])?;
@@ -3039,7 +3063,9 @@ impl Qwen36Engine {
             let h_slice = &spec_h[prev_slot * HIDDEN_SIZE..(prev_slot + 1) * HIDDEN_SIZE];
             mtp.pending_sync.push((batch_tokens[cur_slot], h_slice.to_vec()));
         }
-        let last_slot = *path_slots.last().unwrap();
+        let Some(&last_slot) = path_slots.last() else {
+            return;
+        };
         mtp.set_last_h_from_buf(&self.spec_scratch.hidden, last_slot * HIDDEN_SIZE);
     }
 
@@ -3089,7 +3115,10 @@ impl Qwen36Engine {
         // 0. Fuse any deferred DeltaNet partial/tree commit right into this CB (zero extra CPU-GPU sync!)
         let ran_commit = self.encode_pending_dn_commit(&enc);
 
-        let mtp = self.mtp.as_mut().unwrap();
+        let mtp = self
+            .mtp
+            .as_mut()
+            .ok_or_else(|| "MTP weights not loaded for speculative drafting".to_string())?;
         let sync_items = std::mem::take(&mut mtp.pending_sync);
         let n_sync = sync_items.len();
         let total_steps = n_sync + k;
@@ -3852,7 +3881,7 @@ impl Qwen36Engine {
             self.ctx.submit_and_wait4(&cb)?;
             if i >= 3 { l_times.push(t0.elapsed().as_secs_f64() * 1000.0); }
         }
-        l_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        l_times.sort_by(|a, b| a.total_cmp(b));
 
         let mut head_times = Vec::with_capacity(15);
         for i in 0..18 {
@@ -3864,7 +3893,7 @@ impl Qwen36Engine {
             self.ctx.submit_and_wait4(&cb)?;
             if i >= 3 { head_times.push(t0.elapsed().as_secs_f64() * 1000.0); }
         }
-        head_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        head_times.sort_by(|a, b| a.total_cmp(b));
         Ok((l_times[l_times.len() / 2], head_times[head_times.len() / 2]))
     }
 
@@ -4032,7 +4061,7 @@ impl Qwen36Engine {
                     times.push(t0.elapsed().as_secs_f64() * 1000.0);
                 }
             }
-            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            times.sort_by(|a, b| a.total_cmp(b));
             let med = times[times.len() / 2];
             println!("  {:<38} {:6.2} ms", label, med);
             Ok(med)
@@ -4230,7 +4259,7 @@ impl Qwen36Engine {
                 eng.ctx.submit_and_wait4(&cb)?;
                 if i >= 3 { ts.push(t0.elapsed().as_secs_f64() * 1000.0); }
             }
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ts.sort_by(|a, b| a.total_cmp(b));
             Ok(ts[ts.len() / 2])
         };
 
@@ -4286,7 +4315,7 @@ impl Qwen36Engine {
                 eng.ctx.submit_and_wait4(&cb)?;
                 if i >= 3 { ts.push(t0.elapsed().as_secs_f64() * 1000.0); }
             }
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ts.sort_by(|a, b| a.total_cmp(b));
             Ok(ts[ts.len() / 2])
         };
 
@@ -4337,7 +4366,7 @@ impl Qwen36Engine {
             self.ctx.submit_and_wait4(&cb)?;
             if i >= 3 { lm4_ts.push(t0.elapsed().as_secs_f64() * 1000.0); }
         }
-        lm4_ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        lm4_ts.sort_by(|a, b| a.total_cmp(b));
         let s_lm4 = lm4_ts[lm4_ts.len() / 2];
 
         println!("\n=== B=4 Speculative 40L X-Ray ({num_tgs} TGs) ===");
@@ -4385,7 +4414,7 @@ impl Qwen36Engine {
                 eng.ctx.submit_and_wait4(&cb)?;
                 if i >= 3 { ts.push(t0.elapsed().as_secs_f64() * 1000.0); }
             }
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ts.sort_by(|a, b| a.total_cmp(b));
             Ok(ts[ts.len() / 2])
         };
         let _ = measure_s6(self, 0xFF, 0)?;
@@ -4742,7 +4771,11 @@ pub fn run_phase1_verify_and_bench(model_dir: &Path, ref_dir: &Path) -> Result<P
     let t_restore = Instant::now();
     engine.restore_state(&snap);
     let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
-    let (s_first, _) = engine.step_decode(*meta.prompt_ids.last().unwrap())?;
+    let &last_prompt = meta
+        .prompt_ids
+        .last()
+        .ok_or_else(|| "empty prompt_ids in prefix snapshot restore test".to_string())?;
+    let (s_first, _) = engine.step_decode(last_prompt)?;
     if s_first != meta.generated_ids[0] {
         return Err(format!("Prefix snapshot restore mismatch! got {} vs {}", s_first, meta.generated_ids[0]));
     }

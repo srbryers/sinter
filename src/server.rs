@@ -3378,11 +3378,19 @@ fn step_single_slot_quantum(
         }
 
         let accepted_drafts = accepted_toks.len();
+        let eff_k = if tree_mode == 0 { k } else { 2 };
+        // Enforce ARM64-proved speculative KV-slot admission invariant (`specs/sinter_kv_slot_gate.law`).
         let mut step_emitted = Vec::with_capacity(accepted_toks.len() + 1);
-        step_emitted.extend_from_slice(&accepted_toks);
+        if crate::speculate::spec_step_admitted(eng.pos() as usize, eff_k, accepted_drafts, eng.max_seq()) {
+            step_emitted.extend_from_slice(&accepted_toks);
+        } else {
+            let safe_n = accepted_drafts
+                .min(eff_k)
+                .min(eng.max_seq().saturating_sub(eng.pos() as usize).saturating_sub(1));
+            step_emitted.extend_from_slice(&accepted_toks[..safe_n]);
+        }
         step_emitted.push(next_after_batch);
 
-        let eff_k = if tree_mode == 0 { k } else { 2 };
         slot.spec_drafted += eff_k;
         slot.spec_accepted += accepted_drafts;
         if !used_mtp {

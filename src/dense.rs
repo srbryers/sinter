@@ -1842,7 +1842,10 @@ impl DenseEngine {
         if tokens.len() > 1 {
             self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
         }
-        self.step_decode(*tokens.last().unwrap())?;
+        let &last_tok = tokens
+            .last()
+            .ok_or_else(|| "extract_last_hidden requires at least 1 token".to_string())?;
+        self.step_decode(last_tok)?;
         Ok(buf_slice::<f32>(&self.hidden, self.cfg.hidden_size).to_vec())
     }
 
@@ -2707,7 +2710,12 @@ impl DenseEngine {
                     let kv = if slot == 0 {
                         &self.kv_caches[l]
                     } else {
-                        &self.extra_kv_slots[slot - 1].as_ref().unwrap()[l]
+                        let extra = self
+                            .extra_kv_slots
+                            .get(slot - 1)
+                            .and_then(|s| s.as_ref())
+                            .ok_or_else(|| format!("unallocated dense extra KV slot {slot}"))?;
+                        &extra[l]
                     };
                     meta.k_caches[bi] = kv.k_cache.gpuAddress();
                     meta.v_caches[bi] = kv.v_cache.gpuAddress();
@@ -2839,7 +2847,7 @@ impl DenseEngine {
                     ts.push(t0.elapsed().as_secs_f64() * 1000.0);
                 }
             }
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ts.sort_by(|a, b| a.total_cmp(b));
             Ok(ts[ts.len() / 2])
         };
 
@@ -2899,7 +2907,7 @@ impl DenseEngine {
                 self.ctx.submit_and_wait4_fast(&cb)?;
                 bts.push(t0.elapsed().as_secs_f64() * 1000.0 / 32.0);
             }
-            bts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            bts.sort_by(|a, b| a.total_cmp(b));
             let tb32 = bts[bts.len() / 2];
             println!(
                 "  TG sweep {:3} TGs:  bar={:5.3} ms | 1-step={:5.3} ms ({:5.1} tok/s) | burst32={:5.3} ms ({:5.1} tok/s)",

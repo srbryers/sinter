@@ -1300,7 +1300,11 @@ impl NemotronHEngine {
                 LayerWeights::Mamba2(m) => {
                     let mi = lspec_mamba.expect("mamba_idx");
                     let (conv_state_addr, ssm_state_addr) = {
-                        let st = self.slots[slot].as_ref().unwrap();
+                        let st = self
+                            .slots
+                            .get(slot)
+                            .and_then(|s| s.as_ref())
+                            .ok_or_else(|| format!("unallocated NemotronH slot {slot} in Mamba2 layer"))?;
                         (
                             st.conv_states[mi].gpuAddress(),
                             st.ssm_states[mi].gpuAddress(),
@@ -1510,7 +1514,11 @@ impl NemotronHEngine {
                 LayerWeights::Attention(a) => {
                     let ai = lspec_attn.expect("attn_idx");
                     let (kv_k_addr, kv_v_addr) = {
-                        let st = self.slots[slot].as_ref().unwrap();
+                        let st = self
+                            .slots
+                            .get(slot)
+                            .and_then(|s| s.as_ref())
+                            .ok_or_else(|| format!("unallocated NemotronH slot {slot} in Attention layer"))?;
                         (st.kv_k[ai].gpuAddress(), st.kv_v[ai].gpuAddress())
                     };
                     let q_dim = self.cfg.num_attention_heads * self.cfg.head_dim;

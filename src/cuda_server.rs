@@ -489,13 +489,16 @@ fn step_cuda_pending_prefill(
     let step_res = match eng {
         CudaEngine::Dense(e) => e.forward_tokens(slice, p.cur_pos, is_last),
         CudaEngine::Qwen4(q4) => {
-            let use_df_taps = p.slot_id == 0 && p.df_valid_slot0 && dflash.is_some();
-            if use_df_taps {
-                q4.set_df_tap_layers(dflash.as_ref().map(|d| d.cfg.tap_layers_u32()));
-                let df_ref = dflash.as_mut().unwrap();
-                q4.forward_tokens_with_taps(slice, p.cur_pos, is_last, |ctx, taps, nr, p0| {
-                    df_ref.commit_taps(ctx, taps, 0, nr, p0 as u32)
-                })
+            if p.slot_id == 0 && p.df_valid_slot0 {
+                if let Some(df_ref) = dflash.as_mut() {
+                    q4.set_df_tap_layers(Some(df_ref.cfg.tap_layers_u32()));
+                    q4.forward_tokens_with_taps(slice, p.cur_pos, is_last, |ctx, taps, nr, p0| {
+                        df_ref.commit_taps(ctx, taps, 0, nr, p0 as u32)
+                    })
+                } else {
+                    q4.set_df_tap_layers(None);
+                    q4.forward_tokens(slice, p.cur_pos, is_last)
+                }
             } else {
                 q4.set_df_tap_layers(None);
                 q4.forward_tokens_slot(p.slot_id, slice, p.cur_pos, is_last)
@@ -779,7 +782,9 @@ fn run_cuda_gpu_worker(
                         && !prefilling.iter().any(|p| p.slot_id == s)
                 })
                 .unwrap_or(0);
-            let sjob = pending_scores.pop_front().unwrap();
+            let Some(sjob) = pending_scores.pop_front() else {
+                break;
+            };
             let res = execute_cuda_score_job(
                 free_slot,
                 &sjob,
@@ -792,8 +797,10 @@ fn run_cuda_gpu_worker(
         }
 
         // Run any queued `/v1/embeddings` jobs when idle on Dense models.
-        while !pending_embeds.is_empty() && active.is_empty() && prefilling.is_empty() {
-            let ejob = pending_embeds.pop_front().unwrap();
+        while active.is_empty() && prefilling.is_empty() {
+            let Some(ejob) = pending_embeds.pop_front() else {
+                break;
+            };
             let res = match &mut eng {
                 CudaEngine::Dense(de) => de.embed_tokens_batch(&ejob.inputs),
                 CudaEngine::Qwen4(_) => Err(
@@ -1010,7 +1017,11 @@ fn run_cuda_gpu_worker(
                         {
                             Ok((df_toks, confs))
                         } else if df_ctrl.should_draft() {
-                            dflash.as_mut().unwrap().draft_with_conf(&q4.ctx, cur_tok, slot.pos as u32, None)
+                            if let Some(df) = dflash.as_mut() {
+                                df.draft_with_conf(&q4.ctx, cur_tok, slot.pos as u32, None)
+                            } else {
+                                Ok((Vec::new(), Vec::new()))
+                            }
                         } else {
                             Ok((Vec::new(), Vec::new()))
                         };
@@ -1168,13 +1179,14 @@ fn run_cuda_gpu_worker(
                         continue;
                     }
                     if use_df {
-                        let df = dflash.as_mut().unwrap();
-                        if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, n_commit, old_pos as u32) {
-                            let done = active.remove(0);
-                            emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
-                            continue;
+                        if let Some(df) = dflash.as_mut() {
+                            if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, n_commit, old_pos as u32) {
+                                let done = active.remove(0);
+                                emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
+                                continue;
+                            }
+                            df.observe_tokens(&cand[..n_commit]);
                         }
-                        df.observe_tokens(&cand[..n_commit]);
                     }
                     slot.pos += n_commit;
 
@@ -1207,9 +1219,10 @@ fn run_cuda_gpu_worker(
                     }
 
                     if next_can_draft && df_ctrl.should_draft() {
-                        let df = dflash.as_mut().unwrap();
-                        if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, final_next, slot.pos as u32, None) {
-                            slot.prefetched_df = Some((final_next, slot.pos, df_toks, confs));
+                        if let Some(df) = dflash.as_mut() {
+                            if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, final_next, slot.pos as u32, None) {
+                                slot.prefetched_df = Some((final_next, slot.pos, df_toks, confs));
+                            }
                         }
                     } else if let Err(e) = q4.ctx.synchronize() {
                         let done = active.remove(0);
@@ -1227,13 +1240,14 @@ fn run_cuda_gpu_worker(
                             let step_b1_ms = t_b1.elapsed().as_secs_f64() * 1000.0;
                             let old_pos = slot.pos;
                             if use_df {
-                                let df = dflash.as_mut().unwrap();
-                                if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, 1, old_pos as u32) {
-                                    let done = active.remove(0);
-                                    emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
-                                    continue;
+                                if let Some(df) = dflash.as_mut() {
+                                    if let Err(e) = df.commit_taps_async(&q4.ctx, q4.df_taps_buf(), 0, 1, old_pos as u32) {
+                                        let done = active.remove(0);
+                                        emit_cuda_event(&done.event_tx, CudaStreamEvent::Error(e));
+                                        continue;
+                                    }
+                                    df.observe_tokens(&[cur_tok]);
                                 }
-                                df.observe_tokens(&[cur_tok]);
                             }
                             slot.pos += 1;
                             let need_g = slot.tool_guard.as_ref().is_some_and(|g| g.is_inside_tool_call());
@@ -1277,9 +1291,10 @@ fn run_cuda_gpu_worker(
                                     && slot.pos + 1 < max_seq
                                     && df_ctrl.should_draft()
                                 {
-                                    let df = dflash.as_mut().unwrap();
-                                    if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, nt, slot.pos as u32, None) {
-                                        slot.prefetched_df = Some((nt, slot.pos, df_toks, confs));
+                                    if let Some(df) = dflash.as_mut() {
+                                        if let Ok((df_toks, confs)) = df.draft_with_conf(&q4.ctx, nt, slot.pos as u32, None) {
+                                            slot.prefetched_df = Some((nt, slot.pos, df_toks, confs));
+                                        }
                                     }
                                 } else if let Err(e) = q4.ctx.synchronize() {
                                     let done = active.remove(0);

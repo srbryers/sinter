@@ -2151,6 +2151,22 @@ pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelIn
                         true,
                         Vec::new(),
                     ),
+                    "kera2" if category == "checkpoints" => {
+                        let kera2_recipe = if is_kera2_convrot_checkpoint(stem) {
+                            "sd_krea2_int8_convrot"
+                        } else {
+                            "sd_krea2"
+                        };
+                        (
+                            "image",
+                            Some(kera2_recipe.to_string()),
+                            Some("1024x1024".to_string()),
+                            "~15-25s",
+                            format!("Krea2 checkpoint ({name}) — supports Krea2 LoRAs"),
+                            true,
+                            Vec::new(),
+                        )
+                    }
                     "wan14b" | "wan21" | "wan22" => {
                         let mut m = Vec::new();
                         if category != "diffusion_models" {
@@ -2477,6 +2493,68 @@ mod tests {
             preset.model_block["recipe"].as_str().unwrap(),
             "sd_krea2"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn kera2_checkpoints_surface_as_runnable_in_media_models_from_sd_files() {
+        let dir = std::env::temp_dir().join(format!("sinter-kera2-disc-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("checkpoints")).unwrap();
+        let header = json!({
+            "attn.wk.weight": { "shape": [1] },
+            "double_stream_blocks.0.attn.to_q_k.weight": { "shape": [1] }
+        });
+        let plain_ckpt = write_fake_safetensors(
+            &dir.join("checkpoints"),
+            "example_krea2_fp16.safetensors",
+            &header,
+        );
+        let convrot_ckpt = write_fake_safetensors(
+            &dir.join("checkpoints"),
+            "example_krea2_int8_convrot.safetensors",
+            &header,
+        );
+        let files = json!({
+            "files": [
+                {
+                    "id": "kera2-plain",
+                    "name": "example_krea2_fp16.safetensors",
+                    "kind": "image_checkpoint",
+                    "category": "checkpoints",
+                    "path": plain_ckpt.to_str().unwrap(),
+                },
+                {
+                    "id": "kera2-convrot",
+                    "name": "example_krea2_int8_convrot.safetensors",
+                    "kind": "image_checkpoint",
+                    "category": "checkpoints",
+                    "path": convrot_ckpt.to_str().unwrap(),
+                }
+            ]
+        });
+
+        let models = media_models_from_sd_files(Some(&files));
+        let plain = models
+            .iter()
+            .find(|m| m.id == "example_krea2_fp16")
+            .expect("plain kera2 checkpoint must be discovered");
+        assert_eq!(plain.kind, "image");
+        assert_eq!(plain.architecture.as_deref(), Some("kera2"));
+        assert_eq!(plain.recipe.as_deref(), Some("sd_krea2"));
+        assert_eq!(plain.default_size.as_deref(), Some("1024x1024"));
+        assert!(plain.runnable);
+        assert!(plain.missing_components.is_empty());
+
+        let convrot = models
+            .iter()
+            .find(|m| m.id == "example_krea2_int8_convrot")
+            .expect("convrot kera2 checkpoint must be discovered");
+        assert_eq!(convrot.kind, "image");
+        assert_eq!(convrot.architecture.as_deref(), Some("kera2"));
+        assert_eq!(convrot.recipe.as_deref(), Some("sd_krea2_int8_convrot"));
+        assert!(convrot.runnable);
+        assert!(convrot.missing_components.is_empty());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

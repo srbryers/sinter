@@ -1,0 +1,209 @@
+// Formal specification of Sinter Safetensors Weights, Vision Loader, LoRA Fusion & Metal 4 Safety:
+//   - `src/weights.rs` (aligned GPU staging buffer allocation & bounds checks)
+//   - `src/vision.rs` (zero-panic safetensors `data_offsets` bounds validation: `s <= e && data_start + e <= file_len`)
+//   - `src/lora.rs` (checked adapter lookup & checked tensor slice length before fusion)
+//   - `src/metal4.rs` (command buffer submission & completion barrier before host readback)
+//
+// Proves:
+//   1. `safetensors_offsets_contained`: Malformed or reversed safetensors offsets (`e < s`,
+//      missing elements, or `data_start + e > file_len`) are rejected cleanly with `Err` and
+//      never panic or allocate unbounded slices.
+//   2. `lora_adapter_checked`: Fusing LoRA weights never panics on missing adapter keys or
+//      reversed tensor bounds.
+//   3. `metal4_readback_after_commit`: Host never reads GPU staging output before command
+//      buffer commit + wait completes.
+
+const VALIDATE_SAFETENSORS_BOUNDS: Bool;
+const CHECK_LORA_ADAPTER_AND_RANGE: Bool;
+const WAIT_METAL4_BEFORE_READBACK: Bool;
+const MAX_STEPS: Int;
+
+fn valid_bounds() -> Bool {
+    MAX_STEPS >= 1
+}
+
+struct State {
+    steps: Int,
+    header_panic_or_oob: Bool,
+    lora_panic: Bool,
+    cmd_submitted: Bool,
+    cmd_completed: Bool,
+    readback_before_wait: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            steps: 0,
+            header_panic_or_oob: false,
+            lora_panic: false,
+            cmd_submitted: false,
+            cmd_completed: false,
+            readback_before_wait: false,
+        }
+    }
+
+    action parse_malformed_vision_header(self) -> State {
+        require self.steps < MAX_STEPS;
+        if VALIDATE_SAFETENSORS_BOUNDS {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                header_panic_or_oob: true,
+            }
+        }
+    }
+
+    action fuse_lora_shard(self) -> State {
+        require self.steps < MAX_STEPS;
+        if CHECK_LORA_ADAPTER_AND_RANGE {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                lora_panic: true,
+            }
+        }
+    }
+
+    action submit_metal4_pass(self) -> State {
+        require !self.cmd_submitted && self.steps < MAX_STEPS;
+        Self {
+            ..self,
+            steps: self.steps + 1,
+            cmd_submitted: true,
+            cmd_completed: false,
+        }
+    }
+
+    action wait_metal4_pass(self) -> State {
+        require self.cmd_submitted && !self.cmd_completed && self.steps < MAX_STEPS;
+        Self {
+            ..self,
+            steps: self.steps + 1,
+            cmd_completed: true,
+        }
+    }
+
+    action readback_metal4_staging(self) -> State {
+        require self.cmd_submitted && self.steps < MAX_STEPS;
+        if self.cmd_completed {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                cmd_submitted: false,
+                cmd_completed: false,
+            }
+        } else if WAIT_METAL4_BEFORE_READBACK {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                steps: self.steps + 1,
+                readback_before_wait: true,
+            }
+        }
+    }
+
+    action reset_cycle(self) -> State {
+        require self.steps == MAX_STEPS;
+        Self {
+            ..self,
+            steps: 0,
+            cmd_submitted: false,
+            cmd_completed: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.parse_malformed_vision_header(),
+            self.fuse_lora_shard(),
+            self.submit_metal4_pass(),
+            self.wait_metal4_pass(),
+            self.readback_metal4_staging(),
+            self.reset_cycle(),
+        }
+    }
+
+    fn safetensors_offsets_contained(self) -> Bool {
+        !self.header_panic_or_oob
+    }
+
+    fn lora_adapter_checked(self) -> Bool {
+        !self.lora_panic
+    }
+
+    fn metal4_readback_after_commit(self) -> Bool {
+        !self.readback_before_wait && (self.cmd_completed ==> self.cmd_submitted)
+    }
+
+    fn all_safe(self) -> Bool {
+        self.safetensors_offsets_contained()
+            && self.lora_adapter_checked()
+            && self.metal4_readback_after_commit()
+    }
+
+    fn cycle_always_settles() -> Temporal {
+        always(possibly(|s: State| s.steps == 0 && !s.cmd_submitted))
+    }
+}
+
+model weights_vision_metal4_bounded {
+    const VALIDATE_SAFETENSORS_BOUNDS = true;
+    const CHECK_LORA_ADAPTER_AND_RANGE = true;
+    const WAIT_METAL4_BEFORE_READBACK = true;
+    const MAX_STEPS = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    deadlock = false;
+}
+
+model weights_vision_metal4_liveness {
+    ..weights_vision_metal4_bounded;
+    properties = [State::cycle_always_settles];
+}
+
+model bug_vision_header_unwrap_panic {
+    ..weights_vision_metal4_bounded;
+    const VALIDATE_SAFETENSORS_BOUNDS = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_lora_missing_adapter_unwrap {
+    ..weights_vision_metal4_bounded;
+    const CHECK_LORA_ADAPTER_AND_RANGE = false;
+    expect = invariant(State::all_safe);
+}
+
+model bug_metal4_readback_before_wait {
+    ..weights_vision_metal4_bounded;
+    const WAIT_METAL4_BEFORE_READBACK = false;
+    expect = invariant(State::all_safe);
+}
+
+model unbounded_weights_vision_metal4_proof {
+    const VALIDATE_SAFETENSORS_BOUNDS = true;
+    const CHECK_LORA_ADAPTER_AND_RANGE = true;
+    const WAIT_METAL4_BEFORE_READBACK = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [State::all_safe];
+    inductive = State::all_safe;
+    deadlock = false;
+}

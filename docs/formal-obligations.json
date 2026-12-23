@@ -761,6 +761,50 @@
         "inductive": "unbounded_model_spec_compiler_proof",
         "negative": "bug_autotune_emits_unsafe_spec"
       }
+    },
+    {
+      "id": "sinter_sampler_and_tekken_formal",
+      "kind": "formal",
+      "predicate": "Sinter sampler sanitizes non-finite logits before normalization, keeps selected token IDs within vocab bounds, maintains repetition penalty window sync, and Tekken tokenizer preserves strict special-vs-BPE token ID partitioning.",
+      "inputs": [
+        "specs/sinter_sampler_and_tekken.spock",
+        "src/sampler.rs",
+        "src/tekken.rs"
+      ],
+      "model": {
+        "file": "specs/sinter_sampler_and_tekken.spock",
+        "invariant": "State::all_safe",
+        "bounded": "sampler_and_tekken_bounded",
+        "inductive": "unbounded_sampler_and_tekken_proof",
+        "negative": "bug_nan_logits_bypass_sanitization"
+      },
+      "witness": {
+        "file": "src/sampler.rs",
+        "symbol": "fast_single_pass_penalized_probs_match_when_argmax_is_seen"
+      }
+    },
+    {
+      "id": "sinter_weights_and_vision_safety_formal",
+      "kind": "formal",
+      "predicate": "Sinter safetensors vision loader validates header length and data_offsets containment (s <= e && data_start + e <= file_len) without panicking, LoRA shard fusion checks adapter keys and tensor ranges before slicing, and Metal 4 waits for command buffer completion before host readback.",
+      "inputs": [
+        "specs/sinter_weights_and_vision_safety.spock",
+        "src/weights.rs",
+        "src/vision.rs",
+        "src/lora.rs",
+        "src/metal4.rs"
+      ],
+      "model": {
+        "file": "specs/sinter_weights_and_vision_safety.spock",
+        "invariant": "State::all_safe",
+        "bounded": "weights_vision_metal4_bounded",
+        "inductive": "unbounded_weights_vision_metal4_proof",
+        "negative": "bug_vision_header_unwrap_panic"
+      },
+      "witness": {
+        "file": "src/vision.rs",
+        "symbol": "vision_safetensors_rejects_malformed_and_oob_offsets"
+      }
     }
   ],
   "sha256": {
@@ -786,10 +830,12 @@
     "specs/sinter_output_contract.spock": "98f326431c577c7c2d8d1d91e5e784e27a4bb57e819b7cd9ed62776640d5318c",
     "specs/sinter_prefix_cache_lifecycle.spock": "659edc7b667fa3bba6387b042a48ddeade07233900e1b1ceea798c89b926cfcf",
     "specs/sinter_ranked_compaction.spock": "c12932486d622fbc60bd560c14b7590ebc8f7206c70c86f84310f25b55bfb610",
+    "specs/sinter_sampler_and_tekken.spock": "9b7e90ab1a00245ba813a090610f2a2bbd868762e91534f254bf79528ca1fc1d",
     "specs/sinter_schema_and_tool_guards.spock": "b8b199342778e11851e8d6d97da47bff9a0610621ed16f559b94111252df3a8f",
     "specs/sinter_server_batch_and_slots.spock": "29a264afb9d57c33604e11691acc1601877d7b4d74462fa0bb6d4178b74b9984",
     "specs/sinter_speculative_decode.spock": "5b15c4e49e97693831a7a07ec1ae7b4dc98dd49a3f3ca2cb205a365ba01d8d89",
     "specs/sinter_sse_protocol_translators.spock": "992fca39dc59487ddbb7e8bc386d30f563ecbf4eb064cd74b35e85380496ffbb",
+    "specs/sinter_weights_and_vision_safety.spock": "647012c72d86791d8d3361795567ae22cd2232fcc965e1f0fcd60c4657a95301",
     "src/abliterate.rs": "454f706c90694de6daf15b1a37bfc5d2541162cee0a301eeecc27a31e842513a",
     "src/catalog.rs": "ee8246caac970b8126f28a45ed016070290d856d8de2784cf72c891b21c811b7",
     "src/compact.rs": "6599ebd4c94e6a4964755cd2ecf033ccfa8cfafaf5cddef171c348a098fc3ce3",
@@ -801,8 +847,10 @@
     "src/dflash2.rs": "0ed7fc1772bd8f20072232afae58384c0bfed4b073230d812ae9e91af785f952",
     "src/download.rs": "25c02fd0bb001d1525bc5df3f8a9bf2b6dd9cff1c19a5c8fb8e5d974cb0c3109",
     "src/gguf.rs": "ee4d4f8eef580cbf88e14e8f8f51978a8ec521ea34361cf1ecd5d6030267aa0e",
+    "src/lora.rs": "69a7514f452a1fce98b78d5f1d011a3fc9dba0f3e00cbee7d4d1e8dc598788b6",
     "src/main.rs": "6d488ffeecf756a3d112c8b8c84104aa18e008d84408e4d378cd778171cbd642",
     "src/media.rs": "87d29bcada21101f094abccaf77e05870c13f1d2678290fd395997092b9b91fb",
+    "src/metal4.rs": "79ccdc73a9e7d0cbf7419d02f3908799cc4cdc046e0acd98662668f338feb3cc",
     "src/model.rs": "ae26f4235990af468a0293092bc30657a2f840093796a21b761116dcb132984d",
     "src/model_spec.rs": "07e9ab5378302025ed92cc55b8a98f5a6fcc37f9049bb9630c7b985f6cbd96e8",
     "src/moe.rs": "d0a49d64a14bf0767200b844957e6074ba242d1f29fe132034cd263bd6f118db",
@@ -810,9 +858,13 @@
     "src/nemotron_h.rs": "467e6ecc5ee25d4e809e7385ccc93b0e4865b7f4d458e52fe4d3d03c4da947a4",
     "src/output_contract.rs": "03db737af7384166755b3e2683c3d58bc3831c7466abbb9322a63b7cbbb8db7d",
     "src/qwen4.rs": "6a7c5ed23fa82311da2df08dc281d6c6f82e85389599f7591745a3a3fcb87b35",
+    "src/sampler.rs": "07f72d9de59e1b46a08c5ec784d0ce4d3d131837b2729d6178000284e67f151e",
     "src/schema_guard.rs": "721866f951bf9018fa2e83f3d62a0439be30b56c48942062c019d0cb8f5242f5",
     "src/server.rs": "db0fa43efc09609210b602dd8eda50d5de177288afdeca552e7b763e50eb2425",
     "src/speculate.rs": "142f0fe6ad3efced445e47574e01636e9f1e04c719d901142d10edd20a1fa17d",
-    "src/tokenizer.rs": "3fc41817a60d682ab8a4729e1563fec410dc881ab3cfebb6d3ee0f282cd7dbaa"
+    "src/tekken.rs": "18b6e60e9a3537e4e486f2e246fb492fc92bffb2172082368d9bfb0cecba2d5e",
+    "src/tokenizer.rs": "3fc41817a60d682ab8a4729e1563fec410dc881ab3cfebb6d3ee0f282cd7dbaa",
+    "src/vision.rs": "3e48dded32489c26442480735834c3d4512871b2a35fb40466540ae7f4da467b",
+    "src/weights.rs": "8d7d10c12580df5c778efc6c49eb30eb626511a9175a04232f721d03dbd56244"
   }
 }

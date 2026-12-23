@@ -583,6 +583,8 @@ mod tests {
         assert_eq!(freq.sample_with_extra(&logits, 2, &[2, 2], &[2, 2]), 5);
     }
 
+    /// Spock witness (`specs/sinter_sampler_and_tekken.spock`): verifies finite penalized
+    /// probability normalization and incremental repetition penalty sync.
     #[test]
     fn fast_single_pass_penalized_probs_match_when_argmax_is_seen() {
         let mut logits = vec![-20.0f32; 64];

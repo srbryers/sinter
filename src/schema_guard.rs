@@ -772,14 +772,23 @@ pub struct ToolSpec {
 }
 
 /// Incremental Qwen XML `<tool_call>` guard.
-/// Stays completely passive during prose and `<think>`, activating only once `<tool_call>` opens
-/// to enforce declared tool names, declared parameter names, and required parameters before `</function>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveCallKind {
+    ToolCall,
+    BareFunction,
+}
+
+/// Grammar-constrained tool-call guard for Qwen XML (`<tool_call><function=...>` and bare
+/// `<function=...>`) as well as JSON-format `<tool_call>{"name": ..., "arguments": ...}</tool_call>`.
+/// Stays completely passive during prose and `<think>`, activating only once a tool call opens
+/// to enforce declared tool names, unique declared parameter names, enum/scalar types, required
+/// parameters before `</function>`, and clean tag closure.
 #[derive(Debug, Clone)]
 pub struct ToolCallGuard {
     tools: Arc<BTreeMap<String, ToolSpec>>,
     denied_targets: Arc<Vec<String>>,
     active_buf: String,
-    inside_call: bool,
+    active_kind: Option<ActiveCallKind>,
     /// True when `active_buf` is currently inside an unclosed free-form string/any
     /// `<parameter=...>` value (enables O(1) zero-allocation fast-path validation).
     in_free_string_param: bool,
@@ -912,7 +921,7 @@ impl ToolCallGuard {
                 tools: Arc::new(tools),
                 denied_targets: Arc::new(Vec::new()),
                 active_buf: String::new(),
-                inside_call: false,
+                active_kind: None,
                 in_free_string_param: false,
             })
         }
@@ -932,11 +941,11 @@ impl ToolCallGuard {
     }
 
     pub fn is_inside_tool_call(&self) -> bool {
-        self.inside_call
+        self.active_kind.is_some()
     }
 
     fn refresh_free_string_state(&mut self) {
-        if !self.inside_call {
+        if self.active_kind.is_none() {
             self.in_free_string_param = false;
             return;
         }
@@ -1003,16 +1012,47 @@ impl ToolCallGuard {
         if piece.is_empty() {
             return;
         }
-        if !self.inside_call {
+        if self.active_kind.is_none() {
             self.active_buf.push_str(piece);
-            if let Some(idx) = self.active_buf.find("<tool_call>") {
-                let tail = self.active_buf[idx + "<tool_call>".len()..].to_string();
-                self.active_buf = tail;
-                self.inside_call = true;
-                if let Some(end_idx) = self.active_buf.find("</tool_call>") {
-                    let rem = self.active_buf[end_idx + "</tool_call>".len()..].to_string();
-                    self.active_buf = rem;
-                    self.inside_call = false;
+            let next_open = match (
+                self.active_buf.find("<tool_call>"),
+                self.active_buf.find("<function="),
+            ) {
+                (Some(a), Some(b)) => {
+                    if a <= b {
+                        Some((a, ActiveCallKind::ToolCall))
+                    } else {
+                        Some((b, ActiveCallKind::BareFunction))
+                    }
+                }
+                (Some(a), None) => Some((a, ActiveCallKind::ToolCall)),
+                (None, Some(b)) => Some((b, ActiveCallKind::BareFunction)),
+                (None, None) => None,
+            };
+            if let Some((idx, kind)) = next_open {
+                match kind {
+                    ActiveCallKind::ToolCall => {
+                        let tail = self.active_buf[idx + "<tool_call>".len()..].to_string();
+                        self.active_buf = tail;
+                        self.active_kind = Some(ActiveCallKind::ToolCall);
+                        if let Some(end_idx) = self.active_buf.find("</tool_call>") {
+                            let rem =
+                                self.active_buf[end_idx + "</tool_call>".len()..].to_string();
+                            self.active_buf = rem;
+                            self.active_kind = None;
+                        }
+                    }
+                    ActiveCallKind::BareFunction => {
+                        let tail = self.active_buf[idx..].to_string();
+                        self.active_buf = tail;
+                        self.active_kind = Some(ActiveCallKind::BareFunction);
+                        if let Some(end_idx) = self.active_buf.find("</function>") {
+                            let rem =
+                                self.active_buf[end_idx + "</function>".len()..].to_string();
+                            self.active_buf = rem;
+                            self.active_kind = None;
+                        }
+                    }
                 }
                 self.refresh_free_string_state();
             } else if self.active_buf.len() > 16 {
@@ -1027,10 +1067,14 @@ impl ToolCallGuard {
         }
         self.active_buf.push_str(piece);
         if piece.contains('<') || piece.contains('>') {
-            if let Some(end_idx) = self.active_buf.find("</tool_call>") {
-                let rem = self.active_buf[end_idx + "</tool_call>".len()..].to_string();
+            let close_tag = match self.active_kind {
+                Some(ActiveCallKind::BareFunction) => "</function>",
+                _ => "</tool_call>",
+            };
+            if let Some(end_idx) = self.active_buf.find(close_tag) {
+                let rem = self.active_buf[end_idx + close_tag.len()..].to_string();
                 self.active_buf = rem;
-                self.inside_call = false;
+                self.active_kind = None;
                 self.in_free_string_param = false;
             } else {
                 self.refresh_free_string_state();
@@ -1038,12 +1082,78 @@ impl ToolCallGuard {
         }
     }
 
-    /// Validate that appending `piece` inside an open `<tool_call>` keeps tool name,
-    /// parameter names, and required parameter completeness valid.
-    pub fn can_accept_inside(&self, piece: &str) -> bool {
-        if !self.inside_call {
+    fn can_accept_json_tool_call(&self, body: &str) -> bool {
+        // Extract completed tool name (when present) so `arguments` is validated against that
+        // exact tool's parameter schema rather than an unconstrained object.
+        let parsed_name = extract_json_tool_name(body);
+        if let Some(ref fn_name) = parsed_name {
+            if !self.tools.contains_key(fn_name) {
+                return false;
+            }
+            if !self.denied_targets.is_empty()
+                && is_mutating_tool_name(fn_name)
+                && find_denied_target_match(body, &self.denied_targets).is_some()
+            {
+                return false;
+            }
+        }
+        let args_schema = parsed_name
+            .as_deref()
+            .and_then(|n| self.tools.get(n))
+            .map(|spec| {
+                if spec.params.is_empty() {
+                    SchemaNode::open_object()
+                } else {
+                    SchemaNode::Object {
+                        properties: spec.params.clone(),
+                        required: spec.required.clone(),
+                        additional_properties: false,
+                    }
+                }
+            })
+            .unwrap_or_else(SchemaNode::open_object);
+
+        let mut root_props = BTreeMap::new();
+        root_props.insert(
+            "name".to_string(),
+            SchemaNode::String {
+                enum_vals: Some(self.tools.keys().cloned().collect()),
+            },
+        );
+        root_props.insert("arguments".to_string(), args_schema);
+        let mut root_req = BTreeSet::new();
+        root_req.insert("name".to_string());
+        root_req.insert("arguments".to_string());
+        let mut guard = JsonSchemaGuard::new(SchemaNode::Object {
+            properties: root_props,
+            required: root_req,
+            additional_properties: false,
+        });
+
+        let mut consumed = 0usize;
+        for (idx, b) in body.bytes().enumerate() {
+            if guard.is_done() {
+                break;
+            }
+            if !guard.step_byte(b) {
+                return false;
+            }
+            consumed = idx + 1;
+        }
+        if !guard.is_done() {
             return true;
         }
+        let tail = body[consumed..].trim_start();
+        tail.is_empty() || "</tool_call>".starts_with(tail) || tail.starts_with("</tool_call>")
+    }
+
+    /// Validate that appending `piece` inside an open `<tool_call>` or bare `<function=...>`
+    /// keeps tool name, unique parameter names, scalar/enum types, and required parameter
+    /// completeness valid.
+    pub fn can_accept_inside(&self, piece: &str) -> bool {
+        let Some(kind) = self.active_kind else {
+            return true;
+        };
         // O(1) zero-allocation fast path: inside a free-form string parameter value with
         // no `<` in `piece` and no partial closing tag at the tail of `active_buf`.
         if self.in_free_string_param
@@ -1057,9 +1167,9 @@ impl ToolCallGuard {
         if body.is_empty() {
             return true;
         }
-        // Allow JSON-format tool calls (`{"name": ...}`) to pass cleanly as well as Qwen XML `<function=...>`.
-        if body.starts_with('{') {
-            return true;
+        // Grammar-constrain JSON-format tool calls (`{"name": ..., "arguments": ...}`) using JsonSchemaGuard.
+        if kind == ActiveCallKind::ToolCall && body.starts_with('{') {
+            return self.can_accept_json_tool_call(body);
         }
         const FN_PREFIX: &str = "<function=";
         if body.len() < FN_PREFIX.len() {
@@ -1087,13 +1197,20 @@ impl ToolCallGuard {
             }
             let after_p = &cursor[ps + "<parameter=".len()..];
             let Some(pgt) = after_p.find('>') else {
-                // Still typing parameter name: must be a prefix of a declared param (when params declared)
+                // Still typing parameter name: must be a prefix of an unseen declared param!
                 if !spec.params.is_empty() {
-                    return spec.params.keys().any(|k| k.starts_with(after_p));
+                    return spec
+                        .params
+                        .keys()
+                        .any(|k| !seen_params.contains(k.as_str()) && k.starts_with(after_p));
                 }
                 return true;
             };
             let pname = after_p[..pgt].trim();
+            if seen_params.contains(pname) {
+                // Reject duplicate parameter repetition loops inside a single tool call!
+                return false;
+            }
             if !spec.params.is_empty() && !spec.params.contains_key(pname) {
                 return false;
             }
@@ -1118,6 +1235,13 @@ impl ToolCallGuard {
                         }
                         SchemaNode::Boolean => {
                             if raw_val != "true" && raw_val != "false" {
+                                return false;
+                            }
+                        }
+                        SchemaNode::String {
+                            enum_vals: Some(vals),
+                        } => {
+                            if !vals.iter().any(|e| e == raw_val) {
                                 return false;
                             }
                         }
@@ -1157,11 +1281,17 @@ impl ToolCallGuard {
                     return false;
                 }
                 let end_tail = after_end.trim_start();
-                if !end_tail.is_empty() && !"</tool_call>".starts_with(end_tail) {
+                if kind == ActiveCallKind::BareFunction {
+                    if !end_tail.is_empty() {
+                        return false;
+                    }
+                } else if !end_tail.is_empty() && !"</tool_call>".starts_with(end_tail) {
                     return false;
                 }
             } else {
-                let ok_param_prefix = "<parameter=".starts_with(tail);
+                let has_remaining_params =
+                    spec.params.is_empty() || seen_params.len() < spec.params.len();
+                let ok_param_prefix = has_remaining_params && "<parameter=".starts_with(tail);
                 let ok_fn_close_prefix =
                     "</function>".starts_with(tail) && spec.required.is_subset(&seen_params);
                 if !ok_param_prefix && !ok_fn_close_prefix {
@@ -1195,7 +1325,7 @@ impl ToolCallGuard {
         tokenizer: &QwenTokenizer,
         eos_ids: &[u32],
     ) -> u32 {
-        if !self.inside_call || logits.is_empty() {
+        if self.active_kind.is_none() || logits.is_empty() {
             return tok;
         }
         if !eos_ids.contains(&tok) {
@@ -1233,16 +1363,64 @@ impl ToolCallGuard {
                 }
             }
         }
-        tok
+        // Full-vocab fallback when top-128 logits are saturated by an invalid repetition loop:
+        // scan the remaining vocabulary for the highest-logit grammar-valid token.
+        let mut best_id: Option<u32> = None;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &val) in logits.iter().enumerate() {
+            if val <= best_val || !val.is_finite() {
+                continue;
+            }
+            let cand_id = i as u32;
+            if eos_ids.contains(&cand_id) {
+                continue;
+            }
+            if let Some(piece) = Self::decode_token_piece(tokenizer, cand_id) {
+                if !piece.is_empty() && self.can_accept_inside(&piece) {
+                    best_val = val;
+                    best_id = Some(cand_id);
+                }
+            }
+        }
+        best_id.unwrap_or(tok)
     }
 }
 
-/// Streaming prefix check for typed XML tool-call parameter values (`boolean`, `integer`, `number`)
-/// before `</parameter>` arrives, rejecting malformed tokens (e.g. `False`, `</parameter<arg_name>`) immediately.
+/// Extract a completed `"name": "<tool>"` value from a partial JSON tool-call prefix.
+fn extract_json_tool_name(body: &str) -> Option<String> {
+    let key_idx = body.find("\"name\"")?;
+    let after_key = body[key_idx + "\"name\"".len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let mut name = String::new();
+    let mut esc = false;
+    for ch in after_quote.chars() {
+        if esc {
+            name.push(ch);
+            esc = false;
+            continue;
+        }
+        if ch == '\\' {
+            esc = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(name);
+        }
+        name.push(ch);
+    }
+    None
+}
+
+/// Streaming prefix check for typed XML tool-call parameter values (`boolean`, `integer`, `number`,
+/// and `string` enums) before `</parameter>` arrives, rejecting malformed tokens immediately.
 fn is_valid_typed_param_prefix(schema: &SchemaNode, val_rest: &str) -> bool {
     if !matches!(
         schema,
-        SchemaNode::Boolean | SchemaNode::Integer | SchemaNode::Number
+        SchemaNode::Boolean
+            | SchemaNode::Integer
+            | SchemaNode::Number
+            | SchemaNode::String { enum_vals: Some(_) }
     ) {
         return true;
     }
@@ -1269,6 +1447,15 @@ fn is_valid_typed_param_prefix(schema: &SchemaNode, val_rest: &str) -> bool {
                 v == "true" || v == "false"
             } else {
                 "true".starts_with(v) || "false".starts_with(v)
+            }
+        }
+        SchemaNode::String {
+            enum_vals: Some(vals),
+        } => {
+            if must_be_complete {
+                vals.iter().any(|e| e == v)
+            } else {
+                vals.iter().any(|e| e.starts_with(v))
             }
         }
         SchemaNode::Integer => {
@@ -1611,5 +1798,119 @@ mod tests {
             check_parsed_tool_call_denied("read_file", "{\"path\":\"model.bin\"}", &denied),
             None
         );
+    }
+
+    #[test]
+    fn tool_call_guard_guards_bare_function_blocks_duplicate_params_and_enforces_enums() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "local_models",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["discover", "status", "load", "unload"]
+                        },
+                        "model": {"type": "string"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        })];
+
+        // 1. Bare `<function=...>` (without `<tool_call>`) activates ToolCallGuard directly
+        let mut tg = ToolCallGuard::from_tools(&tools).unwrap();
+        assert!(!tg.is_inside_tool_call());
+        tg.feed("Checking models:\n<function=");
+        assert!(tg.is_inside_tool_call());
+        assert!(!tg.can_accept_inside("bogus_tool>"));
+        assert!(tg.can_accept_inside("local_models>\n"));
+        tg.feed("local_models>\n<parameter=action>\n");
+
+        // 2. Enum string validation blocks invalid prefixes and values immediately
+        assert!(!tg.can_accept_inside("delete"));
+        assert!(!tg.can_accept_inside("statX"));
+        assert!(tg.can_accept_inside("stat"));
+        tg.feed("status\n</parameter>\n");
+
+        // 3. Duplicate parameter name is rejected (prevents <parameter=action> repetition loops!)
+        assert!(!tg.can_accept_inside("<parameter=action>"));
+        assert!(!tg.can_accept_inside("<parameter=act"));
+        assert!(tg.can_accept_inside("<parameter=model>\n"));
+        tg.feed("<parameter=model>\nqwen4\n</parameter>\n");
+
+        // 4. Once ALL declared parameters are emitted, `<parameter=` is blocked so `</function>` is forced!
+        assert!(!tg.can_accept_inside("<parameter="));
+        assert!(!tg.can_accept_inside("<p"));
+        assert!(tg.can_accept_inside("</"));
+        assert!(tg.can_accept_inside("</function>"));
+        tg.feed("</function>");
+        assert!(!tg.is_inside_tool_call(), "bare <function=...> must close on </function>");
+    }
+
+    #[test]
+    fn tool_call_guard_constrains_json_tool_calls_with_per_tool_schema() {
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "replace_all": {"type": "boolean"}
+                        },
+                        "required": ["path", "old_text", "new_text"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
+        ];
+
+        let mut tg = ToolCallGuard::from_tools(&tools)
+            .unwrap()
+            .with_denied_targets(vec![".bin".to_string()]);
+        tg.feed("<tool_call>\n");
+        assert!(tg.is_inside_tool_call());
+
+        // Reject undeclared tool name inside JSON tool call
+        assert!(!tg.can_accept_inside("{\"name\":\"rm_rf\""));
+        // Accept declared tool name and enforce that tool's required fields + types
+        assert!(tg.can_accept_inside("{\"name\":\"edit_file\",\"arguments\":{"));
+        tg.feed("{\"name\":\"edit_file\",\"arguments\":{");
+
+        // Reject unknown argument key and denied target on mutating tool
+        assert!(!tg.can_accept_inside("\"bogus\":1"));
+        assert!(!tg.can_accept_inside("\"path\":\"weights.bin\""));
+        // Reject closing arguments before required fields (old_text, new_text)
+        assert!(!tg.can_accept_inside("\"path\":\"src/media.rs\"}"));
+        // Reject wrong boolean type
+        assert!(!tg.can_accept_inside("\"path\":\"src/media.rs\",\"old_text\":\"a\",\"new_text\":\"b\",\"replace_all\":\"yes\""));
+
+        // Valid full JSON tool call + clean </tool_call> closure passes
+        let rest = "\"path\":\"src/media.rs\",\"old_text\":\"a\",\"new_text\":\"b\",\"replace_all\":false}}";
+        assert!(tg.can_accept_inside(rest));
+        tg.feed(rest);
+        assert!(!tg.can_accept_inside("garbage"));
+        assert!(tg.can_accept_inside("\n</tool_call>"));
+        tg.feed("\n</tool_call>");
+        assert!(!tg.is_inside_tool_call());
     }
 }

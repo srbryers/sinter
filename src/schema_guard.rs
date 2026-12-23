@@ -78,7 +78,9 @@ impl SchemaNode {
                 })
                 .collect();
             if nodes.len() == 1 {
-                return nodes.into_iter().next().unwrap();
+                if let Some(only) = nodes.into_iter().next() {
+                    return only;
+                }
             } else if !nodes.is_empty() {
                 return SchemaNode::AnyOf(nodes);
             }
@@ -429,8 +431,9 @@ impl JsonSchemaGuard {
         if buf.is_empty() || buf == "-" {
             return false;
         }
-        let last = *buf.as_bytes().last().unwrap();
-        last.is_ascii_digit()
+        buf.as_bytes()
+            .last()
+            .is_some_and(|last| last.is_ascii_digit())
     }
 
     fn step_byte(&mut self, b: u8) -> bool {
@@ -447,8 +450,8 @@ impl JsonSchemaGuard {
                     if b.is_ascii_whitespace() {
                         return true;
                     }
-                    let Frame::ExpectValue(node) = self.stack.pop().unwrap() else {
-                        unreachable!();
+                    let Some(Frame::ExpectValue(node)) = self.stack.pop() else {
+                        return false;
                     };
                     return self.start_value(node, b);
                 }

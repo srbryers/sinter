@@ -1,0 +1,13 @@
+law SinterKvSlotGate
+machine arm64-macos sinter_law_spec_step_admitted
+abi decision i64
+input pos: i64
+input draft_len: i64
+input accepted: i64
+input max_seq: i64
+output result: i64 = 1 if pos >= 0 and max_seq > 0 and pos < max_seq and draft_len >= 0 and draft_len <= 16 and accepted >= 0 and accepted <= draft_len and accepted < max_seq - pos else 0
+invariant accept_le_draft = result == 0 or (accepted >= 0 and accepted <= draft_len)
+invariant kv_slot_in_bounds = result == 0 or (pos >= 0 and pos < max_seq and accepted < max_seq - pos)
+check spec_step_gate = machine_matches_outputs
+reject spec_step_gate: instruction
+cover outcomes 0 1

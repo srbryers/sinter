@@ -2307,25 +2307,31 @@ pub fn run_specs_cli(args: &[String]) -> Result<(), String> {
             for s in &specs {
                 let detail = match s.kind {
                     ModelSpecKind::Llm => {
-                        let llm = s.llm.as_ref().unwrap();
-                        format!(
-                            "llm/{} types=[{}] kv={}",
-                            llm.family,
-                            llm.match_model_types.join(","),
-                            llm.opt.kv_mode
-                        )
+                        if let Some(llm) = s.llm.as_ref() {
+                            format!(
+                                "llm/{} types=[{}] kv={}",
+                                llm.family,
+                                llm.match_model_types.join(","),
+                                llm.opt.kv_mode
+                            )
+                        } else {
+                            "llm/<missing>".to_string()
+                        }
                     }
                     ModelSpecKind::Diffusion => {
-                        let d = s.diffusion.as_ref().unwrap();
-                        format!(
-                            "diffusion/{} arch={} recipe={} {}x{} {}steps",
-                            d.media_kind,
-                            d.architecture,
-                            d.sd_recipe,
-                            d.defaults.width,
-                            d.defaults.height,
-                            d.defaults.steps
-                        )
+                        if let Some(d) = s.diffusion.as_ref() {
+                            format!(
+                                "diffusion/{} arch={} recipe={} {}x{} {}steps",
+                                d.media_kind,
+                                d.architecture,
+                                d.sd_recipe,
+                                d.defaults.width,
+                                d.defaults.height,
+                                d.defaults.steps
+                            )
+                        } else {
+                            "diffusion/<missing>".to_string()
+                        }
                     }
                 };
                 let src = s

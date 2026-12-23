@@ -259,12 +259,12 @@ fn read_st_u64_vec(st: &SafeTensorsReader, key: &str) -> Option<Vec<u64>> {
     match meta.dtype.as_str() {
         "I64" | "U64" if buf.len() % 8 == 0 => Some(
             buf.chunks_exact(8)
-                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
                 .collect(),
         ),
         "I32" | "U32" if buf.len() % 4 == 0 => Some(
             buf.chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64)
                 .collect(),
         ),
         _ => None,
@@ -3486,7 +3486,11 @@ impl Qwen4CudaEngine {
             return Ok(());
         }
         self.ensure_slot(slot)?;
-        let ex = self.extra_slots[slot - 1].as_mut().unwrap();
+        let ex = self
+            .extra_slots
+            .get_mut(slot - 1)
+            .and_then(|s| s.as_mut())
+            .ok_or_else(|| format!("unallocated CUDA extra slot {slot}"))?;
         std::mem::swap(&mut self.linear_states, &mut ex.linear_states);
         std::mem::swap(&mut self.full_states, &mut ex.full_states);
         std::mem::swap(&mut self.ple_conv_buf, &mut ex.ple_conv_buf);
@@ -3581,14 +3585,22 @@ impl Qwen4CudaEngine {
                 let p = if slot == 0 {
                     self.pos
                 } else {
-                    self.extra_slots[slot - 1].as_ref().unwrap().pos
+                    self.extra_slots
+                        .get(slot - 1)
+                        .and_then(|s| s.as_ref())
+                        .ok_or_else(|| format!("unallocated CUDA extra slot {slot} in multi-slot pos"))?
+                        .pos
                 };
                 if p > max_slot_pos { max_slot_pos = p; }
                 let dst = &mut self.prefill_scratch.ple_emb_host[bi * h_usize..(bi + 1) * h_usize];
                 if slot == 0 {
                     pr.step_lookup(tok, dst);
                 } else {
-                    let ex = self.extra_slots[slot - 1].as_mut().unwrap();
+                    let ex = self
+                        .extra_slots
+                        .get_mut(slot - 1)
+                        .and_then(|s| s.as_mut())
+                        .ok_or_else(|| format!("unallocated CUDA extra slot {slot} in PLE lookup"))?;
                     pr.lookup_with_history(&mut ex.ple_history, tok, dst);
                 }
             }
@@ -3613,15 +3625,26 @@ impl Qwen4CudaEngine {
                     let ls = if slot == 0 {
                         &self.linear_states[lin_idx]
                     } else {
-                        &self.extra_slots[slot - 1].as_ref().unwrap().linear_states[lin_idx]
+                        let ex = self
+                            .extra_slots
+                            .get(slot - 1)
+                            .and_then(|s| s.as_ref())
+                            .ok_or_else(|| format!("unallocated CUDA extra slot {slot} in linear state"))?;
+                        &ex.linear_states[lin_idx]
                     };
                     m.state0[bi] = ls.conv_ring.ptr;
                     m.state1[bi] = ls.s_state.ptr;
                     if ld.has_ple != 0 {
                         let pcb = if slot == 0 {
-                            self.ple_conv_buf.as_ref().unwrap()
+                            self.ple_conv_buf
+                                .as_ref()
+                                .ok_or_else(|| "missing slot-0 CUDA PLE conv buffer".to_string())?
                         } else {
-                            self.extra_slots[slot - 1].as_ref().unwrap().ple_conv_buf.as_ref().unwrap()
+                            self.extra_slots
+                                .get(slot - 1)
+                                .and_then(|s| s.as_ref())
+                                .and_then(|ex| ex.ple_conv_buf.as_ref())
+                                .ok_or_else(|| format!("missing CUDA PLE conv buffer for slot {slot}"))?
                         };
                         m.state2[bi] = pcb.ptr;
                     }
@@ -3629,7 +3652,12 @@ impl Qwen4CudaEngine {
                     let fs = if slot == 0 {
                         &self.full_states[full_idx]
                     } else {
-                        &self.extra_slots[slot - 1].as_ref().unwrap().full_states[full_idx]
+                        let ex = self
+                            .extra_slots
+                            .get(slot - 1)
+                            .and_then(|s| s.as_ref())
+                            .ok_or_else(|| format!("unallocated CUDA extra slot {slot} in full state"))?;
+                        &ex.full_states[full_idx]
                     };
                     m.state0[bi] = fs.k_cache.ptr;
                     m.state1[bi] = fs.v_cache.ptr;
@@ -4634,7 +4662,12 @@ pub fn verify_qwen4_cuda_parity() -> Result<(), String> {
             let mut s_ref = crate::sampler::Sampler::new(sp.clone());
             let mut s_gpu = crate::sampler::Sampler::new(sp);
             let ex_slice = &extra[..bi.min(extra.len())];
-            let gpu_amax = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            let gpu_amax = row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .ok_or_else(|| format!("empty logits row {bi} in CUDA GPU Top-K parity"))?
+                .0 as u32;
             let ref_tok = s_ref.sample_with_extra(&row, gpu_amax, &recent_base, ex_slice);
             let gpu_tok = s_gpu.sample_from_cands(gpu_cands[bi].clone(), gpu_amax);
             if ref_tok != gpu_tok {

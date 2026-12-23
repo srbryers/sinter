@@ -1427,7 +1427,11 @@ impl Dflash2CudaState {
             let g = ctx.capture_graph(|| self.encode_draft_kernels(ctx))?;
             self.draft_graph = Some(g);
         }
-        ctx.launch_graph(self.draft_graph.as_ref().unwrap())?;
+        let graph = self
+            .draft_graph
+            .as_ref()
+            .ok_or_else(|| "CUDA DFlash2 draft graph missing after capture".to_string())?;
+        ctx.launch_graph(graph)?;
         ctx.synchronize()?;
         self.last_draft_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let toks = self.draft_out.copy_to_vec::<u32>(d1)?;

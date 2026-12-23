@@ -322,7 +322,7 @@ fn read_sf_u64_vec(
             }
             Some(
                 buf.chunks_exact(8)
-                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
                     .collect(),
             )
         }
@@ -332,7 +332,7 @@ fn read_sf_u64_vec(
             }
             Some(
                 buf.chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64)
                     .collect(),
             )
         }
@@ -2025,7 +2025,11 @@ impl Qwen4Weights {
                 let fhc = b.stage_hc(&format!("{model_prefix}hyper_connection_mixer"), cfg, ne_bits)?;
                 Ok((emb, lm, fhc))
             })?;
-            let base = loader.private_buffers.last().unwrap().gpuAddress();
+            let base = loader
+                .private_buffers
+                .last()
+                .ok_or_else(|| "missing private Metal buffer after staging embeddings".to_string())?
+                .gpuAddress();
             (
                 rebase_qw(rel.0, base),
                 rebase_qw(rel.1, base),
@@ -2125,7 +2129,11 @@ impl Qwen4Weights {
                 Ok(out)
             })?;
 
-            let base = loader.private_buffers.last().unwrap().gpuAddress();
+            let base = loader
+                .private_buffers
+                .last()
+                .ok_or_else(|| "missing private Metal buffer after staging embeddings".to_string())?
+                .gpuAddress();
             for mut lw in rel_chunk {
                 lw.attn_hc = rebase_hc(lw.attn_hc, base);
                 lw.mlp_hc = rebase_hc(lw.mlp_hc, base);
@@ -5701,7 +5709,9 @@ impl Qwen4Engine {
             return Err("extract_post_layer_hiddens requires at least 1 token".into());
         }
         let mut results: Vec<Vec<f32>> = Vec::with_capacity(layers.len());
-        let last_tok = *tokens.last().unwrap();
+        let &last_tok = tokens
+            .last()
+            .ok_or_else(|| "extract_post_layer_hiddens requires at least 1 token".to_string())?;
         let n_exec = self.exec_layers.len();
         let inv_c = 1.0f32 / (self.cfg.hc_count as f32);
         for &l in layers {
@@ -5739,7 +5749,10 @@ impl Qwen4Engine {
         if tokens.len() > 1 {
             self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
         }
-        self.step_decode(*tokens.last().unwrap())?;
+        let &last_tok = tokens
+            .last()
+            .ok_or_else(|| "extract_last_hidden requires at least 1 token".to_string())?;
+        self.step_decode(last_tok)?;
         let h_dim = self.cfg.hidden_size;
         let hc_dim = self.cfg.hc_dim();
         let hc = buf_slice::<f32>(&self.sc.hidden_hc, hc_dim);
@@ -6947,17 +6960,25 @@ impl Qwen4Engine {
         if b == 0 || self.mtp.is_none() {
             return Ok(());
         }
-        let has_prev = self.mtp.as_ref().unwrap().has_last_h;
+        let Some(has_prev) = self.mtp.as_ref().map(|m| m.has_last_h) else {
+            return Ok(());
+        };
         let hc_dim = self.cfg.hc_dim();
         let hidden_all = buf_slice::<f32>(&self.pf.hidden_hc, b * hc_dim).to_vec();
         if has_prev {
             let mut h_pairs = Vec::with_capacity(b * hc_dim);
-            h_pairs.extend_from_slice(&self.mtp.as_ref().unwrap().last_h_cpu);
+            if let Some(m) = self.mtp.as_ref() {
+                h_pairs.extend_from_slice(&m.last_h_cpu);
+            }
             h_pairs.extend_from_slice(&hidden_all[..(b - 1) * hc_dim]);
-            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * hc_dim);
+            if let Some(m) = self.mtp.as_mut() {
+                m.set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * hc_dim);
+            }
             self.mtp_prefill_pairs(chunk, &h_pairs)?;
         } else {
-            self.mtp.as_mut().unwrap().set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * hc_dim);
+            if let Some(m) = self.mtp.as_mut() {
+                m.set_last_h_from_buf(&self.pf.hidden_hc, (b - 1) * hc_dim);
+            }
             if b >= 2 {
                 self.mtp_prefill_pairs(&chunk[1..], &hidden_all[..(b - 1) * hc_dim])?;
             }
@@ -7994,7 +8015,11 @@ impl Qwen4Engine {
 
         // Single GPU-to-GPU Metal Blit CommandEncoder copies DeltaNet + PLE + partial tail pages
         // directly in unified/GPU memory with zero CPU heap allocation.
-        let extra_ro = self.extra_slots[extra_slot - 1].as_ref().unwrap();
+        let extra_ro = self
+            .extra_slots
+            .get(extra_slot - 1)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| format!("unallocated Qwen4 extra slot {extra_slot} in blit"))?;
         let cb = self.ctx.new_command_buffer3()?;
         let blit = cb.blitCommandEncoder().ok_or("Qwen4 slot blit encoder failed")?;
         let copy_buf = |src: &Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -8219,7 +8244,11 @@ impl Qwen4Engine {
                 if slot == 0 {
                     pr.lookup_and_advance(&[tok], row);
                 } else {
-                    let extra = self.extra_slots[slot - 1].as_mut().unwrap();
+                    let extra = self
+                        .extra_slots
+                        .get_mut(slot - 1)
+                        .and_then(|s| s.as_mut())
+                        .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in PLE lookup"))?;
                     pr.lookup_and_advance_with_history(&mut extra.ple_history, tok, row);
                 }
             }
@@ -8251,7 +8280,11 @@ impl Qwen4Engine {
                                 }
                                 m.slot_pos[bi] = self.pos;
                             } else {
-                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                let ex = self
+                                    .extra_slots
+                                    .get(slot - 1)
+                                    .and_then(|s| s.as_ref())
+                                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in DN meta"))?;
                                 m.state0[bi] = ex.dn_conv_states[li].gpuAddress();
                                 m.state1[bi] = ex.dn_rec_states[li].gpuAddress();
                                 if lw.ple.is_some() {
@@ -8272,7 +8305,11 @@ impl Qwen4Engine {
                                 m.state3[bi] = self.idx_blk_k_caches[fi].gpuAddress();
                                 m.slot_pos[bi] = self.pos;
                             } else {
-                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                let ex = self
+                                    .extra_slots
+                                    .get(slot - 1)
+                                    .and_then(|s| s.as_ref())
+                                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in FA meta"))?;
                                 m.state0[bi] = ex.kv_k_caches[fi].gpuAddress();
                                 m.state1[bi] = ex.kv_v_caches[fi].gpuAddress();
                                 m.state2[bi] = ex.idx_raw_k_caches[fi].gpuAddress();
@@ -8295,9 +8332,19 @@ impl Qwen4Engine {
                 self.in_thinking = nxt;
                 nxt
             } else {
-                let prev = self.extra_slots[slot - 1].as_ref().unwrap().in_thinking;
+                let prev = self
+                    .extra_slots
+                    .get(slot - 1)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in thinking update"))?
+                    .in_thinking;
                 let nxt = self.next_thinking_state(prev, tok);
-                self.extra_slots[slot - 1].as_mut().unwrap().in_thinking = nxt;
+                let ex = self
+                    .extra_slots
+                    .get_mut(slot - 1)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in thinking update"))?;
+                ex.in_thinking = nxt;
                 nxt
             };
             if self.cd_active_for(th) {
@@ -8387,7 +8434,11 @@ impl Qwen4Engine {
                 }
                 p
             } else {
-                let ex = self.extra_slots[slot - 1].as_mut().unwrap();
+                let ex = self
+                    .extra_slots
+                    .get_mut(slot - 1)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in pos update"))?;
                 let p = ex.pos;
                 ex.pos += 1;
                 p
@@ -8519,7 +8570,12 @@ impl Qwen4Engine {
                 let mut hist = if slot == 0 {
                     pr.history.clone()
                 } else {
-                    self.extra_slots[slot - 1].as_ref().unwrap().ple_history.clone()
+                    self.extra_slots
+                        .get(slot - 1)
+                        .and_then(|s| s.as_ref())
+                        .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in PLE history"))?
+                        .ple_history
+                        .clone()
                 };
                 for &tok in toks {
                     let row = &mut dst[bi * h_dim..(bi + 1) * h_dim];
@@ -8556,7 +8612,11 @@ impl Qwen4Engine {
                                     self.pos,
                                 )
                             } else {
-                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                let ex = self
+                                    .extra_slots
+                                    .get(slot - 1)
+                                    .and_then(|s| s.as_ref())
+                                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in spec DN"))?;
                                 (
                                     ex.dn_conv_states[li].gpuAddress(),
                                     ex.dn_rec_states[li].gpuAddress(),
@@ -8587,7 +8647,11 @@ impl Qwen4Engine {
                                     self.pos,
                                 )
                             } else {
-                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                let ex = self
+                                    .extra_slots
+                                    .get(slot - 1)
+                                    .and_then(|s| s.as_ref())
+                                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in spec FA"))?;
                                 (
                                     ex.kv_k_caches[fi].gpuAddress(),
                                     ex.kv_v_caches[fi].gpuAddress(),
@@ -8619,7 +8683,11 @@ impl Qwen4Engine {
                 let mut th = if slot == 0 {
                     self.in_thinking
                 } else {
-                    self.extra_slots[slot - 1].as_ref().unwrap().in_thinking
+                    self.extra_slots
+                        .get(slot - 1)
+                        .and_then(|s| s.as_ref())
+                        .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in spec thinking"))?
+                        .in_thinking
                 };
                 for &tok in toks {
                     tok_arr[bi] = tok;
@@ -8774,7 +8842,11 @@ impl Qwen4Engine {
                                     self.dn_rec_states[li].gpuAddress(),
                                 )
                             } else {
-                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                let ex = self
+                                    .extra_slots
+                                    .get(slot - 1)
+                                    .and_then(|s| s.as_ref())
+                                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in commit DN"))?;
                                 (
                                     ex.dn_conv_states[li].gpuAddress(),
                                     ex.dn_rec_states[li].gpuAddress(),
@@ -8800,7 +8872,11 @@ impl Qwen4Engine {
                                     self.idx_blk_k_caches[fi].gpuAddress(),
                                 )
                             } else {
-                                let ex = self.extra_slots[slot - 1].as_ref().unwrap();
+                                let ex = self
+                                    .extra_slots
+                                    .get(slot - 1)
+                                    .and_then(|s| s.as_ref())
+                                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in spec FA"))?;
                                 (
                                     ex.kv_k_caches[fi].gpuAddress(),
                                     ex.kv_v_caches[fi].gpuAddress(),
@@ -8854,7 +8930,12 @@ impl Qwen4Engine {
             let ple_buf = if slot == 0 {
                 &self.ple_conv_state
             } else {
-                &self.extra_slots[slot - 1].as_ref().unwrap().ple_conv_state
+                &self
+                    .extra_slots
+                    .get(slot - 1)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in commit PLE"))?
+                    .ple_conv_state
             };
             self.ctx.bind_buf(&self.spec.ple_conv_in, 0, 0);
             self.ctx.bind_buf(ple_buf, 0, 1);
@@ -8910,7 +8991,11 @@ impl Qwen4Engine {
                 if slot == 0 {
                     pr.advance_history(&accepted[..n_acc]);
                 } else {
-                    let ex = self.extra_slots[slot - 1].as_mut().unwrap();
+                    let ex = self
+                        .extra_slots
+                        .get_mut(slot - 1)
+                        .and_then(|s| s.as_mut())
+                        .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in commit PLE hist"))?;
                     let mut tmp = vec![0.0f32; h_dim];
                     for &tok in &accepted[..n_acc] {
                         pr.lookup_and_advance_with_history(&mut ex.ple_history, tok, &mut tmp);
@@ -8923,11 +9008,20 @@ impl Qwen4Engine {
                 }
                 self.pos += n_acc as u32;
             } else {
-                let mut th = self.extra_slots[slot - 1].as_ref().unwrap().in_thinking;
+                let mut th = self
+                    .extra_slots
+                    .get(slot - 1)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in commit thinking"))?
+                    .in_thinking;
                 for &tok in &accepted[..n_acc] {
                     th = self.next_thinking_state(th, tok);
                 }
-                let ex = self.extra_slots[slot - 1].as_mut().unwrap();
+                let ex = self
+                    .extra_slots
+                    .get_mut(slot - 1)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("unallocated Qwen4 extra slot {slot} in commit pos"))?;
                 ex.in_thinking = th;
                 ex.pos += n_acc as u32;
             }

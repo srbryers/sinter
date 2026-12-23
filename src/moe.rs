@@ -2181,7 +2181,10 @@ impl MoeEngine {
         if tokens.len() > 1 {
             self.prefill_tokens(&tokens[..tokens.len() - 1], false)?;
         }
-        self.step_decode(*tokens.last().unwrap())?;
+        let &last_tok = tokens
+            .last()
+            .ok_or_else(|| "extract_last_hidden requires at least 1 token".to_string())?;
+        self.step_decode(last_tok)?;
         Ok(buf_slice::<f32>(&self.hidden, self.cfg.hidden_size).to_vec())
     }
 
@@ -2817,7 +2820,12 @@ impl MoeEngine {
                 let kv = if slot == 0 {
                     &self.kv_caches[l]
                 } else {
-                    &self.extra_kv_slots[slot - 1].as_ref().unwrap()[l]
+                    let extra = self
+                        .extra_kv_slots
+                        .get(slot - 1)
+                        .and_then(|s| s.as_ref())
+                        .ok_or_else(|| format!("unallocated MoE extra KV slot {slot}"))?;
+                    &extra[l]
                 };
                 meta.k_caches[bi] = kv.k_cache.gpuAddress();
                 meta.v_caches[bi] = kv.v_cache.gpuAddress();

@@ -253,10 +253,22 @@ fn scan_safetensors(dir: &Path) -> Result<HashMap<String, TensorEntry>, String> 
         let mut hlen_b = [0u8; 8];
         f.read_exact(&mut hlen_b).map_err(|e| e.to_string())?;
         let hlen = u64::from_le_bytes(hlen_b);
+        let file_len = f
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .len();
+        let data_start = 8u64
+            .checked_add(hlen)
+            .ok_or_else(|| format!("safetensors header length overflow in {}", path.display()))?;
+        if hlen > 256 * 1024 * 1024 || data_start > file_len {
+            return Err(format!(
+                "invalid safetensors header length {hlen} in {} (file_len={file_len})",
+                path.display()
+            ));
+        }
         let mut hbuf = vec![0u8; hlen as usize];
         f.read_exact(&mut hbuf).map_err(|e| e.to_string())?;
         let hdr: Value = serde_json::from_slice(&hbuf).map_err(|e| e.to_string())?;
-        let data_start = 8 + hlen;
         if let Some(obj) = hdr.as_object() {
             for (k, v) in obj {
                 if k == "__metadata__" {
@@ -272,15 +284,34 @@ fn scan_safetensors(dir: &Path) -> Result<HashMap<String, TensorEntry>, String> 
                     .get("data_offsets")
                     .and_then(|x| x.as_array())
                     .ok_or_else(|| format!("missing data_offsets for {k}"))?;
-                let s = offs[0].as_u64().unwrap();
-                let e = offs[1].as_u64().unwrap();
+                if offs.len() < 2 {
+                    return Err(format!("invalid data_offsets length for {k}"));
+                }
+                let s = offs[0]
+                    .as_u64()
+                    .ok_or_else(|| format!("non-integer start offset for {k}"))?;
+                let e = offs[1]
+                    .as_u64()
+                    .ok_or_else(|| format!("non-integer end offset for {k}"))?;
+                let byte_len = e
+                    .checked_sub(s)
+                    .ok_or_else(|| format!("reversed data_offsets [{s}, {e}] for {k}"))?;
+                let end_abs = data_start
+                    .checked_add(e)
+                    .ok_or_else(|| format!("data_offsets overflow for {k}"))?;
+                if end_abs > file_len {
+                    return Err(format!(
+                        "tensor {k} data_offsets [{s}, {e}] exceeds file size {file_len}"
+                    ));
+                }
                 map.insert(
                     k.clone(),
                     TensorEntry {
                         file: path.clone(),
                         data_start,
                         offset: s,
-                        len: (e - s) as usize,
+                        len: usize::try_from(byte_len)
+                            .map_err(|_| format!("tensor {k} byte length {byte_len} overflows usize"))?,
                         dtype,
                         shape,
                     },
@@ -2048,5 +2079,28 @@ mod tests {
                 got_val[d * 16]
             );
         }
+    }
+
+    #[test]
+    fn dflash2_safetensors_rejects_malformed_offsets_without_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinter_dflash2_malformed_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        // Reversed data_offsets [16, 4] must return Err instead of panicking on underflow/unwrap
+        let header = br#"{"bad_tensor":{"dtype":"BF16","shape":[2],"data_offsets":[16,4]}}"#;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[0u8; 32]);
+        std::fs::write(&path, &bytes).unwrap();
+        let Err(err) = scan_safetensors(&dir) else {
+            panic!("reversed data_offsets must return Err");
+        };
+        assert!(err.contains("reversed data_offsets"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

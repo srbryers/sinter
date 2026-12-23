@@ -120,7 +120,8 @@ unsafe impl Sync for NvrtcApi {}
 fn dlopen_any(candidates: &[&str]) -> Result<*mut c_void, String> {
     let mut last_err = String::new();
     for path in candidates {
-        let cstr = CString::new(*path).unwrap();
+        let cstr = CString::new(*path)
+            .map_err(|e| format!("invalid library path `{path}` (interior NUL): {e}"))?;
         let h = unsafe { dlopen(cstr.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
         if !h.is_null() {
             return Ok(h);
@@ -134,7 +135,8 @@ fn dlopen_any(candidates: &[&str]) -> Result<*mut c_void, String> {
 }
 
 unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
-    let cstr = CString::new(name).unwrap();
+    let cstr = CString::new(name)
+        .map_err(|e| format!("invalid symbol name `{name}` (interior NUL): {e}"))?;
     let ptr = unsafe { dlsym(handle, cstr.as_ptr()) };
     if ptr.is_null() {
         return Err(format!("missing symbol `{name}`"));

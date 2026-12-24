@@ -2164,6 +2164,7 @@ mod tests {
         assert!(!tg.is_inside_tool_call());
     }
 
+    /// Spock witness test binding `specs/sinter_repo_grounding.spock` to `RepoGroundingConstraints`.
     #[test]
     fn spock_witness_repo_grounding_constraints() {
         let tools = vec![

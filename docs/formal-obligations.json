@@ -1011,7 +1011,7 @@
     "src/qwen4_mtp.rs": "7988f52a96e5c8fb2e8a9cf549f1ac06b2f64206e5fdbf546bee9fc8dc5bd4db",
     "src/recipes.rs": "a40475dff8894ed1c0b5409e06cca4e45c43d43d71acbe2ad92ce02265214def",
     "src/sampler.rs": "07f72d9de59e1b46a08c5ec784d0ce4d3d131837b2729d6178000284e67f151e",
-    "src/schema_guard.rs": "6c4686566384ed24127aabb929b175073da6c45adc68b9942fa40e05175d3dfd",
+    "src/schema_guard.rs": "97cf6df000c82bc014046ed7c38c6cb08bec5c8fab7eebddc0a33396f6977b6a",
     "src/server.rs": "48d852b8bc4807090f5b8290a36d9e3f864562ef077c19947d4db1c7bda030f7",
     "src/speculate.rs": "917f4322ff7f5bd5138eb47758a08b92a276ec7935ad03acf5d9b63e75fa99f5",
     "src/tekken.rs": "18b6e60e9a3537e4e486f2e246fb492fc92bffb2172082368d9bfb0cecba2d5e",

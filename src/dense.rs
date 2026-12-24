@@ -53,6 +53,8 @@ struct DenseMultiSlotScratch {
     part_idx: u64,
     out_id: u64,
     out_val: u64,
+    attn_gate_tmp: u64,
+    residual_tmp: u64,
 }
 
 #[repr(C)]
@@ -110,6 +112,11 @@ struct DenseLayerDesc {
     o_p: u64,
     gate_up_p: u64,
     down_p: u64,
+    pre_feedforward_layernorm: u64,
+    post_feedforward_layernorm: u64,
+    attn_gate_p: u64,
+    sliding_window: u32,
+    layer_flags: u32,
 }
 
 #[repr(C)]
@@ -137,6 +144,8 @@ struct DenseScratchDesc {
     burst_tokens: u64,
     burst_count: u64,
     burst_next_tok: u64,
+    attn_gate_tmp: u64,
+    residual_tmp: u64,
 }
 
 #[repr(C)]
@@ -174,14 +183,19 @@ struct DenseBatchArgs {
     add_residual: u32,
     has_bias: u32,
     eps: f32,
+    layer_flags: u32,
+    sliding_window: u32,
 }
 
 struct DenseLayerWeights {
     input_layernorm: u64,
     post_attention_layernorm: u64,
+    pre_feedforward_layernorm: u64,
+    post_feedforward_layernorm: u64,
     q_proj: QWeight,
     k_proj: QWeight,
     v_proj: QWeight,
+    attn_gate_proj: Option<QWeight>,
     q_bias: u64,
     k_bias: u64,
     v_bias: u64,
@@ -200,6 +214,8 @@ pub struct DenseWeights {
     pub is_f16: bool,
     pub has_qk_norm: bool,
     pub has_qkv_bias: bool,
+    pub has_attn_gate: bool,
+    pub has_sandwich_norm: bool,
     embed_tokens: QWeight,
     layers: Vec<DenseLayerWeights>,
     final_norm: u64,
@@ -460,22 +476,40 @@ impl DenseWeights {
             shard_paths.push(path);
         }
 
-        let wn = &cfg.weight_names;
-        let norm_loc = tensor_locs
-            .get(wn.final_norm.as_str())
-            .ok_or_else(|| format!("Missing `{}` in dense checkpoint", wn.final_norm))?;
-        let sb_dtype = norm_loc.dtype.clone();
+        let mut wn = cfg.weight_names.clone();
+        if !tensor_locs.contains_key(wn.final_norm.as_str())
+            && tensor_locs.contains_key(&format!("language_model.{}", wn.final_norm))
+        {
+            wn.embed_tokens = format!("language_model.{}", wn.embed_tokens);
+            wn.lm_head = format!("language_model.{}", wn.lm_head);
+            wn.final_norm = format!("language_model.{}", wn.final_norm);
+            wn.layers_prefix = format!("language_model.{}", wn.layers_prefix);
+        }
+        let l0 = wn.layer_prefix(0);
+        let q0_scales = format!("{l0}.{}.{}.scales", wn.attn_prefix, wn.q_proj);
+        let embed_scales = format!("{}.scales", wn.embed_tokens);
+        let sb_dtype = tensor_locs
+            .get(&q0_scales)
+            .or_else(|| tensor_locs.get(&embed_scales))
+            .or_else(|| tensor_locs.get(wn.final_norm.as_str()))
+            .ok_or_else(|| format!("Missing `{}` in dense checkpoint", wn.final_norm))?
+            .dtype
+            .clone();
         if sb_dtype != "BF16" && sb_dtype != "F16" {
             return Err(format!("Unsupported scale/norm dtype `{sb_dtype}` (expected BF16 or F16)"));
         }
         let is_f16 = sb_dtype == "F16";
 
-        let l0 = wn.layer_prefix(0);
         let has_qk_norm = tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.q_norm))
             && tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.k_norm));
         let has_qkv_bias = tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.q_proj))
             || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.k_proj))
             || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.v_proj));
+        let has_attn_gate =
+            tensor_locs.contains_key(&format!("{l0}.{}.{}.weight", wn.attn_prefix, wn.attn_gate_proj));
+        let has_sandwich_norm = cfg.shader_spec.sandwich_norm
+            || (tensor_locs.contains_key(&format!("{l0}.{}", wn.pre_feedforward_layernorm))
+                && tensor_locs.contains_key(&format!("{l0}.{}", wn.post_feedforward_layernorm)));
 
         let pack_lib = ctx.compile_library(PACK_SHADER)?;
         let p_pack_q4 = ctx.make_pipeline(&pack_lib, "pack_q4_rows", false, None)?;
@@ -536,11 +570,32 @@ impl DenseWeights {
 
             let mut tensor_map = HashMap::with_capacity(layout.len() * 2);
             for (name, loc, dst_off) in layout {
+                let mut eff_dtype = loc.dtype.clone();
+                // Mixed-precision MLX checkpoints (e.g. Muse Glimmer: F16 quant scales + BF16 norms):
+                // convert 1D norm/bias tensors in-place in the shared staging buffer to match `sb_dtype`.
+                if loc.shape.len() == 1 && eff_dtype != sb_dtype && (eff_dtype == "BF16" || eff_dtype == "F16") {
+                    let count = loc.byte_len / 2;
+                    let words = unsafe {
+                        std::slice::from_raw_parts_mut(base_ptr.add(dst_off) as *mut u16, count)
+                    };
+                    if eff_dtype == "BF16" && sb_dtype == "F16" {
+                        for w in words.iter_mut() {
+                            let f = f32::from_bits((*w as u32) << 16);
+                            *w = crate::gguf::f32_to_f16(f);
+                        }
+                    } else if eff_dtype == "F16" && sb_dtype == "BF16" {
+                        for w in words.iter_mut() {
+                            let f = crate::gguf::f16_to_f32(*w);
+                            *w = crate::gguf::f32_to_bf16(f);
+                        }
+                    }
+                    eff_dtype = sb_dtype.clone();
+                }
                 tensor_map.insert(
                     name.clone(),
                     TensorEntry {
                         gpu_addr: base_gpu + dst_off as u64,
-                        dtype: loc.dtype.clone(),
+                        dtype: eff_dtype,
                         shape: loc.shape.clone(),
                         byte_len: loc.byte_len,
                     },
@@ -679,9 +734,12 @@ impl DenseWeights {
         struct LayerPlan {
             in_ln: usize,
             post_ln: usize,
+            pre_ffn_ln: Option<usize>,
+            post_ffn_ln: Option<usize>,
             q: (usize, usize, u32, u32),
             k: (usize, usize, u32, u32),
             v: (usize, usize, u32, u32),
+            attn_gate: Option<(usize, usize, u32, u32)>,
             q_bias: Option<usize>,
             k_bias: Option<usize>,
             v_bias: Option<usize>,
@@ -715,9 +773,24 @@ impl DenseWeights {
                 let mp = format!("{lp}.{mlp_pfx}");
                 let in_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.{}", wn.input_layernorm), &sb_dtype, &[h])?);
                 let post_ln = planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.{}", wn.post_attention_layernorm), &sb_dtype, &[h])?);
+                let pre_ffn_ln = if has_sandwich_norm {
+                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.{}", wn.pre_feedforward_layernorm), &sb_dtype, &[h])?))
+                } else {
+                    None
+                };
+                let post_ffn_ln = if has_sandwich_norm {
+                    Some(planner.plan_raw(0, require_tensor(&tensor_map, &format!("{lp}.{}", wn.post_feedforward_layernorm), &sb_dtype, &[h])?))
+                } else {
+                    None
+                };
                 let q = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.q_proj), &sb_dtype, q_dim, h)?);
                 let k = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.k_proj), &sb_dtype, kv_dim, h)?);
                 let vp = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.v_proj), &sb_dtype, kv_dim, h)?);
+                let attn_gate = if has_attn_gate {
+                    Some(planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.attn_gate_proj), &sb_dtype, q_dim, h)?))
+                } else {
+                    None
+                };
                 let o = planner.plan_q4(0, find_q4(&tensor_map, &format!("{ap}.{}", wn.o_proj), &sb_dtype, h, q_dim)?);
 
                 let q_bias = tensor_map.get(&format!("{ap}.{}.bias", wn.q_proj)).map(|t| planner.plan_raw(0, t));
@@ -744,9 +817,12 @@ impl DenseWeights {
                 layer_plans.push(LayerPlan {
                     in_ln,
                     post_ln,
+                    pre_ffn_ln,
+                    post_ffn_ln,
                     q,
                     k,
                     v: vp,
+                    attn_gate,
                     q_bias,
                     k_bias,
                     v_bias,
@@ -775,9 +851,12 @@ impl DenseWeights {
                 layers.push(DenseLayerWeights {
                     input_layernorm: resolve_addr(p.in_ln),
                     post_attention_layernorm: resolve_addr(p.post_ln),
+                    pre_feedforward_layernorm: resolve_opt(p.pre_ffn_ln),
+                    post_feedforward_layernorm: resolve_opt(p.post_ffn_ln),
                     q_proj: resolve_q4(p.q),
                     k_proj: resolve_q4(p.k),
                     v_proj: resolve_q4(p.v),
+                    attn_gate_proj: p.attn_gate.map(resolve_q4),
                     q_bias: resolve_opt(p.q_bias),
                     k_bias: resolve_opt(p.k_bias),
                     v_bias: resolve_opt(p.v_bias),
@@ -797,6 +876,8 @@ impl DenseWeights {
             is_f16,
             has_qk_norm,
             has_qkv_bias,
+            has_attn_gate,
+            has_sandwich_norm,
             embed_tokens,
             layers,
             final_norm,
@@ -1170,9 +1251,12 @@ impl DenseWeights {
                 layers.push(DenseLayerWeights {
                     input_layernorm: base_addr + o.in_ln as u64,
                     post_attention_layernorm: base_addr + o.post_ln as u64,
+                    pre_feedforward_layernorm: 0,
+                    post_feedforward_layernorm: 0,
                     q_proj: QWeight { packed: base_addr + o.q as u64, m: q_dim as u32, k: h as u32 },
                     k_proj: QWeight { packed: base_addr + o.k as u64, m: kv_dim as u32, k: h as u32 },
                     v_proj: QWeight { packed: base_addr + o.v as u64, m: kv_dim as u32, k: h as u32 },
+                    attn_gate_proj: None,
                     q_bias: o.q_bias.map(|off| base_addr + off as u64).unwrap_or(0),
                     k_bias: o.k_bias.map(|off| base_addr + off as u64).unwrap_or(0),
                     v_bias: o.v_bias.map(|off| base_addr + off as u64).unwrap_or(0),
@@ -1192,6 +1276,8 @@ impl DenseWeights {
             is_f16: false,
             has_qk_norm,
             has_qkv_bias,
+            has_attn_gate: false,
+            has_sandwich_norm: false,
             embed_tokens,
             layers,
             final_norm,
@@ -1209,6 +1295,7 @@ pub struct DenseEngine {
     pub ctx: Metal4Context,
     pub cfg: DenseConfig,
     pub weights: DenseWeights,
+    pub vision: Option<crate::vision::VisionEncoder>,
     pub max_seq: usize,
     pub pos: u32,
 
@@ -1220,7 +1307,9 @@ pub struct DenseEngine {
     p_argmax_part: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_scatter_vis: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_rmsnorm_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_post_norm_res_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q4_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q4_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gate_up_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1253,6 +1342,10 @@ pub struct DenseEngine {
     #[allow(dead_code)]
     v_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
     #[allow(dead_code)]
+    attn_gate_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
+    residual_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
+    #[allow(dead_code)]
     attn_scaled: Retained<ProtocolObject<dyn MTLBuffer>>,
     #[allow(dead_code)]
     attn_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -1281,11 +1374,16 @@ pub struct DenseEngine {
     // Batched prefill / spec scratch (up to DENSE_PREFILL_CHUNK tokens)
     b_token_ids: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_hidden: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_vis_embeds: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_vis_pos: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_vis_count: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_x_scaled: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_x_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_q_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_k_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_v_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_attn_gate_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_residual_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_q_rope: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_attn_scaled: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_attn_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -1295,12 +1393,17 @@ pub struct DenseEngine {
     b_logits: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_base: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_args_final_base: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_args_final_raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_args_post_norm: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_q: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_k: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_v: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_args_gate: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_o: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_args_dn: Retained<ProtocolObject<dyn MTLBuffer>>,
-    b_args_attn: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_args_attn_layers: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_args_gqa_layers: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_multi_slot_meta: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_multi_slot_scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_multi_slot_run_args: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -1329,6 +1432,19 @@ impl DenseEngine {
     }
 
     pub fn load_with_kv_mode(model_dir: &Path, max_seq: usize, kv_int8: bool, kv_q4: bool) -> Result<Self, String> {
+        Self::load_with_kv_override(model_dir, max_seq, if kv_q4 { Some((false, true)) } else if kv_int8 { Some((true, false)) } else { None })
+    }
+
+    #[cfg(test)]
+    fn load_hermetic_fp16(model_dir: &Path, max_seq: usize) -> Result<Self, String> {
+        Self::load_with_kv_override(model_dir, max_seq, Some((false, false)))
+    }
+
+    fn load_with_kv_override(
+        model_dir: &Path,
+        max_seq: usize,
+        kv_override: Option<(bool, bool)>,
+    ) -> Result<Self, String> {
         let mut ctx = Metal4Context::new()?;
         let (mut cfg, weights) = if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
             let gf = crate::gguf::GgufFile::open(&gguf_path)?;
@@ -1340,15 +1456,18 @@ impl DenseEngine {
             let weights = DenseWeights::load(&mut ctx, model_dir, &cfg)?;
             (cfg, weights)
         };
-        if kv_q4 {
-            cfg.kv_q4 = true;
-            cfg.kv_int8 = false;
-        } else if kv_int8 {
-            cfg.kv_int8 = true;
-            cfg.kv_q4 = false;
+        if let Some((ov_int8, ov_q4)) = kv_override {
+            cfg.kv_int8 = ov_int8;
+            cfg.kv_q4 = ov_q4;
         }
 
-        let hdr = cfg.shader_header(weights.is_f16, weights.has_qk_norm, weights.has_qkv_bias);
+        let hdr = cfg.shader_header_with_features(
+            weights.is_f16,
+            weights.has_qk_norm,
+            weights.has_qkv_bias,
+            weights.has_attn_gate,
+            weights.has_sandwich_norm,
+        );
         let src = format!("{hdr}{DENSE_SHADER}");
         let lib = ctx.compile_library(&src)?;
 
@@ -1360,7 +1479,9 @@ impl DenseEngine {
         let p_argmax_part = ctx.make_pipeline(&lib, "dense_argmax_part_b", false, None)?;
         let p_argmax_final = ctx.make_pipeline(&lib, "dense_argmax_final_b", false, None)?;
         let p_embed_batch = ctx.make_pipeline(&lib, "dense_embed_batch", false, None)?;
+        let p_scatter_vis = ctx.make_pipeline(&lib, "dense_scatter_vis_batch", false, None)?;
         let p_rmsnorm_batch = ctx.make_pipeline(&lib, "dense_rmsnorm_batch", false, None)?;
+        let p_post_norm_res_batch = ctx.make_pipeline(&lib, "dense_post_norm_res_batch", false, None)?;
         let p_q4_matmul = ctx.make_pipeline(&lib, "dense_q4_matmul_batch", false, None)?;
         let p_q4_gemm_mma = ctx.make_pipeline(&lib, "dense_q4_gemm_mma", false, None)?;
         let p_gate_up_batch = ctx.make_pipeline(&lib, "dense_gate_up_batch", false, None)?;
@@ -1404,6 +1525,8 @@ impl DenseEngine {
         let q_tmp = ctx.alloc_shared_zeroed(q_dim * 4)?;
         let k_tmp = ctx.alloc_shared_zeroed(kv_dim * 4)?;
         let v_tmp = ctx.alloc_shared_zeroed(kv_dim * 4)?;
+        let attn_gate_tmp = ctx.alloc_shared_zeroed(if weights.has_attn_gate { q_dim * 4 } else { 64 })?;
+        let residual_tmp = ctx.alloc_shared_zeroed(if weights.has_sandwich_norm { h * 4 } else { 64 })?;
         let attn_scaled = ctx.alloc_shared_zeroed(q_dim * 4)?;
         let attn_gsum = ctx.alloc_shared_zeroed((q_dim / 64) * 4)?;
         let inter = ctx.alloc_shared_zeroed(i_dim * 4)?;
@@ -1430,6 +1553,8 @@ impl DenseEngine {
             for l in 0..cfg.num_layers {
                 let lw = &weights.layers[l];
                 let kv = &kv_caches[l];
+                let use_rope = cfg.layer_use_rope.get(l).copied().unwrap_or(true);
+                let sw = cfg.layer_sliding_window.get(l).copied().unwrap_or(0);
                 pl[l] = DenseLayerDesc {
                     input_layernorm: lw.input_layernorm,
                     post_attention_layernorm: lw.post_attention_layernorm,
@@ -1446,6 +1571,11 @@ impl DenseEngine {
                     o_p: lw.o_proj.packed,
                     gate_up_p: lw.gate_up.packed,
                     down_p: lw.down_proj.packed,
+                    pre_feedforward_layernorm: lw.pre_feedforward_layernorm,
+                    post_feedforward_layernorm: lw.post_feedforward_layernorm,
+                    attn_gate_p: lw.attn_gate_proj.as_ref().map(|g| g.packed).unwrap_or(0),
+                    sliding_window: sw,
+                    layer_flags: if use_rope { 1 } else { 0 },
                 };
             }
             buf_slice_mut::<DenseScratchDesc>(&persist_scratch, 1)[0] = DenseScratchDesc {
@@ -1471,16 +1601,23 @@ impl DenseEngine {
                 burst_tokens: burst_tokens.gpuAddress(),
                 burst_count: burst_count.gpuAddress(),
                 burst_next_tok: burst_next_tok.gpuAddress(),
+                attn_gate_tmp: attn_gate_tmp.gpuAddress(),
+                residual_tmp: residual_tmp.gpuAddress(),
             };
         }
 
         let b_token_ids = ctx.alloc_shared_zeroed(c * 4)?;
         let b_hidden = ctx.alloc_shared_zeroed(c * h * 4)?;
+        let b_vis_embeds = ctx.alloc_shared_zeroed(c * h * 4)?;
+        let b_vis_pos = ctx.alloc_shared_zeroed(c * 4)?;
+        let b_vis_count = ctx.alloc_shared_zeroed(64)?;
         let b_x_scaled = ctx.alloc_shared_zeroed(c * h * 4)?;
         let b_x_gsum = ctx.alloc_shared_zeroed(c * (h / 64) * 4)?;
         let b_q_tmp = ctx.alloc_shared_zeroed(c * q_dim * 4)?;
         let b_k_tmp = ctx.alloc_shared_zeroed(c * kv_dim * 4)?;
         let b_v_tmp = ctx.alloc_shared_zeroed(c * kv_dim * 4)?;
+        let b_attn_gate_tmp = ctx.alloc_shared_zeroed(if weights.has_attn_gate { c * q_dim * 4 } else { 64 })?;
+        let b_residual_tmp = ctx.alloc_shared_zeroed(if weights.has_sandwich_norm { c * h * 4 } else { 64 })?;
         let b_q_rope = ctx.alloc_shared_zeroed(c * q_dim * 4)?;
         let b_attn_scaled = ctx.alloc_shared_zeroed(c * q_dim * 4)?;
         let b_attn_gsum = ctx.alloc_shared_zeroed(c * (q_dim / 64) * 4)?;
@@ -1490,12 +1627,17 @@ impl DenseEngine {
         let b_logits = ctx.alloc_shared_zeroed(sb * v * 4)?;
         let b_args_base = ctx.alloc_shared_zeroed(64)?;
         let b_args_raw = ctx.alloc_shared_zeroed(64)?;
+        let b_args_final_base = ctx.alloc_shared_zeroed(64)?;
+        let b_args_final_raw = ctx.alloc_shared_zeroed(64)?;
+        let b_args_post_norm = ctx.alloc_shared_zeroed(64)?;
         let b_args_q = ctx.alloc_shared_zeroed(64)?;
         let b_args_k = ctx.alloc_shared_zeroed(64)?;
         let b_args_v = ctx.alloc_shared_zeroed(64)?;
+        let b_args_gate = ctx.alloc_shared_zeroed(64)?;
         let b_args_o = ctx.alloc_shared_zeroed(64)?;
         let b_args_dn = ctx.alloc_shared_zeroed(64)?;
-        let b_args_attn = ctx.alloc_shared_zeroed(64)?;
+        let b_args_attn_layers = ctx.alloc_shared_zeroed((cfg.num_layers * 64).max(64))?;
+        let b_args_gqa_layers = ctx.alloc_shared_zeroed((cfg.num_layers * 64).max(64))?;
         let b_multi_slot_meta =
             ctx.alloc_shared_zeroed((cfg.num_layers * std::mem::size_of::<DenseMultiSlotMeta>()).max(256))?;
         let b_multi_slot_scratch =
@@ -1529,6 +1671,8 @@ impl DenseEngine {
             part_idx: argmax_part_idx.gpuAddress(),
             out_id: argmax_id.gpuAddress(),
             out_val: argmax_val.gpuAddress(),
+            attn_gate_tmp: b_attn_gate_tmp.gpuAddress(),
+            residual_tmp: b_residual_tmp.gpuAddress(),
         };
 
         ctx.commit_residency();
@@ -1540,6 +1684,7 @@ impl DenseEngine {
             ctx,
             cfg,
             weights,
+            vision: None,
             max_seq,
             pos: 0,
             p_persistent,
@@ -1550,7 +1695,9 @@ impl DenseEngine {
             p_argmax_part,
             p_argmax_final,
             p_embed_batch,
+            p_scatter_vis,
             p_rmsnorm_batch,
+            p_post_norm_res_batch,
             p_q4_matmul,
             p_q4_gemm_mma,
             p_gate_up_batch,
@@ -1573,6 +1720,8 @@ impl DenseEngine {
             q_tmp,
             k_tmp,
             v_tmp,
+            attn_gate_tmp,
+            residual_tmp,
             attn_scaled,
             attn_gsum,
             inter,
@@ -1597,11 +1746,16 @@ impl DenseEngine {
             decode_tgs,
             b_token_ids,
             b_hidden,
+            b_vis_embeds,
+            b_vis_pos,
+            b_vis_count,
             b_x_scaled,
             b_x_gsum,
             b_q_tmp,
             b_k_tmp,
             b_v_tmp,
+            b_attn_gate_tmp,
+            b_residual_tmp,
             b_q_rope,
             b_attn_scaled,
             b_attn_gsum,
@@ -1611,12 +1765,17 @@ impl DenseEngine {
             b_logits,
             b_args_base,
             b_args_raw,
+            b_args_final_base,
+            b_args_final_raw,
+            b_args_post_norm,
             b_args_q,
             b_args_k,
             b_args_v,
+            b_args_gate,
             b_args_o,
             b_args_dn,
-            b_args_attn,
+            b_args_attn_layers,
+            b_args_gqa_layers,
             b_multi_slot_meta,
             b_multi_slot_scratch,
             b_multi_slot_run_args,
@@ -2020,7 +2179,7 @@ impl DenseEngine {
     }
 
     fn run_batch_forward_inner(&mut self, tokens: &[u32], logits_mode: u32, multi_slot: bool) -> Result<Vec<(u32, f32)>, String> {
-        self.run_batch_forward_core(tokens, logits_mode, multi_slot, None)
+        self.run_batch_forward_core(tokens, logits_mode, multi_slot, None, None)
     }
 
     fn run_batch_forward_core(
@@ -2029,6 +2188,7 @@ impl DenseEngine {
         logits_mode: u32,
         multi_slot: bool,
         tree_cfg: Option<(usize, &[u32], &[u32], &[u32], &[u32], &[u32])>,
+        vis_chunk: Option<&[(u32, &[f32])]>,
     ) -> Result<Vec<(u32, f32)>, String> {
         // logits_mode:
         //   0 = none (prefill body),
@@ -2076,15 +2236,53 @@ impl DenseEngine {
             add_residual: add_res,
             has_bias,
             eps: self.cfg.rms_norm_eps,
+            layer_flags: 1,
+            sliding_window: 0,
         };
+        let post_eps = if self.cfg.shader_spec.post_norm_eps > 0.0 {
+            self.cfg.shader_spec.post_norm_eps
+        } else {
+            self.cfg.rms_norm_eps
+        };
+        let sandwich = self.weights.has_sandwich_norm;
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_base, 1)[0] = mk(h, h, 0, 0);
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_raw, 1)[0] = mk(h, h, 1, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_final_base, 1)[0] = mk(h, h, 0, 1);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_final_raw, 1)[0] = mk(h, h, 1, 1);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_post_norm, 1)[0] = DenseBatchArgs {
+            eps: post_eps,
+            ..mk(h, h, 0, 0)
+        };
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_q, 1)[0] = mk(q_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].q_bias != 0 { 1 } else { 0 });
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_k, 1)[0] = mk(kv_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].k_bias != 0 { 1 } else { 0 });
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_v, 1)[0] = mk(kv_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].v_bias != 0 { 1 } else { 0 });
-        buf_slice_mut::<DenseBatchArgs>(&self.b_args_o, 1)[0] = mk(h, q_dim, 1, 0);
-        buf_slice_mut::<DenseBatchArgs>(&self.b_args_dn, 1)[0] = mk(h, i_dim, 1, 0);
-        buf_slice_mut::<DenseBatchArgs>(&self.b_args_attn, 1)[0] = mk(h, h, 0, if self.weights.has_qk_norm { 1 } else { 0 });
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_gate, 1)[0] = mk(q_dim, h, 0, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_o, 1)[0] = mk(h, q_dim, if sandwich { 0 } else { 1 }, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_args_dn, 1)[0] = mk(h, i_dim, if sandwich { 0 } else { 1 }, 0);
+        {
+            let attn_base = self.b_args_attn_layers.contents().as_ptr() as *mut u8;
+            let gqa_base = self.b_args_gqa_layers.contents().as_ptr() as *mut u8;
+            let gqa_raw = if use_mma { 1u32 } else { 0u32 };
+            for l in 0..self.cfg.num_layers {
+                let use_rope = self.cfg.layer_use_rope.get(l).copied().unwrap_or(true);
+                let sw = self.cfg.layer_sliding_window.get(l).copied().unwrap_or(0);
+                let lflags = if use_rope { 1u32 } else { 0u32 };
+                let a_arg = DenseBatchArgs {
+                    layer_flags: lflags,
+                    sliding_window: sw,
+                    ..mk(h, h, 0, if self.weights.has_qk_norm { 1 } else { 0 })
+                };
+                let g_arg = DenseBatchArgs {
+                    layer_flags: lflags,
+                    sliding_window: sw,
+                    ..mk(h, h, gqa_raw, 0)
+                };
+                unsafe {
+                    *(attn_base.add(l * 64) as *mut DenseBatchArgs) = a_arg;
+                    *(gqa_base.add(l * 64) as *mut DenseBatchArgs) = g_arg;
+                }
+            }
+        }
 
         let cb = self.ctx.new_command_buffer4()?;
         let enc = cb.computeCommandEncoder().ok_or("Dense batch encoder failed")?;
@@ -2098,6 +2296,32 @@ impl DenseEngine {
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
         self.ctx.barrier_dispatch(&enc);
+
+        // 0b. Optional multimodal vision embedding scatter into `b_hidden`
+        if let Some(vc) = vis_chunk.filter(|v| !v.is_empty()) {
+            let n_vis = vc.len();
+            let dst_emb = buf_slice_mut::<f32>(&self.b_vis_embeds, n_vis * h);
+            let dst_pos = buf_slice_mut::<u32>(&self.b_vis_pos, n_vis);
+            for (i, &(local_pos, emb)) in vc.iter().enumerate() {
+                if emb.len() != h {
+                    return Err(format!(
+                        "Vision embedding dim {} != Dense hidden_size {h}",
+                        emb.len()
+                    ));
+                }
+                dst_pos[i] = local_pos;
+                dst_emb[i * h..(i + 1) * h].copy_from_slice(emb);
+            }
+            buf_slice_mut::<u32>(&self.b_vis_count, 1)[0] = n_vis as u32;
+            enc.setComputePipelineState(&self.p_scatter_vis);
+            self.ctx.bind_buf(&self.b_vis_embeds, 0, 0);
+            self.ctx.bind_buf(&self.b_vis_pos, 0, 1);
+            self.ctx.bind_buf(&self.b_hidden, 0, 2);
+            self.ctx.bind_buf(&self.b_vis_count, 0, 3);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(n_vis, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+        }
 
         let dummy_addr = self.dummy_bias.gpuAddress();
         let norm_args = if use_mma { &self.b_args_raw } else { &self.b_args_base };
@@ -2142,6 +2366,16 @@ impl DenseEngine {
                 self.ctx.bind_buf(&self.b_args_v, 0, 4);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
+
+                if let Some(ref gate_w) = lw.attn_gate_proj {
+                    self.ctx.bind_addr(gate_w.packed, 0);
+                    self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                    self.ctx.bind_addr(dummy_addr, 2);
+                    self.ctx.bind_buf(&self.b_attn_gate_tmp, 0, 3);
+                    self.ctx.bind_buf(&self.b_args_gate, 0, 4);
+                    enc.setArgumentTable(Some(&self.ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
+                }
             } else {
                 enc.setComputePipelineState(&self.p_q4_matmul);
                 self.ctx.bind_addr(lw.q_proj.packed, 0);
@@ -2170,9 +2404,21 @@ impl DenseEngine {
                 self.ctx.bind_buf(&self.b_args_v, 0, 5);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+
+                if let Some(ref gate_w) = lw.attn_gate_proj {
+                    self.ctx.bind_addr(gate_w.packed, 0);
+                    self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                    self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+                    self.ctx.bind_addr(dummy_addr, 3);
+                    self.ctx.bind_buf(&self.b_attn_gate_tmp, 0, 4);
+                    self.ctx.bind_buf(&self.b_args_gate, 0, 5);
+                    enc.setArgumentTable(Some(&self.ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
+                }
             }
             self.ctx.barrier_dispatch(&enc);
 
+            let layer_arg_off = (l * 64) as u64;
             // 3. QK-Norm + RoPE + KV Cache write
             if tree_cfg.is_some() {
                 enc.setComputePipelineState(&self.p_attn_prep_tree);
@@ -2184,7 +2430,7 @@ impl DenseEngine {
                 self.ctx.bind_buf(&self.b_q_rope, 0, 5);
                 self.ctx.bind_buf(&kv.k_cache, 0, 6);
                 self.ctx.bind_buf(&kv.v_cache, 0, 7);
-                self.ctx.bind_buf(&self.b_args_attn, 0, 8);
+                self.ctx.bind_buf(&self.b_args_attn_layers, layer_arg_off, 8);
                 self.ctx.bind_buf(&self.b_tree_rope_pos, 0, 9);
                 self.ctx.bind_buf(&self.b_tree_kv_pos, 0, 10);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
@@ -2201,9 +2447,10 @@ impl DenseEngine {
                 self.ctx.bind_buf(&kv.v_cache, 0, 2);
                 self.ctx.bind_buf(&self.b_attn_scaled, 0, 3);
                 self.ctx.bind_buf(&self.b_attn_gsum, 0, 4);
-                self.ctx.bind_buf(norm_args, 0, 5);
+                self.ctx.bind_buf(&self.b_args_gqa_layers, layer_arg_off, 5);
                 self.ctx.bind_buf(&self.b_tree_kv_pos, 0, 6);
                 self.ctx.bind_buf(&self.b_tree_branch_start, 0, 7);
+                self.ctx.bind_buf(&self.b_attn_gate_tmp, 0, 8);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
                     mtl_size(self.cfg.num_attention_heads, b, 1),
@@ -2220,7 +2467,7 @@ impl DenseEngine {
                 self.ctx.bind_addr(if lw.k_norm != 0 { lw.k_norm } else { dummy_addr }, 4);
                 self.ctx.bind_buf(&self.b_q_rope, 0, 5);
                 self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 6);
-                self.ctx.bind_buf(&self.b_args_attn, 0, 7);
+                self.ctx.bind_buf(&self.b_args_attn_layers, layer_arg_off, 7);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
                     mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
@@ -2234,7 +2481,8 @@ impl DenseEngine {
                 self.ctx.bind_buf(&self.b_multi_slot_meta, meta_off, 1);
                 self.ctx.bind_buf(&self.b_attn_scaled, 0, 2);
                 self.ctx.bind_buf(&self.b_attn_gsum, 0, 3);
-                self.ctx.bind_buf(norm_args, 0, 4);
+                self.ctx.bind_buf(&self.b_args_gqa_layers, layer_arg_off, 4);
+                self.ctx.bind_buf(&self.b_attn_gate_tmp, 0, 5);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
                     mtl_size(self.cfg.num_attention_heads, b, 1),
@@ -2251,7 +2499,7 @@ impl DenseEngine {
                 self.ctx.bind_buf(&self.b_q_rope, 0, 5);
                 self.ctx.bind_buf(&kv.k_cache, 0, 6);
                 self.ctx.bind_buf(&kv.v_cache, 0, 7);
-                self.ctx.bind_buf(&self.b_args_attn, 0, 8);
+                self.ctx.bind_buf(&self.b_args_attn_layers, layer_arg_off, 8);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
                     mtl_size(self.cfg.num_attention_heads + self.cfg.num_key_value_heads, b, 1),
@@ -2266,7 +2514,8 @@ impl DenseEngine {
                 self.ctx.bind_buf(&kv.v_cache, 0, 2);
                 self.ctx.bind_buf(&self.b_attn_scaled, 0, 3);
                 self.ctx.bind_buf(&self.b_attn_gsum, 0, 4);
-                self.ctx.bind_buf(norm_args, 0, 5);
+                self.ctx.bind_buf(&self.b_args_gqa_layers, layer_arg_off, 5);
+                self.ctx.bind_buf(&self.b_attn_gate_tmp, 0, 6);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
                     mtl_size(self.cfg.num_attention_heads, b, 1),
@@ -2275,13 +2524,14 @@ impl DenseEngine {
                 self.ctx.barrier_dispatch(&enc);
             }
 
-            // 5. O-proj + residual
+            // 5. O-proj + residual (or sandwich post-attention norm + residual)
+            let o_dst = if sandwich { &self.b_residual_tmp } else { &self.b_hidden };
             if use_mma {
                 enc.setComputePipelineState(&self.p_q4_gemm_mma);
                 self.ctx.bind_addr(lw.o_proj.packed, 0);
                 self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
                 self.ctx.bind_addr(dummy_addr, 2);
-                self.ctx.bind_buf(&self.b_hidden, 0, 3);
+                self.ctx.bind_buf(o_dst, 0, 3);
                 self.ctx.bind_buf(&self.b_args_o, 0, 4);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
@@ -2291,17 +2541,29 @@ impl DenseEngine {
                 self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
                 self.ctx.bind_buf(&self.b_attn_gsum, 0, 2);
                 self.ctx.bind_addr(dummy_addr, 3);
-                self.ctx.bind_buf(&self.b_hidden, 0, 4);
+                self.ctx.bind_buf(o_dst, 0, 4);
                 self.ctx.bind_buf(&self.b_args_o, 0, 5);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
             }
             self.ctx.barrier_dispatch(&enc);
 
-            // 6. Post-attention RMSNorm
+            if sandwich {
+                enc.setComputePipelineState(&self.p_post_norm_res_batch);
+                self.ctx.bind_buf(&self.b_hidden, 0, 0);
+                self.ctx.bind_buf(&self.b_residual_tmp, 0, 1);
+                self.ctx.bind_addr(lw.post_attention_layernorm, 2);
+                self.ctx.bind_buf(&self.b_args_post_norm, 0, 3);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(&enc);
+            }
+
+            // 6. Post-attention / Pre-FFN RMSNorm
+            let ffn_in_norm = if sandwich { lw.pre_feedforward_layernorm } else { lw.post_attention_layernorm };
             enc.setComputePipelineState(&self.p_rmsnorm_batch);
             self.ctx.bind_buf(&self.b_hidden, 0, 0);
-            self.ctx.bind_addr(lw.post_attention_layernorm, 1);
+            self.ctx.bind_addr(ffn_in_norm, 1);
             self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
             self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
             self.ctx.bind_buf(norm_args, 0, 4);
@@ -2309,7 +2571,8 @@ impl DenseEngine {
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             self.ctx.barrier_dispatch(&enc);
 
-            // 7. Fused Gate+Up+SwiGLU + 8. Down-proj + residual
+            // 7. Fused Gate+Up+SwiGLU + 8. Down-proj + residual (or sandwich post-FFN norm + residual)
+            let dn_dst = if sandwich { &self.b_residual_tmp } else { &self.b_hidden };
             if use_mma {
                 enc.setComputePipelineState(&self.p_gate_up_mma);
                 self.ctx.bind_addr(lw.gate_up.packed, 0);
@@ -2324,7 +2587,7 @@ impl DenseEngine {
                 self.ctx.bind_addr(lw.down_proj.packed, 0);
                 self.ctx.bind_buf(&self.b_inter, 0, 1);
                 self.ctx.bind_addr(dummy_addr, 2);
-                self.ctx.bind_buf(&self.b_hidden, 0, 3);
+                self.ctx.bind_buf(dn_dst, 0, 3);
                 self.ctx.bind_buf(&self.b_args_dn, 0, 4);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 63) / 64, tgs_b_mma, 1), mtl_size(256, 1, 1));
@@ -2354,12 +2617,23 @@ impl DenseEngine {
                 self.ctx.bind_buf(&self.b_inter_scaled, 0, 1);
                 self.ctx.bind_buf(&self.b_inter_gsum, 0, 2);
                 self.ctx.bind_addr(dummy_addr, 3);
-                self.ctx.bind_buf(&self.b_hidden, 0, 4);
+                self.ctx.bind_buf(dn_dst, 0, 4);
                 self.ctx.bind_buf(&self.b_args_dn, 0, 5);
                 enc.setArgumentTable(Some(&self.ctx.arg_table));
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 7) / 8, tgs_b, 1), mtl_size(256, 1, 1));
             }
             self.ctx.barrier_dispatch(&enc);
+
+            if sandwich {
+                enc.setComputePipelineState(&self.p_post_norm_res_batch);
+                self.ctx.bind_buf(&self.b_hidden, 0, 0);
+                self.ctx.bind_buf(&self.b_residual_tmp, 0, 1);
+                self.ctx.bind_addr(lw.post_feedforward_layernorm, 2);
+                self.ctx.bind_buf(&self.b_args_post_norm, 0, 3);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(&enc);
+            }
         }
 
         if logits_mode == 1 {
@@ -2369,7 +2643,7 @@ impl DenseEngine {
             self.ctx.bind_addr(self.weights.final_norm, 1);
             self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
             self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
-            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            self.ctx.bind_buf(&self.b_args_final_base, 0, 4);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             self.ctx.barrier_dispatch(&enc);
@@ -2415,7 +2689,7 @@ impl DenseEngine {
             self.ctx.bind_addr(self.weights.final_norm, 1);
             self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
             self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
-            self.ctx.bind_buf(&self.b_args_base, 0, 4);
+            self.ctx.bind_buf(&self.b_args_final_base, 0, 4);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             self.ctx.barrier_dispatch(&enc);
@@ -2460,7 +2734,7 @@ impl DenseEngine {
             self.ctx.bind_addr(self.weights.final_norm, 1);
             self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
             self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
-            self.ctx.bind_buf(&self.b_args_raw, 0, 4);
+            self.ctx.bind_buf(&self.b_args_final_raw, 0, 4);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
         } else if logits_mode == 4 {
@@ -2471,7 +2745,7 @@ impl DenseEngine {
                     self.ctx.bind_addr(self.weights.final_norm, 1);
                     self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
                     self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
-                    self.ctx.bind_buf(&self.b_args_base, 0, 4);
+                    self.ctx.bind_buf(&self.b_args_final_base, 0, 4);
                     enc.setArgumentTable(Some(&self.ctx.arg_table));
                     enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
                     self.ctx.barrier_dispatch(&enc);
@@ -2485,6 +2759,8 @@ impl DenseEngine {
                         add_residual: 0,
                         has_bias: 0,
                         eps: 0.0,
+                        layer_flags: 0,
+                        sliding_window: 0,
                     };
                     enc.setComputePipelineState(&self.p_lm_subset_batch);
                     self.ctx.bind_addr(self.weights.lm_head.packed, 0);
@@ -2522,6 +2798,100 @@ impl DenseEngine {
         }
     }
 
+    pub fn attach_vision_with_spec(
+        &mut self,
+        vision_path: &Path,
+        spec: Option<&crate::model_spec::LlmVisionSpec>,
+    ) -> Result<(), String> {
+        let enc = crate::vision::VisionEncoder::load_with_spec(&mut self.ctx, vision_path, spec)?;
+        if enc.cfg.out_hidden_size != self.cfg.hidden_size {
+            return Err(format!(
+                "Vision projector out_hidden_size={} != Dense hidden_size={}",
+                enc.cfg.out_hidden_size, self.cfg.hidden_size
+            ));
+        }
+        eprintln!(
+            "[sinter] Attached Dense Vision encoder: {:.2} MB ({} layers, {}x{} patches, out={}) in {:.2}s",
+            enc.total_weight_bytes as f64 / 1e6,
+            enc.cfg.depth,
+            enc.cfg.patch_size,
+            enc.cfg.patch_size,
+            enc.cfg.out_hidden_size,
+            enc.load_seconds,
+        );
+        self.vision = Some(enc);
+        Ok(())
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn encode_image_bytes(
+        &mut self,
+        bytes: &[u8],
+        max_pixels: usize,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
+        let mut vis = self
+            .vision
+            .take()
+            .ok_or_else(|| "Dense vision encoder is not loaded".to_string())?;
+        let res = (|| {
+            let pp = vis.preprocess_image_bytes(bytes, max_pixels)?;
+            let embs = vis.encode_image(&mut self.ctx, &pp)?;
+            Ok((pp.merged_h, pp.merged_w, embs))
+        })();
+        self.vision = Some(vis);
+        res
+    }
+
+    pub fn prefill_tokens_multimodal(
+        &mut self,
+        tokens: &[u32],
+        vis_embeds_by_pos: &[(usize, &[f32])],
+        compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_multimodal called with empty slice".into());
+        }
+        if (self.pos as usize) + tokens.len() > self.max_seq {
+            return Err(format!(
+                "Dense multimodal prefill {} + {} exceeds max_seq {}",
+                self.pos,
+                tokens.len(),
+                self.max_seq
+            ));
+        }
+        let mut last = (0u32, 0.0f32);
+        let chunks: Vec<&[u32]> = tokens.chunks(DENSE_PREFILL_CHUNK).collect();
+        let mut vis_cursor = 0usize;
+        for (idx, ch) in chunks.iter().enumerate() {
+            let c_start = idx * DENSE_PREFILL_CHUNK;
+            let c_end = c_start + ch.len();
+            let mut chunk_vis: Vec<(u32, &[f32])> = Vec::new();
+            while vis_cursor < vis_embeds_by_pos.len() && vis_embeds_by_pos[vis_cursor].0 < c_end {
+                let (gpos, emb) = vis_embeds_by_pos[vis_cursor];
+                if gpos >= c_start {
+                    chunk_vis.push(((gpos - c_start) as u32, emb));
+                }
+                vis_cursor += 1;
+            }
+            let is_last = idx + 1 == chunks.len();
+            let mode = if compute_logits && is_last { 1 } else { 0 };
+            let res = self.run_batch_forward_core(
+                ch,
+                mode,
+                false,
+                None,
+                if chunk_vis.is_empty() { None } else { Some(&chunk_vis) },
+            )?;
+            if let Some(&r) = res.first() {
+                last = r;
+            }
+        }
+        Ok(last)
+    }
+
     pub fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<(u32, f32), String> {
         if tokens.is_empty() {
             return Err("prefill_tokens called with empty slice".into());
@@ -2543,8 +2913,73 @@ impl DenseEngine {
     }
 
     /// Speculative linear batch verify (`1 <= B <= 4`) for lossless N-gram speculative decoding.
+    /// Uses the 1-dispatch persistent multi-slot megakernel in causal mode (`pad0 = 1`) so every
+    /// weight matrix is read ONCE across all B draft tokens (10x faster than staged matmuls on 30B!).
     pub fn verify_spec_batch(&mut self, tokens: &[u32]) -> Result<Vec<(u32, f32)>, String> {
-        self.run_batch_forward(tokens, 2)
+        let b = tokens.len();
+        if b == 0 || b > DENSE_MAX_SPEC_B {
+            return self.run_batch_forward(tokens, 2);
+        }
+        if (self.pos as usize) + b > self.max_seq {
+            return Err(format!(
+                "verify_spec_batch length {} exceeds max_seq={}",
+                (self.pos as usize) + b,
+                self.max_seq
+            ));
+        }
+        let mut token_ids = [0u32; DENSE_MAX_BATCH_SLOTS];
+        token_ids[..b].copy_from_slice(tokens);
+        {
+            let metas =
+                buf_slice_mut::<DenseMultiSlotMeta>(&self.b_multi_slot_meta, self.cfg.num_layers);
+            for l in 0..self.cfg.num_layers {
+                let kv = &self.kv_caches[l];
+                let mut meta = DenseMultiSlotMeta {
+                    k_caches: [0; DENSE_MAX_BATCH_SLOTS],
+                    v_caches: [0; DENSE_MAX_BATCH_SLOTS],
+                    slot_pos: [0; DENSE_MAX_BATCH_SLOTS],
+                };
+                for bi in 0..b {
+                    meta.k_caches[bi] = kv.k_cache.gpuAddress();
+                    meta.v_caches[bi] = kv.v_cache.gpuAddress();
+                    meta.slot_pos[bi] = self.pos + bi as u32;
+                }
+                metas[l] = meta;
+            }
+        }
+        buf_slice_mut::<GridBarrier>(&self.grid_bar, 1)[0] = GridBarrier::ZERO;
+        buf_slice_mut::<DenseMultiSlotRunArgs>(&self.b_multi_slot_run_args, 1)[0] =
+            DenseMultiSlotRunArgs {
+                token_ids,
+                b: b as u32,
+                max_seq: self.max_seq as u32,
+                num_layers: self.cfg.num_layers as u32,
+                vocab_size: self.cfg.vocab_size as u32,
+                eps: self.cfg.rms_norm_eps,
+                pad0: 1, // causal_spec = true
+            };
+
+        let cb = self.decode_slot.begin(&self.ctx)?;
+        let enc = cb
+            .computeCommandEncoder()
+            .ok_or("Dense causal spec encoder failed")?;
+        enc.setComputePipelineState(&self.p_persistent_multi_slot);
+        self.ctx.bind_buf(&self.persist_layers, 0, 0);
+        self.ctx.bind_buf(&self.b_multi_slot_meta, 0, 1);
+        self.ctx.bind_buf(&self.b_multi_slot_scratch, 0, 2);
+        self.ctx.bind_buf(&self.grid_bar, 0, 3);
+        self.ctx.bind_buf(&self.b_multi_slot_run_args, 0, 4);
+        enc.setArgumentTable(Some(&self.ctx.arg_table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(self.decode_tgs, 1, 1),
+            mtl_size(256, 1, 1),
+        );
+        enc.endEncoding();
+        self.ctx.submit_and_wait4_fast(&cb)?;
+
+        let ids = buf_slice::<u32>(&self.argmax_id, b);
+        let vals = buf_slice::<f32>(&self.argmax_val, b);
+        Ok((0..b).map(|i| (ids[i], vals[i])).collect())
     }
 
     /// Zero-copy commit for dense KV caches: advancing `pos` drops any rejected tail slots!
@@ -2949,7 +3384,7 @@ impl DenseEngine {
         let last_i = chunks.len() - 1;
         for (idx, chunk) in chunks.iter().enumerate() {
             let mode = if idx == last_i { 3 } else { 0 };
-            self.run_batch_forward_core(chunk, mode, false, None)?;
+            self.run_batch_forward_core(chunk, mode, false, None, None)?;
         }
         let last_b = chunks[last_i].len();
         let h = self.cfg.hidden_size;
@@ -3001,6 +3436,7 @@ impl DenseEngine {
                     &[],
                     &[],
                 )),
+                None,
             )?;
             let all = buf_slice::<f32>(&self.b_x_scaled, batch.tokens.len() * h);
             for (orig_idx, end_tok) in batch.endpoints {
@@ -3094,6 +3530,7 @@ impl DenseEngine {
                             &tok_idx,
                             &vocab_subset,
                         )),
+                        None,
                     )?;
                     offset += chunk.len();
                 }
@@ -3141,6 +3578,7 @@ impl DenseEngine {
                     &tok_idx,
                     &vocab_subset,
                 )),
+                None,
             )?;
             let n_packed = pack_cand_indices.len();
             let sub_logits = buf_slice::<f32>(&self.b_subset_logits, n_packed * k_vocab);
@@ -3219,7 +3657,9 @@ mod tests {
         };
         let tok = QwenTokenizer::load(&model_dir).expect("load tokenizer");
         let yn = YesNoTokenIds::from_tokenizer(&tok).expect("yes/no ids");
-        let mut eng = DenseEngine::load(&model_dir, 2048).expect("load DenseEngine");
+        // Use explicit FP16 KV so host ~/.config/sinter/models/qwen3-*.toml (e.g. kv_mode="int8")
+        // does not perturb the 1e-2 serial-vs-tree parity test on 0.6B weights.
+        let mut eng = DenseEngine::load_hermetic_fp16(&model_dir, 2048).expect("load DenseEngine");
 
         let batch = build_score_token_batch(
             ChatFormat::QwenChatMl,

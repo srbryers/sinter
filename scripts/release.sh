@@ -203,28 +203,7 @@ gh api \
   -f sha="$FORMULA_SHA" \
   >/dev/null
 
-# 9. Install locally to ~/.local/bin/sinter and restart LaunchAgent if installed
-INSTALL_PATH="${HOME}/.local/bin/sinter"
-PLIST_PATH="${HOME}/Library/LaunchAgents/com.mahi.sinter-server.plist"
-mkdir -p "$(dirname "$INSTALL_PATH")"
-if [[ -f "$PLIST_PATH" ]]; then
-  echo "[release] Reloading com.mahi.sinter-server with ${TAG}..."
-  launchctl unload "$PLIST_PATH" 2>/dev/null || true
-  sleep 1
-fi
-install -m 755 "$STAGE_DIR/sinter" "$INSTALL_PATH"
-codesign --verify --strict "$INSTALL_PATH"
-if [[ -f "$PLIST_PATH" ]]; then
-  launchctl load "$PLIST_PATH"
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -fsS http://127.0.0.1:8089/v1/models >/dev/null 2>&1; then
-      break
-    fi
-    sleep 1
-  done
-  echo "[release] Live :8089 /v1/models:"
-  curl -fsS http://127.0.0.1:8089/v1/models | head -c 400
-  echo ""
-fi
+# 9. Install signed Sinter.app locally (with ~/.local/bin/sinter symlink) and restart LaunchAgent
+"$ROOT_DIR/scripts/install-local.sh" "$STAGE_DIR/sinter"
 
 echo "[release] Successfully shipped sinter ${TAG}!"

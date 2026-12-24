@@ -724,6 +724,7 @@ fn format_tag(chat_format: ChatFormat) -> u8 {
         ChatFormat::Tulu => 3,
         ChatFormat::MistralTekken => 4,
         ChatFormat::Qwen4 => 5,
+        ChatFormat::MuseGlimmer => 6,
     }
 }
 

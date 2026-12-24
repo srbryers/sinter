@@ -8,15 +8,16 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/sign-sinter.sh /path/to/sinter
+#   ./scripts/sign-sinter.sh /path/to/Sinter.app
 
 if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <binary-path>" >&2
+  echo "usage: $0 <binary-or-app-path>" >&2
   exit 1
 fi
 
-BIN_PATH="$1"
-if [[ ! -f "$BIN_PATH" ]]; then
-  echo "error: binary not found: $BIN_PATH" >&2
+TARGET_PATH="$1"
+if [[ ! -e "$TARGET_PATH" ]]; then
+  echo "error: signing target not found: $TARGET_PATH" >&2
   exit 1
 fi
 
@@ -27,19 +28,33 @@ fi
 
 IDENTIFIER="${SINTER_SIGN_IDENTIFIER:-dev.showerthoughts.sinter}"
 IDENTITY="${SINTER_SIGN_IDENTITY:-}"
+KEYCHAIN_ARGS=()
+
+find_identity_hash() {
+  local pattern="$1"
+  shift
+  security find-identity -v -p codesigning "$@" 2>/dev/null \
+    | awk -v pat="$pattern" '$0 ~ pat {print $2; exit}'
+}
 
 if [[ -z "$IDENTITY" ]]; then
-  # Prefer Developer ID Application: Attribute LLC (26V4RK43MW), otherwise any Developer ID Application cert.
-  IDENTITY="$(
-    security find-identity -v -p codesigning 2>/dev/null \
-      | awk -F'"' '/Developer ID Application: Attribute LLC/{print $2; exit}'
-  )"
+  LOGIN_KC="${HOME}/Library/Keychains/login.keychain-db"
+  if [[ -f "$LOGIN_KC" ]]; then
+    IDENTITY="$(find_identity_hash 'Developer ID Application: Attribute LLC' "$LOGIN_KC" || true)"
+    if [[ -z "$IDENTITY" ]]; then
+      IDENTITY="$(find_identity_hash 'Developer ID Application:' "$LOGIN_KC" || true)"
+    fi
+    if [[ -n "$IDENTITY" ]]; then
+      KEYCHAIN_ARGS=(--keychain "$LOGIN_KC")
+    fi
+  fi
+fi
+
+if [[ -z "$IDENTITY" ]]; then
+  IDENTITY="$(find_identity_hash 'Developer ID Application: Attribute LLC' || true)"
 fi
 if [[ -z "$IDENTITY" ]]; then
-  IDENTITY="$(
-    security find-identity -v -p codesigning 2>/dev/null \
-      | awk -F'"' '/Developer ID Application:/{print $2; exit}'
-  )"
+  IDENTITY="$(find_identity_hash 'Developer ID Application:' || true)"
 fi
 
 if [[ -z "$IDENTITY" ]]; then
@@ -48,14 +63,29 @@ if [[ -z "$IDENTITY" ]]; then
   exit 1
 fi
 
-echo "[sign-sinter] Signing $BIN_PATH with '$IDENTITY' (id=$IDENTIFIER)..."
-codesign \
-  --force \
-  --sign "$IDENTITY" \
-  --identifier "$IDENTIFIER" \
-  --options runtime \
-  --timestamp \
-  "$BIN_PATH"
+sign_one() {
+  local path="$1"
+  codesign \
+    --force \
+    "${KEYCHAIN_ARGS[@]}" \
+    --sign "$IDENTITY" \
+    --identifier "$IDENTIFIER" \
+    --options runtime \
+    --timestamp \
+    "$path"
+}
 
-codesign --verify --strict --verbose=2 "$BIN_PATH"
-echo "[sign-sinter] Verified strict Developer ID signature on $BIN_PATH."
+echo "[sign-sinter] Signing $TARGET_PATH with '$IDENTITY' (id=$IDENTIFIER)..."
+if [[ -d "$TARGET_PATH" && "$TARGET_PATH" == *.app ]]; then
+  INNER_BIN="$TARGET_PATH/Contents/MacOS/sinter"
+  if [[ -f "$INNER_BIN" ]]; then
+    sign_one "$INNER_BIN"
+  fi
+  sign_one "$TARGET_PATH"
+  codesign --verify --deep --strict --verbose=2 "$TARGET_PATH"
+else
+  sign_one "$TARGET_PATH"
+  codesign --verify --strict --verbose=2 "$TARGET_PATH"
+fi
+
+echo "[sign-sinter] Verified strict Developer ID signature on $TARGET_PATH."

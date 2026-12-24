@@ -44,14 +44,14 @@ pub struct ArchitectureCapability {
 pub const SUPPORTED_ARCHITECTURES: &[ArchitectureCapability] = &[
     ArchitectureCapability {
         family: "dense",
-        model_types: &["qwen3", "qwen2", "llama", "mistral"],
+        model_types: &["qwen3", "qwen2", "llama", "mistral", "muse_glimmer", "muse_glimmer_text"],
         backends: BackendSupport {
             metal4: true,
             cuda: true,
         },
         supports_gguf: true,
-        supports_vision: false,
-        notes: "Dense GQA Transformer (Qwen2/3, Llama, Mistral) with Metal 4 + CUDA fused kernels",
+        supports_vision: true,
+        notes: "Dense GQA Transformer (Qwen2/3, Llama, Mistral, Muse Glimmer 1.5) with Metal 4 + CUDA fused kernels + declarative [llm.vision]",
     },
     ArchitectureCapability {
         family: "standard_moe",
@@ -890,6 +890,10 @@ pub struct DenseConfig {
     pub quant_group_size: usize,
     pub kv_int8: bool,
     pub kv_q4: bool,
+    /// Per-layer RoPE enable flags (`false` = NoPE layer, e.g. Muse Glimmer full-attention layers).
+    pub layer_use_rope: Vec<bool>,
+    /// Per-layer sliding window size (`0` = full causal attention, `>0` = sliding window tokens).
+    pub layer_sliding_window: Vec<u32>,
     pub weight_names: crate::model_spec::CompiledWeightNames,
     pub shader_spec: crate::model_spec::CompiledShaderSpec,
     #[allow(dead_code)]
@@ -1130,6 +1134,42 @@ impl DenseConfig {
         let mut shader_spec = spec
             .map(|s| s.shader)
             .unwrap_or_default();
+        let mt_lower = model_type.trim().to_ascii_lowercase();
+        let is_muse_glimmer = mt_lower == "muse_glimmer" || mt_lower == "muse_glimmer_text";
+        if is_muse_glimmer && spec.is_none() {
+            shader_spec.embed_rmsnorm = true;
+            shader_spec.weightless_qk_norm = true;
+            shader_spec.rms_norm_unit_offset = true;
+            shader_spec.final_norm_unit_offset = Some(false);
+            shader_spec.sandwich_norm = true;
+        }
+        if shader_spec.qk_scale_factor == 1.0 {
+            if let Some(s) = tc
+                .get("qk_scale_factor")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && v <= 100.0)
+            {
+                shader_spec.qk_scale_factor = s as f32;
+            }
+        }
+        if shader_spec.post_norm_eps <= 0.0 {
+            if let Some(e) = tc
+                .get("post_norm_eps")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && v <= 1.0)
+            {
+                shader_spec.post_norm_eps = e as f32;
+            }
+        }
+        if shader_spec.output_multiplier == 1.0 {
+            if let Some(m) = tc
+                .get("output_multiplier")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && v <= 100.0)
+            {
+                shader_spec.output_multiplier = m as f32;
+            }
+        }
         if shader_spec.attn_logit_softcap <= 0.0 {
             if let Some(c) = tc
                 .get("attn_logit_softcapping")
@@ -1148,6 +1188,31 @@ impl DenseConfig {
                 shader_spec.final_logit_softcap = c as f32;
             }
         }
+        let layer_use_rope: Vec<bool> = match tc.get("layer_rope_theta").and_then(|v| v.as_array()) {
+            Some(arr) if arr.len() == num_layers => arr
+                .iter()
+                .map(|v| v.as_f64().map(|t| t > 0.0).unwrap_or(true))
+                .collect(),
+            _ => vec![true; num_layers],
+        };
+        let sw_default = tc
+            .get("sliding_window")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        let layer_sliding_window: Vec<u32> = match tc.get("layer_types").and_then(|v| v.as_array()) {
+            Some(arr) if arr.len() == num_layers && sw_default > 0 => arr
+                .iter()
+                .map(|v| {
+                    if v.as_str() == Some("sliding_attention") {
+                        sw_default
+                    } else {
+                        0
+                    }
+                })
+                .collect(),
+            _ => vec![0; num_layers],
+        };
         let opt_profile = spec
             .map(|s| s.opt.clone())
             .unwrap_or_default();
@@ -1174,6 +1239,8 @@ impl DenseConfig {
             quant_group_size,
             kv_int8,
             kv_q4,
+            layer_use_rope,
+            layer_sliding_window,
             weight_names,
             shader_spec,
             opt_profile,
@@ -1229,6 +1296,23 @@ impl DenseConfig {
     }
 
     pub fn shader_header(&self, is_f16: bool, has_qk_norm: bool, has_qkv_bias: bool) -> String {
+        self.shader_header_with_features(
+            is_f16,
+            has_qk_norm,
+            has_qkv_bias,
+            false,
+            self.shader_spec.sandwich_norm,
+        )
+    }
+
+    pub fn shader_header_with_features(
+        &self,
+        is_f16: bool,
+        has_qk_norm: bool,
+        has_qkv_bias: bool,
+        has_attn_gate: bool,
+        has_sandwich_norm: bool,
+    ) -> String {
         let rotary_dim = ((self.head_dim as f64) * self.partial_rotary_factor).round() as usize;
         let rope_half = (rotary_dim / 2).max(1);
         let mut rope_vals = String::new();
@@ -1279,6 +1363,28 @@ impl DenseConfig {
         tg_xh_len = tg_xh_len.max(22 * self.head_dim);
         let tg_gsum_len = h_groups.max(q_groups).max(i_tile_groups).max(32);
 
+        let post_norm_eps = if self.shader_spec.post_norm_eps > 0.0 {
+            self.shader_spec.post_norm_eps
+        } else {
+            self.rms_norm_eps
+        };
+        let final_norm_unit_offset = self
+            .shader_spec
+            .final_norm_unit_offset
+            .unwrap_or(self.shader_spec.rms_norm_unit_offset);
+        let has_layer_rope_mask = self.layer_use_rope.iter().any(|&r| !r);
+        let has_sliding_window = self.layer_sliding_window.iter().any(|&w| w > 0);
+        let qk_scale_factor = if self.shader_spec.qk_scale_factor > 0.0 {
+            self.shader_spec.qk_scale_factor
+        } else {
+            1.0
+        };
+        let output_multiplier = if self.shader_spec.output_multiplier > 0.0 {
+            self.shader_spec.output_multiplier
+        } else {
+            1.0
+        };
+
         format!(
             "#define DENSE_H {}u\n\
              #define DENSE_H_GROUPS {}u\n\
@@ -1295,6 +1401,16 @@ impl DenseConfig {
              #define DENSE_ROPE_HALF {}u\n\
              #define DENSE_HAS_QK_NORM {}\n\
              #define DENSE_HAS_QKV_BIAS {}\n\
+             #define DENSE_HAS_EMBED_NORM {}\n\
+             #define DENSE_WEIGHTLESS_QK_NORM {}\n\
+             #define DENSE_QK_SCALE_FACTOR {:.8}f\n\
+             #define DENSE_HAS_ATTN_GATE {}\n\
+             #define DENSE_HAS_SANDWICH_NORM {}\n\
+             #define DENSE_POST_NORM_EPS {:.10e}f\n\
+             #define DENSE_FINAL_NORM_UNIT_OFFSET {}\n\
+             #define DENSE_OUTPUT_MULTIPLIER {:.10}f\n\
+             #define DENSE_HAS_LAYER_ROPE_MASK {}\n\
+             #define DENSE_HAS_SLIDING_WINDOW {}\n\
              #define DENSE_USE_TG_X {}\n\
              #define DENSE_USE_TG_X_F32 {}\n\
              #define DENSE_USE_TG_Q {}\n\
@@ -1328,6 +1444,16 @@ impl DenseConfig {
             rope_half,
             if has_qk_norm { 1 } else { 0 },
             if has_qkv_bias { 1 } else { 0 },
+            if self.shader_spec.embed_rmsnorm { 1 } else { 0 },
+            if self.shader_spec.weightless_qk_norm { 1 } else { 0 },
+            qk_scale_factor,
+            if has_attn_gate { 1 } else { 0 },
+            if has_sandwich_norm { 1 } else { 0 },
+            post_norm_eps,
+            if final_norm_unit_offset { 1 } else { 0 },
+            output_multiplier,
+            if has_layer_rope_mask { 1 } else { 0 },
+            if has_sliding_window { 1 } else { 0 },
             use_tg_x,
             use_tg_x_f32,
             use_tg_q,

@@ -1084,6 +1084,8 @@ impl GgufFile {
             quant_group_size: 64,
             kv_int8: false,
             kv_q4: false,
+            layer_use_rope: vec![true; num_layers],
+            layer_sliding_window: vec![0; num_layers],
             weight_names: Default::default(),
             shader_spec: Default::default(),
             opt_profile: Default::default(),

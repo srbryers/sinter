@@ -120,6 +120,189 @@ pub struct LlmSpec {
     /// Optional load-time performance / quantization / backend optimization hints.
     #[serde(default)]
     pub opt: LlmOptProfile,
+    /// Optional declarative multimodal vision tower & projector specification (`[llm.vision]`).
+    /// Enables any ViT + projector multimodal model to be configured purely via TOML/JSON without Rust PRs.
+    #[serde(default)]
+    pub vision: Option<LlmVisionSpec>,
+}
+
+/// Declarative per-stage projector layer (`[llm.vision.projector_layers]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionProjectorStageSpec {
+    /// Full safetensors weight key (e.g. `"vision_adapter.fc1.weight"` or `"merger.linear_fc1.weight"`).
+    pub weight: String,
+    /// Optional bias key (empty or omitted = zero bias).
+    #[serde(default)]
+    pub bias: Option<String>,
+    /// Activation applied after GEMM+bias: `"none"` (default), `"gelu"`, `"gelu_tanh"`, or `"silu"`.
+    #[serde(default)]
+    pub activation: String,
+}
+
+/// Declarative vision tower tensor name overrides (`[llm.vision.weights]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmVisionWeightsSpec {
+    /// Patch embedding weight (relative to `prefix`, e.g. `"patch_embedder.patch_embedding.weight"`).
+    #[serde(default)]
+    pub patch_weight: Option<String>,
+    /// Patch embedding bias (relative to `prefix`; empty string `""` explicitly disables bias).
+    #[serde(default)]
+    pub patch_bias: Option<String>,
+    /// Positional embedding table weight (relative to `prefix`).
+    #[serde(default)]
+    pub pos_embed: Option<String>,
+    /// Optional pre-ViT LayerNorm stem (relative to `prefix`, e.g. `"ln_pre"` -> `.weight`/`.bias`).
+    #[serde(default)]
+    pub ln_pre: Option<String>,
+    /// Optional post-ViT LayerNorm stem (relative to `prefix`, e.g. `"ln_post"` -> `.weight`/`.bias`).
+    #[serde(default)]
+    pub ln_post: Option<String>,
+    /// Per-layer pre-attention LayerNorm stem (default `"norm1"`).
+    #[serde(default)]
+    pub norm1: Option<String>,
+    /// Per-layer pre-MLP LayerNorm stem (default `"norm2"`).
+    #[serde(default)]
+    pub norm2: Option<String>,
+    /// Fused QKV projection stem when `qkv_layout = "fused"` (default `"attn.qkv"`).
+    #[serde(default)]
+    pub qkv_proj: Option<String>,
+    /// Split Q/K/V projection stems when `qkv_layout = "split"` (defaults `"attn.q_proj"`, `"attn.k_proj"`, `"attn.v_proj"`).
+    #[serde(default)]
+    pub q_proj: Option<String>,
+    #[serde(default)]
+    pub k_proj: Option<String>,
+    #[serde(default)]
+    pub v_proj: Option<String>,
+    /// Attention output projection stem (default `"attn.proj"`).
+    #[serde(default)]
+    pub o_proj: Option<String>,
+    /// MLP first linear stem (default `"mlp.linear_fc1"` or `"mlp.fc1"`).
+    #[serde(default)]
+    pub fc1: Option<String>,
+    /// MLP second linear stem (default `"mlp.linear_fc2"` or `"mlp.fc2"`).
+    #[serde(default)]
+    pub fc2: Option<String>,
+    /// Optional merger pre-MLP LayerNorm stem (default `"merger.norm"`).
+    #[serde(default)]
+    pub merger_norm: Option<String>,
+}
+
+/// Declarative multimodal vision tower & projector specification (`[llm.vision]`).
+/// Every field is optional and falls back to `config.json` (`vision_config`) + safetensors auto-detection.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmVisionSpec {
+    /// Explicitly enable or disable vision loading for models matching this spec (default `true` when `[llm.vision]` is present).
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    /// Optional external vision checkpoint path or HF cache directory (for sidecar vision weights).
+    #[serde(default)]
+    pub vision_dir: Option<String>,
+    /// Tensor name prefix inside safetensors (e.g. `"vision_tower"`, `"model.visual"`, `"visual"`).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Per-layer container name under `prefix` (e.g. `"blocks"` or `"layers"`).
+    #[serde(default)]
+    pub layers_prefix: Option<String>,
+    /// Dimension overrides (fall back to `config.json` `vision_config`).
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub hidden_size: Option<usize>,
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub num_heads: Option<usize>,
+    #[serde(default)]
+    pub patch_size: Option<usize>,
+    #[serde(default)]
+    pub temporal_patch_size: Option<usize>,
+    #[serde(default)]
+    pub merge_size: Option<usize>,
+    #[serde(default)]
+    pub in_channels: Option<usize>,
+    #[serde(default)]
+    pub out_hidden_size: Option<usize>,
+    /// Image normalization mean/std (`[0.5, 0.5, 0.5]` default -> `[-1, 1]`).
+    #[serde(default)]
+    pub image_mean: Option<[f32; 3]>,
+    #[serde(default)]
+    pub image_std: Option<[f32; 3]>,
+    /// Flattened patch channel/temporal order: `"c_t_h_w"` (Qwen4) or `"t_c_h_w"` (Muse Glimmer).
+    #[serde(default)]
+    pub patch_layout: Option<String>,
+    /// Pre-ViT patch sequence order: `"merged_blocks"` (Qwen4) or `"row_major"` (Muse Glimmer / SigLIP).
+    #[serde(default)]
+    pub patch_order: Option<String>,
+    /// Positional embedding bilinear interpolation `align_corners` (`true` = Qwen4, `false` = Muse Glimmer `grid_sample`).
+    #[serde(default)]
+    pub pos_embed_align_corners: Option<bool>,
+    /// Swap `(h, w)` when sampling the 2D position table (`false` = Qwen4, `true` = Muse Glimmer xy meshgrid).
+    #[serde(default)]
+    pub pos_embed_swap_hw: Option<bool>,
+    /// 2D axial RoPE coordinate order (`false` = `[row, col]`, `true` = `[col, row]`) and index offset (`0` or `1`).
+    #[serde(default)]
+    pub rope_swap_hw: Option<bool>,
+    #[serde(default)]
+    pub rope_pos_offset: Option<u32>,
+    #[serde(default)]
+    pub rope_theta: Option<f32>,
+    /// QKV projection layout: `"fused"` (`attn.qkv`) or `"split"` (`attn.q_proj` + `k_proj` + `v_proj`).
+    #[serde(default)]
+    pub qkv_layout: Option<String>,
+    /// LayerNorm epsilon (default from `config.json` `layer_norm_eps`, else `1e-6`).
+    #[serde(default)]
+    pub layer_norm_eps: Option<f32>,
+    /// ViT MLP activation: `"gelu_tanh"` (default), `"gelu"` (exact), or `"silu"`.
+    #[serde(default)]
+    pub mlp_activation: Option<String>,
+    /// Optional pre-ViT and post-ViT LayerNorm toggles.
+    #[serde(default)]
+    pub has_ln_pre: Option<bool>,
+    #[serde(default)]
+    pub has_ln_post: Option<bool>,
+    /// Sliding window pixel size for `"window_attention"` layers (`0` = full attention on all layers).
+    #[serde(default)]
+    pub window_size: Option<usize>,
+    /// Optional per-layer attention schedule (`"full_attention"` or `"window_attention"`).
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    /// Spatial merge layout: `"spatial_first"` (`[4, D]`, Qwen4) or `"channel_first"` (`[D, 4]` pixel shuffle, Muse Glimmer).
+    #[serde(default)]
+    pub merge_mode: Option<String>,
+    /// Declarative ordered projector stages after spatial merge.
+    #[serde(default)]
+    pub projector_layers: Vec<VisionProjectorStageSpec>,
+    /// Apply parameter-free RMSNorm after the final projector stage (`true` for Muse Glimmer `perception_emb_norm`).
+    #[serde(default)]
+    pub post_projector_rmsnorm: Option<bool>,
+    #[serde(default)]
+    pub post_projector_rmsnorm_eps: Option<f32>,
+    /// Prompt placeholder token emitted by chat template (e.g. `"<|patch|>"` or `"<|vision_start|><|image_pad|><|vision_end|>"`).
+    #[serde(default)]
+    pub image_placeholder: Option<String>,
+    /// Optional token IDs / strings for expanding a single image placeholder into `[start, img * N, end]`.
+    #[serde(default)]
+    pub image_token: Option<String>,
+    #[serde(default)]
+    pub image_start_token: Option<String>,
+    #[serde(default)]
+    pub image_end_token: Option<String>,
+    #[serde(default)]
+    pub image_token_id: Option<u32>,
+    #[serde(default)]
+    pub image_start_token_id: Option<u32>,
+    #[serde(default)]
+    pub image_end_token_id: Option<u32>,
+    /// When `true`, wrap each expanded image token run with `image_start_token_id` and `image_end_token_id`.
+    #[serde(default)]
+    pub wrap_on_expand: Option<bool>,
+    /// Weight name overrides inside the vision tower.
+    #[serde(default)]
+    pub weights: LlmVisionWeightsSpec,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 /// Declarative hybrid layer schedule for SSM / Linear-Attention / MoE / Attention architectures.
@@ -193,9 +376,32 @@ pub struct LlmShaderSpec {
     /// Attention QK logit softcapping (`0.0` = disabled; e.g. `50.0` for Gemma 2).
     #[serde(default)]
     pub attn_logit_softcap: f32,
-    /// Final LM-head logit softcapping (`0.0` = disabled; e.g. `30.0` for Gemma 2).
+    /// Final LM-head logit softcapping (`0.0` = disabled; e.g. `30.0` for Gemma 2, `20.0` for Muse Glimmer).
     #[serde(default)]
     pub final_logit_softcap: f32,
+    /// Apply parameter-free RMSNorm directly after token embedding lookup (Muse Glimmer).
+    #[serde(default)]
+    pub embed_rmsnorm: bool,
+    /// Apply parameter-free QK RMSNorm without learned weights (Muse Glimmer).
+    #[serde(default)]
+    pub weightless_qk_norm: bool,
+    /// Multiplier applied to Q after QK-norm (`0.0` or `1.0` = disabled; e.g. `3.87` for Muse Glimmer).
+    #[serde(default)]
+    pub qk_scale_factor: f32,
+    /// 4-norm sandwich transformer block (`post_attention_layernorm` on attn output before residual add,
+    /// `pre_feedforward_layernorm` before MLP, `post_feedforward_layernorm` on MLP output before residual add).
+    #[serde(default)]
+    pub sandwich_norm: bool,
+    /// Optional separate epsilon for post-attention / post-feedforward norms (`0.0` = inherit `rms_norm_eps`).
+    #[serde(default)]
+    pub post_norm_eps: f32,
+    /// Optional override for final norm unit-offset (`None` = inherit `rms_norm_unit_offset`;
+    /// `Some(false)` for Muse Glimmer whose 4 layer norms use `1+w` while final `model.norm` uses `w`).
+    #[serde(default)]
+    pub final_norm_unit_offset: Option<bool>,
+    /// Final logit multiplier applied before `final_logit_softcap` (`0.0` or `1.0` = disabled).
+    #[serde(default)]
+    pub output_multiplier: f32,
     /// Optional override for caching activation vector `x` in threadgroup SRAM (clamped safe for H <= 8192).
     #[serde(default)]
     pub use_tg_x: Option<bool>,
@@ -217,6 +423,13 @@ pub struct CompiledShaderSpec {
     pub rms_norm_unit_offset: bool,
     pub attn_logit_softcap: f32,
     pub final_logit_softcap: f32,
+    pub embed_rmsnorm: bool,
+    pub weightless_qk_norm: bool,
+    pub qk_scale_factor: f32,
+    pub sandwich_norm: bool,
+    pub post_norm_eps: f32,
+    pub final_norm_unit_offset: Option<bool>,
+    pub output_multiplier: f32,
     pub use_tg_x: Option<bool>,
     pub use_tg_x_f32: Option<bool>,
     pub use_tg_q: Option<bool>,
@@ -230,6 +443,13 @@ impl Default for CompiledShaderSpec {
             rms_norm_unit_offset: false,
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
+            embed_rmsnorm: false,
+            weightless_qk_norm: false,
+            qk_scale_factor: 1.0,
+            sandwich_norm: false,
+            post_norm_eps: 0.0,
+            final_norm_unit_offset: None,
+            output_multiplier: 1.0,
             use_tg_x: None,
             use_tg_x_f32: None,
             use_tg_q: None,
@@ -266,11 +486,38 @@ impl CompiledShaderSpec {
                 ));
             }
         }
+        let qk_scale_factor = if spec.qk_scale_factor == 0.0 { 1.0 } else { spec.qk_scale_factor };
+        if !qk_scale_factor.is_finite() || qk_scale_factor <= 0.0 || qk_scale_factor > 100.0 {
+            return Err(format!(
+                "shader.qk_scale_factor={} must be finite and in (0.0, 100.0]",
+                spec.qk_scale_factor
+            ));
+        }
+        let output_multiplier = if spec.output_multiplier == 0.0 { 1.0 } else { spec.output_multiplier };
+        if !output_multiplier.is_finite() || output_multiplier <= 0.0 || output_multiplier > 100.0 {
+            return Err(format!(
+                "shader.output_multiplier={} must be finite and in (0.0, 100.0]",
+                spec.output_multiplier
+            ));
+        }
+        if !spec.post_norm_eps.is_finite() || spec.post_norm_eps < 0.0 || spec.post_norm_eps > 1.0 {
+            return Err(format!(
+                "shader.post_norm_eps={} must be in 0.0..=1.0",
+                spec.post_norm_eps
+            ));
+        }
         Ok(Self {
             activation,
             rms_norm_unit_offset: spec.rms_norm_unit_offset,
             attn_logit_softcap: spec.attn_logit_softcap,
             final_logit_softcap: spec.final_logit_softcap,
+            embed_rmsnorm: spec.embed_rmsnorm,
+            weightless_qk_norm: spec.weightless_qk_norm,
+            qk_scale_factor,
+            sandwich_norm: spec.sandwich_norm,
+            post_norm_eps: spec.post_norm_eps,
+            final_norm_unit_offset: spec.final_norm_unit_offset,
+            output_multiplier,
             use_tg_x: spec.use_tg_x,
             use_tg_x_f32: spec.use_tg_x_f32,
             use_tg_q: spec.use_tg_q,
@@ -407,9 +654,15 @@ pub struct LlmWeightSpec {
     #[serde(default)]
     pub o_proj: Option<String>,
     #[serde(default)]
+    pub attn_gate_proj: Option<String>,
+    #[serde(default)]
     pub q_norm: Option<String>,
     #[serde(default)]
     pub k_norm: Option<String>,
+    #[serde(default)]
+    pub pre_feedforward_layernorm: Option<String>,
+    #[serde(default)]
+    pub post_feedforward_layernorm: Option<String>,
     /// MLP / MoE submodule prefix (default: `"mlp"`, or auto-detect `"block_sparse_mlp"` for MoE).
     #[serde(default)]
     pub mlp_prefix: Option<String>,
@@ -444,8 +697,11 @@ pub struct CompiledWeightNames {
     pub k_proj: String,
     pub v_proj: String,
     pub o_proj: String,
+    pub attn_gate_proj: String,
     pub q_norm: String,
     pub k_norm: String,
+    pub pre_feedforward_layernorm: String,
+    pub post_feedforward_layernorm: String,
     pub mlp_prefix: Option<String>,
     pub gate_proj: String,
     pub up_proj: String,
@@ -469,8 +725,11 @@ impl Default for CompiledWeightNames {
             k_proj: "k_proj".to_string(),
             v_proj: "v_proj".to_string(),
             o_proj: "o_proj".to_string(),
+            attn_gate_proj: "gate_proj".to_string(),
             q_norm: "q_norm.weight".to_string(),
             k_norm: "k_norm.weight".to_string(),
+            pre_feedforward_layernorm: "pre_feedforward_layernorm.weight".to_string(),
+            post_feedforward_layernorm: "post_feedforward_layernorm.weight".to_string(),
             mlp_prefix: None,
             gate_proj: "gate_proj".to_string(),
             up_proj: "up_proj".to_string(),
@@ -518,11 +777,20 @@ impl CompiledWeightNames {
         if let Some(v) = spec.o_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.o_proj = v.to_string();
         }
+        if let Some(v) = spec.attn_gate_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.attn_gate_proj = v.to_string();
+        }
         if let Some(v) = spec.q_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.q_norm = v.to_string();
         }
         if let Some(v) = spec.k_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.k_norm = v.to_string();
+        }
+        if let Some(v) = spec.pre_feedforward_layernorm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.pre_feedforward_layernorm = v.to_string();
+        }
+        if let Some(v) = spec.post_feedforward_layernorm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.post_feedforward_layernorm = v.to_string();
         }
         if let Some(v) = spec.mlp_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.mlp_prefix = Some(v.to_string());
@@ -880,6 +1148,9 @@ fn validate_llm_spec(name: &str, llm: &LlmSpec) -> Result<(), String> {
     // Validate shader specialization fail-closed
     CompiledShaderSpec::from_spec(&llm.shader)
         .map_err(|e| format!("spec `{name}`: {e}"))?;
+    if let Some(vis) = llm.vision.as_ref() {
+        validate_vision_spec(name, vis)?;
+    }
     // Validate declarative hybrid layer schedule fail-closed
     if let Some(pat) = llm.layers.repeat_pattern.as_deref() {
         if pat.trim().is_empty() {
@@ -1221,8 +1492,76 @@ pub struct ResolvedLlmSpec {
     pub shader: CompiledShaderSpec,
     pub weight_names: CompiledWeightNames,
     pub opt: LlmOptProfile,
+    pub vision: Option<LlmVisionSpec>,
     #[allow(dead_code)]
     pub source: SpecSource,
+}
+
+fn validate_vision_spec(name: &str, vis: &LlmVisionSpec) -> Result<(), String> {
+    if let Some(ref pl) = vis.patch_layout {
+        if !matches!(pl.trim().to_ascii_lowercase().as_str(), "c_t_h_w" | "t_c_h_w") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.patch_layout `{pl}` invalid (expected c_t_h_w or t_c_h_w)"
+            ));
+        }
+    }
+    if let Some(ref po) = vis.patch_order {
+        if !matches!(po.trim().to_ascii_lowercase().as_str(), "merged_blocks" | "row_major") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.patch_order `{po}` invalid (expected merged_blocks or row_major)"
+            ));
+        }
+    }
+    if let Some(ref ql) = vis.qkv_layout {
+        if !matches!(ql.trim().to_ascii_lowercase().as_str(), "fused" | "split") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.qkv_layout `{ql}` invalid (expected fused or split)"
+            ));
+        }
+    }
+    if let Some(ref mm) = vis.merge_mode {
+        if !matches!(mm.trim().to_ascii_lowercase().as_str(), "spatial_first" | "channel_first" | "none") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.merge_mode `{mm}` invalid (expected spatial_first, channel_first, or none)"
+            ));
+        }
+    }
+    if let Some(ref act) = vis.mlp_activation {
+        if !matches!(act.trim().to_ascii_lowercase().as_str(), "gelu" | "gelu_tanh" | "gelu_pytorch_tanh" | "silu" | "none") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.mlp_activation `{act}` invalid (expected gelu, gelu_tanh, silu, or none)"
+            ));
+        }
+    }
+    if let Some(eps) = vis.layer_norm_eps {
+        if !eps.is_finite() || eps <= 0.0 || eps > 0.1 {
+            return Err(format!(
+                "spec `{name}`: llm.vision.layer_norm_eps={eps} must be in (0.0, 0.1]"
+            ));
+        }
+    }
+    if let Some(std) = vis.image_std {
+        if std.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+            return Err(format!(
+                "spec `{name}`: llm.vision.image_std={std:?} components must be finite and > 0"
+            ));
+        }
+    }
+    for (idx, stage) in vis.projector_layers.iter().enumerate() {
+        if stage.weight.trim().is_empty() {
+            return Err(format!(
+                "spec `{name}`: llm.vision.projector_layers[{idx}].weight must be non-empty"
+            ));
+        }
+        let a = stage.activation.trim().to_ascii_lowercase();
+        if !matches!(a.as_str(), "" | "none" | "gelu" | "gelu_tanh" | "gelu_pytorch_tanh" | "silu") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.projector_layers[{idx}].activation `{}` invalid",
+                stage.activation
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Expand a repeating hybrid pattern cleanly to exactly `num_layers` characters.
@@ -1405,16 +1744,22 @@ pub fn resolve_llm_spec_for_model_type(
             }
             let fam_cap = family_backend_support(&llm.family)?;
             let shader = CompiledShaderSpec::from_spec(&llm.shader).ok()?;
+            let vision_enabled = llm.vision.as_ref().map(|v| v.enabled);
             Some(ResolvedLlmSpec {
                 spec_name: spec.name.clone(),
                 family: fam_cap.family.to_string(),
                 backends: fam_cap.backends,
-                supports_vision: llm.opt.supports_vision.unwrap_or(fam_cap.supports_vision),
+                supports_vision: llm
+                    .opt
+                    .supports_vision
+                    .or(vision_enabled)
+                    .unwrap_or(fam_cap.supports_vision),
                 dims: llm.dims.clone(),
                 layers: llm.layers.clone(),
                 shader,
                 weight_names: CompiledWeightNames::from_spec(&llm.weights),
                 opt: llm.opt.clone(),
+                vision: llm.vision.clone(),
                 source: spec.source,
             })
         })
@@ -1429,6 +1774,22 @@ pub fn lookup_user_llm_spec(model_type: &str) -> Option<ResolvedLlmSpec> {
         return None;
     }
     resolve_llm_spec_for_model_type(&users, model_type)
+}
+
+/// Resolve the active merged/user `ResolvedLlmSpec` directly from a model directory's `config.json`.
+pub fn lookup_llm_spec_for_dir(model_dir: &Path) -> Option<ResolvedLlmSpec> {
+    let raw = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let mt = v
+        .get("model_type")
+        .and_then(|x| x.as_str())
+        .or_else(|| {
+            v.get("text_config")
+                .and_then(|tc| tc.get("model_type"))
+                .and_then(|x| x.as_str())
+        })?;
+    let all = load_all_specs();
+    resolve_llm_spec_for_model_type(&all, mt)
 }
 
 /// Helper to read a `usize` field from `config.json` honoring `LlmDimOverrides` explicit values
@@ -1961,7 +2322,15 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                     {
                         if let Some(ref ctx) = metal_ctx {
                             let t0 = std::time::Instant::now();
-                            let hdr = cand_cfg.shader_header(false, false, false);
+                            let has_attn_gate = cfg.model_type.eq_ignore_ascii_case("muse_glimmer")
+                                || cfg.model_type.eq_ignore_ascii_case("muse_glimmer_text");
+                            let hdr = cand_cfg.shader_header_with_features(
+                                false,
+                                false,
+                                false,
+                                has_attn_gate,
+                                cand_cfg.shader_spec.sandwich_norm,
+                            );
                             let src = format!("{hdr}\n{}", include_str!("../shaders/dense.metal"));
                             let ok = ctx
                                 .compile_library(&src)
@@ -2013,6 +2382,37 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                 .cloned()
                 .ok_or_else(|| "Autotuner found zero safe compilable candidates".to_string())?;
 
+            let mut extra_shader_lines = String::new();
+            if cfg.shader_spec.embed_rmsnorm {
+                extra_shader_lines.push_str("embed_rmsnorm = true\n");
+            }
+            if cfg.shader_spec.weightless_qk_norm {
+                extra_shader_lines.push_str("weightless_qk_norm = true\n");
+            }
+            if (cfg.shader_spec.qk_scale_factor - 1.0).abs() > 1e-6 {
+                extra_shader_lines.push_str(&format!(
+                    "qk_scale_factor = {:.6}\n",
+                    cfg.shader_spec.qk_scale_factor
+                ));
+            }
+            if cfg.shader_spec.sandwich_norm {
+                extra_shader_lines.push_str("sandwich_norm = true\n");
+            }
+            if cfg.shader_spec.post_norm_eps > 0.0 {
+                extra_shader_lines.push_str(&format!(
+                    "post_norm_eps = {:.1e}\n",
+                    cfg.shader_spec.post_norm_eps
+                ));
+            }
+            if let Some(fnu) = cfg.shader_spec.final_norm_unit_offset {
+                extra_shader_lines.push_str(&format!("final_norm_unit_offset = {fnu}\n"));
+            }
+            if (cfg.shader_spec.output_multiplier - 1.0).abs() > 1e-6 {
+                extra_shader_lines.push_str(&format!(
+                    "output_multiplier = {:.10}\n",
+                    cfg.shader_spec.output_multiplier
+                ));
+            }
             let generated_toml = format!(
                 "# Auto-tuned Sinter ModelSpec for `{}` on {}\n\
                  schema_version = 1\n\
@@ -2027,6 +2427,7 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                  rms_norm_unit_offset = {}\n\
                  attn_logit_softcap = {:.1}\n\
                  final_logit_softcap = {:.1}\n\
+                 {}\
                  use_tg_x = {}\n\
                  use_tg_x_f32 = {}\n\
                  use_tg_q = {}\n\
@@ -2044,6 +2445,7 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                 cfg.shader_spec.rms_norm_unit_offset,
                 cfg.shader_spec.attn_logit_softcap,
                 cfg.shader_spec.final_logit_softcap,
+                extra_shader_lines,
                 winner.use_tg_x,
                 winner.use_tg_x_f32,
                 winner.use_tg_q,
@@ -2683,6 +3085,7 @@ cfg_scale = 1.0
             use_tg_x_f32: Some(true),
             use_tg_q: Some(true),
             inter_tile_groups: Some(64),
+            ..CompiledShaderSpec::default()
         };
         let (tg_x, tg_f32, tg_q, i_tile) = oversized_shader.resolve_dense_tg_sram(8192, 8192, 24576);
         assert_eq!(tg_x, 1);
@@ -3051,5 +3454,102 @@ cache_mode = "taylorseer"
         assert_eq!(plan.architecture, "hidream_i1");
         assert_eq!(plan.sd_recipe, "hidream-i1-fast");
         assert_eq!(plan.defaults.cache_mode, "taylorseer");
+    }
+
+    #[test]
+    fn dense_model_spec_supports_muse_glimmer_reusable_primitives() {
+        let toml = r#"
+schema_version = 1
+name = "muse-glimmer-custom"
+kind = "llm"
+
+[llm]
+family = "dense"
+match_model_types = ["muse_glimmer_test"]
+
+[llm.shader]
+activation = "swiglu"
+rms_norm_unit_offset = true
+final_norm_unit_offset = false
+embed_rmsnorm = true
+weightless_qk_norm = true
+qk_scale_factor = 3.87
+sandwich_norm = true
+post_norm_eps = 1.0e-8
+output_multiplier = 0.196116135
+final_logit_softcap = 20.0
+use_tg_x = true
+use_tg_q = true
+
+[llm.weights]
+attn_gate_proj = "gate_proj"
+pre_feedforward_layernorm = "pre_feedforward_layernorm.weight"
+post_feedforward_layernorm = "post_feedforward_layernorm.weight"
+"#;
+        let spec = parse_spec_str(toml, Path::new("muse-glimmer.toml")).unwrap();
+        let resolved = resolve_llm_spec_for_model_type(&[spec], "muse_glimmer_test").unwrap();
+        assert!(resolved.shader.embed_rmsnorm);
+        assert!(resolved.shader.weightless_qk_norm);
+        assert!((resolved.shader.qk_scale_factor - 3.87).abs() < 1e-4);
+        assert!(resolved.shader.sandwich_norm);
+        assert!((resolved.shader.post_norm_eps - 1e-8).abs() < 1e-10);
+        assert_eq!(resolved.shader.final_norm_unit_offset, Some(false));
+        assert!((resolved.shader.output_multiplier - 0.196116135).abs() < 1e-6);
+        assert_eq!(resolved.weight_names.attn_gate_proj, "gate_proj");
+    }
+
+    #[test]
+    fn declarative_llm_vision_spec_parses_and_validates_fail_closed() {
+        let valid_toml = r#"
+schema_version = 1
+name = "custom-vlm-vision"
+kind = "llm"
+
+[llm]
+family = "dense"
+match_model_types = ["custom_vlm"]
+
+[llm.vision]
+enabled = true
+prefix = "vision_tower"
+layers_prefix = "layers"
+patch_size = 14
+temporal_patch_size = 2
+merge_size = 2
+patch_layout = "t_c_h_w"
+patch_order = "row_major"
+pos_embed_align_corners = false
+pos_embed_swap_hw = true
+rope_swap_hw = true
+rope_pos_offset = 1
+qkv_layout = "split"
+mlp_activation = "gelu"
+merge_mode = "channel_first"
+post_projector_rmsnorm = true
+image_placeholder = "<|patch|>"
+wrap_on_expand = true
+
+[[llm.vision.projector_layers]]
+weight = "vision_adapter.fc1.weight"
+activation = "gelu"
+
+[[llm.vision.projector_layers]]
+weight = "vision_projection.weight"
+activation = "none"
+"#;
+        let spec = parse_spec_str(valid_toml, Path::new("custom-vlm.toml")).unwrap();
+        let resolved = resolve_llm_spec_for_model_type(&[spec], "custom_vlm").unwrap();
+        assert!(resolved.supports_vision);
+        let vis = resolved.vision.expect("vision spec populated");
+        assert_eq!(vis.patch_layout.as_deref(), Some("t_c_h_w"));
+        assert_eq!(vis.merge_mode.as_deref(), Some("channel_first"));
+        assert_eq!(vis.projector_layers.len(), 2);
+        assert_eq!(vis.image_placeholder.as_deref(), Some("<|patch|>"));
+
+        let bad_toml = valid_toml.replace("t_c_h_w", "bogus_layout");
+        assert!(
+            parse_spec_str(&bad_toml, Path::new("bad-vlm.toml")).is_err(),
+            "invalid patch_layout must fail closed"
+        );
     }
 }

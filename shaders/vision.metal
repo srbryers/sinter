@@ -89,6 +89,8 @@ kernel void vis_add_f16(
 //      bit 0 (1): apply gelu_pytorch_tanh
 //      bit 1 (2): add residual (Y += result)
 //      bit 2 (4): output buffer is float* instead of half*
+//      bit 3 (8): apply exact gelu (0.5 * x * (1 + erf(x / sqrt(2))))
+//      bit 4 (16): apply silu (x / (1 + exp(-x)))
 struct VisGemmArgs {
     uint N;
     uint M;
@@ -101,6 +103,23 @@ inline float gelu_pytorch_tanh(float x) {
     const float c1 = 0.044715f;
     float inner = clamp(c0 * (x + c1 * x * x * x), -15.0f, 15.0f);
     return 0.5f * x * (1.0f + tanh(inner));
+}
+
+inline float erf_approx(float x) {
+    // Abramowitz & Stegun 7.1.26 (max error 1.5e-7)
+    float sign = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    return sign * (1.0f - poly * exp(-ax * ax));
+}
+
+inline float gelu_exact(float x) {
+    return 0.5f * x * (1.0f + erf_approx(x * 0.7071067811865475f));
+}
+
+inline float silu_act(float x) {
+    return x / (1.0f + exp(-clamp(x, -20.0f, 20.0f)));
 }
 
 kernel void vis_gemm_bias_f16(
@@ -161,9 +180,11 @@ kernel void vis_gemm_bias_f16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const bool do_gelu = (args.flags & 1u) != 0u;
-    const bool do_res  = (args.flags & 2u) != 0u;
-    const bool out_f32 = (args.flags & 4u) != 0u;
+    const bool do_gelu_tanh = (args.flags & 1u) != 0u;
+    const bool do_res       = (args.flags & 2u) != 0u;
+    const bool out_f32      = (args.flags & 4u) != 0u;
+    const bool do_gelu      = (args.flags & 8u) != 0u;
+    const bool do_silu      = (args.flags & 16u) != 0u;
 
     threadgroup float* sg_c_buf = Cs + sg * 64u;
     for (uint half_i = 0u; half_i < 2u; ++half_i) {
@@ -180,7 +201,9 @@ kernel void vis_gemm_bias_f16(
             const uint gm = m0 + sg_c * 8u + lc;
             if (gn < N && gm < M) {
                 float val = sg_c_buf[e] + float(bias[gm]);
-                if (do_gelu) val = gelu_pytorch_tanh(val);
+                if (do_gelu_tanh) val = gelu_pytorch_tanh(val);
+                else if (do_gelu) val = gelu_exact(val);
+                else if (do_silu) val = silu_act(val);
                 const ulong idx = (ulong)gn * (ulong)M + (ulong)gm;
                 if (out_f32) {
                     device float* yf = (device float*)Y_raw;
@@ -319,4 +342,155 @@ kernel void vis_sdpa_f16(
     if (lane < HD)       dst[lane]       = half(o0 * inv_l);
     if (lane + 32u < HD) dst[lane + 32u] = half(o1 * inv_l);
     if (lane + 64u < HD) dst[lane + 64u] = half(o2 * inv_l);
+}
+
+// 6. Windowed / Variable-Span Bidirectional Flash SDPA (supports HD <= 128)
+//    win_bounds[t] = uint2(s_start, s_end) — set (0, N) for full attention or window span for window_attention.
+kernel void vis_sdpa_window_f16(
+    device const half*    Q          [[buffer(0)]],
+    device const half*    K          [[buffer(1)]],
+    device const half*    V          [[buffer(2)]],
+    device half*          Out        [[buffer(3)]],
+    constant VisAttnArgs& args       [[buffer(4)]],
+    device const uint2*   win_bounds [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    const uint t = tgid.x * 8u + sg;
+    const uint h = tgid.y;
+    const uint N = args.N;
+    const uint HD = args.HD;
+    if (t >= N || h >= args.NH) return;
+
+    const uint2 wb = win_bounds[t];
+    const uint s0 = wb.x;
+    const uint s1 = min(wb.y, N);
+    const ulong head_base = (ulong)h * (ulong)N * (ulong)HD;
+    device const half* q_ptr = Q + head_base + (ulong)t * (ulong)HD;
+
+    float qv0 = (lane < HD)        ? float(q_ptr[lane])        : 0.0f;
+    float qv1 = (lane + 32u < HD)  ? float(q_ptr[lane + 32u])  : 0.0f;
+    float qv2 = (lane + 64u < HD)  ? float(q_ptr[lane + 64u])  : 0.0f;
+    float qv3 = (lane + 96u < HD)  ? float(q_ptr[lane + 96u])  : 0.0f;
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint s = s0; s < s1; ++s) {
+        device const half* k_ptr = K + head_base + (ulong)s * (ulong)HD;
+        float dot_l = 0.0f;
+        if (lane < HD)       dot_l += qv0 * float(k_ptr[lane]);
+        if (lane + 32u < HD) dot_l += qv1 * float(k_ptr[lane + 32u]);
+        if (lane + 64u < HD) dot_l += qv2 * float(k_ptr[lane + 64u]);
+        if (lane + 96u < HD) dot_l += qv3 * float(k_ptr[lane + 96u]);
+        float score = simd_sum(dot_l) * args.scale;
+
+        float new_max = (s == s0) ? score : max(m_max, score);
+        float alpha = (s == s0) ? 0.0f : exp(m_max - new_max);
+        float p = exp(score - new_max);
+        l_sum = l_sum * alpha + p;
+        m_max = new_max;
+
+        device const half* v_ptr = V + head_base + (ulong)s * (ulong)HD;
+        o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+        if (lane < HD)       o0 += p * float(v_ptr[lane]);
+        if (lane + 32u < HD) o1 += p * float(v_ptr[lane + 32u]);
+        if (lane + 64u < HD) o2 += p * float(v_ptr[lane + 64u]);
+        if (lane + 96u < HD) o3 += p * float(v_ptr[lane + 96u]);
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    device half* dst = Out + (ulong)t * ((ulong)args.NH * (ulong)HD) + (ulong)h * (ulong)HD;
+    if (lane < HD)       dst[lane]       = half(o0 * inv_l);
+    if (lane + 32u < HD) dst[lane + 32u] = half(o1 * inv_l);
+    if (lane + 64u < HD) dst[lane + 64u] = half(o2 * inv_l);
+    if (lane + 96u < HD) dst[lane + 96u] = half(o3 * inv_l);
+}
+
+// 7. Row gather / permutation: out[row, :] = inp[idx[row], :]
+//    Grid: (N, 1, 1), TG: (256, 1, 1)
+struct VisGatherArgs {
+    uint N;
+    uint D;
+    uint M2;
+    uint _pad;
+};
+
+kernel void vis_gather_rows_f16(
+    device const half*      inp  [[buffer(0)]],
+    device const uint*      idx  [[buffer(1)]],
+    device half*            out  [[buffer(2)]],
+    constant VisGatherArgs& args [[buffer(3)]],
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= args.N) return;
+    const uint src_r = idx[tgid];
+    device const half* sr = inp + (ulong)src_r * (ulong)args.D;
+    device half*       dr = out + (ulong)tgid  * (ulong)args.D;
+    for (uint i = tid; i < args.D; i += 256u) {
+        dr[i] = sr[i];
+    }
+}
+
+// 8. Channel-first pixel shuffle merge:
+//    Groups M2 (= merge_size^2) rows via shuffle_idx[nm * M2 + k] and writes
+//    [nm, D, M2] flattened as [nm, D * M2] (Muse Glimmer `view(-1, M2, D).permute(0, 2, 1)`).
+//    Grid: (nm, 1, 1), TG: (256, 1, 1)
+kernel void vis_pixel_shuffle_cf_f16(
+    device const half*      inp  [[buffer(0)]],
+    device const uint*      idx  [[buffer(1)]],
+    device half*            out  [[buffer(2)]],
+    constant VisGatherArgs& args [[buffer(3)]], // N = nm, D = hidden_size, M2 = merge_size^2
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= args.N) return;
+    const uint D = args.D;
+    const uint M2 = args.M2;
+    device half* dr = out + (ulong)tgid * (ulong)(D * M2);
+    for (uint c = tid; c < D; c += 256u) {
+        for (uint k = 0u; k < M2; ++k) {
+            const uint sr = idx[(ulong)tgid * (ulong)M2 + (ulong)k];
+            dr[(ulong)c * (ulong)M2 + (ulong)k] = inp[(ulong)sr * (ulong)D + (ulong)c];
+        }
+    }
+}
+
+// 9. Parameter-free FP32 RMSNorm in-place: x[r, :] *= rsqrt(mean(x[r, :]^2) + eps)
+//    Used for Muse Glimmer `perception_emb_norm` after vision_projection.
+//    Grid: (N, 1, 1), TG: (256, 1, 1)
+kernel void vis_rmsnorm_f32_inplace(
+    device float*       x    [[buffer(0)]],
+    constant VisLnArgs& args [[buffer(1)]],
+    uint tgid                [[threadgroup_position_in_grid]],
+    uint tid                 [[thread_index_in_threadgroup]],
+    uint sg                  [[simdgroup_index_in_threadgroup]],
+    uint lane                [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= args.N) return;
+    threadgroup float s_sq[8];
+    const uint D = args.D;
+    device float* row = x + (ulong)tgid * (ulong)D;
+    float lsq = 0.0f;
+    for (uint i = tid; i < D; i += 256u) {
+        float v = row[i];
+        lsq = fma(v, v, lsq);
+    }
+    float wsq = simd_sum(lsq);
+    if (lane == 0u) s_sq[sg] = wsq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tsq = simd_sum((lane < 8u) ? s_sq[lane] : 0.0f);
+        if (lane == 0u) {
+            s_sq[0] = rsqrt(tsq / float(D) + args.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = s_sq[0];
+    for (uint i = tid; i < D; i += 256u) {
+        row[i] *= inv;
+    }
 }

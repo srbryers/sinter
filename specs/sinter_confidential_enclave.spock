@@ -1,0 +1,262 @@
+// Formal specification of Sinter Confidential Enclave Mode (`--privacy-enclave`),
+// PQ-HPKE transport termination, hardware attestation binding, GPU VRAM KV-slot zeroing,
+// and H100/H200 multi-tenant CUDA batching (`B = 1..=32`).
+//
+// Proves 4 core enclave safety invariants + 4 negative can-fail bug controls + unbounded Z3 proof:
+//   1. `attestation_nonce_bound`: `/v1/attestation` never serves a quote without a valid fresh nonce.
+//   2. `privacy_enclave_no_disk_or_logs`: In `--privacy-enclave` mode, disk prefix-cache writes and
+//      prompt/response log records are always zero.
+//   3. `kv_slot_zeroed_before_reuse`: A dirty KV slot released by Tenant A can never be assigned to
+//      Tenant B until deterministic GPU VRAM zeroization (`cuMemsetD8Async` + sync) completes.
+//   4. `cuda_batch_slot_bounds`: Concurrent multi-tenant slots never exceed `MAX_BATCH` (up to 32).
+
+const ENFORCE_NONCE_CHECK: Bool;
+const ENFORCE_ZERO_DISK_AND_LOGS: Bool;
+const ENFORCE_KV_ZEROIZE_BEFORE_REUSE: Bool;
+const ENFORCE_BATCH_SLOT_CAP: Bool;
+const MAX_BATCH: Int;
+
+fn valid_batch_bound() -> Bool {
+    MAX_BATCH >= 1 && MAX_BATCH <= 32
+}
+
+type SlotHygiene =
+    | FreeZeroed
+    | ActiveTenantA
+    | DirtyReleased
+    | ActiveTenantB;
+
+struct State {
+    privacy_enclave: Bool,
+    active_slots: Int,
+    disk_writes: Int,
+    prompt_logs: Int,
+    slot0: SlotHygiene,
+    slots_zeroized_total: Int,
+    attestation_served_valid: Int,
+
+    // Violation latches for can-fail negative controls
+    invalid_nonce_violation: Bool,
+    disk_or_log_leak_violation: Bool,
+    dirty_slot_reuse_violation: Bool,
+    batch_overflow_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            privacy_enclave: true,
+            active_slots: 0,
+            disk_writes: 0,
+            prompt_logs: 0,
+            slot0: FreeZeroed,
+            slots_zeroized_total: 0,
+            attestation_served_valid: 0,
+            invalid_nonce_violation: false,
+            disk_or_log_leak_violation: false,
+            dirty_slot_reuse_violation: false,
+            batch_overflow_violation: false,
+        }
+    }
+
+    action serve_attestation_valid_nonce(self) -> State {
+        require self.attestation_served_valid < 4;
+        Self {
+            ..self,
+            attestation_served_valid: self.attestation_served_valid + 1,
+        }
+    }
+
+    action serve_attestation_invalid_nonce(self) -> State {
+        if ENFORCE_NONCE_CHECK {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                invalid_nonce_violation: true,
+            }
+        }
+    }
+
+    action admit_tenant_a_slot0(self) -> State {
+        require self.slot0 == FreeZeroed;
+        require self.active_slots < MAX_BATCH;
+        Self {
+            ..self,
+            slot0: ActiveTenantA,
+            active_slots: self.active_slots + 1,
+        }
+    }
+
+    action admit_extra_batch_slot(self) -> State {
+        if ENFORCE_BATCH_SLOT_CAP {
+            require self.active_slots < MAX_BATCH;
+            Self {
+                ..self,
+                active_slots: self.active_slots + 1,
+            }
+        } else {
+            require self.active_slots <= MAX_BATCH;
+            Self {
+                ..self,
+                active_slots: self.active_slots + 1,
+                batch_overflow_violation: self.batch_overflow_violation || (self.active_slots >= MAX_BATCH),
+            }
+        }
+    }
+
+    action release_extra_batch_slot(self) -> State {
+        require self.active_slots > 0;
+        require (self.slot0 == FreeZeroed || self.slot0 == DirtyReleased) || self.active_slots > 1;
+        Self {
+            ..self,
+            active_slots: self.active_slots - 1,
+        }
+    }
+
+    action attempt_disk_cache_or_prompt_log(self) -> State {
+        require self.privacy_enclave;
+        if ENFORCE_ZERO_DISK_AND_LOGS {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                disk_writes: self.disk_writes + 1,
+                prompt_logs: self.prompt_logs + 1,
+                disk_or_log_leak_violation: true,
+            }
+        }
+    }
+
+    action finish_tenant_a_slot0(self) -> State {
+        require self.slot0 == ActiveTenantA;
+        require self.active_slots > 0;
+        Self {
+            ..self,
+            slot0: DirtyReleased,
+            active_slots: self.active_slots - 1,
+        }
+    }
+
+    action zeroize_slot0_vram(self) -> State {
+        require self.slot0 == DirtyReleased;
+        require self.slots_zeroized_total < 8;
+        Self {
+            ..self,
+            slot0: FreeZeroed,
+            slots_zeroized_total: self.slots_zeroized_total + 1,
+        }
+    }
+
+    action admit_tenant_b_slot0(self) -> State {
+        require self.active_slots < MAX_BATCH;
+        if ENFORCE_KV_ZEROIZE_BEFORE_REUSE {
+            require self.slot0 == FreeZeroed;
+            Self {
+                ..self,
+                slot0: ActiveTenantB,
+                active_slots: self.active_slots + 1,
+            }
+        } else {
+            require self.slot0 == DirtyReleased;
+            Self {
+                ..self,
+                slot0: ActiveTenantB,
+                active_slots: self.active_slots + 1,
+                dirty_slot_reuse_violation: true,
+            }
+        }
+    }
+
+    action finish_tenant_b_slot0(self) -> State {
+        require self.slot0 == ActiveTenantB;
+        require self.active_slots > 0;
+        Self {
+            ..self,
+            slot0: DirtyReleased,
+            active_slots: self.active_slots - 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.serve_attestation_valid_nonce(),
+            self.serve_attestation_invalid_nonce(),
+            self.admit_tenant_a_slot0(),
+            self.admit_extra_batch_slot(),
+            self.release_extra_batch_slot(),
+            self.attempt_disk_cache_or_prompt_log(),
+            self.finish_tenant_a_slot0(),
+            self.zeroize_slot0_vram(),
+            self.admit_tenant_b_slot0(),
+            self.finish_tenant_b_slot0(),
+        }
+    }
+
+    fn safe_confidential_enclave(self) -> Bool {
+        !self.invalid_nonce_violation
+            && !self.disk_or_log_leak_violation
+            && !self.dirty_slot_reuse_violation
+            && !self.batch_overflow_violation
+            && self.privacy_enclave
+            && self.disk_writes == 0
+            && self.prompt_logs == 0
+            && self.active_slots >= 0
+            && self.active_slots <= MAX_BATCH
+            && ((self.slot0 == ActiveTenantA || self.slot0 == ActiveTenantB) ==> (self.active_slots >= 1))
+            && self.slots_zeroized_total >= 0
+            && self.attestation_served_valid >= 0
+    }
+}
+
+model sinter_confidential_enclave_safety {
+    const ENFORCE_NONCE_CHECK = true;
+    const ENFORCE_ZERO_DISK_AND_LOGS = true;
+    const ENFORCE_KV_ZEROIZE_BEFORE_REUSE = true;
+    const ENFORCE_BATCH_SLOT_CAP = true;
+    const MAX_BATCH = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::safe_confidential_enclave];
+    deadlock = false;
+}
+
+// Negative Bug Model 1: Serving attestation without validating fresh client nonce.
+model bug_attestation_accepts_invalid_nonce {
+    ..sinter_confidential_enclave_safety;
+    const ENFORCE_NONCE_CHECK = false;
+    expect = invariant(State::safe_confidential_enclave);
+}
+
+// Negative Bug Model 2: Writing disk prefix cache or prompt logs inside privacy enclave.
+model bug_privacy_enclave_leaks_disk_or_logs {
+    ..sinter_confidential_enclave_safety;
+    const ENFORCE_ZERO_DISK_AND_LOGS = false;
+    expect = invariant(State::safe_confidential_enclave);
+}
+
+// Negative Bug Model 3: Reassigning a dirty KV slot to Tenant B without VRAM zeroization.
+model bug_kv_slot_reused_without_vram_zeroize {
+    ..sinter_confidential_enclave_safety;
+    const ENFORCE_KV_ZEROIZE_BEFORE_REUSE = false;
+    expect = invariant(State::safe_confidential_enclave);
+}
+
+// Negative Bug Model 4: Exceeding MAX_BATCH concurrent slots.
+model bug_cuda_batch_exceeds_slot_cap {
+    ..sinter_confidential_enclave_safety;
+    const ENFORCE_BATCH_SLOT_CAP = false;
+    expect = invariant(State::safe_confidential_enclave);
+}
+
+model unbounded_sinter_confidential_enclave_proof {
+    const ENFORCE_NONCE_CHECK = true;
+    const ENFORCE_ZERO_DISK_AND_LOGS = true;
+    const ENFORCE_KV_ZEROIZE_BEFORE_REUSE = true;
+    const ENFORCE_BATCH_SLOT_CAP = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_batch_bound];
+    invariants = [State::safe_confidential_enclave];
+    deadlock = false;
+}

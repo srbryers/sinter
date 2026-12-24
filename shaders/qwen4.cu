@@ -92,12 +92,13 @@ struct Qwen4ModelDesc {
     const float* rope_inv_freq; // [ROPE_HALF]
 };
 
+#define QWEN4_CUDA_MAX_SLOTS 32
 struct Qwen4MultiSlotMeta {
-    void* state0[8];
-    void* state1[8];
-    void* state2[8];
-    void* state3[8];
-    unsigned int slot_pos[8];
+    void* state0[QWEN4_CUDA_MAX_SLOTS];
+    void* state1[QWEN4_CUDA_MAX_SLOTS];
+    void* state2[QWEN4_CUDA_MAX_SLOTS];
+    void* state3[QWEN4_CUDA_MAX_SLOTS];
+    unsigned int slot_pos[QWEN4_CUDA_MAX_SLOTS];
 };
 
 struct Qwen4Scratch {

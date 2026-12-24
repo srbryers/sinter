@@ -352,6 +352,20 @@ impl CudaContext {
         Ok(buf)
     }
 
+    /// Asynchronously zeroizes the entire GPU VRAM allocation via `cuMemsetD8Async`.
+    /// Callers must call `self.synchronize()` before reassigning the slot to another tenant.
+    pub fn zero_buffer_async(&self, buf: &CudaBuffer) -> Result<(), String> {
+        if buf.len_bytes == 0 || buf.ptr == 0 {
+            return Ok(());
+        }
+        let api = cuda_api()?;
+        cu_check(
+            api,
+            unsafe { (api.cuMemsetD8Async)(buf.ptr, 0, buf.len_bytes, self.stream) },
+            "cuMemsetD8Async",
+        )
+    }
+
     pub fn alloc_from_slice<T: Copy>(&self, data: &[T]) -> Result<CudaBuffer, String> {
         let bytes = std::mem::size_of_val(data);
         let buf = self.alloc_bytes(bytes)?;

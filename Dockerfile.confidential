@@ -1,0 +1,49 @@
+# Reproducible Sinter Confidential GPU Container Image (AMD SEV-SNP / Intel TDX + NVIDIA CC)
+#
+# Builds a minimal single-binary (~15-20 MB) pure-Rust Sinter CUDA server with:
+# - Native `/v1/attestation` (hardware quote + ephemeral ML-KEM-1024 + X25519 PQ identity)
+# - Native `/v1/e2ee/chat/completions` (PQ-HPKE end-to-end encrypted inference termination)
+# - `--privacy-enclave` (zero disk cache, zero prompt logging, deterministic VRAM KV-slot zeroing)
+# - Continuous multi-tenant CUDA batching (`--max-batch 1..=32` auto-scaled for H100/H200)
+#
+# Reproducible build:
+#   ./scripts/build-confidential-image.sh
+
+FROM rust:1.86-slim-bookworm AS builder
+
+ARG SOURCE_DATE_EPOCH=1766534400
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
+    CARGO_INCREMENTAL=0 \
+    CARGO_NET_RETRY=3 \
+    RUSTFLAGS="--remap-path-prefix=/build=/sinter -C strip=symbols"
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY shaders ./shaders
+
+RUN cargo build --release --locked \
+    && sha256sum target/release/sinter > /build/sinter.sha256
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -s /usr/sbin/nologin sinter
+
+COPY --from=builder /build/target/release/sinter /usr/local/bin/sinter
+COPY --from=builder /build/sinter.sha256 /etc/sinter/sinter.sha256
+
+# Ephemeral tmpfs mount for read-only model staging; zero prompt/KV disk writes in enclave mode.
+ENV SINTER_HOST=0.0.0.0 \
+    SINTER_PORT=8089 \
+    SINTER_MAX_SEQ=32768 \
+    SINTER_MAX_BATCH=32 \
+    SINTER_MODEL=""
+
+EXPOSE 8089
+USER 10001:10001
+
+ENTRYPOINT ["/usr/local/bin/sinter"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8089", "--max-seq", "32768", "--max-batch", "32", "--privacy-enclave"]

@@ -857,13 +857,25 @@ struct Qwen4ModelDesc {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Qwen4MultiSlotMeta {
-    state0: [u64; 8],
-    state1: [u64; 8],
-    state2: [u64; 8],
-    state3: [u64; 8],
-    slot_pos: [u32; 8],
+    state0: [u64; QWEN4_CUDA_MAX_SLOTS],
+    state1: [u64; QWEN4_CUDA_MAX_SLOTS],
+    state2: [u64; QWEN4_CUDA_MAX_SLOTS],
+    state3: [u64; QWEN4_CUDA_MAX_SLOTS],
+    slot_pos: [u32; QWEN4_CUDA_MAX_SLOTS],
+}
+
+impl Default for Qwen4MultiSlotMeta {
+    fn default() -> Self {
+        Self {
+            state0: [0; QWEN4_CUDA_MAX_SLOTS],
+            state1: [0; QWEN4_CUDA_MAX_SLOTS],
+            state2: [0; QWEN4_CUDA_MAX_SLOTS],
+            state3: [0; QWEN4_CUDA_MAX_SLOTS],
+            slot_pos: [0; QWEN4_CUDA_MAX_SLOTS],
+        }
+    }
 }
 
 #[repr(C)]
@@ -934,8 +946,9 @@ struct FullStateBufs {
     idx_blk_k: CudaBuffer,
 }
 
-pub const QWEN4_CUDA_MAX_SLOTS: usize = 4;
+pub const QWEN4_CUDA_MAX_SLOTS: usize = 32;
 pub const QWEN4_CUDA_MAX_SPEC_B: usize = 8;
+const QWEN4_CUDA_BATCH_LOGITS_CAP: usize = QWEN4_CUDA_MAX_SLOTS;
 const QWEN4_PREFILL_CHUNK: usize = 128;
 
 struct Qwen4CudaExtraSlot {
@@ -1162,10 +1175,10 @@ impl Qwen4PrefillScratch {
             replay_qkv: ctx.alloc_zeros(cfg.num_linear_layers.max(1) * QWEN4_CUDA_MAX_SPEC_B * cfg.dn_qkv_dim() * 4)?,
             replay_a: ctx.alloc_zeros(cfg.num_linear_layers.max(1) * QWEN4_CUDA_MAX_SPEC_B * cfg.linear_num_value_heads * 4)?,
             replay_b: ctx.alloc_zeros(cfg.num_linear_layers.max(1) * QWEN4_CUDA_MAX_SPEC_B * cfg.linear_num_value_heads * 4)?,
-            batch_logits: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * cfg.vocab_size * 4)?,
-            batch_out_tokens: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 4)?,
-            topk_ids: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 256 * 4)?,
-            topk_vals: ctx.alloc_zeros(QWEN4_CUDA_MAX_SPEC_B * 256 * 4)?,
+            batch_logits: ctx.alloc_zeros(QWEN4_CUDA_BATCH_LOGITS_CAP * cfg.vocab_size * 4)?,
+            batch_out_tokens: ctx.alloc_zeros(QWEN4_CUDA_BATCH_LOGITS_CAP * 4)?,
+            topk_ids: ctx.alloc_zeros(QWEN4_CUDA_BATCH_LOGITS_CAP * 256 * 4)?,
+            topk_vals: ctx.alloc_zeros(QWEN4_CUDA_BATCH_LOGITS_CAP * 256 * 4)?,
             pen_map: ctx.alloc_zeros(cfg.vocab_size * 4)?,
             pen_toks: ctx.alloc_zeros(cfg.vocab_size * 4)?,
             pen_cnts: ctx.alloc_zeros(cfg.vocab_size * 4)?,
@@ -2138,8 +2151,8 @@ fn run_qwen4_multi_slot_step(
     max_slot_pos: usize,
 ) -> Result<Vec<u32>, String> {
     let b_usize = tokens.len();
-    if b_usize == 0 || b_usize > QWEN4_CUDA_MAX_SPEC_B {
-        return Err(format!("invalid multi-slot batch len {b_usize}"));
+    if b_usize == 0 || b_usize > QWEN4_CUDA_MAX_SLOTS {
+        return Err(format!("invalid multi-slot batch len {b_usize} (max {QWEN4_CUDA_MAX_SLOTS})"));
     }
     let b = b_usize as u32;
     let h = cfg.hidden_size as u32;
@@ -3067,15 +3080,38 @@ impl Qwen4CudaEngine {
     pub fn reset_state(&mut self) -> Result<(), String> {
         self.ctx.make_current()?;
         for ls in &self.linear_states {
-            let z_conv = vec![0u8; ls.conv_ring.len_bytes];
-            ls.conv_ring.copy_from_slice(&z_conv)?;
-            let z_s = vec![0u8; ls.s_state.len_bytes];
-            ls.s_state.copy_from_slice(&z_s)?;
+            self.ctx.zero_buffer_async(&ls.conv_ring)?;
+            self.ctx.zero_buffer_async(&ls.s_state)?;
         }
         if let Some(ref pcb) = self.ple_conv_buf {
-            let z = vec![0u8; pcb.len_bytes];
-            pcb.copy_from_slice(&z)?;
+            self.ctx.zero_buffer_async(pcb)?;
         }
+        self.ctx.synchronize()?;
+        if let Some(ref mut pr) = self.ple_reader {
+            pr.reset();
+        }
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// Full multi-tenant GPU VRAM zeroization for slot 0 (DeltaNet states, Full Attention K/V caches,
+    /// QSA indexer caches, and PLE conv buffer) via `cuMemsetD8Async` + `cuStreamSynchronize`.
+    pub fn zeroize_state(&mut self) -> Result<(), String> {
+        self.ctx.make_current()?;
+        for ls in &self.linear_states {
+            self.ctx.zero_buffer_async(&ls.conv_ring)?;
+            self.ctx.zero_buffer_async(&ls.s_state)?;
+        }
+        for fs in &self.full_states {
+            self.ctx.zero_buffer_async(&fs.k_cache)?;
+            self.ctx.zero_buffer_async(&fs.v_cache)?;
+            self.ctx.zero_buffer_async(&fs.idx_raw_k)?;
+            self.ctx.zero_buffer_async(&fs.idx_blk_k)?;
+        }
+        if let Some(ref pcb) = self.ple_conv_buf {
+            self.ctx.zero_buffer_async(pcb)?;
+        }
+        self.ctx.synchronize()?;
         if let Some(ref mut pr) = self.ple_reader {
             pr.reset();
         }
@@ -3327,7 +3363,7 @@ impl Qwen4CudaEngine {
     }
 
     pub fn read_batch_logits_row(&self, bi: usize) -> Result<Vec<f32>, String> {
-        if bi >= QWEN4_CUDA_MAX_SPEC_B {
+        if bi >= QWEN4_CUDA_BATCH_LOGITS_CAP {
             return Err(format!("batch logits row {bi} out of bounds"));
         }
         let off = bi * self.cfg.vocab_size * 4;
@@ -3342,7 +3378,7 @@ impl Qwen4CudaEngine {
         pres_pen: f32,
         freq_pen: f32,
     ) -> Result<Vec<(u32, f32)>, String> {
-        if bi >= QWEN4_CUDA_MAX_SPEC_B {
+        if bi >= QWEN4_CUDA_BATCH_LOGITS_CAP {
             return Err(format!("batch logits row {bi} out of bounds"));
         }
         let ptr = self.prefill_scratch.batch_logits.ptr + (bi * self.cfg.vocab_size * 4) as u64;
@@ -3508,6 +3544,20 @@ impl Qwen4CudaEngine {
         self.ensure_slot(slot)?;
         self.swap_slot(slot)?;
         let res = self.reset_state();
+        let sw = self.swap_slot(slot);
+        res?;
+        sw
+    }
+
+    /// Deterministically zeroizes all GPU VRAM KV/DeltaNet/PLE buffers for `slot` (`0..QWEN4_CUDA_MAX_SLOTS`)
+    /// via `cuMemsetD8Async` + `cuStreamSynchronize` before another tenant may reuse the slot.
+    pub fn zeroize_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot == 0 {
+            return self.zeroize_state();
+        }
+        self.ensure_slot(slot)?;
+        self.swap_slot(slot)?;
+        let res = self.zeroize_state();
         let sw = self.swap_slot(slot);
         res?;
         sw

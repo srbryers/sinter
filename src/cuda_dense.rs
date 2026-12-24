@@ -1274,6 +1274,17 @@ impl DenseCudaEngine {
         Ok(())
     }
 
+    /// Deterministically scrubs every K/V cache VRAM buffer via `cuMemsetD8Async` and syncs the stream.
+    /// Enforces zero cross-tenant activation leakage in `--privacy-enclave` mode.
+    pub fn zeroize_kv_cache(&mut self) -> Result<(), String> {
+        self.ctx.make_current()?;
+        for l in 0..self.cfg.num_layers {
+            self.ctx.zero_buffer_async(&self.k_caches[l])?;
+            self.ctx.zero_buffer_async(&self.v_caches[l])?;
+        }
+        self.ctx.synchronize()
+    }
+
     /// Compute an L2-normalized last-token hidden-state embedding without running `lm_head`.
     pub fn embed_tokens(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         if tokens.is_empty() {

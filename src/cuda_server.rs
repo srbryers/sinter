@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -44,6 +44,10 @@ use crate::cuda::CudaDeviceSummary;
 use crate::cuda_dense::{CudaKvSnapshot, DenseCudaEngine};
 use crate::cuda_dflash2::{Dflash2CudaSnapshot, Dflash2CudaState};
 use crate::cuda_qwen4::{QWEN4_CUDA_MAX_SLOTS, QWEN4_CUDA_MAX_SPEC_B, Qwen4CudaEngine, Qwen4CudaSnapshot};
+use crate::e2ee::{
+    EnclaveRuntime, PqSealedRequestEnvelope, PrivacyEnclaveConfig, recommended_cuda_max_batch,
+    seal_reply_envelope,
+};
 use crate::output_contract::{
     chat_stream_final_chunk, chat_stream_usage_chunk, chat_usage_json, extract_tool_param_types,
     openai_error_body, openai_error_for_status, openai_error_response, parse_tool_calls_full,
@@ -115,6 +119,13 @@ impl CudaEngine {
         }
     }
 
+    fn zeroize_slot(&mut self, slot: usize) -> Result<(), String> {
+        match self {
+            Self::Dense(e) => e.zeroize_kv_cache(),
+            Self::Qwen4(e) => e.zeroize_slot(slot),
+        }
+    }
+
     fn read_logits(&self) -> Result<Vec<f32>, String> {
         match self {
             Self::Dense(e) => e.read_logits(),
@@ -182,6 +193,7 @@ struct CudaServerState {
     chat_format: ChatFormat,
     default_thinking: bool,
     job_tx: std_mpsc::Sender<CudaWorkerCmd>,
+    enclave: Arc<EnclaveRuntime>,
 }
 
 const INTERLEAVE_CUDA_PREFILL_CHUNK: usize = 256;
@@ -748,8 +760,10 @@ fn run_cuda_gpu_worker(
     mut dflash: Option<Dflash2CudaState>,
     tokenizer: Arc<QwenTokenizer>,
     max_batch: usize,
+    enclave: Arc<EnclaveRuntime>,
     job_rx: std_mpsc::Receiver<CudaWorkerCmd>,
 ) {
+    let enclave_mode = enclave.config.enabled;
     let mut prefix_cache: VecDeque<CudaPrefixSnap> = VecDeque::new();
     let mut session_ngrams = SessionNgramBank::new();
     let mut active: Vec<ActiveCudaSlot> = Vec::with_capacity(max_batch);
@@ -864,6 +878,14 @@ fn run_cuda_gpu_worker(
                                 && !prefilling.iter().any(|p| p.slot_id == s)
                         })
                         .unwrap_or(0);
+                    if enclave_mode {
+                        prefix_cache.clear();
+                        if let Err(e) = eng.zeroize_slot(free_slot) {
+                            eprintln!("[sinter-cuda-enclave] slot {free_slot} pre-admit zeroize error: {e}");
+                        } else if let Err(e) = enclave.slot_tracker.mark_zeroized(free_slot) {
+                            eprintln!("[sinter-cuda-enclave] slot {free_slot} tracker error: {e}");
+                        }
+                    }
                     match begin_cuda_job_into_slot(
                         &mut eng,
                         &mut dflash,
@@ -1846,7 +1868,93 @@ async fn handle_health(State(st): State<Arc<CudaServerState>>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "max_batch": st.max_batch,
         "dflash2": st.dflash_enabled,
+        "privacy_enclave": st.enclave.config.enabled,
+        "slots_zeroized_total": st.enclave.slot_tracker.zeroized_total(),
     }))
+}
+
+#[derive(Deserialize)]
+struct CudaAttestationQuery {
+    #[serde(default)]
+    nonce: String,
+}
+
+async fn handle_cuda_attestation(
+    State(st): State<Arc<CudaServerState>>,
+    Query(q): Query<CudaAttestationQuery>,
+) -> Response {
+    match st.enclave.identity.build_attestation_document(
+        &st.enclave.config,
+        &q.nonce,
+        st.max_batch,
+        st.enclave.slot_tracker.zeroized_total(),
+    ) {
+        Ok(doc) => (StatusCode::OK, Json(doc)).into_response(),
+        Err(err) => openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_attestation_nonce",
+            err,
+        ),
+    }
+}
+
+async fn handle_cuda_e2ee_chat_completions(
+    State(st): State<Arc<CudaServerState>>,
+    SinterJson(env): SinterJson<PqSealedRequestEnvelope>,
+) -> Response {
+    let (mut plaintext, reply_key) = match st.enclave.identity.open_request_envelope(&env) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "pq_envelope_open_failed",
+                err,
+            );
+        }
+    };
+    let mut req: ChatCompletionReq = match serde_json::from_slice(&plaintext) {
+        Ok(r) => r,
+        Err(e) => {
+            zeroize::Zeroize::zeroize(&mut plaintext);
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_decrypted_chat_request",
+                format!("invalid chat request JSON inside PQ envelope: {e}"),
+            );
+        }
+    };
+    zeroize::Zeroize::zeroize(&mut plaintext);
+    req.stream = Some(false);
+    let inner_resp = handle_chat_completions(State(st), SinterJson(req)).await;
+    let status = inner_resp.status();
+    let body_bytes = match axum::body::to_bytes(inner_resp.into_body(), 32 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "e2ee_reply_read_failed",
+                format!("failed reading inner completion body: {e}"),
+            );
+        }
+    };
+    let aad_bytes = env
+        .aad_b64
+        .as_deref()
+        .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s.trim()).ok())
+        .unwrap_or_default();
+    match seal_reply_envelope(&reply_key, &body_bytes, &aad_bytes, env.padded.unwrap_or(true)) {
+        Ok(sealed) => (status, Json(sealed)).into_response(),
+        Err(err) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "e2ee_reply_seal_failed",
+            err,
+        ),
+    }
 }
 
 async fn handle_models(State(st): State<Arc<CudaServerState>>) -> Json<Value> {
@@ -3103,6 +3211,7 @@ pub fn run_cuda_server(
     max_seq: usize,
     dflash_path: Option<PathBuf>,
     max_batch_opt: Option<usize>,
+    privacy_enclave: PrivacyEnclaveConfig,
     ranked_compaction: RankedCompactionConfig,
     judge_model_dir: Option<PathBuf>,
     judge_model_id: Option<String>,
@@ -3138,11 +3247,12 @@ pub fn run_cuda_server(
     let dflash_enabled = dflash.is_some();
 
     let max_batch = if is_qwen4 {
-        let default_b = if device.total_vram_mb >= 18_000 { QWEN4_CUDA_MAX_SLOTS } else { 1 };
+        let default_b = recommended_cuda_max_batch(device.total_vram_mb, QWEN4_CUDA_MAX_SLOTS);
         max_batch_opt.unwrap_or(default_b).clamp(1, QWEN4_CUDA_MAX_SLOTS)
     } else {
         1
     };
+    let enclave = Arc::new(EnclaveRuntime::new(privacy_enclave, max_batch));
 
     let judge_sidecar = if let Some(ref jdir) = judge_model_dir {
         let jid = judge_model_id
@@ -3165,9 +3275,10 @@ pub fn run_cuda_server(
 
     let (job_tx, job_rx) = std_mpsc::channel::<CudaWorkerCmd>();
     let worker_tok = Arc::clone(&tokenizer);
+    let worker_enclave = Arc::clone(&enclave);
     std::thread::Builder::new()
         .name("sinter-cuda-gpu".into())
-        .spawn(move || run_cuda_gpu_worker(engine, dflash, worker_tok, max_batch, job_rx))
+        .spawn(move || run_cuda_gpu_worker(engine, dflash, worker_tok, max_batch, worker_enclave, job_rx))
         .map_err(|e| format!("spawn GPU worker: {e}"))?;
 
     let state = Arc::new(CudaServerState {
@@ -3185,6 +3296,7 @@ pub fn run_cuda_server(
         chat_format,
         default_thinking,
         job_tx,
+        enclave,
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3195,6 +3307,8 @@ pub fn run_cuda_server(
     rt.block_on(async move {
         let app = Router::new()
             .route("/health", get(handle_health))
+            .route("/v1/attestation", get(handle_cuda_attestation))
+            .route("/v1/e2ee/chat/completions", post(handle_cuda_e2ee_chat_completions))
             .route("/v1/models", get(handle_models))
             .route("/v1/chat/completions", post(handle_chat_completions))
             .route("/v1/messages", post(handle_anthropic_messages))

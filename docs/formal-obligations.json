@@ -893,6 +893,32 @@
         "invariant": "spec_step_gate",
         "machine": "sinter_law_spec_step_admitted"
       }
+    },
+    {
+      "id": "sinter-confidential-enclave-pq-and-vram-zeroize",
+      "kind": "formal",
+      "predicate": "Sinter Confidential Enclave mode enforces fresh nonce attestation binding, zero disk prefix-cache or prompt logging, deterministic GPU VRAM KV-slot zeroization before cross-tenant reuse, and CUDA multi-tenant batching bounded within 1..=32.",
+      "inputs": [
+        "src/e2ee.rs",
+        "src/server.rs",
+        "src/cuda.rs",
+        "src/cuda_dense.rs",
+        "src/cuda_qwen4.rs",
+        "src/cuda_server.rs",
+        "src/main.rs",
+        "specs/sinter_confidential_enclave.spock"
+      ],
+      "witness": {
+        "file": "src/e2ee.rs",
+        "symbol": "spock_witness_sinter_confidential_enclave"
+      },
+      "model": {
+        "file": "specs/sinter_confidential_enclave.spock",
+        "invariant": "State::safe_confidential_enclave",
+        "bounded": "sinter_confidential_enclave_safety",
+        "inductive": "unbounded_sinter_confidential_enclave_proof",
+        "negative": "bug_kv_slot_reused_without_vram_zeroize"
+      }
     }
   ],
   "sha256": {
@@ -935,18 +961,18 @@
     "src/catalog.rs": "ee8246caac970b8126f28a45ed016070290d856d8de2784cf72c891b21c811b7",
     "src/compact.rs": "df0e8c55543e06a3f71f4293359b915cd2f2694082c6ee2102bfa2811ba54d3a",
     "src/config.rs": "933dcb6e37720c36f53c7c326cdeed4ae6eccd0e3020e968dfc1f2082488b3f7",
-    "src/cuda.rs": "2cd86a891c92e1bb81c90ad167674ff74c466e19ed5b48cadd7d2c2e1be4b4a6",
-    "src/cuda_dense.rs": "4e4c82fa7c8ee30c8993f8fc26fdacdfb85d5d57b3dcc8f9842e08ee5bd2d868",
+    "src/cuda.rs": "3383699cd98d913c05b392a85aacc60c9c7d07ad33447c4cb761712f3b6ffd17",
+    "src/cuda_dense.rs": "a866adc56664933a3d8cc591f3bf1edc088402c2cd1f0a5f30c06f98bcc81f1f",
     "src/cuda_dflash2.rs": "eb4c28cc94d99dfd6b71795d033c02ace32676b51032c50ce1beca162bc4433c",
-    "src/cuda_qwen4.rs": "34b62e01be992d27072f4abf2652490dd0686333c3d37fae9f373cf31e3f4bef",
-    "src/cuda_server.rs": "4726aa45f0437e2bca409091fb129ebf579de658e4005b5e5a85d2fcb71c4c81",
+    "src/cuda_qwen4.rs": "32f2a6f57744e1bb2ad5c3c231756ccf196ade15ec865d76f36266a773028813",
+    "src/cuda_server.rs": "9ddca1da75250a3039e9d032639223e9bee1de64123c9acba727322eadbd0703",
     "src/dense.rs": "dcd0915b946b480d0c42e7a3789c23ffcce230a701c87a937c2f697ba16157a9",
     "src/device.rs": "10c0104cc4b2d525a32c15e36ad1d34505d8c649cc30876df4ae002800e9828a",
     "src/dflash2.rs": "b9b1342ece4007f3fe31cdc35e64c2aa5c3148862389c2a8d39b48214f32e8ec",
     "src/download.rs": "31dbb46982984ded319158dff49abf11699177a7b321fc3db649bb60f89c5e32",
     "src/gguf.rs": "1d3b342488f45f6c8a2f2a29bc1432d7ea681a7e671e36bfa3c66ac95c60d8e1",
     "src/lora.rs": "69a7514f452a1fce98b78d5f1d011a3fc9dba0f3e00cbee7d4d1e8dc598788b6",
-    "src/main.rs": "738601dec79bd0e1956bf69da1fb39471b16d910773adef6e9f202268b80c50b",
+    "src/main.rs": "ff9317804ae06503e9a6a32c235f719f6ee3b873439b8471cf40815185a90084",
     "src/media.rs": "8c3e6d237bb3b1b1ab903eba97d07329e9a28ba0f8f8d4e20efa38d607f7e6a6",
     "src/metal4.rs": "79ccdc73a9e7d0cbf7419d02f3908799cc4cdc046e0acd98662668f338feb3cc",
     "src/model.rs": "80d1bfa4ab7aa4ff1458ace1cea7de5d0f8fc05d2b38e7924755adbefb77c086",
@@ -961,11 +987,13 @@
     "src/recipes.rs": "a40475dff8894ed1c0b5409e06cca4e45c43d43d71acbe2ad92ce02265214def",
     "src/sampler.rs": "07f72d9de59e1b46a08c5ec784d0ce4d3d131837b2729d6178000284e67f151e",
     "src/schema_guard.rs": "585721706cf670091f28105d3ea67ff68f52c7b7480a06dbf9106cc57f36a91e",
-    "src/server.rs": "2d32ec72592244f2974325b3454bc5e99ffbbe5fef5d306cbf5f76a4f4c74c40",
+    "src/server.rs": "554fd28dabfead1bd9997b9a4125dbc8b791b54e4806c2cfdbd7b86c8785d312",
     "src/speculate.rs": "917f4322ff7f5bd5138eb47758a08b92a276ec7935ad03acf5d9b63e75fa99f5",
     "src/tekken.rs": "18b6e60e9a3537e4e486f2e246fb492fc92bffb2172082368d9bfb0cecba2d5e",
     "src/tokenizer.rs": "b837f0be18d1997b0e1158fd5cd8eed93e0af04cc2dd561615d67765f62fada7",
     "src/vision.rs": "8621a3ae7bb7c363036d3c08ae0e1268675b9eb6af3673e191e8c7b53e92c536",
-    "src/weights.rs": "8d7d10c12580df5c778efc6c49eb30eb626511a9175a04232f721d03dbd56244"
+    "src/weights.rs": "8d7d10c12580df5c778efc6c49eb30eb626511a9175a04232f721d03dbd56244",
+    "src/e2ee.rs": "88482f8d3ed3441bb727f35d2175b772874d0f9c8a20f501396fdac8ccc82c24",
+    "specs/sinter_confidential_enclave.spock": "771838ea4822c368af6cb5215cb076eb5c91938ea170e5f8c96a7ec789c83664"
   }
 }

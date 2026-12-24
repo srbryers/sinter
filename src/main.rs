@@ -24,6 +24,7 @@ mod device;
 #[cfg(target_os = "macos")]
 mod dflash2;
 mod download;
+mod e2ee;
 mod gguf;
 #[cfg(target_os = "macos")]
 mod lora;
@@ -204,6 +205,7 @@ fn main() {
             .unwrap_or(8192);
         let max_batch = flag_val(&args, "--max-batch")
             .and_then(|s| s.parse::<usize>().ok());
+        let privacy_enclave = e2ee::PrivacyEnclaveConfig::from_flag(args.iter().any(|a| a == "--privacy-enclave"));
         let dflash_path = flag_val(&args, "--dflash").map(|df_spec| {
             match download::resolve_or_download_model(&df_spec) {
                 Ok(p) => p,
@@ -224,6 +226,7 @@ fn main() {
             max_seq,
             dflash_path,
             max_batch,
+            privacy_enclave,
             ranked_compaction,
             judge_model_dir,
             judge_model_id,
@@ -326,7 +329,7 @@ fn main() {
         }
         return;
     }
-    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192] [--max-batch 4] [--dflash <repo-or-dir>]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>] [--dflash <repo-or-dir>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]\n  sinter update [--check] [--version vX.Y.Z]", env!("CARGO_PKG_VERSION"));
+    println!("sinter {} (CUDA)\nUSAGE:\n  sinter serve <model-or-repo> [--host 127.0.0.1] [--port 8089] [--max-seq 8192] [--max-batch 1..=32] [--dflash <repo-or-dir>] [--privacy-enclave]\n  sinter --bench-dense --model <repo-or-gguf>\n  sinter --bench-qwen4 [--model <repo-or-path>] [--dflash <repo-or-dir>]\n  sinter --device [--json]\n  sinter --phase0 [--out <path>]\n  sinter pull <org/repo>\n  sinter bench [--url <http://...>]\n  sinter update [--check] [--version vX.Y.Z]", env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(target_os = "macos")]
@@ -501,6 +504,7 @@ fn print_usage() {
          \t--prefix-cache-max-gb <n> Max disk prefix cache size in GB (default: auto by RAM)\n\
          \t--no-disk-prefix-cache   Disable persistent disk prefix cache\n\
          \t--ranked-compaction      Opt-in stateless Ranked Recall Compaction (pins constraints, BM25 recalls across /v1/chat/completions, /v1/messages, /v1/responses)\n\
+         \t--privacy-enclave        Confidential Enclave mode: enables PQ-E2EE /v1/e2ee/chat/completions + /v1/attestation, disables disk prefix cache & prompt logs, and scrubs GPU KV slots on eviction\n\
          \t--ranked-compaction-judge Also run Stage-2 GPU yes/no logprob rescoring during --ranked-compaction (implies --ranked-compaction)\n\
          \t--compact-at <n>         Token threshold triggering --ranked-compaction (default: ~85% of --max-seq)\n\
          \t--judge-model <repo>     Dedicated Dense sidecar model for /v1/score and Stage-2 compaction judging (e.g. Qwen/Qwen3-Reranker-0.6B)\n\
@@ -1034,6 +1038,12 @@ fn main() {
                 });
             }
         }
+        let privacy_enclave = e2ee::PrivacyEnclaveConfig::from_flag(args.iter().any(|a| a == "--privacy-enclave"));
+        let prefix_cache_dir = if privacy_enclave.allow_disk_prefix_cache() {
+            prefix_cache_dir
+        } else {
+            None
+        };
         let cfg = server::ServerConfig {
             host,
             port,
@@ -1072,6 +1082,7 @@ fn main() {
             embed_model_id,
             media_backend,
             alt_models,
+            privacy_enclave,
         };
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");

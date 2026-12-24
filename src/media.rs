@@ -7,8 +7,9 @@
 //! and atomically saves generated media under `media_out_dir`.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -16,6 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+/// Tracks the currently running `sd-server` job id so client disconnects, `/v1/unload`,
+/// and `SIGTERM`/`SIGINT` shutdown can cancel in-flight diffusion jobs cleanly instead of
+/// leaving orphaned GPU work running.
+pub type ActiveMediaJobSlot = Arc<tokio::sync::Mutex<Option<String>>>;
+
+pub fn new_active_media_job_slot() -> ActiveMediaJobSlot {
+    Arc::new(tokio::sync::Mutex::new(None))
+}
 
 #[derive(Debug, Clone)]
 pub struct MediaBackendConfig {
@@ -1648,6 +1658,7 @@ fn resolve_loras_from_catalog(
 pub async fn run_image_generation(
     cfg: &MediaBackendConfig,
     mut req: ImageGenRequest,
+    active_job: Option<ActiveMediaJobSlot>,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
     let applied_recipe = crate::recipes::resolve_and_apply_recipe(&mut req)?;
@@ -1906,8 +1917,18 @@ pub async fn run_image_generation(
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("sd-server did not return a job id: {submit_val}"))?;
+    if let Some(ref slot) = active_job {
+        *slot.lock().await = Some(job_id.to_string());
+    }
 
-    let done = poll_sdcpp_job(&cfg.base_url, job_id, 900).await?;
+    let done_res = poll_sdcpp_job(&cfg.base_url, job_id, 900).await;
+    if let Some(ref slot) = active_job {
+        let mut guard = slot.lock().await;
+        if guard.as_deref() == Some(job_id) {
+            *guard = None;
+        }
+    }
+    let done = done_res?;
     let b64 = done
         .pointer("/result/images/0/b64_json")
         .and_then(|v| v.as_str())
@@ -1971,6 +1992,7 @@ pub async fn run_image_generation(
 pub async fn run_video_generation(
     cfg: &MediaBackendConfig,
     req: VideoGenRequest,
+    active_job: Option<ActiveMediaJobSlot>,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
     let mut cached_files: Option<Value> = None;
@@ -2106,8 +2128,18 @@ pub async fn run_video_generation(
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("sd-server did not return a job id: {submit_val}"))?;
+    if let Some(ref slot) = active_job {
+        *slot.lock().await = Some(job_id.to_string());
+    }
 
-    let done = poll_sdcpp_job(&cfg.base_url, job_id, 1800).await?;
+    let done_res = poll_sdcpp_job(&cfg.base_url, job_id, 1800).await;
+    if let Some(ref slot) = active_job {
+        let mut guard = slot.lock().await;
+        if guard.as_deref() == Some(job_id) {
+            *guard = None;
+        }
+    }
+    let done = done_res?;
     let b64 = done
         .pointer("/result/b64_json")
         .and_then(|v| v.as_str())
@@ -2164,20 +2196,127 @@ pub async fn run_video_generation(
     }))
 }
 
-pub async fn unload_media_models(cfg: &MediaBackendConfig) {
-    match http_json_request(&cfg.base_url, "POST", "/sdcpp/v1/models/unload", None, 10).await {
+pub async fn cancel_media_job(cfg: &MediaBackendConfig, job_id: &str) -> bool {
+    let cancel_path = format!("/sdcpp/v1/jobs/{job_id}/cancel");
+    match http_json_request(&cfg.base_url, "POST", &cancel_path, None, 10).await {
         Ok((200, _)) => {
-            eprintln!("[sinter/media] Released heavy media weights on {}", cfg.base_url);
+            eprintln!("[sinter/media] Requested cancellation for sd-server job `{job_id}`");
         }
+        Ok((404, _)) => return true,
         Ok((st, val)) => {
             eprintln!(
-                "[sinter/media] Media weight release returned HTTP {st}: {val}"
+                "[sinter/media] Cancel for job `{job_id}` returned HTTP {st}: {val}"
             );
+            return false;
         }
         Err(err) => {
-            eprintln!("[sinter/media] Media weight release skipped: {err}");
+            eprintln!("[sinter/media] Cancel for job `{job_id}` failed: {err}");
+            return false;
         }
     }
+    // Wait briefly for sd-server to hit its next step/DGL cancellation checkpoint so a
+    // subsequent `/sdcpp/v1/models/unload` does not immediately fail with HTTP 409 busy.
+    let job_path = format!("/sdcpp/v1/jobs/{job_id}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok((200, val)) = http_json_request(&cfg.base_url, "GET", &job_path, None, 5).await {
+            let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(status, "cancelled" | "completed" | "failed") {
+                eprintln!("[sinter/media] Media job `{job_id}` reached terminal state `{status}`");
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    false
+}
+
+pub async fn cancel_active_and_unload_media(
+    cfg: &MediaBackendConfig,
+    active_job: &ActiveMediaJobSlot,
+) -> bool {
+    let job_id = active_job.lock().await.take();
+    if let Some(ref id) = job_id {
+        let _ = cancel_media_job(cfg, id).await;
+    }
+    unload_media_models_with_retry(cfg, 4).await
+}
+
+pub async fn unload_media_models(cfg: &MediaBackendConfig) {
+    let _ = unload_media_models_with_retry(cfg, 2).await;
+}
+
+pub async fn unload_media_models_with_retry(cfg: &MediaBackendConfig, max_attempts: usize) -> bool {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match http_json_request(&cfg.base_url, "POST", "/sdcpp/v1/models/unload", None, 10).await {
+            Ok((200, _)) => {
+                eprintln!("[sinter/media] Released heavy media weights on {}", cfg.base_url);
+                return true;
+            }
+            Ok((409, val)) if attempt + 1 < attempts => {
+                eprintln!(
+                    "[sinter/media] sd-server busy during unload (attempt {}/{}): {val}",
+                    attempt + 1,
+                    attempts
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok((st, val)) => {
+                eprintln!(
+                    "[sinter/media] Media weight release returned HTTP {st}: {val}"
+                );
+                return false;
+            }
+            Err(err) => {
+                eprintln!("[sinter/media] Media weight release skipped: {err}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Synchronous, short-timeout unload helper safe to call from Sinter's dedicated GPU worker
+/// thread immediately before loading LLM weights when `sd-server` is holding warm models.
+pub fn unload_media_models_blocking(cfg: &MediaBackendConfig) -> bool {
+    let parsed = match parse_http_url(&cfg.base_url) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let addr = format!("{}:{}", parsed.host, parsed.port);
+    let sock_addr = match std::net::ToSocketAddrs::to_socket_addrs(&addr)
+        .ok()
+        .and_then(|mut it| it.next())
+    {
+        Some(a) => a,
+        None => return false,
+    };
+    let mut stream = match std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let path = format!("{}/sdcpp/v1/models/unload", parsed.base_path);
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        parsed.host, parsed.port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let status_line = String::from_utf8_lossy(&buf[..n]);
+    let ok = status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200");
+    if ok {
+        eprintln!(
+            "[sinter/media] Released warm media weights on {} before loading LLM",
+            cfg.base_url
+        );
+    }
+    ok
 }
 
 pub fn media_models_from_sd_files(files_val: Option<&Value>) -> Vec<MediaModelInfo> {

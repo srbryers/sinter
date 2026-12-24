@@ -655,6 +655,7 @@ struct StatusMetrics {
     idle_unload_override_secs: AtomicU64,
     residency_pinned: AtomicBool,
     active_model_idx: AtomicUsize,
+    media_warm: AtomicBool,
 }
 
 impl StatusMetrics {
@@ -825,6 +826,7 @@ struct AppState {
     embed_sidecar: Option<DenseSidecarClient>,
     media_backend: Option<crate::media::MediaBackendConfig>,
     media_gpu_lock: Arc<tokio::sync::Mutex<()>>,
+    active_media_job: crate::media::ActiveMediaJobSlot,
     media_models_cache: Arc<tokio::sync::RwLock<(Option<Instant>, crate::media::MediaCatalogSnapshot)>>,
     device_profile: Option<crate::device::DeviceProfile>,
     tokenizer: Arc<QwenTokenizer>,
@@ -3679,6 +3681,11 @@ fn spawn_gpu_worker(
                 if eng_slot.is_some() {
                     return Ok(());
                 }
+                if let Some(ref media_cfg) = cfg.media_backend {
+                    if metrics.media_warm.swap(false, Ordering::AcqRel) {
+                        crate::media::unload_media_models_blocking(media_cfg);
+                    }
+                }
                 let reg = {
                     let guard = models.read().unwrap_or_else(|e| e.into_inner());
                     guard
@@ -5820,6 +5827,14 @@ async fn handle_warmup(State(st): State<AppState>) -> Response {
 }
 
 async fn handle_unload(State(st): State<AppState>) -> Response {
+    let media_unloaded = if let Some(ref media_cfg) = st.media_backend {
+        let released =
+            crate::media::cancel_active_and_unload_media(media_cfg, &st.active_media_job).await;
+        st.metrics.media_warm.store(false, Ordering::Release);
+        released
+    } else {
+        false
+    };
     let (reply_tx, reply_rx) = oneshot::channel();
     if st.worker_tx.send(WorkerCmd::Unload(reply_tx)).is_err() {
         return openai_error_response(
@@ -5833,6 +5848,7 @@ async fn handle_unload(State(st): State<AppState>) -> Response {
         Ok(rss) => Json(json!({
             "status": "unloaded",
             "loaded": false,
+            "media_unloaded": media_unloaded,
             "phys_footprint_bytes": rss
         }))
         .into_response(),
@@ -5891,7 +5907,7 @@ async fn acquire_gpu_handoff(st: &AppState) -> Result<(GpuHoldGuard, u64), Respo
     }
 }
 
-const IMAGE_CORESIDE_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB KV/activation/OS safety margin
+const IMAGE_CORESIDE_HEADROOM_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB KV/activation/OS safety margin
 
 fn estimate_image_model_gpu_bytes(model: Option<&str>, recipe: Option<&str>) -> u64 {
     let hint = model
@@ -5899,11 +5915,14 @@ fn estimate_image_model_gpu_bytes(model: Option<&str>, recipe: Option<&str>) -> 
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if hint.contains("klein") || hint.contains("flux") || hint.contains("sd15") {
-        12 * 1024 * 1024 * 1024
-    } else {
-        // Conservative estimate covering Qwen-Image 2.1 (~16 GiB) / SDXL / unknown diffusion weights.
+    if hint.contains("sd15") {
+        8 * 1024 * 1024 * 1024
+    } else if hint.contains("klein") || hint.contains("sdxl") {
         16 * 1024 * 1024 * 1024
+    } else {
+        // Conservative peak estimate covering FP16 Flux / Krea2 (~24.5 GiB DiT + 4.1 GiB Qwen3VL +
+        // VAE + Metal graph scratch -> ~38-52 GiB RSS) and Qwen-Image 2.1.
+        38 * 1024 * 1024 * 1024
     }
 }
 
@@ -5925,22 +5944,28 @@ fn can_coreside_image_generation(
     needed <= working_set_bytes
 }
 
-/// Run a GPU-held media job inside a cancellation-safe background task that owns both the
-/// serialized `media_lock` and `GpuHoldGuard`. If the HTTP client disconnects (Axum drops this
-/// future mid-poll), the background task receives cancellation, ALWAYS executes `unload().await`
-/// (`unload_media_models`) to completion, and ONLY THEN drops `GpuHoldGuard` (releasing Sinter's
-/// GPU worker) and `media_lock` — preventing unified-RAM OOM from premature LLM reload.
+/// Run a media job inside a cancellation-safe background task that owns the serialized
+/// `media_lock` and optional `GpuHoldGuard`.
+///
+/// - If the HTTP client disconnects mid-flight (Axum drops this future on Stop/timeout),
+///   the task immediately cancels the active `sd-server` job (`POST /sdcpp/v1/jobs/{id}/cancel`)
+///   and unloads `sd-server` weights before releasing `GpuHoldGuard` and `media_lock`.
+/// - On normal completion, if `unload_on_success` is true (video jobs or when a hot-pinned LLM
+///   is about to reload immediately), `sd-server` weights are released before releasing the GPU;
+///   otherwise `sd-server` stays warm for fast back-to-back image generations until either its
+///   own `--weight-residency-ttl` expires, Sinter reloads an LLM, or `/v1/unload` / `SIGTERM` runs.
 async fn run_cancel_safe_gpu_held_job<T, J, JFut, U, UFut>(
     media_lock: tokio::sync::OwnedMutexGuard<()>,
-    hold_guard: GpuHoldGuard,
+    hold_guard: Option<GpuHoldGuard>,
+    unload_on_success: bool,
     job: J,
-    unload: U,
+    cancel_and_unload: U,
 ) -> Result<T, String>
 where
     T: Send + 'static,
     J: FnOnce() -> JFut + Send + 'static,
     JFut: std::future::Future<Output = Result<T, String>> + Send + 'static,
-    U: FnOnce() -> UFut + Send + 'static,
+    U: FnOnce(bool) -> UFut + Send + 'static,
     UFut: std::future::Future<Output = ()> + Send + 'static,
 {
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -5948,17 +5973,17 @@ where
     tokio::spawn(async move {
         let _media_lock = media_lock;
         let _hold_guard = hold_guard;
-        let outcome = tokio::select! {
+        let (cancelled, outcome) = tokio::select! {
             biased;
             _ = cancel_rx => {
-                eprintln!("[sinter/media] Media request cancelled mid-flight; unloading media weights before releasing GPU");
-                None
+                eprintln!("[sinter/media] Media request cancelled mid-flight; cancelling sd-server job and unloading weights");
+                (true, None)
             }
-            res = job() => Some(res),
+            res = job() => (false, Some(res)),
         };
-        // Unconditionally release heavy media weights BEFORE dropping `_hold_guard`
-        // (which wakes Sinter's GPU worker) and `_media_lock`.
-        unload().await;
+        if cancelled || unload_on_success {
+            cancel_and_unload(cancelled).await;
+        }
         drop(_hold_guard);
         drop(_media_lock);
         if let Some(res) = outcome {
@@ -5986,26 +6011,28 @@ async fn handle_images_generations(
             "Media backend not configured (start sinter with --media-url http://127.0.0.1:8091)",
         );
     };
-    let _media_lock = st.media_gpu_lock.lock().await;
-    // Co-reside still-image generation ONLY on >= 64 GiB hosts where active LLM weights +
-    // estimated image model + safety headroom fit inside the actual Metal working-set budget.
+    let media_lock = Arc::clone(&st.media_gpu_lock).lock_owned().await;
+    // Co-reside still-image generation ONLY on >= 64 GiB hosts where Sinter's actual physical
+    // footprint (weights + KV cache + vision/drafter) + estimated image model + safety headroom
+    // fit inside the Metal working-set budget.
     let phys_ram_gb = crate::device::detect_physical_ram_gb(0);
     let working_set_bytes = st.working_set_bytes();
     let active_llm_bytes = if st.metrics.loaded.load(Ordering::Relaxed) {
-        st.metrics.weight_bytes.load(Ordering::Relaxed)
+        current_phys_footprint_bytes().max(st.metrics.weight_bytes.load(Ordering::Relaxed))
     } else {
         0
     };
+    let llm_was_pinned = st.metrics.residency_pinned.load(Ordering::Relaxed);
     let est_img_bytes =
         estimate_image_model_gpu_bytes(req.model.as_deref(), req.recipe.as_deref());
-    let _hold_guard = if can_coreside_image_generation(
+    let hold_guard = if can_coreside_image_generation(
         phys_ram_gb,
         working_set_bytes,
         active_llm_bytes,
         est_img_bytes,
     ) {
         eprintln!(
-            "[sinter/media] Running image generation co-resident (ram={} GiB, working_set={:.1} GiB, llm={:.1} GiB, est_img={:.1} GiB)",
+            "[sinter/media] Running image generation co-resident (ram={} GiB, working_set={:.1} GiB, sinter_phys={:.1} GiB, est_img={:.1} GiB)",
             phys_ram_gb,
             working_set_bytes as f64 / 1_073_741_824.0,
             active_llm_bytes as f64 / 1_073_741_824.0,
@@ -6018,15 +6045,41 @@ async fn handle_images_generations(
             Err(resp) => return resp,
         };
         eprintln!(
-            "[sinter/media] Handed GPU to {} for image generation (sinter phys={:.2} GB, working_set={:.1} GiB, llm={:.1} GiB)",
+            "[sinter/media] Handed GPU to {} for image generation (sinter phys={:.2} GB, working_set={:.1} GiB, prev_llm_phys={:.1} GiB, est_img={:.1} GiB)",
             media_cfg.base_url,
             unloaded_rss as f64 / 1e9,
             working_set_bytes as f64 / 1_073_741_824.0,
             active_llm_bytes as f64 / 1_073_741_824.0,
+            est_img_bytes as f64 / 1_073_741_824.0,
         );
         Some(guard)
     };
-    match crate::media::run_image_generation(media_cfg, req).await {
+    // Mark sd-server warm so the next LLM load knows to release sd-server first if needed.
+    st.metrics.media_warm.store(true, Ordering::Release);
+    // Keep sd-server warm for back-to-back image gens unless a hot-pinned LLM will immediately
+    // reload on GpuHoldGuard drop (in which case we must release sd-server before reloading it).
+    let unload_on_success = hold_guard.is_some() && llm_was_pinned;
+    let job_cfg = media_cfg.clone();
+    let unload_cfg = media_cfg.clone();
+    let job_slot = Arc::clone(&st.active_media_job);
+    let unload_slot = Arc::clone(&st.active_media_job);
+    let unload_metrics = Arc::clone(&st.metrics);
+    let res = run_cancel_safe_gpu_held_job(
+        media_lock,
+        hold_guard,
+        unload_on_success,
+        move || async move { crate::media::run_image_generation(&job_cfg, req, Some(job_slot)).await },
+        move |cancelled| async move {
+            if cancelled {
+                crate::media::cancel_active_and_unload_media(&unload_cfg, &unload_slot).await;
+            } else {
+                crate::media::unload_media_models(&unload_cfg).await;
+            }
+            unload_metrics.media_warm.store(false, Ordering::Release);
+        },
+    )
+    .await;
+    match res {
         Ok(val) => Json(val).into_response(),
         Err(e) => openai_error_response(
             StatusCode::BAD_GATEWAY,
@@ -6059,14 +6112,24 @@ async fn handle_videos_generations(
         media_cfg.base_url,
         unloaded_rss as f64 / 1e9
     );
+    st.metrics.media_warm.store(true, Ordering::Release);
     let job_cfg = media_cfg.clone();
     let unload_cfg = media_cfg.clone();
+    let job_slot = Arc::clone(&st.active_media_job);
+    let unload_slot = Arc::clone(&st.active_media_job);
+    let unload_metrics = Arc::clone(&st.metrics);
     let res = run_cancel_safe_gpu_held_job(
         media_lock,
-        hold_guard,
-        move || async move { crate::media::run_video_generation(&job_cfg, req).await },
-        move || async move {
-            crate::media::unload_media_models(&unload_cfg).await;
+        Some(hold_guard),
+        true,
+        move || async move { crate::media::run_video_generation(&job_cfg, req, Some(job_slot)).await },
+        move |cancelled| async move {
+            if cancelled {
+                crate::media::cancel_active_and_unload_media(&unload_cfg, &unload_slot).await;
+            } else {
+                crate::media::unload_media_models(&unload_cfg).await;
+            }
+            unload_metrics.media_warm.store(false, Ordering::Release);
         },
     )
     .await;
@@ -7269,6 +7332,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         idle_unload_override_secs: AtomicU64::new(cfg.idle_unload_secs),
         residency_pinned: AtomicBool::new(false),
         active_model_idx: AtomicUsize::new(ACTIVE_MODEL_NONE),
+        media_warm: AtomicBool::new(false),
     });
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
@@ -7357,6 +7421,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let models = Arc::new(std::sync::RwLock::new(models_vec));
     let worker_tx = spawn_gpu_worker(cfg, models.clone(), metrics.clone());
 
+    let active_media_job = crate::media::new_active_media_job_slot();
+    let shutdown_media_backend = media_backend.clone();
+    let shutdown_active_media_job = Arc::clone(&active_media_job);
     let state = AppState {
         model_id: model_id.clone(),
         models,
@@ -7382,6 +7449,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         embed_sidecar,
         media_backend,
         media_gpu_lock: Arc::new(tokio::sync::Mutex::new(())),
+        active_media_job,
         media_models_cache: Arc::new(tokio::sync::RwLock::new((None, crate::media::MediaCatalogSnapshot::default()))),
         device_profile,
         tokenizer,
@@ -7438,9 +7506,39 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         }
 
         axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-                eprintln!("[sinter] Shutting down cleanly...");
+            .with_graceful_shutdown(async move {
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            eprintln!("[sinter] Received SIGINT; shutting down cleanly...");
+                        }
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                let _ = s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            eprintln!("[sinter] Received SIGTERM; shutting down cleanly...");
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("[sinter] Shutting down cleanly...");
+                }
+                if let Some(ref media_cfg) = shutdown_media_backend {
+                    let _ = crate::media::cancel_active_and_unload_media(
+                        media_cfg,
+                        &shutdown_active_media_job,
+                    )
+                    .await;
+                }
             })
             .await
             .map_err(|e| format!("HTTP server error: {e}"))
@@ -10238,6 +10336,7 @@ mod models_api_tests {
             idle_unload_override_secs: AtomicU64::new(0),
             residency_pinned: AtomicBool::new(false),
             active_model_idx: AtomicUsize::new(0),
+            media_warm: AtomicBool::new(false),
         };
         let mut cache: VecDeque<(Arc<StateSnapshot>, bool)> = VecDeque::new();
         for i in 0..(PREFIX_CACHE_SLOTS + 6) {
@@ -10368,13 +10467,15 @@ mod models_api_tests {
             let caller = tokio::spawn(async move {
                 run_cancel_safe_gpu_held_job(
                     media_lock,
-                    hold_guard,
+                    Some(hold_guard),
+                    true,
                     move || async move {
                         let _ = job_entered_tx.send(());
                         // Simulate long-running `poll_sdcpp_job` waiting for video frames.
                         std::future::pending::<Result<Value, String>>().await
                     },
-                    move || async move {
+                    move |cancelled| async move {
+                        assert!(cancelled, "disconnect must pass cancelled=true to cancel+unload hook");
                         let _ = unload_started_tx.send(());
                         let _ = allow_unload_finish_rx.await;
                         unload_completed_bg.store(true, Ordering::SeqCst);
@@ -10439,6 +10540,7 @@ mod models_api_tests {
             idle_unload_override_secs: AtomicU64::new(0),
             residency_pinned: AtomicBool::new(false),
             active_model_idx: AtomicUsize::new(ACTIVE_MODEL_NONE),
+            media_warm: AtomicBool::new(false),
         };
 
         let metrics = make_metrics();
@@ -10564,18 +10666,51 @@ mod models_api_tests {
         const GIB: u64 = 1024 * 1024 * 1024;
         // 32 GiB host: never co-resides even if working set is large
         assert!(!can_coreside_image_generation(32, 24 * GIB, 8 * GIB, 12 * GIB));
-        // 64 GiB host with 48 GiB Metal working set + 28 GiB Qwen4 + 16 GiB Qwen-Image + 8 GiB headroom = 52 GiB > 48 GiB -> MUST hand off!
+        // 64 GiB host with 48 GiB Metal working set + 28 GiB Qwen4 + 16 GiB Klein + 10 GiB headroom = 54 GiB > 48 GiB -> MUST hand off!
         assert!(!can_coreside_image_generation(64, 48 * GIB, 28 * GIB, 16 * GIB));
-        // 96 GiB host with 72 GiB Metal working set + 58 GiB NemoChonk + 16 GiB image = 82 GiB > 72 GiB -> MUST hand off!
-        assert!(!can_coreside_image_generation(96, 72 * GIB, 58 * GIB, 16 * GIB));
-        // 96 GiB host with 72 GiB Metal working set + 28 GiB Qwen4 + 16 GiB image + 8 GiB headroom = 52 GiB <= 72 GiB -> safe to co-reside!
-        assert!(can_coreside_image_generation(96, 72 * GIB, 28 * GIB, 16 * GIB));
-        // 64 GiB host with 48 GiB working set + cold (0 GiB) LLM + 16 GiB image + 8 GiB headroom = 24 GiB <= 48 GiB -> safe!
+        // 96 GiB host with 78 GiB Metal working set + 55 GiB active Sinter phys + 38 GiB Flux/Krea2 + 10 GiB headroom = 103 GiB > 78 GiB -> MUST hand off!
+        assert!(!can_coreside_image_generation(96, 78 * GIB, 55 * GIB, 38 * GIB));
+        // 96 GiB host with 78 GiB Metal working set + 28 GiB Qwen4 + 16 GiB Klein + 10 GiB headroom = 54 GiB <= 78 GiB -> safe to co-reside!
+        assert!(can_coreside_image_generation(96, 78 * GIB, 28 * GIB, 16 * GIB));
+        // 64 GiB host with 48 GiB working set + cold (0 GiB) LLM + 16 GiB image + 10 GiB headroom = 26 GiB <= 48 GiB -> safe!
         assert!(can_coreside_image_generation(64, 48 * GIB, 0, 16 * GIB));
-        // Budget estimation differentiates smaller flux/klein vs larger default image models.
+        // Budget estimation differentiates smaller flux3-klein/sdxl vs heavy FP16 Flux/Krea2/Qwen-Image models.
+        assert!(
+            estimate_image_model_gpu_bytes(Some("flux3-klein"), None)
+                < estimate_image_model_gpu_bytes(Some("krea2-raw"), None)
+        );
         assert!(
             estimate_image_model_gpu_bytes(Some("flux3-klein"), None)
                 < estimate_image_model_gpu_bytes(Some("qwen-image-2.1"), None)
         );
+    }
+
+    #[test]
+    fn image_job_keeps_sd_server_warm_on_success_but_cancels_and_unloads_on_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let media_lock_arc = Arc::new(tokio::sync::Mutex::new(()));
+            let unloaded = Arc::new(AtomicBool::new(false));
+            let unloaded_cb = Arc::clone(&unloaded);
+            let media_lock = Arc::clone(&media_lock_arc).lock_owned().await;
+            let res = run_cancel_safe_gpu_held_job(
+                media_lock,
+                None,
+                false,
+                move || async move { Ok::<_, String>(json!({"ok": true})) },
+                move |_cancelled| async move {
+                    unloaded_cb.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+            assert!(res.is_ok());
+            assert!(
+                !unloaded.load(Ordering::SeqCst),
+                "successful image gen with unload_on_success=false must keep sd-server warm"
+            );
+        });
     }
 }

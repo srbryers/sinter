@@ -919,6 +919,28 @@
         "inductive": "unbounded_sinter_confidential_enclave_proof",
         "negative": "bug_kv_slot_reused_without_vram_zeroize"
       }
+    },
+    {
+      "id": "sinter_repo_grounding_safety",
+      "kind": "formal",
+      "predicate": "Sinter Live Repo-Path & Symbol Constrained Decoding (RepoGroundingConstraints) prevents grounded inspection/edit tools from emitting hallucinated repo file paths or symbols token-by-token on Metal 4 and CUDA Confidential Enclaves while leaving file creation (write_file) unconstrained.",
+      "inputs": [
+        "specs/sinter_repo_grounding.spock",
+        "src/schema_guard.rs",
+        "src/server.rs",
+        "src/cuda_server.rs"
+      ],
+      "model": {
+        "file": "specs/sinter_repo_grounding.spock",
+        "invariant": "State::safe_repo_grounding",
+        "bounded": "sinter_repo_grounding_safety",
+        "inductive": "unbounded_sinter_repo_grounding_proof",
+        "negative": "bug_hallucinated_path_allowed"
+      },
+      "witness": {
+        "file": "src/schema_guard.rs",
+        "symbol": "spock_witness_repo_grounding_constraints"
+      }
     }
   ],
   "sha256": {
@@ -939,6 +961,7 @@
     "site/src/workers/pipeline-render.worker.ts": "dc79fe36dd4d126f328229d803949035d16066050b0096b4f8e757c0b12abcce",
     "specs/sinter_abliterate_recipes_and_bench.spock": "45db09e50fd08aaf37525b6a8b50ab5a78330ef2d42333574af75861544615ac",
     "specs/sinter_architecture_integrity.spock": "f4be82ae8ea6c9ed249ea3f4d56207cd3b4d1632aa51c01696f58fd8ef3dcb1c",
+    "specs/sinter_confidential_enclave.spock": "771838ea4822c368af6cb5215cb076eb5c91938ea170e5f8c96a7ec789c83664",
     "specs/sinter_cuda_kernels_and_dflash2.spock": "eb58010f22ffe55c5c81c04831293c89d72223f2c77f72c078c5d83e982e23a2",
     "specs/sinter_kv_slot_gate.law": "500af25d08ea6300a12da3dda079fd48afb5475fef8ae2f93141a33509ba7d2a",
     "specs/sinter_model_effort_capabilities.spock": "7728bc10dfab9f5437ac874f3dfd5009a83f1f68de811647cc8b9eb7f3c7d29d",
@@ -949,6 +972,7 @@
     "specs/sinter_output_contract.spock": "98f326431c577c7c2d8d1d91e5e784e27a4bb57e819b7cd9ed62776640d5318c",
     "specs/sinter_prefix_cache_lifecycle.spock": "659edc7b667fa3bba6387b042a48ddeade07233900e1b1ceea798c89b926cfcf",
     "specs/sinter_ranked_compaction.spock": "c12932486d622fbc60bd560c14b7590ebc8f7206c70c86f84310f25b55bfb610",
+    "specs/sinter_repo_grounding.spock": "63a819a35a2b934823fdec28a45a3c0d6a980966512824d0670ffb4244669ad6",
     "specs/sinter_sampler_and_tekken.spock": "9b7e90ab1a00245ba813a090610f2a2bbd868762e91534f254bf79528ca1fc1d",
     "specs/sinter_schema_and_tool_guards.spock": "b8b199342778e11851e8d6d97da47bff9a0610621ed16f559b94111252df3a8f",
     "specs/sinter_server_batch_and_slots.spock": "29a264afb9d57c33604e11691acc1601877d7b4d74462fa0bb6d4178b74b9984",
@@ -965,11 +989,12 @@
     "src/cuda_dense.rs": "a866adc56664933a3d8cc591f3bf1edc088402c2cd1f0a5f30c06f98bcc81f1f",
     "src/cuda_dflash2.rs": "eb4c28cc94d99dfd6b71795d033c02ace32676b51032c50ce1beca162bc4433c",
     "src/cuda_qwen4.rs": "32f2a6f57744e1bb2ad5c3c231756ccf196ade15ec865d76f36266a773028813",
-    "src/cuda_server.rs": "9ddca1da75250a3039e9d032639223e9bee1de64123c9acba727322eadbd0703",
+    "src/cuda_server.rs": "aeb8f01f4f1ec8c2d00328ac3b0d0a0f02a716628c790c11a16cc3acefc2b960",
     "src/dense.rs": "dcd0915b946b480d0c42e7a3789c23ffcce230a701c87a937c2f697ba16157a9",
     "src/device.rs": "10c0104cc4b2d525a32c15e36ad1d34505d8c649cc30876df4ae002800e9828a",
     "src/dflash2.rs": "b9b1342ece4007f3fe31cdc35e64c2aa5c3148862389c2a8d39b48214f32e8ec",
     "src/download.rs": "31dbb46982984ded319158dff49abf11699177a7b321fc3db649bb60f89c5e32",
+    "src/e2ee.rs": "f47789fe3a192abad437c35745f5eeb2ebdd2388369aba501f8d0f82c4ea5c60",
     "src/gguf.rs": "1d3b342488f45f6c8a2f2a29bc1432d7ea681a7e671e36bfa3c66ac95c60d8e1",
     "src/lora.rs": "69a7514f452a1fce98b78d5f1d011a3fc9dba0f3e00cbee7d4d1e8dc598788b6",
     "src/main.rs": "ff9317804ae06503e9a6a32c235f719f6ee3b873439b8471cf40815185a90084",
@@ -986,14 +1011,12 @@
     "src/qwen4_mtp.rs": "7988f52a96e5c8fb2e8a9cf549f1ac06b2f64206e5fdbf546bee9fc8dc5bd4db",
     "src/recipes.rs": "a40475dff8894ed1c0b5409e06cca4e45c43d43d71acbe2ad92ce02265214def",
     "src/sampler.rs": "07f72d9de59e1b46a08c5ec784d0ce4d3d131837b2729d6178000284e67f151e",
-    "src/schema_guard.rs": "585721706cf670091f28105d3ea67ff68f52c7b7480a06dbf9106cc57f36a91e",
-    "src/server.rs": "554fd28dabfead1bd9997b9a4125dbc8b791b54e4806c2cfdbd7b86c8785d312",
+    "src/schema_guard.rs": "6c4686566384ed24127aabb929b175073da6c45adc68b9942fa40e05175d3dfd",
+    "src/server.rs": "48d852b8bc4807090f5b8290a36d9e3f864562ef077c19947d4db1c7bda030f7",
     "src/speculate.rs": "917f4322ff7f5bd5138eb47758a08b92a276ec7935ad03acf5d9b63e75fa99f5",
     "src/tekken.rs": "18b6e60e9a3537e4e486f2e246fb492fc92bffb2172082368d9bfb0cecba2d5e",
     "src/tokenizer.rs": "b837f0be18d1997b0e1158fd5cd8eed93e0af04cc2dd561615d67765f62fada7",
     "src/vision.rs": "8621a3ae7bb7c363036d3c08ae0e1268675b9eb6af3673e191e8c7b53e92c536",
-    "src/weights.rs": "8d7d10c12580df5c778efc6c49eb30eb626511a9175a04232f721d03dbd56244",
-    "src/e2ee.rs": "f47789fe3a192abad437c35745f5eeb2ebdd2388369aba501f8d0f82c4ea5c60",
-    "specs/sinter_confidential_enclave.spock": "771838ea4822c368af6cb5215cb076eb5c91938ea170e5f8c96a7ec789c83664"
+    "src/weights.rs": "8d7d10c12580df5c778efc6c49eb30eb626511a9175a04232f721d03dbd56244"
   }
 }

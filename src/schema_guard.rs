@@ -782,14 +782,206 @@ enum ActiveCallKind {
 }
 
 /// Grammar-constrained tool-call guard for Qwen XML (`<tool_call><function=...>` and bare
+/// Live repo-path & symbol grounding constraints compiled once per request.
+/// When supplied on `/v1/chat/completions` (or `/v1/e2ee/chat/completions`), `ToolCallGuard`
+/// constrains `path` and `symbol` tool-call arguments token-by-token in `O(log N)` time so the
+/// model cannot hallucinate nonexistent file paths or symbol names at decode time.
+/// `write_file` / `create_file` are always exempt so creating new files remains unconstrained.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct RepoGroundingConstraints {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default)]
+    pub path_tools: Vec<String>,
+    #[serde(default)]
+    pub symbol_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledRepoGrounding {
+    paths: Vec<String>,
+    symbols: Vec<String>,
+    path_tools: BTreeSet<String>,
+    symbol_tools: BTreeSet<String>,
+}
+
+fn normalize_grounded_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "." || trimmed == "./" {
+        return ".".to_string();
+    }
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    stripped.trim_end_matches('/').to_string()
+}
+
+fn is_file_creation_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let short = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(short, "write_file" | "writefile" | "create_file" | "write")
+}
+
+impl CompiledRepoGrounding {
+    pub fn from_constraints(c: RepoGroundingConstraints) -> Option<Self> {
+        let mut path_set: BTreeSet<String> = BTreeSet::new();
+        for raw in c.paths {
+            let norm = normalize_grounded_path(&raw);
+            if norm.is_empty() {
+                continue;
+            }
+            path_set.insert(norm.clone());
+            // Include every ancestor directory prefix + "." so directory targets
+            // (e.g. `search_files(path="src")` or `code_symbols(path=".")`) stay valid.
+            let mut cur = norm.as_str();
+            while let Some(slash) = cur.rfind('/') {
+                let parent = &cur[..slash];
+                if !parent.is_empty() {
+                    path_set.insert(parent.to_string());
+                }
+                cur = parent;
+            }
+        }
+        if !path_set.is_empty() {
+            path_set.insert(".".to_string());
+        }
+
+        let mut sym_set: BTreeSet<String> = BTreeSet::new();
+        for raw in c.symbols {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            sym_set.insert(trimmed.to_string());
+            if let Some((_, leaf)) = trimmed.rsplit_once('.') {
+                if !leaf.is_empty() {
+                    sym_set.insert(leaf.to_string());
+                }
+            }
+        }
+
+        if path_set.is_empty() && sym_set.is_empty() {
+            return None;
+        }
+
+        let mut path_tools: BTreeSet<String> = if c.path_tools.is_empty() {
+            ["read_file", "edit_file", "code_symbols", "search_files"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            c.path_tools
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        // Never block brand-new file creation tools.
+        path_tools.retain(|t| !is_file_creation_tool(t));
+
+        let symbol_tools: BTreeSet<String> = if c.symbol_tools.is_empty() {
+            ["code_symbols"].into_iter().map(str::to_string).collect()
+        } else {
+            c.symbol_tools
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+
+        Some(Self {
+            paths: path_set.into_iter().collect(),
+            symbols: sym_set.into_iter().collect(),
+            path_tools,
+            symbol_tools,
+        })
+    }
+
+    pub fn constrains_param(&self, fn_name: &str, pname: &str) -> bool {
+        if is_file_creation_tool(fn_name) {
+            return false;
+        }
+        if pname == "path" && !self.paths.is_empty() && self.path_tools.contains(fn_name) {
+            return true;
+        }
+        if pname == "symbol" && !self.symbols.is_empty() && self.symbol_tools.contains(fn_name) {
+            return true;
+        }
+        false
+    }
+
+    fn has_prefix(sorted: &[String], prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return true;
+        }
+        let idx = sorted.partition_point(|s| s.as_str() < prefix);
+        sorted.get(idx).is_some_and(|s| s.starts_with(prefix))
+    }
+
+    fn has_exact(sorted: &[String], exact: &str) -> bool {
+        sorted.binary_search_by(|s| s.as_str().cmp(exact)).is_ok()
+    }
+
+    pub fn allows_param_prefix(&self, fn_name: &str, pname: &str, raw_prefix: &str) -> bool {
+        if !self.constrains_param(fn_name, pname) {
+            return true;
+        }
+        let trimmed = raw_prefix.trim_start();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let (val_part, tag_part) = match trimmed.find('<') {
+            Some(lt) => (&trimmed[..lt], Some(&trimmed[lt..])),
+            None => (trimmed, None),
+        };
+        if let Some(tag) = tag_part {
+            if !"</parameter>".starts_with(tag) {
+                return false;
+            }
+        }
+        let has_trailing_ws = val_part.len() != val_part.trim_end().len();
+        let v = val_part.trim_end();
+        let must_be_complete = tag_part.is_some() || has_trailing_ws;
+        if must_be_complete {
+            return self.allows_param_exact(fn_name, pname, v);
+        }
+        if pname == "path" {
+            let norm = if v == "." || v == "./" {
+                ".".to_string()
+            } else {
+                v.strip_prefix("./").unwrap_or(v).to_string()
+            };
+            if norm.is_empty() {
+                return true;
+            }
+            Self::has_prefix(&self.paths, &norm)
+        } else {
+            Self::has_prefix(&self.symbols, v)
+        }
+    }
+
+    pub fn allows_param_exact(&self, fn_name: &str, pname: &str, raw_val: &str) -> bool {
+        if !self.constrains_param(fn_name, pname) {
+            return true;
+        }
+        if pname == "path" {
+            let norm = normalize_grounded_path(raw_val);
+            Self::has_exact(&self.paths, &norm)
+        } else {
+            Self::has_exact(&self.symbols, raw_val.trim())
+        }
+    }
+}
+
 /// `<function=...>`) as well as JSON-format `<tool_call>{"name": ..., "arguments": ...}</tool_call>`.
 /// Stays completely passive during prose and `<think>`, activating only once a tool call opens
 /// to enforce declared tool names, unique declared parameter names, enum/scalar types, required
-/// parameters before `</function>`, and clean tag closure.
+/// parameters before `</function>`, live repo-path/symbol grounding, and clean tag closure.
 #[derive(Debug, Clone)]
 pub struct ToolCallGuard {
     tools: Arc<BTreeMap<String, ToolSpec>>,
     denied_targets: Arc<Vec<String>>,
+    repo_grounding: Option<Arc<CompiledRepoGrounding>>,
     active_buf: String,
     active_kind: Option<ActiveCallKind>,
     /// True when `active_buf` is currently inside an unclosed free-form string/any
@@ -923,6 +1115,7 @@ impl ToolCallGuard {
             Some(Self {
                 tools: Arc::new(tools),
                 denied_targets: Arc::new(Vec::new()),
+                repo_grounding: None,
                 active_buf: String::new(),
                 active_kind: None,
                 in_free_string_param: false,
@@ -939,6 +1132,16 @@ impl ToolCallGuard {
             .filter(|t| t.len() >= 2)
             .collect();
         self.denied_targets = Arc::new(cleaned);
+        self.refresh_free_string_state();
+        self
+    }
+
+    /// Attach live repository file paths and symbol names so grounded tools (`read_file`,
+    /// `edit_file`, `code_symbols`, `search_files`) cannot emit hallucinated paths or symbols.
+    pub fn with_repo_grounding(mut self, grounding: Option<RepoGroundingConstraints>) -> Self {
+        self.repo_grounding = grounding
+            .and_then(CompiledRepoGrounding::from_constraints)
+            .map(Arc::new);
         self.refresh_free_string_state();
         self
     }
@@ -988,7 +1191,11 @@ impl ToolCallGuard {
             _ => false,
         };
         let needs_denied_check = !self.denied_targets.is_empty() && is_mutating_tool_name(fn_name);
-        self.in_free_string_param = is_free && !needs_denied_check;
+        let needs_grounding_check = self
+            .repo_grounding
+            .as_ref()
+            .is_some_and(|g| g.constrains_param(fn_name, pname));
+        self.in_free_string_param = is_free && !needs_denied_check && !needs_grounding_check;
     }
 
     /// True if the last <= 12 bytes of `active_buf` contain an unclosed `<` that could
@@ -1098,6 +1305,22 @@ impl ToolCallGuard {
                 && find_denied_target_match(body, &self.denied_targets).is_some()
             {
                 return false;
+            }
+            if let Some(ref grounding) = self.repo_grounding {
+                for pname in ["path", "symbol"] {
+                    if grounding.constrains_param(fn_name, pname) {
+                        if let Some((val, closed)) = extract_json_arg_string_value(body, pname) {
+                            let ok = if closed {
+                                grounding.allows_param_exact(fn_name, pname, &val)
+                            } else {
+                                grounding.allows_param_prefix(fn_name, pname, &val)
+                            };
+                            if !ok {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
         }
         let args_schema = parsed_name
@@ -1224,6 +1447,11 @@ impl ToolCallGuard {
                 {
                     return false;
                 }
+                if let Some(ref grounding) = self.repo_grounding {
+                    if !grounding.allows_param_exact(fn_name, pname, raw_val) {
+                        return false;
+                    }
+                }
                 if let Some(p_schema) = spec.params.get(pname) {
                     match p_schema {
                         SchemaNode::Integer => {
@@ -1261,6 +1489,11 @@ impl ToolCallGuard {
                 if enforce_denied && find_denied_target_match(val_rest, &self.denied_targets).is_some()
                 {
                     return false;
+                }
+                if let Some(ref grounding) = self.repo_grounding {
+                    if !grounding.allows_param_prefix(fn_name, pname, val_rest) {
+                        return false;
+                    }
                 }
                 if let Some(pidx) = val_rest.rfind("</parameter") {
                     let tail = &val_rest[pidx..];
@@ -1391,15 +1624,29 @@ impl ToolCallGuard {
 
 /// Extract a completed `"name": "<tool>"` value from a partial JSON tool-call prefix.
 fn extract_json_tool_name(body: &str) -> Option<String> {
-    let key_idx = body.find("\"name\"")?;
-    let after_key = body[key_idx + "\"name\"".len()..].trim_start();
+    let (val, closed) = extract_json_string_field(body, "name")?;
+    if closed { Some(val) } else { None }
+}
+
+/// Extract a partial or completed string field `"<key>": "<value>` inside `"arguments"` of a
+/// JSON tool call. Returns `(unescaped_value, is_closing_quote_seen)`.
+fn extract_json_arg_string_value(body: &str, key: &str) -> Option<(String, bool)> {
+    let args_idx = body.find("\"arguments\"")?;
+    let after_args = &body[args_idx + "\"arguments\"".len()..];
+    extract_json_string_field(after_args, key)
+}
+
+fn extract_json_string_field(haystack: &str, key: &str) -> Option<(String, bool)> {
+    let needle = format!("\"{key}\"");
+    let key_idx = haystack.find(&needle)?;
+    let after_key = haystack[key_idx + needle.len()..].trim_start();
     let after_colon = after_key.strip_prefix(':')?.trim_start();
     let after_quote = after_colon.strip_prefix('"')?;
-    let mut name = String::new();
+    let mut out = String::new();
     let mut esc = false;
     for ch in after_quote.chars() {
         if esc {
-            name.push(ch);
+            out.push(ch);
             esc = false;
             continue;
         }
@@ -1408,11 +1655,11 @@ fn extract_json_tool_name(body: &str) -> Option<String> {
             continue;
         }
         if ch == '"' {
-            return Some(name);
+            return Some((out, true));
         }
-        name.push(ch);
+        out.push(ch);
     }
-    None
+    Some((out, false))
 }
 
 /// Streaming prefix check for typed XML tool-call parameter values (`boolean`, `integer`, `number`,
@@ -1912,6 +2159,104 @@ mod tests {
         assert!(tg.can_accept_inside(rest));
         tg.feed(rest);
         assert!(!tg.can_accept_inside("garbage"));
+        assert!(tg.can_accept_inside("\n</tool_call>"));
+        tg.feed("\n</tool_call>");
+        assert!(!tg.is_inside_tool_call());
+    }
+
+    #[test]
+    fn spock_witness_repo_grounding_constraints() {
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "path": {"type": "string"} },
+                        "required": ["path"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "code_symbols",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["context", "outline", "definition", "callers"]},
+                            "symbol": {"type": "string"},
+                            "path": {"type": "string"}
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"}
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }),
+        ];
+
+        let grounding = RepoGroundingConstraints {
+            paths: vec![
+                "cloudflare/mahi-cloud/src/private-host.ts".to_string(),
+                "scripts/code-symbol-graph.mjs".to_string(),
+            ],
+            symbols: vec![
+                "MahiSpaceDO.buildTurnSystemPrompt".to_string(),
+                "resolvePrivateSubagentStrategy".to_string(),
+            ],
+            path_tools: Vec::new(),
+            symbol_tools: Vec::new(),
+        };
+
+        // 1. XML tool call: read_file rejects hallucinated paths token-by-token, accepts real paths
+        let mut tg = ToolCallGuard::from_tools(&tools)
+            .expect("tools parsed")
+            .with_repo_grounding(Some(grounding.clone()));
+        tg.feed("<tool_call>\n<function=read_file>\n<parameter=path>\n");
+        assert!(tg.can_accept_inside("cloudflare/mahi-cloud/"));
+        assert!(!tg.can_accept_inside("cloudflare/fake-dir/"));
+        tg.feed("cloudflare/mahi-cloud/src/");
+        assert!(!tg.can_accept_inside("hallucinated.ts"));
+        assert!(tg.can_accept_inside("private-host.ts"));
+        tg.feed("private-host.ts");
+        assert!(tg.can_accept_inside("\n</parameter>\n</function>\n</tool_call>"));
+        tg.feed("\n</parameter>\n</function>\n</tool_call>");
+        assert!(!tg.is_inside_tool_call());
+
+        // 2. XML tool call: code_symbols accepts parent dir + both qualified and leaf symbols, rejects invented symbols
+        tg.feed("<tool_call>\n<function=code_symbols>\n<parameter=path>\n");
+        assert!(tg.can_accept_inside("cloudflare/mahi-cloud\n</parameter>"));
+        tg.feed("cloudflare/mahi-cloud\n</parameter>\n<parameter=symbol>\n");
+        assert!(!tg.can_accept_inside("inventedSymbolName"));
+        assert!(tg.can_accept_inside("buildTurnSystemPrompt\n</parameter>"));
+        tg.feed("buildTurnSystemPrompt\n</parameter>\n</function>\n</tool_call>");
+        assert!(!tg.is_inside_tool_call());
+
+        // 3. write_file MUST remain unconstrained so creating brand-new files always works
+        tg.feed("<tool_call>\n<function=write_file>\n<parameter=path>\n");
+        assert!(tg.can_accept_inside("src/brand_new_module.rs\n</parameter>"));
+        tg.feed("src/brand_new_module.rs\n</parameter>\n<parameter=content>\nfn main() {}\n</parameter>\n</function>\n</tool_call>");
+        assert!(!tg.is_inside_tool_call());
+
+        // 4. JSON tool call: rejects hallucinated path/symbol and accepts grounded ones
+        tg.feed("<tool_call>\n{\"name\":\"code_symbols\",\"arguments\":{");
+        assert!(!tg.can_accept_inside("\"path\":\"nope/missing.ts\""));
+        assert!(tg.can_accept_inside("\"path\":\"scripts/code-symbol-graph.mjs\",\"symbol\":\"resolvePrivate"));
+        assert!(!tg.can_accept_inside("\"path\":\"scripts/code-symbol-graph.mjs\",\"symbol\":\"resolveFake"));
+        tg.feed("\"path\":\"scripts/code-symbol-graph.mjs\",\"symbol\":\"resolvePrivateSubagentStrategy\"}}");
         assert!(tg.can_accept_inside("\n</tool_call>"));
         tg.feed("\n</tool_call>");
         assert!(!tg.is_inside_tool_call());

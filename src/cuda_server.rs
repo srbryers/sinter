@@ -55,7 +55,7 @@ use crate::output_contract::{
     ResponsesSseTranslator, SinterJson, StreamOptions, ToolCallStreamParser,
 };
 use crate::sampler::{Sampler, SamplingParams};
-use crate::schema_guard::ToolCallGuard;
+use crate::schema_guard::{RepoGroundingConstraints, ToolCallGuard};
 use crate::speculate::{CudaDflashController, RequestDrafter, SessionNgramBank};
 use crate::tokenizer::{
     ChatFormat, ChatMessage, ChatTemplateOptions, QwenTokenizer, StreamTextSplitter,
@@ -168,6 +168,7 @@ struct CudaGenJob {
     has_tools: bool,
     tools: Option<Vec<Value>>,
     denied_targets: Vec<String>,
+    repo_grounding: Option<RepoGroundingConstraints>,
     sampling: SamplingParams,
     event_tx: mpsc::UnboundedSender<CudaStreamEvent>,
 }
@@ -356,7 +357,10 @@ fn begin_cuda_job_into_slot(
         .tools
         .as_deref()
         .and_then(ToolCallGuard::from_tools)
-        .map(|g| g.with_denied_targets(job.denied_targets.clone()));
+        .map(|g| {
+            g.with_denied_targets(job.denied_targets.clone())
+                .with_repo_grounding(job.repo_grounding.clone())
+        });
     let (cached_len, df_restored_ok) =
         match restore_best_slot(eng, dflash, slot_id, prefix_cache, &job.prompt_tokens) {
             Ok(v) => v,
@@ -1486,6 +1490,8 @@ struct ChatCompletionReq {
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    repo_grounding: Option<RepoGroundingConstraints>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1540,6 +1546,8 @@ struct OpenAiResponsesReq {
     reasoning: Option<Value>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    repo_grounding: Option<RepoGroundingConstraints>,
 }
 
 fn unix_secs() -> u64 {
@@ -1999,6 +2007,7 @@ fn submit_cuda_job(
     enable_thinking: bool,
     tools: Option<Vec<Value>>,
     denied_targets: Vec<String>,
+    repo_grounding: Option<RepoGroundingConstraints>,
     sampling: SamplingParams,
 ) -> Result<mpsc::UnboundedReceiver<CudaStreamEvent>, String> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -2011,6 +2020,7 @@ fn submit_cuda_job(
             has_tools,
             tools,
             denied_targets,
+            repo_grounding,
             sampling,
             event_tx,
         }))
@@ -2238,6 +2248,7 @@ async fn handle_chat_completions(
         enable_thinking,
         tools_vec.clone(),
         denied_targets,
+        req.repo_grounding.clone(),
         SamplingParams {
             temperature: temp,
             top_p,
@@ -2577,6 +2588,7 @@ async fn handle_anthropic_messages(
         enable_thinking,
         openai_tools,
         denied_targets,
+        None,
         SamplingParams {
             temperature: temp,
             top_p,
@@ -2898,6 +2910,7 @@ async fn handle_openai_responses(
         enable_thinking,
         openai_tools,
         denied_targets,
+        None,
         SamplingParams {
             temperature: temp,
             top_p,

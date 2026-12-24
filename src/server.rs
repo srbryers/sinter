@@ -4971,6 +4971,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     response_format: Option<Value>,
     #[serde(default)]
+    repo_grounding: Option<crate::schema_guard::RepoGroundingConstraints>,
+    #[serde(default)]
     continue_final_message: Option<bool>,
 }
 
@@ -6892,7 +6894,10 @@ async fn handle_chat_completions(
         .tools
         .as_deref()
         .and_then(ToolCallGuard::from_tools)
-        .map(|g| g.with_denied_targets(denied_targets));
+        .map(|g| {
+            g.with_denied_targets(denied_targets)
+                .with_repo_grounding(req.repo_grounding.clone())
+        });
 
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_param_types = req

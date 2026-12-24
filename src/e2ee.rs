@@ -610,7 +610,7 @@ impl EnclaveRuntime {
 /// - H100 (80 GB) / A100 (80 GB): `B = 16`
 /// - L4 (24 GB) / RTX 4090 (24 GB): `B = 4`
 /// - Smaller GPUs: `B = 1`
-pub fn recommended_cuda_max_batch(total_vram_mb: usize, max_supported_slots: usize) -> usize {
+pub fn recommended_cuda_max_batch(total_vram_mb: u64, max_supported_slots: usize) -> usize {
     let raw = if total_vram_mb >= 120_000 {
         32
     } else if total_vram_mb >= 70_000 {

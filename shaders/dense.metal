@@ -2333,6 +2333,23 @@ kernel void dense_embed_batch(
 #endif
 }
 
+kernel void dense_scatter_vis_batch(
+    device const float* vis_embeds [[buffer(0)]],
+    device const uint*  vis_pos    [[buffer(1)]],
+    device float*       hidden     [[buffer(2)]],
+    constant uint&      n_vis      [[buffer(3)]],
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= n_vis) return;
+    const uint pos = vis_pos[tgid];
+    device const float* src = vis_embeds + (ulong)tgid * (ulong)DENSE_H;
+    device float*       dst = hidden + (ulong)pos * (ulong)DENSE_H;
+    for (uint i = tid; i < DENSE_H; i += 256u) {
+        dst[i] = src[i];
+    }
+}
+
 kernel void dense_rmsnorm_batch(
     device const float*     hidden   [[buffer(0)]],
     device const SB_TYPE*   norm_w   [[buffer(1)]],

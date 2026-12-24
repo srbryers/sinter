@@ -120,6 +120,189 @@ pub struct LlmSpec {
     /// Optional load-time performance / quantization / backend optimization hints.
     #[serde(default)]
     pub opt: LlmOptProfile,
+    /// Optional declarative multimodal vision tower & projector specification (`[llm.vision]`).
+    /// Enables any ViT + projector multimodal model to be configured purely via TOML/JSON without Rust PRs.
+    #[serde(default)]
+    pub vision: Option<LlmVisionSpec>,
+}
+
+/// Declarative per-stage projector layer (`[llm.vision.projector_layers]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionProjectorStageSpec {
+    /// Full safetensors weight key (e.g. `"vision_adapter.fc1.weight"` or `"merger.linear_fc1.weight"`).
+    pub weight: String,
+    /// Optional bias key (empty or omitted = zero bias).
+    #[serde(default)]
+    pub bias: Option<String>,
+    /// Activation applied after GEMM+bias: `"none"` (default), `"gelu"`, `"gelu_tanh"`, or `"silu"`.
+    #[serde(default)]
+    pub activation: String,
+}
+
+/// Declarative vision tower tensor name overrides (`[llm.vision.weights]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmVisionWeightsSpec {
+    /// Patch embedding weight (relative to `prefix`, e.g. `"patch_embedder.patch_embedding.weight"`).
+    #[serde(default)]
+    pub patch_weight: Option<String>,
+    /// Patch embedding bias (relative to `prefix`; empty string `""` explicitly disables bias).
+    #[serde(default)]
+    pub patch_bias: Option<String>,
+    /// Positional embedding table weight (relative to `prefix`).
+    #[serde(default)]
+    pub pos_embed: Option<String>,
+    /// Optional pre-ViT LayerNorm stem (relative to `prefix`, e.g. `"ln_pre"` -> `.weight`/`.bias`).
+    #[serde(default)]
+    pub ln_pre: Option<String>,
+    /// Optional post-ViT LayerNorm stem (relative to `prefix`, e.g. `"ln_post"` -> `.weight`/`.bias`).
+    #[serde(default)]
+    pub ln_post: Option<String>,
+    /// Per-layer pre-attention LayerNorm stem (default `"norm1"`).
+    #[serde(default)]
+    pub norm1: Option<String>,
+    /// Per-layer pre-MLP LayerNorm stem (default `"norm2"`).
+    #[serde(default)]
+    pub norm2: Option<String>,
+    /// Fused QKV projection stem when `qkv_layout = "fused"` (default `"attn.qkv"`).
+    #[serde(default)]
+    pub qkv_proj: Option<String>,
+    /// Split Q/K/V projection stems when `qkv_layout = "split"` (defaults `"attn.q_proj"`, `"attn.k_proj"`, `"attn.v_proj"`).
+    #[serde(default)]
+    pub q_proj: Option<String>,
+    #[serde(default)]
+    pub k_proj: Option<String>,
+    #[serde(default)]
+    pub v_proj: Option<String>,
+    /// Attention output projection stem (default `"attn.proj"`).
+    #[serde(default)]
+    pub o_proj: Option<String>,
+    /// MLP first linear stem (default `"mlp.linear_fc1"` or `"mlp.fc1"`).
+    #[serde(default)]
+    pub fc1: Option<String>,
+    /// MLP second linear stem (default `"mlp.linear_fc2"` or `"mlp.fc2"`).
+    #[serde(default)]
+    pub fc2: Option<String>,
+    /// Optional merger pre-MLP LayerNorm stem (default `"merger.norm"`).
+    #[serde(default)]
+    pub merger_norm: Option<String>,
+}
+
+/// Declarative multimodal vision tower & projector specification (`[llm.vision]`).
+/// Every field is optional and falls back to `config.json` (`vision_config`) + safetensors auto-detection.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmVisionSpec {
+    /// Explicitly enable or disable vision loading for models matching this spec (default `true` when `[llm.vision]` is present).
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    /// Optional external vision checkpoint path or HF cache directory (for sidecar vision weights).
+    #[serde(default)]
+    pub vision_dir: Option<String>,
+    /// Tensor name prefix inside safetensors (e.g. `"vision_tower"`, `"model.visual"`, `"visual"`).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Per-layer container name under `prefix` (e.g. `"blocks"` or `"layers"`).
+    #[serde(default)]
+    pub layers_prefix: Option<String>,
+    /// Dimension overrides (fall back to `config.json` `vision_config`).
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub hidden_size: Option<usize>,
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub num_heads: Option<usize>,
+    #[serde(default)]
+    pub patch_size: Option<usize>,
+    #[serde(default)]
+    pub temporal_patch_size: Option<usize>,
+    #[serde(default)]
+    pub merge_size: Option<usize>,
+    #[serde(default)]
+    pub in_channels: Option<usize>,
+    #[serde(default)]
+    pub out_hidden_size: Option<usize>,
+    /// Image normalization mean/std (`[0.5, 0.5, 0.5]` default -> `[-1, 1]`).
+    #[serde(default)]
+    pub image_mean: Option<[f32; 3]>,
+    #[serde(default)]
+    pub image_std: Option<[f32; 3]>,
+    /// Flattened patch channel/temporal order: `"c_t_h_w"` (Qwen4) or `"t_c_h_w"` (Muse Glimmer).
+    #[serde(default)]
+    pub patch_layout: Option<String>,
+    /// Pre-ViT patch sequence order: `"merged_blocks"` (Qwen4) or `"row_major"` (Muse Glimmer / SigLIP).
+    #[serde(default)]
+    pub patch_order: Option<String>,
+    /// Positional embedding bilinear interpolation `align_corners` (`true` = Qwen4, `false` = Muse Glimmer `grid_sample`).
+    #[serde(default)]
+    pub pos_embed_align_corners: Option<bool>,
+    /// Swap `(h, w)` when sampling the 2D position table (`false` = Qwen4, `true` = Muse Glimmer xy meshgrid).
+    #[serde(default)]
+    pub pos_embed_swap_hw: Option<bool>,
+    /// 2D axial RoPE coordinate order (`false` = `[row, col]`, `true` = `[col, row]`) and index offset (`0` or `1`).
+    #[serde(default)]
+    pub rope_swap_hw: Option<bool>,
+    #[serde(default)]
+    pub rope_pos_offset: Option<u32>,
+    #[serde(default)]
+    pub rope_theta: Option<f32>,
+    /// QKV projection layout: `"fused"` (`attn.qkv`) or `"split"` (`attn.q_proj` + `k_proj` + `v_proj`).
+    #[serde(default)]
+    pub qkv_layout: Option<String>,
+    /// LayerNorm epsilon (default from `config.json` `layer_norm_eps`, else `1e-6`).
+    #[serde(default)]
+    pub layer_norm_eps: Option<f32>,
+    /// ViT MLP activation: `"gelu_tanh"` (default), `"gelu"` (exact), or `"silu"`.
+    #[serde(default)]
+    pub mlp_activation: Option<String>,
+    /// Optional pre-ViT and post-ViT LayerNorm toggles.
+    #[serde(default)]
+    pub has_ln_pre: Option<bool>,
+    #[serde(default)]
+    pub has_ln_post: Option<bool>,
+    /// Sliding window pixel size for `"window_attention"` layers (`0` = full attention on all layers).
+    #[serde(default)]
+    pub window_size: Option<usize>,
+    /// Optional per-layer attention schedule (`"full_attention"` or `"window_attention"`).
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    /// Spatial merge layout: `"spatial_first"` (`[4, D]`, Qwen4) or `"channel_first"` (`[D, 4]` pixel shuffle, Muse Glimmer).
+    #[serde(default)]
+    pub merge_mode: Option<String>,
+    /// Declarative ordered projector stages after spatial merge.
+    #[serde(default)]
+    pub projector_layers: Vec<VisionProjectorStageSpec>,
+    /// Apply parameter-free RMSNorm after the final projector stage (`true` for Muse Glimmer `perception_emb_norm`).
+    #[serde(default)]
+    pub post_projector_rmsnorm: Option<bool>,
+    #[serde(default)]
+    pub post_projector_rmsnorm_eps: Option<f32>,
+    /// Prompt placeholder token emitted by chat template (e.g. `"<|patch|>"` or `"<|vision_start|><|image_pad|><|vision_end|>"`).
+    #[serde(default)]
+    pub image_placeholder: Option<String>,
+    /// Optional token IDs / strings for expanding a single image placeholder into `[start, img * N, end]`.
+    #[serde(default)]
+    pub image_token: Option<String>,
+    #[serde(default)]
+    pub image_start_token: Option<String>,
+    #[serde(default)]
+    pub image_end_token: Option<String>,
+    #[serde(default)]
+    pub image_token_id: Option<u32>,
+    #[serde(default)]
+    pub image_start_token_id: Option<u32>,
+    #[serde(default)]
+    pub image_end_token_id: Option<u32>,
+    /// When `true`, wrap each expanded image token run with `image_start_token_id` and `image_end_token_id`.
+    #[serde(default)]
+    pub wrap_on_expand: Option<bool>,
+    /// Weight name overrides inside the vision tower.
+    #[serde(default)]
+    pub weights: LlmVisionWeightsSpec,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 /// Declarative hybrid layer schedule for SSM / Linear-Attention / MoE / Attention architectures.
@@ -965,6 +1148,9 @@ fn validate_llm_spec(name: &str, llm: &LlmSpec) -> Result<(), String> {
     // Validate shader specialization fail-closed
     CompiledShaderSpec::from_spec(&llm.shader)
         .map_err(|e| format!("spec `{name}`: {e}"))?;
+    if let Some(vis) = llm.vision.as_ref() {
+        validate_vision_spec(name, vis)?;
+    }
     // Validate declarative hybrid layer schedule fail-closed
     if let Some(pat) = llm.layers.repeat_pattern.as_deref() {
         if pat.trim().is_empty() {
@@ -1306,8 +1492,76 @@ pub struct ResolvedLlmSpec {
     pub shader: CompiledShaderSpec,
     pub weight_names: CompiledWeightNames,
     pub opt: LlmOptProfile,
+    pub vision: Option<LlmVisionSpec>,
     #[allow(dead_code)]
     pub source: SpecSource,
+}
+
+fn validate_vision_spec(name: &str, vis: &LlmVisionSpec) -> Result<(), String> {
+    if let Some(ref pl) = vis.patch_layout {
+        if !matches!(pl.trim().to_ascii_lowercase().as_str(), "c_t_h_w" | "t_c_h_w") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.patch_layout `{pl}` invalid (expected c_t_h_w or t_c_h_w)"
+            ));
+        }
+    }
+    if let Some(ref po) = vis.patch_order {
+        if !matches!(po.trim().to_ascii_lowercase().as_str(), "merged_blocks" | "row_major") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.patch_order `{po}` invalid (expected merged_blocks or row_major)"
+            ));
+        }
+    }
+    if let Some(ref ql) = vis.qkv_layout {
+        if !matches!(ql.trim().to_ascii_lowercase().as_str(), "fused" | "split") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.qkv_layout `{ql}` invalid (expected fused or split)"
+            ));
+        }
+    }
+    if let Some(ref mm) = vis.merge_mode {
+        if !matches!(mm.trim().to_ascii_lowercase().as_str(), "spatial_first" | "channel_first" | "none") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.merge_mode `{mm}` invalid (expected spatial_first, channel_first, or none)"
+            ));
+        }
+    }
+    if let Some(ref act) = vis.mlp_activation {
+        if !matches!(act.trim().to_ascii_lowercase().as_str(), "gelu" | "gelu_tanh" | "gelu_pytorch_tanh" | "silu" | "none") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.mlp_activation `{act}` invalid (expected gelu, gelu_tanh, silu, or none)"
+            ));
+        }
+    }
+    if let Some(eps) = vis.layer_norm_eps {
+        if !eps.is_finite() || eps <= 0.0 || eps > 0.1 {
+            return Err(format!(
+                "spec `{name}`: llm.vision.layer_norm_eps={eps} must be in (0.0, 0.1]"
+            ));
+        }
+    }
+    if let Some(std) = vis.image_std {
+        if std.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+            return Err(format!(
+                "spec `{name}`: llm.vision.image_std={std:?} components must be finite and > 0"
+            ));
+        }
+    }
+    for (idx, stage) in vis.projector_layers.iter().enumerate() {
+        if stage.weight.trim().is_empty() {
+            return Err(format!(
+                "spec `{name}`: llm.vision.projector_layers[{idx}].weight must be non-empty"
+            ));
+        }
+        let a = stage.activation.trim().to_ascii_lowercase();
+        if !matches!(a.as_str(), "" | "none" | "gelu" | "gelu_tanh" | "gelu_pytorch_tanh" | "silu") {
+            return Err(format!(
+                "spec `{name}`: llm.vision.projector_layers[{idx}].activation `{}` invalid",
+                stage.activation
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Expand a repeating hybrid pattern cleanly to exactly `num_layers` characters.
@@ -1490,16 +1744,22 @@ pub fn resolve_llm_spec_for_model_type(
             }
             let fam_cap = family_backend_support(&llm.family)?;
             let shader = CompiledShaderSpec::from_spec(&llm.shader).ok()?;
+            let vision_enabled = llm.vision.as_ref().map(|v| v.enabled);
             Some(ResolvedLlmSpec {
                 spec_name: spec.name.clone(),
                 family: fam_cap.family.to_string(),
                 backends: fam_cap.backends,
-                supports_vision: llm.opt.supports_vision.unwrap_or(fam_cap.supports_vision),
+                supports_vision: llm
+                    .opt
+                    .supports_vision
+                    .or(vision_enabled)
+                    .unwrap_or(fam_cap.supports_vision),
                 dims: llm.dims.clone(),
                 layers: llm.layers.clone(),
                 shader,
                 weight_names: CompiledWeightNames::from_spec(&llm.weights),
                 opt: llm.opt.clone(),
+                vision: llm.vision.clone(),
                 source: spec.source,
             })
         })
@@ -1514,6 +1774,22 @@ pub fn lookup_user_llm_spec(model_type: &str) -> Option<ResolvedLlmSpec> {
         return None;
     }
     resolve_llm_spec_for_model_type(&users, model_type)
+}
+
+/// Resolve the active merged/user `ResolvedLlmSpec` directly from a model directory's `config.json`.
+pub fn lookup_llm_spec_for_dir(model_dir: &Path) -> Option<ResolvedLlmSpec> {
+    let raw = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let mt = v
+        .get("model_type")
+        .and_then(|x| x.as_str())
+        .or_else(|| {
+            v.get("text_config")
+                .and_then(|tc| tc.get("model_type"))
+                .and_then(|x| x.as_str())
+        })?;
+    let all = load_all_specs();
+    resolve_llm_spec_for_model_type(&all, mt)
 }
 
 /// Helper to read a `usize` field from `config.json` honoring `LlmDimOverrides` explicit values
@@ -3220,5 +3496,60 @@ post_feedforward_layernorm = "post_feedforward_layernorm.weight"
         assert_eq!(resolved.shader.final_norm_unit_offset, Some(false));
         assert!((resolved.shader.output_multiplier - 0.196116135).abs() < 1e-6);
         assert_eq!(resolved.weight_names.attn_gate_proj, "gate_proj");
+    }
+
+    #[test]
+    fn declarative_llm_vision_spec_parses_and_validates_fail_closed() {
+        let valid_toml = r#"
+schema_version = 1
+name = "custom-vlm-vision"
+kind = "llm"
+
+[llm]
+family = "dense"
+match_model_types = ["custom_vlm"]
+
+[llm.vision]
+enabled = true
+prefix = "vision_tower"
+layers_prefix = "layers"
+patch_size = 14
+temporal_patch_size = 2
+merge_size = 2
+patch_layout = "t_c_h_w"
+patch_order = "row_major"
+pos_embed_align_corners = false
+pos_embed_swap_hw = true
+rope_swap_hw = true
+rope_pos_offset = 1
+qkv_layout = "split"
+mlp_activation = "gelu"
+merge_mode = "channel_first"
+post_projector_rmsnorm = true
+image_placeholder = "<|patch|>"
+wrap_on_expand = true
+
+[[llm.vision.projector_layers]]
+weight = "vision_adapter.fc1.weight"
+activation = "gelu"
+
+[[llm.vision.projector_layers]]
+weight = "vision_projection.weight"
+activation = "none"
+"#;
+        let spec = parse_spec_str(valid_toml, Path::new("custom-vlm.toml")).unwrap();
+        let resolved = resolve_llm_spec_for_model_type(&[spec], "custom_vlm").unwrap();
+        assert!(resolved.supports_vision);
+        let vis = resolved.vision.expect("vision spec populated");
+        assert_eq!(vis.patch_layout.as_deref(), Some("t_c_h_w"));
+        assert_eq!(vis.merge_mode.as_deref(), Some("channel_first"));
+        assert_eq!(vis.projector_layers.len(), 2);
+        assert_eq!(vis.image_placeholder.as_deref(), Some("<|patch|>"));
+
+        let bad_toml = valid_toml.replace("t_c_h_w", "bogus_layout");
+        assert!(
+            parse_spec_str(&bad_toml, Path::new("bad-vlm.toml")).is_err(),
+            "invalid patch_layout must fail closed"
+        );
     }
 }

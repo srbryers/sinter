@@ -48,7 +48,13 @@ impl Default for ChatTemplateOptions {
     }
 }
 
+const DEFAULT_IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
 fn render_content(content: &Option<Value>) -> String {
+    render_content_with_placeholder(content, DEFAULT_IMAGE_PLACEHOLDER)
+}
+
+fn render_content_with_placeholder(content: &Option<Value>, image_placeholder: &str) -> String {
     match content {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -57,7 +63,7 @@ fn render_content(content: &Option<Value>) -> String {
             for item in items {
                 let item_type = item.get("type").and_then(|v| v.as_str());
                 if matches!(item_type, Some("image_url") | Some("image") | Some("input_image")) {
-                    out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                    out.push_str(image_placeholder);
                 } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                     out.push_str(t);
                 } else if let Some(s) = item.as_str() {
@@ -67,6 +73,28 @@ fn render_content(content: &Option<Value>) -> String {
             out
         }
         Some(other) => other.to_string(),
+    }
+}
+
+fn render_muse_content(content: &Option<Value>, image_placeholder: &str) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => muse_esc(s),
+        Some(Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                let item_type = item.get("type").and_then(|v| v.as_str());
+                if matches!(item_type, Some("image_url") | Some("image") | Some("input_image")) {
+                    out.push_str(image_placeholder);
+                } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(&muse_esc(t));
+                } else if let Some(s) = item.as_str() {
+                    out.push_str(&muse_esc(s));
+                }
+            }
+            out
+        }
+        Some(other) => muse_esc(&other.to_string()),
     }
 }
 
@@ -555,13 +583,35 @@ pub fn apply_chat_template(
     tools: Option<&[Value]>,
     opts: &ChatTemplateOptions,
 ) -> Result<String, String> {
+    apply_chat_template_with_image_placeholder(format, messages, tools, opts, None)
+}
+
+pub fn apply_chat_template_with_image_placeholder(
+    format: ChatFormat,
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    opts: &ChatTemplateOptions,
+    image_placeholder: Option<&str>,
+) -> Result<String, String> {
     match format {
-        ChatFormat::QwenChatMl => apply_qwen36_chat_template(messages, tools, opts),
-        ChatFormat::Qwen4 => apply_qwen4_chat_template(messages, tools, opts),
-        ChatFormat::Llama3 => apply_llama3_chat_template(messages, opts),
-        ChatFormat::Tulu => apply_tulu_chat_template(messages, opts),
-        ChatFormat::MistralTekken => apply_mistral_tekken_chat_template(messages, tools, opts),
-        ChatFormat::MuseGlimmer => apply_muse_glimmer_chat_template(messages, tools, opts),
+        ChatFormat::MuseGlimmer => {
+            let ph = image_placeholder.filter(|s| !s.is_empty()).unwrap_or("<|patch|>");
+            apply_muse_glimmer_chat_template_with_placeholder(messages, tools, opts, ph)
+        }
+        other => {
+            let mut rendered = match other {
+                ChatFormat::QwenChatMl => apply_qwen36_chat_template(messages, tools, opts)?,
+                ChatFormat::Qwen4 => apply_qwen4_chat_template(messages, tools, opts)?,
+                ChatFormat::Llama3 => apply_llama3_chat_template(messages, opts)?,
+                ChatFormat::Tulu => apply_tulu_chat_template(messages, opts)?,
+                ChatFormat::MistralTekken => apply_mistral_tekken_chat_template(messages, tools, opts)?,
+                ChatFormat::MuseGlimmer => unreachable!(),
+            };
+            if let Some(ph) = image_placeholder.filter(|s| !s.is_empty() && *s != DEFAULT_IMAGE_PLACEHOLDER) {
+                rendered = rendered.replace(DEFAULT_IMAGE_PLACEHOLDER, ph);
+            }
+            Ok(rendered)
+        }
     }
 }
 
@@ -604,10 +654,20 @@ fn resolve_muse_reasoning_strength(opts: &ChatTemplateOptions) -> u32 {
 /// Native Rust renderer for Meta's Muse Glimmer 1.5 chat & `<atem:function_calls>` template.
 /// Note: `<|begin_of_text|>` is prepended automatically by the HF tokenizer's TemplateProcessing
 /// post-processor when `encode(prompt)` runs, matching `chat_template.jinja` without double BOS.
+#[allow(dead_code)]
 pub fn apply_muse_glimmer_chat_template(
     messages: &[ChatMessage],
     tools: Option<&[Value]>,
     opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    apply_muse_glimmer_chat_template_with_placeholder(messages, tools, opts, "<|patch|>")
+}
+
+pub fn apply_muse_glimmer_chat_template_with_placeholder(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    opts: &ChatTemplateOptions,
+    image_placeholder: &str,
 ) -> Result<String, String> {
     if messages.is_empty() {
         return Err("No messages provided.".into());
@@ -745,7 +805,7 @@ pub fn apply_muse_glimmer_chat_template(
         opts.continue_final_message && rest.last().is_some_and(|m| m.role == "assistant");
 
     for (i, msg) in rest.iter().enumerate() {
-        let raw_content = muse_esc(&render_content(&msg.content));
+        let raw_content = render_muse_content(&msg.content, image_placeholder);
         let end_tok = if i + 1 < rest.len() && rest[i + 1].role == msg.role {
             "<|eom|>"
         } else {

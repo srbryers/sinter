@@ -50,8 +50,8 @@ pub const SUPPORTED_ARCHITECTURES: &[ArchitectureCapability] = &[
             cuda: true,
         },
         supports_gguf: true,
-        supports_vision: false,
-        notes: "Dense GQA Transformer (Qwen2/3, Llama, Mistral, Muse Glimmer 1.5) with Metal 4 + CUDA fused kernels",
+        supports_vision: true,
+        notes: "Dense GQA Transformer (Qwen2/3, Llama, Mistral, Muse Glimmer 1.5) with Metal 4 + CUDA fused kernels + declarative [llm.vision]",
     },
     ArchitectureCapability {
         family: "standard_moe",

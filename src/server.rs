@@ -1950,6 +1950,26 @@ fn expand_prompt_with_cached_image_runs(
     image_token_id: u32,
     expected_images: usize,
 ) -> Option<Vec<u32>> {
+    expand_prompt_with_cached_image_runs_wrapped(
+        raw_prompt,
+        snap_tokens,
+        image_token_id,
+        0,
+        0,
+        false,
+        expected_images,
+    )
+}
+
+fn expand_prompt_with_cached_image_runs_wrapped(
+    raw_prompt: &[u32],
+    snap_tokens: &[u32],
+    image_token_id: u32,
+    start_token_id: u32,
+    end_token_id: u32,
+    wrap_on_expand: bool,
+    expected_images: usize,
+) -> Option<Vec<u32>> {
     // Extract contiguous run lengths of `image_token_id` in `snap_tokens`
     let mut run_lens = Vec::with_capacity(expected_images);
     let mut i = 0usize;
@@ -1967,11 +1987,17 @@ fn expand_prompt_with_cached_image_runs(
     if run_lens.len() != expected_images {
         return None;
     }
-    let mut expanded = Vec::with_capacity(raw_prompt.len() + run_lens.iter().sum::<usize>());
+    let mut expanded = Vec::with_capacity(raw_prompt.len() + run_lens.iter().sum::<usize>() + expected_images * 2);
     let mut img_i = 0usize;
     for &t in raw_prompt {
         if t == image_token_id && img_i < run_lens.len() {
+            if wrap_on_expand && start_token_id != 0 {
+                expanded.push(start_token_id);
+            }
             expanded.resize(expanded.len() + run_lens[img_i], image_token_id);
+            if wrap_on_expand && end_token_id != 0 {
+                expanded.push(end_token_id);
+            }
             img_i += 1;
         } else {
             expanded.push(t);
@@ -2340,26 +2366,148 @@ fn admit_job_into_slot(
 
     let (cached_tokens, cache_creation_tokens, exact_logits_opt, prefill_res) =
         if !job.images.is_empty() {
-        let SinterEngine::Qwen4(q4) = eng else {
-            emit_gen_event(&job.event_tx, GenEvent::Error(
-                "Vision image inputs are currently supported on Qwen4 models only.".into(),
-            ));
-            return None;
-        };
-        if !q4.has_vision() {
-            emit_gen_event(&job.event_tx, GenEvent::Error(
-                "Vision tower is not loaded (pass --vision <path-or-repo> or cache unsloth/Qwen4-35B-A3B-MLX-4bit).".into(),
-            ));
-            return None;
-        }
         if slot_id != 0 {
             emit_gen_event(&job.event_tx, GenEvent::Error(
                 "Internal error: multimodal request must run on slot 0".into(),
             ));
             return None;
         }
-        let image_token_id = q4.vision.as_ref().unwrap().cfg.image_token_id;
-        let vis_out_dim = q4.vision.as_ref().unwrap().cfg.out_hidden_size;
+        match eng {
+            SinterEngine::Dense(dense) => {
+                let Some(vcfg) = dense.vision.as_ref().map(|v| v.cfg.clone()) else {
+                    emit_gen_event(&job.event_tx, GenEvent::Error(
+                        "Vision tower is not loaded for this Dense model (configure [llm.vision] in ~/.config/sinter/models/<spec>.toml or pass --vision <dir>).".into(),
+                    ));
+                    return None;
+                };
+                let image_token_id = vcfg.image_token_id;
+                let vis_start_id = vcfg.vision_start_token_id;
+                let vis_end_id = vcfg.vision_end_token_id;
+                let wrap_on_expand = vcfg.wrap_on_expand;
+                let vis_out_dim = vcfg.out_hidden_size;
+
+                let mut best_mm: Option<(usize, Vec<u32>)> = None;
+                let mut best_mm_len = 0usize;
+                for (idx, (snap, _)) in prefix_cache.iter().enumerate() {
+                    if snap.vision_hash() == vision_hash && snap.tokens.len() > best_mm_len {
+                        if let Some(exp) = expand_prompt_with_cached_image_runs_wrapped(
+                            &job.prompt_tokens,
+                            &snap.tokens,
+                            image_token_id,
+                            vis_start_id,
+                            vis_end_id,
+                            wrap_on_expand,
+                            job.images.len(),
+                        ) {
+                            best_mm_len = snap.tokens.len();
+                            best_mm = Some((idx, exp));
+                        }
+                    }
+                }
+
+                if let Some((mm_idx, expanded_tokens)) = best_mm {
+                    if expanded_tokens.len() >= dense.max_seq {
+                        emit_gen_event(&job.event_tx, GenEvent::Error(format!(
+                            "Multimodal prompt length {} exceeds max_seq {}",
+                            expanded_tokens.len(),
+                            dense.max_seq
+                        )));
+                        return None;
+                    }
+                    let Some((snap, pinned)) = prefix_cache.remove(mm_idx) else {
+                        emit_gen_event(&job.event_tx, GenEvent::Error("Prefix cache lookup failed".into()));
+                        return None;
+                    };
+                    let cached_n = snap.tokens.len();
+                    let restore_res = dense.restore_slot(0, &snap);
+                    prefix_cache.push_back((snap, pinned));
+                    if let Err(e) = restore_res {
+                        emit_gen_event(&job.event_tx, GenEvent::Error(e));
+                        return None;
+                    }
+                    job.prompt_tokens = expanded_tokens;
+                    prompt_len = job.prompt_tokens.len();
+                    let suffix = &job.prompt_tokens[cached_n..];
+                    let res = dense.prefill_tokens(suffix, true);
+                    (cached_n, 0usize, None, res)
+                } else {
+                    let mut encoded_imgs: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(job.images.len());
+                    for (idx, img_bytes) in job.images.iter().enumerate() {
+                        match dense.encode_image_bytes(img_bytes, crate::vision::DEFAULT_VISION_MAX_PIXELS) {
+                            Ok(enc) => encoded_imgs.push(enc),
+                            Err(e) => {
+                                if let Err(send_err) = job.event_tx.send(GenEvent::Error(format!(
+                                    "Failed encoding image #{}: {e}",
+                                    idx + 1
+                                ))) {
+                                    eprintln!("[sinter] failed to deliver vision error: {send_err}");
+                                }
+                                return None;
+                            }
+                        }
+                    }
+
+                    let mut expanded_tokens: Vec<u32> = Vec::with_capacity(job.prompt_tokens.len() + 512 * encoded_imgs.len());
+                    let mut vis_spans: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut img_cursor = 0usize;
+
+                    for &tok in &job.prompt_tokens {
+                        if tok == image_token_id && img_cursor < encoded_imgs.len() {
+                            let (mh, mw, _) = &encoded_imgs[img_cursor];
+                            let n_merged = (*mh) * (*mw);
+                            if wrap_on_expand && vis_start_id != 0 {
+                                expanded_tokens.push(vis_start_id);
+                            }
+                            for patch_i in 0..n_merged {
+                                vis_spans.push((expanded_tokens.len(), img_cursor, patch_i));
+                                expanded_tokens.push(image_token_id);
+                            }
+                            if wrap_on_expand && vis_end_id != 0 {
+                                expanded_tokens.push(vis_end_id);
+                            }
+                            img_cursor += 1;
+                        } else {
+                            expanded_tokens.push(tok);
+                        }
+                    }
+
+                    if expanded_tokens.len() >= dense.max_seq {
+                        emit_gen_event(&job.event_tx, GenEvent::Error(format!(
+                            "Multimodal prompt length {} (with {} vision tokens) exceeds max_seq {}",
+                            expanded_tokens.len(),
+                            vis_spans.len(),
+                            dense.max_seq
+                        )));
+                        return None;
+                    }
+                    let vis_refs: Vec<(usize, &[f32])> = vis_spans
+                        .iter()
+                        .map(|&(pos, img_i, patch_i)| {
+                            let off = patch_i * vis_out_dim;
+                            (pos, &encoded_imgs[img_i].2[off..off + vis_out_dim])
+                        })
+                        .collect();
+
+                    job.prompt_tokens = expanded_tokens;
+                    prompt_len = job.prompt_tokens.len();
+                    dense.reset_slot(0);
+                    let res = dense.prefill_tokens_multimodal(&job.prompt_tokens, &vis_refs, true);
+                    (0usize, 0usize, None, res)
+                }
+            }
+            SinterEngine::Qwen4(q4) => {
+        if !q4.has_vision() {
+            emit_gen_event(&job.event_tx, GenEvent::Error(
+                "Vision tower is not loaded (pass --vision <path-or-repo> or cache unsloth/Qwen4-35B-A3B-MLX-4bit).".into(),
+            ));
+            return None;
+        }
+        let Some(ref q4_vis) = q4.vision else {
+            emit_gen_event(&job.event_tx, GenEvent::Error("Vision tower is not loaded".into()));
+            return None;
+        };
+        let image_token_id = q4_vis.cfg.image_token_id;
+        let vis_out_dim = q4_vis.cfg.out_hidden_size;
 
         // Fast multi-turn multimodal prefix cache hit: if the same image set is already cached,
         // skip ViT encoding completely, restore KV/DeltaNet/QSA + M-RoPE delta, and prefill ONLY the new text suffix!
@@ -2528,6 +2676,14 @@ fn admit_job_into_slot(
                 q4.prefill_tokens_multimodal(&job.prompt_tokens, &vis_refs, &mrope_pos, rope_delta, true)
             };
             (0usize, 0usize, None, res)
+        }
+            }
+            _ => {
+                emit_gen_event(&job.event_tx, GenEvent::Error(
+                    "Vision image inputs are supported on Dense and Qwen4 models with a loaded vision tower ([llm.vision] in ModelSpec or vision_config in config.json).".into(),
+                ));
+                return None;
+            }
         }
     } else {
         // 1. Find longest prefix match in RAM LRU cache (preferring < prompt_len,
@@ -3694,11 +3850,27 @@ fn spawn_gpu_worker(
                                 );
                                 eng.ctx.persistent_tgs = ut;
                             }
-                            let wb = eng.total_weight_bytes();
+                            if !cfg.no_vision {
+                                let llm_spec = crate::model_spec::lookup_llm_spec_for_dir(&reg.model_dir);
+                                let vis_spec = llm_spec.as_ref().and_then(|s| s.vision.as_ref());
+                                if let Some(ref vpath) = cfg.vision_dir {
+                                    if let Err(e) = eng.attach_vision_with_spec(vpath, vis_spec) {
+                                        eprintln!("[sinter] Skipping Dense vision tower {}: {e}", vpath.display());
+                                    }
+                                } else if let Some(vpath) = crate::vision::discover_vision_path(&reg.model_dir, vis_spec) {
+                                    if let Err(e) = eng.attach_vision_with_spec(&vpath, vis_spec) {
+                                        eprintln!("[sinter] Skipping auto-discovered Dense vision tower {}: {e}", vpath.display());
+                                    }
+                                }
+                            }
+                            let vis_ok = eng.has_vision();
+                            let wb = eng.total_weight_bytes()
+                                + eng.vision.as_ref().map(|v| v.total_weight_bytes as u64).unwrap_or(0);
                             let dev = eng.ctx.summary().name;
                             let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;
                             let pt = eng.ctx.persistent_tgs;
+                            metrics.vision_loaded.store(vis_ok, Ordering::Relaxed);
                             (SinterEngine::Dense(eng), wb, dev, bk, gc, pt, 0)
                         }
                         ModelFamily::NemoChonk(_) => {
@@ -6412,7 +6584,16 @@ async fn handle_chat_completions(
             );
         }
     };
-    let formatted = match apply_chat_template(reg.chat_format, &messages, req.tools.as_deref(), &tpl_opts) {
+    let spec_img_ph = crate::model_spec::lookup_llm_spec_for_dir(&reg.model_dir)
+        .and_then(|s| s.vision)
+        .and_then(|v| v.image_placeholder);
+    let formatted = match crate::tokenizer::apply_chat_template_with_image_placeholder(
+        reg.chat_format,
+        &messages,
+        req.tools.as_deref(),
+        &tpl_opts,
+        spec_img_ph.as_deref(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             return openai_error_response(

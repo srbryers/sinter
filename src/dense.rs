@@ -1295,6 +1295,7 @@ pub struct DenseEngine {
     pub ctx: Metal4Context,
     pub cfg: DenseConfig,
     pub weights: DenseWeights,
+    pub vision: Option<crate::vision::VisionEncoder>,
     pub max_seq: usize,
     pub pos: u32,
 
@@ -1306,6 +1307,7 @@ pub struct DenseEngine {
     p_argmax_part: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_embed_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_scatter_vis: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_rmsnorm_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_post_norm_res_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q4_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1372,6 +1374,9 @@ pub struct DenseEngine {
     // Batched prefill / spec scratch (up to DENSE_PREFILL_CHUNK tokens)
     b_token_ids: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_hidden: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_vis_embeds: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_vis_pos: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_vis_count: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_x_scaled: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_x_gsum: Retained<ProtocolObject<dyn MTLBuffer>>,
     b_q_tmp: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -1427,6 +1432,19 @@ impl DenseEngine {
     }
 
     pub fn load_with_kv_mode(model_dir: &Path, max_seq: usize, kv_int8: bool, kv_q4: bool) -> Result<Self, String> {
+        Self::load_with_kv_override(model_dir, max_seq, if kv_q4 { Some((false, true)) } else if kv_int8 { Some((true, false)) } else { None })
+    }
+
+    #[cfg(test)]
+    fn load_hermetic_fp16(model_dir: &Path, max_seq: usize) -> Result<Self, String> {
+        Self::load_with_kv_override(model_dir, max_seq, Some((false, false)))
+    }
+
+    fn load_with_kv_override(
+        model_dir: &Path,
+        max_seq: usize,
+        kv_override: Option<(bool, bool)>,
+    ) -> Result<Self, String> {
         let mut ctx = Metal4Context::new()?;
         let (mut cfg, weights) = if let Some(gguf_path) = crate::gguf::resolve_gguf_file(model_dir) {
             let gf = crate::gguf::GgufFile::open(&gguf_path)?;
@@ -1438,12 +1456,9 @@ impl DenseEngine {
             let weights = DenseWeights::load(&mut ctx, model_dir, &cfg)?;
             (cfg, weights)
         };
-        if kv_q4 {
-            cfg.kv_q4 = true;
-            cfg.kv_int8 = false;
-        } else if kv_int8 {
-            cfg.kv_int8 = true;
-            cfg.kv_q4 = false;
+        if let Some((ov_int8, ov_q4)) = kv_override {
+            cfg.kv_int8 = ov_int8;
+            cfg.kv_q4 = ov_q4;
         }
 
         let hdr = cfg.shader_header_with_features(
@@ -1464,6 +1479,7 @@ impl DenseEngine {
         let p_argmax_part = ctx.make_pipeline(&lib, "dense_argmax_part_b", false, None)?;
         let p_argmax_final = ctx.make_pipeline(&lib, "dense_argmax_final_b", false, None)?;
         let p_embed_batch = ctx.make_pipeline(&lib, "dense_embed_batch", false, None)?;
+        let p_scatter_vis = ctx.make_pipeline(&lib, "dense_scatter_vis_batch", false, None)?;
         let p_rmsnorm_batch = ctx.make_pipeline(&lib, "dense_rmsnorm_batch", false, None)?;
         let p_post_norm_res_batch = ctx.make_pipeline(&lib, "dense_post_norm_res_batch", false, None)?;
         let p_q4_matmul = ctx.make_pipeline(&lib, "dense_q4_matmul_batch", false, None)?;
@@ -1592,6 +1608,9 @@ impl DenseEngine {
 
         let b_token_ids = ctx.alloc_shared_zeroed(c * 4)?;
         let b_hidden = ctx.alloc_shared_zeroed(c * h * 4)?;
+        let b_vis_embeds = ctx.alloc_shared_zeroed(c * h * 4)?;
+        let b_vis_pos = ctx.alloc_shared_zeroed(c * 4)?;
+        let b_vis_count = ctx.alloc_shared_zeroed(64)?;
         let b_x_scaled = ctx.alloc_shared_zeroed(c * h * 4)?;
         let b_x_gsum = ctx.alloc_shared_zeroed(c * (h / 64) * 4)?;
         let b_q_tmp = ctx.alloc_shared_zeroed(c * q_dim * 4)?;
@@ -1665,6 +1684,7 @@ impl DenseEngine {
             ctx,
             cfg,
             weights,
+            vision: None,
             max_seq,
             pos: 0,
             p_persistent,
@@ -1675,6 +1695,7 @@ impl DenseEngine {
             p_argmax_part,
             p_argmax_final,
             p_embed_batch,
+            p_scatter_vis,
             p_rmsnorm_batch,
             p_post_norm_res_batch,
             p_q4_matmul,
@@ -1725,6 +1746,9 @@ impl DenseEngine {
             decode_tgs,
             b_token_ids,
             b_hidden,
+            b_vis_embeds,
+            b_vis_pos,
+            b_vis_count,
             b_x_scaled,
             b_x_gsum,
             b_q_tmp,
@@ -2155,7 +2179,7 @@ impl DenseEngine {
     }
 
     fn run_batch_forward_inner(&mut self, tokens: &[u32], logits_mode: u32, multi_slot: bool) -> Result<Vec<(u32, f32)>, String> {
-        self.run_batch_forward_core(tokens, logits_mode, multi_slot, None)
+        self.run_batch_forward_core(tokens, logits_mode, multi_slot, None, None)
     }
 
     fn run_batch_forward_core(
@@ -2164,6 +2188,7 @@ impl DenseEngine {
         logits_mode: u32,
         multi_slot: bool,
         tree_cfg: Option<(usize, &[u32], &[u32], &[u32], &[u32], &[u32])>,
+        vis_chunk: Option<&[(u32, &[f32])]>,
     ) -> Result<Vec<(u32, f32)>, String> {
         // logits_mode:
         //   0 = none (prefill body),
@@ -2271,6 +2296,32 @@ impl DenseEngine {
         enc.setArgumentTable(Some(&self.ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
         self.ctx.barrier_dispatch(&enc);
+
+        // 0b. Optional multimodal vision embedding scatter into `b_hidden`
+        if let Some(vc) = vis_chunk.filter(|v| !v.is_empty()) {
+            let n_vis = vc.len();
+            let dst_emb = buf_slice_mut::<f32>(&self.b_vis_embeds, n_vis * h);
+            let dst_pos = buf_slice_mut::<u32>(&self.b_vis_pos, n_vis);
+            for (i, &(local_pos, emb)) in vc.iter().enumerate() {
+                if emb.len() != h {
+                    return Err(format!(
+                        "Vision embedding dim {} != Dense hidden_size {h}",
+                        emb.len()
+                    ));
+                }
+                dst_pos[i] = local_pos;
+                dst_emb[i * h..(i + 1) * h].copy_from_slice(emb);
+            }
+            buf_slice_mut::<u32>(&self.b_vis_count, 1)[0] = n_vis as u32;
+            enc.setComputePipelineState(&self.p_scatter_vis);
+            self.ctx.bind_buf(&self.b_vis_embeds, 0, 0);
+            self.ctx.bind_buf(&self.b_vis_pos, 0, 1);
+            self.ctx.bind_buf(&self.b_hidden, 0, 2);
+            self.ctx.bind_buf(&self.b_vis_count, 0, 3);
+            enc.setArgumentTable(Some(&self.ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(n_vis, 1, 1), mtl_size(256, 1, 1));
+            self.ctx.barrier_dispatch(&enc);
+        }
 
         let dummy_addr = self.dummy_bias.gpuAddress();
         let norm_args = if use_mma { &self.b_args_raw } else { &self.b_args_base };
@@ -2745,6 +2796,100 @@ impl DenseEngine {
         } else {
             Ok(Vec::new())
         }
+    }
+
+    pub fn attach_vision_with_spec(
+        &mut self,
+        vision_path: &Path,
+        spec: Option<&crate::model_spec::LlmVisionSpec>,
+    ) -> Result<(), String> {
+        let enc = crate::vision::VisionEncoder::load_with_spec(&mut self.ctx, vision_path, spec)?;
+        if enc.cfg.out_hidden_size != self.cfg.hidden_size {
+            return Err(format!(
+                "Vision projector out_hidden_size={} != Dense hidden_size={}",
+                enc.cfg.out_hidden_size, self.cfg.hidden_size
+            ));
+        }
+        eprintln!(
+            "[sinter] Attached Dense Vision encoder: {:.2} MB ({} layers, {}x{} patches, out={}) in {:.2}s",
+            enc.total_weight_bytes as f64 / 1e6,
+            enc.cfg.depth,
+            enc.cfg.patch_size,
+            enc.cfg.patch_size,
+            enc.cfg.out_hidden_size,
+            enc.load_seconds,
+        );
+        self.vision = Some(enc);
+        Ok(())
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn encode_image_bytes(
+        &mut self,
+        bytes: &[u8],
+        max_pixels: usize,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
+        let mut vis = self
+            .vision
+            .take()
+            .ok_or_else(|| "Dense vision encoder is not loaded".to_string())?;
+        let res = (|| {
+            let pp = vis.preprocess_image_bytes(bytes, max_pixels)?;
+            let embs = vis.encode_image(&mut self.ctx, &pp)?;
+            Ok((pp.merged_h, pp.merged_w, embs))
+        })();
+        self.vision = Some(vis);
+        res
+    }
+
+    pub fn prefill_tokens_multimodal(
+        &mut self,
+        tokens: &[u32],
+        vis_embeds_by_pos: &[(usize, &[f32])],
+        compute_logits: bool,
+    ) -> Result<(u32, f32), String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_multimodal called with empty slice".into());
+        }
+        if (self.pos as usize) + tokens.len() > self.max_seq {
+            return Err(format!(
+                "Dense multimodal prefill {} + {} exceeds max_seq {}",
+                self.pos,
+                tokens.len(),
+                self.max_seq
+            ));
+        }
+        let mut last = (0u32, 0.0f32);
+        let chunks: Vec<&[u32]> = tokens.chunks(DENSE_PREFILL_CHUNK).collect();
+        let mut vis_cursor = 0usize;
+        for (idx, ch) in chunks.iter().enumerate() {
+            let c_start = idx * DENSE_PREFILL_CHUNK;
+            let c_end = c_start + ch.len();
+            let mut chunk_vis: Vec<(u32, &[f32])> = Vec::new();
+            while vis_cursor < vis_embeds_by_pos.len() && vis_embeds_by_pos[vis_cursor].0 < c_end {
+                let (gpos, emb) = vis_embeds_by_pos[vis_cursor];
+                if gpos >= c_start {
+                    chunk_vis.push(((gpos - c_start) as u32, emb));
+                }
+                vis_cursor += 1;
+            }
+            let is_last = idx + 1 == chunks.len();
+            let mode = if compute_logits && is_last { 1 } else { 0 };
+            let res = self.run_batch_forward_core(
+                ch,
+                mode,
+                false,
+                None,
+                if chunk_vis.is_empty() { None } else { Some(&chunk_vis) },
+            )?;
+            if let Some(&r) = res.first() {
+                last = r;
+            }
+        }
+        Ok(last)
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<(u32, f32), String> {
@@ -3239,7 +3384,7 @@ impl DenseEngine {
         let last_i = chunks.len() - 1;
         for (idx, chunk) in chunks.iter().enumerate() {
             let mode = if idx == last_i { 3 } else { 0 };
-            self.run_batch_forward_core(chunk, mode, false, None)?;
+            self.run_batch_forward_core(chunk, mode, false, None, None)?;
         }
         let last_b = chunks[last_i].len();
         let h = self.cfg.hidden_size;
@@ -3291,6 +3436,7 @@ impl DenseEngine {
                     &[],
                     &[],
                 )),
+                None,
             )?;
             let all = buf_slice::<f32>(&self.b_x_scaled, batch.tokens.len() * h);
             for (orig_idx, end_tok) in batch.endpoints {
@@ -3384,6 +3530,7 @@ impl DenseEngine {
                             &tok_idx,
                             &vocab_subset,
                         )),
+                        None,
                     )?;
                     offset += chunk.len();
                 }
@@ -3431,6 +3578,7 @@ impl DenseEngine {
                     &tok_idx,
                     &vocab_subset,
                 )),
+                None,
             )?;
             let n_packed = pack_cand_indices.len();
             let sub_logits = buf_slice::<f32>(&self.b_subset_logits, n_packed * k_vocab);
@@ -3509,7 +3657,9 @@ mod tests {
         };
         let tok = QwenTokenizer::load(&model_dir).expect("load tokenizer");
         let yn = YesNoTokenIds::from_tokenizer(&tok).expect("yes/no ids");
-        let mut eng = DenseEngine::load(&model_dir, 2048).expect("load DenseEngine");
+        // Use explicit FP16 KV so host ~/.config/sinter/models/qwen3-*.toml (e.g. kv_mode="int8")
+        // does not perturb the 1e-2 serial-vs-tree parity test on 0.6B weights.
+        let mut eng = DenseEngine::load_hermetic_fp16(&model_dir, 2048).expect("load DenseEngine");
 
         let batch = build_score_token_batch(
             ChatFormat::QwenChatMl,

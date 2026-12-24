@@ -23,6 +23,7 @@ mod dense;
 mod device;
 #[cfg(target_os = "macos")]
 mod dflash2;
+mod trellis_spec;
 mod download;
 mod e2ee;
 mod gguf;
@@ -879,7 +880,11 @@ fn main() {
             config::detect_model_family(&model_dir),
             Ok(config::ModelFamily::Qwen4Moe(_))
         );
-        let dflash_dir = if !speculative || !is_qwen4 {
+        let is_dense = matches!(
+            config::detect_model_family(&model_dir),
+            Ok(config::ModelFamily::Dense(_))
+        );
+        let dflash_dir = if !speculative || (!is_qwen4 && !is_dense) {
             None
         } else {
             flag_val(&args, "--dflash").map(|spec| {
@@ -1533,6 +1538,288 @@ fn main() {
         println!("prompt_ids={prompt_ids:?}");
         println!("gen_ids={:?}", &step_out[..step_out.len().min(32)]);
         println!("decoded={decoded:?}");
+
+        if let Some(df_spec) = flag_val(&args, "--dflash") {
+            let df_dir = std::path::PathBuf::from(&df_spec);
+            engine.attach_dflash2(&df_dir).expect("attach_dflash2 failed");
+            if args.iter().any(|a| a == "--dflash-full-head") {
+                engine.set_dflash2_full_head(true);
+            }
+            let max_gen: usize = flag_val(&args, "--gen")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(128);
+
+            // Measure persistent B=4 megakernel latency vs staged B=4..16 + DFlash2 draft/commit latency!
+            println!("\n=== Hardware Verify Curve (Muse Glimmer 1.5 on M3 Ultra) ===");
+            {
+                let dummy4: Vec<u32> = (0..4).map(|i| prompt_ids[i % prompt_ids.len()]).collect();
+                engine.reset_state();
+                let _ = engine.prefill_tokens(&prompt_ids, false).expect("prefill");
+                let _ = engine.verify_spec_batch(&dummy4).expect("warmup persist b4");
+                let mut best_p4 = f64::INFINITY;
+                for _ in 0..3 {
+                    let t = std::time::Instant::now();
+                    let _ = engine.verify_spec_batch(&dummy4).expect("timed persist b4");
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    if ms < best_p4 { best_p4 = ms; }
+                }
+                let (d_ms, c_ms) = {
+                    let df = engine.dflash2.as_mut().expect("df");
+                    let _ = df.draft_trellis(&mut engine.ctx, dummy4[0], engine.pos, Some(dflash2::DEFAULT_DFLASH2_VOCAB_LIMIT)).expect("draft");
+                    (df.last_draft_ms, df.last_commit_ms)
+                };
+                println!("  PERSISTENT B= 4: verify={best_p4:.2} ms ({:.2} ms/slot) | DFlash2 draft={d_ms:.2} ms commit={c_ms:.2} ms", best_p4 / 4.0);
+            }
+            let mut verify_curve = [0.0f64; 4];
+            for (ci, &bv) in [4usize, 8, 12, 16].iter().enumerate() {
+                let dummy: Vec<u32> = (0..bv).map(|i| prompt_ids[i % prompt_ids.len()]).collect();
+                let plan = trellis_spec::TreeVerifyPlan::linear(dummy[0], &dummy[1..], &vec![0.8; bv - 1], false);
+                engine.reset_state();
+                let _ = engine.prefill_tokens(&prompt_ids, false).expect("prefill");
+                let _ = engine.verify_spec_tree(&plan).expect("warmup verify");
+                let mut best_ms = f64::INFINITY;
+                for _ in 0..3 {
+                    let t = std::time::Instant::now();
+                    let _ = engine.verify_spec_tree(&plan).expect("timed verify");
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    if ms < best_ms { best_ms = ms; }
+                }
+                verify_curve[ci] = best_ms;
+                println!("  B={bv:2}: verify={best_ms:.2} ms ({:.2} ms/slot)", best_ms / bv as f64);
+            }
+
+            let workloads: Vec<(&str, String)> = vec![
+                (
+                    "Structured JSON",
+                    "Return a JSON object with keys \"engine\", \"version\", \"layers\", \"features\" (array of 6 strings), and \"benchmarks\" (array of 4 objects with \"name\", \"tok_per_sec\", \"memory_gb\", \"lossless\"). Output valid JSON only:\n```json\n".to_string(),
+                ),
+                (
+                    "Rust Code Gen",
+                    "Write a complete, idiomatic Rust implementation of a lock-free single-producer single-consumer ring buffer `SpscRing<T, const N: usize>` using `AtomicUsize` with `push`, `pop`, `len`, and `is_empty`, plus unit tests:\n```rust\n".to_string(),
+                ),
+                (
+                    "Code Edit (Repeat)",
+                    "Refactor the following Rust struct by adding a `#[derive(Clone, Debug, PartialEq)]`, renaming `max_slots` to `capacity`, and keeping every method signature and doc comment intact:\n```rust\npub struct CacheSlotConfig {\n    pub max_slots: usize,\n    pub window_tokens: usize,\n    pub group_size: usize,\n    pub head_dim: usize,\n    pub enable_quantized_kv: bool,\n}\n\nimpl CacheSlotConfig {\n    pub fn new(max_slots: usize, window_tokens: usize) -> Self {\n        Self {\n            max_slots,\n            window_tokens,\n            group_size: 64,\n            head_dim: 128,\n            enable_quantized_kv: true,\n        }\n    }\n    pub fn total_elements(&self) -> usize {\n        self.max_slots * self.window_tokens * self.head_dim\n    }\n}\n```\nRefactored code:\n```rust\n".to_string(),
+                ),
+                (
+                    "Technical Prose",
+                    "Explain from first principles why a 28-billion-parameter dense transformer with 4-bit weights is memory-bandwidth bound at batch size 1 on Apple Silicon, and how speculative verification trees turn unused GPU compute FLOPS into higher token throughput without changing the output distribution:\n".to_string(),
+                ),
+            ];
+
+            let chat_fmt = tokenizer::detect_chat_format(&model_dir);
+            let use_chat_tpl = std::env::var("SINTER_BENCH_RAW").ok().as_deref() != Some("1")
+                && chat_fmt == tokenizer::ChatFormat::MuseGlimmer;
+            println!(
+                "\n=== 4-Workload Head-to-Head Benchmark (max_gen={max_gen}, greedy temp=0, chat_tpl={use_chat_tpl}) ==="
+            );
+            println!("| Workload | B=1 tok/s | Linear DFlash2 tok/s (AL) | Trellis-Tree tok/s (AL) | Tree vs Lin | TAGE / Branch / B1 | Parity |");
+            println!("|---|---:|---:|---:|---:|---:|---|");
+
+            let mut sum_b1 = 0.0f64;
+            let mut sum_lin = 0.0f64;
+            let mut sum_tree = 0.0f64;
+
+            for (wname, wprompt) in &workloads {
+                let prompt_str = if use_chat_tpl {
+                    let msgs = vec![tokenizer::ChatMessage {
+                        role: "user".into(),
+                        content: Some(serde_json::Value::String(wprompt.clone())),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        cache_control: None,
+                    }];
+                    let opts = tokenizer::ChatTemplateOptions {
+                        enable_thinking: false,
+                        preserve_thinking: false,
+                        add_generation_prompt: true,
+                        continue_final_message: false,
+                        reasoning_effort: None,
+                    };
+                    tokenizer::apply_chat_template(chat_fmt, &msgs, None, &opts).unwrap_or_else(|_| wprompt.clone())
+                } else {
+                    wprompt.clone()
+                };
+                let w_ids = tok.encode(&prompt_str).expect("encode workload");
+                let eos_ids = engine.cfg.eos_token_ids.clone();
+
+                // A. Ground-truth B=1 baseline (temporarily detach dflash2 so B=1 uses raw persistent kernel!)
+                let saved_df = engine.dflash2.take();
+                engine.reset_state();
+                let (b1_first, _) = engine.prefill_tokens(&w_ids, true).expect("b1 prefill");
+                let mut ref_toks = vec![b1_first];
+                let mut cur = b1_first;
+                let t_b1 = std::time::Instant::now();
+                for _ in 1..max_gen {
+                    if eos_ids.contains(&cur) { break; }
+                    let (nxt, _) = engine.step_decode(cur).expect("b1 step");
+                    ref_toks.push(nxt);
+                    cur = nxt;
+                }
+                let b1_s = t_b1.elapsed().as_secs_f64();
+                let b1_gen = ref_toks.len().saturating_sub(1);
+                let b1_tps = b1_gen as f64 / b1_s.max(1e-6);
+                let b1_ms_est = (b1_s * 1000.0 / b1_gen.max(1) as f64) as f32;
+                engine.dflash2 = saved_df;
+
+                // B. Standard Linear DFlash-2 (block_size = 16, greedy bilinear selector)
+                engine.reset_state();
+                engine.prepare_dflash2_vocab(&w_ids, &eos_ids);
+                let (lin_first, _) = engine.prefill_tokens(&w_ids, true).expect("lin prefill");
+                let mut lin_toks = vec![lin_first];
+                let mut lin_cur = lin_first;
+                let mut lin_steps = 0usize;
+                let t_lin = std::time::Instant::now();
+                while lin_toks.len() < ref_toks.len() && !eos_ids.contains(&lin_cur) {
+                    let pos = engine.pos;
+                    let (draft, confs) = {
+                        let df = engine.dflash2.as_mut().expect("dflash2");
+                        df.draft_with_conf(&mut engine.ctx, lin_cur, pos, Some(dflash2::DEFAULT_DFLASH2_VOCAB_LIMIT))
+                            .expect("draft_with_conf")
+                    };
+                    let rem = ref_toks.len() - lin_toks.len();
+                    let take = draft.len().min(rem.saturating_sub(1));
+                    let plan = trellis_spec::TreeVerifyPlan::linear(lin_cur, &draft[..take], &confs[..take], false);
+                    let ver = engine.verify_spec_tree(&plan).expect("verify linear");
+                    let argmax: Vec<u32> = ver.iter().map(|&(id, _)| id).collect();
+                    let outcome = trellis_spec::walk_verified_tree_path(&plan, &argmax);
+                    engine.commit_spec_tree(&outcome).expect("commit linear");
+                    engine.observe_dflash2_tokens(&outcome.emitted_tokens);
+                    lin_steps += 1;
+                    for &t in &outcome.emitted_tokens {
+                        if lin_toks.len() >= ref_toks.len() { break; }
+                        lin_toks.push(t);
+                        lin_cur = t;
+                        if eos_ids.contains(&t) { break; }
+                    }
+                }
+                let lin_s = t_lin.elapsed().as_secs_f64();
+                let lin_gen = lin_toks.len().saturating_sub(1);
+                let lin_tps = lin_gen as f64 / lin_s.max(1e-6);
+                let lin_al = lin_gen as f64 / lin_steps.max(1) as f64;
+                let lin_exact = lin_toks == ref_toks;
+
+                // C. Sinter Trellis-Tree (Factor-Graph Trellis + Optimal Expected-Length Tree + TAGE Suffix + Bellman {1,4,8,12,16})
+                engine.reset_state();
+                engine.prepare_dflash2_vocab(&w_ids, &eos_ids);
+                let mut tage = trellis_spec::TageSuffixBank::default();
+                tage.observe(&w_ids);
+                let mut ctrl = trellis_spec::BellmanTreeController {
+                    t_b1_ms: b1_ms_est + 0.5,
+                    t_verify_b4_ms: verify_curve[0] as f32,
+                    t_verify_b8_ms: verify_curve[1] as f32,
+                    t_verify_b12_ms: verify_curve[2] as f32,
+                    t_verify_b16_ms: verify_curve[3] as f32,
+                    ..Default::default()
+                };
+                let (tree_first, _) = engine.prefill_tokens(&w_ids, true).expect("tree prefill");
+                tage.observe(&[tree_first]);
+                let mut tree_toks = vec![tree_first];
+                let mut tree_cur = tree_first;
+                let mut tree_steps = 0usize;
+                let t_tree = std::time::Instant::now();
+                while tree_toks.len() < ref_toks.len() && !eos_ids.contains(&tree_cur) {
+                    let rem = ref_toks.len() - tree_toks.len();
+                    let max_b = rem.min(trellis_spec::TRELLIS_MAX_NODES).max(1);
+                    let pos = engine.pos;
+                    let tage_hit = tage.try_fast_bypass(max_b.saturating_sub(1));
+                    if tage_hit.is_none() && (max_b <= 1 || ctrl.should_run_b1_cooldown()) {
+                        let tb = std::time::Instant::now();
+                        let (nxt, _) = engine.step_decode(tree_cur).expect("bellman b1 step");
+                        let b1_ms = tb.elapsed().as_secs_f64() as f32 * 1000.0;
+                        ctrl.observe_b1_step(b1_ms, false);
+                        tage.observe(&[nxt]);
+                        engine.observe_dflash2_tokens(&[nxt]);
+                        tree_steps += 1;
+                        tree_toks.push(nxt);
+                        tree_cur = nxt;
+                        continue;
+                    }
+                    let t_d = std::time::Instant::now();
+                    let full_plan = if let Some((tage_draft, tage_confs)) = tage_hit {
+                        trellis_spec::TreeVerifyPlan::linear(tree_cur, &tage_draft, &tage_confs, true)
+                    } else {
+                        let (top16_idx, trellis, _, _) = {
+                            let df = engine.dflash2.as_mut().expect("dflash2");
+                            df.draft_trellis(&mut engine.ctx, tree_cur, pos, Some(dflash2::DEFAULT_DFLASH2_VOCAB_LIMIT))
+                                .expect("draft_trellis")
+                        };
+                        let d1 = engine.dflash2.as_ref().expect("dflash2").cfg.block_size - 1;
+                        let splice = tage.tree_splice_hint(d1);
+                        let splice_ref = splice.as_ref().map(|(v, p)| (v.as_slice(), *p));
+                        trellis_spec::build_optimal_trellis_tree(
+                            tree_cur,
+                            d1,
+                            &top16_idx,
+                            &trellis,
+                            max_b,
+                            ctrl.cal_scale,
+                            splice_ref,
+                        )
+                    };
+                    let draft_ms = t_d.elapsed().as_secs_f64() as f32 * 1000.0;
+                    let b_opt = ctrl.choose_optimal_budget(&full_plan).min(max_b);
+                    if b_opt <= 1 {
+                        let tb = std::time::Instant::now();
+                        let (nxt, _) = engine.step_decode(tree_cur).expect("bellman b1 fallback");
+                        let b1_ms = tb.elapsed().as_secs_f64() as f32 * 1000.0;
+                        ctrl.observe_b1_step(b1_ms, true);
+                        tage.observe(&[nxt]);
+                        engine.observe_dflash2_tokens(&[nxt]);
+                        tree_steps += 1;
+                        tree_toks.push(nxt);
+                        tree_cur = nxt;
+                        continue;
+                    }
+                    let plan = trellis_spec::BellmanTreeController::truncate_plan(&full_plan, b_opt);
+
+                    let t_v = std::time::Instant::now();
+                    let ver = engine.verify_spec_tree(&plan).expect("verify tree");
+                    let argmax: Vec<u32> = ver.iter().map(|&(id, _)| id).collect();
+                    let outcome = trellis_spec::walk_verified_tree_path(&plan, &argmax);
+                    engine.commit_spec_tree(&outcome).expect("commit tree");
+                    let verify_ms = t_v.elapsed().as_secs_f64() as f32 * 1000.0;
+
+                    ctrl.observe_round(&plan, &outcome, draft_ms, verify_ms);
+                    tage.observe(&outcome.emitted_tokens);
+                    engine.observe_dflash2_tokens(&outcome.emitted_tokens);
+                    tree_steps += 1;
+                    for &t in &outcome.emitted_tokens {
+                        if tree_toks.len() >= ref_toks.len() { break; }
+                        tree_toks.push(t);
+                        tree_cur = t;
+                        if eos_ids.contains(&t) { break; }
+                    }
+                }
+                let tree_s = t_tree.elapsed().as_secs_f64();
+                let tree_gen = tree_toks.len().saturating_sub(1);
+                let tree_tps = tree_gen as f64 / tree_s.max(1e-6);
+                let tree_al = tree_gen as f64 / tree_steps.max(1) as f64;
+                let tree_exact = tree_toks == ref_toks;
+                let ratio = tree_tps / lin_tps.max(1e-6);
+
+                sum_b1 += b1_tps;
+                sum_lin += lin_tps;
+                sum_tree += tree_tps;
+                println!(
+                    "| {wname} | {b1_tps:.1} | {lin_tps:.1} ({lin_al:.2}) | {tree_tps:.1} ({tree_al:.2}) | {ratio:.2}x | {} / {} / {} | lin={lin_exact} tree={tree_exact} |",
+                    ctrl.total_tage_bypasses,
+                    ctrl.total_tree_branch_wins,
+                    ctrl.total_b1_fallbacks,
+                );
+            }
+            let nw = workloads.len() as f64;
+            println!(
+                "| **4-Task Avg** | **{:.1}** | **{:.1}** ({:.2}x) | **{:.1}** ({:.2}x) | **{:.2}x** | — | — |",
+                sum_b1 / nw,
+                sum_lin / nw,
+                (sum_lin / nw) / (sum_b1 / nw),
+                sum_tree / nw,
+                (sum_tree / nw) / (sum_b1 / nw),
+                (sum_tree / nw) / (sum_lin / nw).max(1e-6),
+            );
+            return;
+        }
         println!(
             "B=1 persistent: {:.1} tok/s ({:.2} ms/tok) | GPU-burst: {:.1} tok/s ({:.2} ms/tok) | pp256: {:.1} tok/s | prefill_exact={} | spec_b4_exact={} | burst_exact={}",
             step_tps,

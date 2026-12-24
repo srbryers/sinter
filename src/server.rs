@@ -341,8 +341,8 @@ impl SinterEngine {
             ),
             SinterEngine::Dense(e) => (
                 format!(
-                    "dense|{}|kv_int8={}|kv_q4={}|max_seq={}",
-                    model_id, e.cfg.kv_int8, e.cfg.kv_q4, e.max_seq
+                    "dense|{}|kv_int8={}|kv_q4={}|dflash={}|max_seq={}",
+                    model_id, e.cfg.kv_int8, e.cfg.kv_q4, e.dflash2.is_some(), e.max_seq
                 ),
                 0,
             ),
@@ -1093,6 +1093,8 @@ struct ActiveSlot {
     prompt_lookup: PromptLookup,
     eco: crate::mtp::EcoSpecEstimator,
     df_ctrl: crate::qwen4::Dflash2AdaptiveController,
+    tage_bank: crate::trellis_spec::TageSuffixBank,
+    trellis_ctrl: crate::trellis_spec::BellmanTreeController,
     prefetched_df: Option<(u32, Vec<u32>, Vec<f32>, f64)>,
     mtp_vocab_limit: u32,
     /// Last emitted token (already sent to client, waiting to be fed into the next decode step).
@@ -2940,6 +2942,9 @@ fn finish_prefill_and_emit_first(
             }
             let _ = q4.prepare_dflash2_vocab_slot(slot_id, &job.prompt_tokens, &eos_ids);
         }
+        SinterEngine::Dense(de) if slot_id == 0 => {
+            de.prepare_dflash2_vocab(&job.prompt_tokens, &eos_ids);
+        }
         _ => {}
     }
 
@@ -2971,6 +2976,9 @@ fn finish_prefill_and_emit_first(
     let has_tools = tool_guard.is_some();
     let drafter = RequestDrafter::new(&job.prompt_tokens);
     let prompt_lookup = PromptLookup::new(&job.prompt_tokens);
+    let mut tage_bank = crate::trellis_spec::TageSuffixBank::default();
+    tage_bank.observe(&job.prompt_tokens);
+    tage_bank.observe(&[next_tok]);
 
     let mut slot = ActiveSlot {
         slot_id,
@@ -3002,6 +3010,8 @@ fn finish_prefill_and_emit_first(
             }
             _ => crate::qwen4::Dflash2AdaptiveController::new(),
         },
+        tage_bank,
+        trellis_ctrl: crate::trellis_spec::BellmanTreeController::default(),
         prefetched_df: None,
         mtp_vocab_limit,
         next_tok,
@@ -3068,10 +3078,162 @@ fn step_single_slot_quantum(
         return;
     }
 
-    // Fast GPU-resident greedy burst for Dense (slot 0) and StandardMoe!
+    // Sinter Trellis-Tree Speculative Decoding for Dense + DFlash2 (Muse Glimmer 1.5, lossless temp=0!)
+    if let SinterEngine::Dense(dense_eng) = eng {
+        if slot.slot_id == 0
+            && dense_eng.dflash2.is_some()
+            && slot.job.speculative
+            && slot.job.sampling.temperature <= 0.0
+            && !slot.apply_rep
+            && slot.job.thinking_budget.is_none()
+            && slot.schema_guard.is_none()
+            && slot.tool_guard.is_none()
+        {
+            let target_len = (slot.generated_ids.len() + budget).min(slot.max_gen);
+            while !slot.done && slot.generated_ids.len() < target_len {
+                if slot.job.event_tx.is_closed() {
+                    slot.client_disconnected = true;
+                    slot.done = true;
+                    break;
+                }
+                let rem = target_len.saturating_sub(slot.generated_ids.len());
+                let seq_room = dense_eng.max_seq.saturating_sub(dense_eng.pos as usize);
+                let max_b = rem.min(seq_room).min(crate::trellis_spec::TRELLIS_MAX_NODES);
+                if max_b == 0 {
+                    slot.done = true;
+                    break;
+                }
+                let tage_hit = slot.tage_bank.try_fast_bypass(max_b.saturating_sub(1));
+                if tage_hit.is_none() && (max_b <= 1 || slot.trellis_ctrl.should_run_b1_cooldown()) {
+                    let tb = Instant::now();
+                    match dense_eng.step_decode(slot.next_tok) {
+                        Ok((nxt, _)) => {
+                            let b1_ms = tb.elapsed().as_secs_f64() as f32 * 1000.0;
+                            slot.trellis_ctrl.observe_b1_step(b1_ms, false);
+                            slot.tage_bank.observe(&[nxt]);
+                            dense_eng.observe_dflash2_tokens(&[nxt]);
+                            if slot.emit_verified(nxt, &eos_ids, tokenizer) {
+                                break;
+                            }
+                            slot.next_tok = nxt;
+                            continue;
+                        }
+                        Err(e) => {
+                            emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
+                            slot.client_disconnected = true;
+                            slot.done = true;
+                            break;
+                        }
+                    }
+                }
+
+                let t_d = Instant::now();
+                let pos = dense_eng.pos;
+                let full_plan = if let Some((tage_draft, tage_confs)) = tage_hit {
+                    crate::trellis_spec::TreeVerifyPlan::linear(slot.next_tok, &tage_draft, &tage_confs, true)
+                } else {
+                    let draft_res = {
+                        let df = dense_eng.dflash2.as_mut().expect("dflash2");
+                        df.draft_trellis(
+                            &mut dense_eng.ctx,
+                            slot.next_tok,
+                            pos,
+                            Some(crate::dflash2::DEFAULT_DFLASH2_VOCAB_LIMIT),
+                        )
+                    };
+                    match draft_res {
+                        Ok((top16_idx, trellis, _, _)) => {
+                            let d1 = dense_eng.dflash2.as_ref().expect("dflash2").cfg.block_size - 1;
+                            let splice = slot.tage_bank.tree_splice_hint(d1);
+                            let splice_ref = splice.as_ref().map(|(v, p)| (v.as_slice(), *p));
+                            crate::trellis_spec::build_optimal_trellis_tree(
+                                slot.next_tok,
+                                d1,
+                                &top16_idx,
+                                &trellis,
+                                max_b,
+                                slot.trellis_ctrl.cal_scale,
+                                splice_ref,
+                            )
+                        }
+                        Err(e) => {
+                            emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
+                            slot.client_disconnected = true;
+                            slot.done = true;
+                            break;
+                        }
+                    }
+                };
+                let draft_ms = t_d.elapsed().as_secs_f64() as f32 * 1000.0;
+                let b_opt = slot.trellis_ctrl.choose_optimal_budget(&full_plan).min(max_b);
+                if b_opt <= 1 {
+                    let tb = Instant::now();
+                    match dense_eng.step_decode(slot.next_tok) {
+                        Ok((nxt, _)) => {
+                            let b1_ms = tb.elapsed().as_secs_f64() as f32 * 1000.0;
+                            slot.trellis_ctrl.observe_b1_step(b1_ms, true);
+                            slot.tage_bank.observe(&[nxt]);
+                            dense_eng.observe_dflash2_tokens(&[nxt]);
+                            if slot.emit_verified(nxt, &eos_ids, tokenizer) {
+                                break;
+                            }
+                            slot.next_tok = nxt;
+                            continue;
+                        }
+                        Err(e) => {
+                            emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
+                            slot.client_disconnected = true;
+                            slot.done = true;
+                            break;
+                        }
+                    }
+                }
+                let plan = crate::trellis_spec::BellmanTreeController::truncate_plan(&full_plan, b_opt);
+                let t_v = Instant::now();
+                let ver = match dense_eng.verify_spec_tree(&plan) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
+                        slot.client_disconnected = true;
+                        slot.done = true;
+                        break;
+                    }
+                };
+                let argmax: Vec<u32> = ver.iter().map(|&(id, _)| id).collect();
+                let outcome = crate::trellis_spec::walk_verified_tree_path(&plan, &argmax);
+                if let Err(e) = dense_eng.commit_spec_tree(&outcome) {
+                    emit_gen_event(&slot.job.event_tx, GenEvent::Error(e));
+                    slot.client_disconnected = true;
+                    slot.done = true;
+                    break;
+                }
+                let verify_ms = t_v.elapsed().as_secs_f64() as f32 * 1000.0;
+                slot.trellis_ctrl.observe_round(&plan, &outcome, draft_ms, verify_ms);
+                slot.tage_bank.observe(&outcome.emitted_tokens);
+                dense_eng.observe_dflash2_tokens(&outcome.emitted_tokens);
+                slot.spec_drafted += plan.tokens.len().saturating_sub(1);
+                slot.spec_accepted += outcome.emitted_tokens.len().saturating_sub(1);
+
+                let mut stopped = false;
+                for &t in &outcome.emitted_tokens {
+                    if slot.emit_verified(t, &eos_ids, tokenizer) {
+                        stopped = true;
+                        break;
+                    }
+                    slot.next_tok = t;
+                }
+                if stopped {
+                    break;
+                }
+            }
+            return;
+        }
+    }
+
+    // Fast GPU-resident greedy burst for Dense (slot 0, non-DFlash2) and StandardMoe!
     let use_burst = !ui_friendly
         && match eng {
-            SinterEngine::Dense(_) => slot.slot_id == 0,
+            SinterEngine::Dense(de) => slot.slot_id == 0 && de.dflash2.is_none(),
             SinterEngine::StandardMoe(_) => true,
             _ => false,
         }
@@ -3855,9 +4017,35 @@ fn spawn_gpu_worker(
                                     }
                                 }
                             }
+                            if cfg.speculative {
+                                if let Some(df_dir) = crate::dflash2::Dflash2State::discover_dense_dflash2_dir(
+                                    &reg.model_dir,
+                                    eng.cfg.hidden_size,
+                                    cfg.dflash_dir.as_deref(),
+                                ) {
+                                    match eng.attach_dflash2(&df_dir) {
+                                        Ok(()) => {
+                                            if cfg.dflash_full_head {
+                                                eng.set_dflash2_full_head(true);
+                                            }
+                                            eprintln!(
+                                                "[sinter] Dense Trellis-Tree DFlash2 enabled from {}",
+                                                df_dir.display()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[sinter] Skipping Dense DFlash2 drafter {}: {e}",
+                                                df_dir.display()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             let vis_ok = eng.has_vision();
                             let wb = eng.total_weight_bytes()
-                                + eng.vision.as_ref().map(|v| v.total_weight_bytes as u64).unwrap_or(0);
+                                + eng.vision.as_ref().map(|v| v.total_weight_bytes as u64).unwrap_or(0)
+                                + eng.dflash2.as_ref().map(|d| d.total_weight_bytes as u64).unwrap_or(0);
                             let dev = eng.ctx.summary().name;
                             let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;
@@ -3910,9 +4098,35 @@ fn spawn_gpu_worker(
                                     }
                                 }
                             }
+                            if cfg.speculative {
+                                if let Some(df_dir) = crate::dflash2::Dflash2State::discover_dense_dflash2_dir(
+                                    &reg.model_dir,
+                                    eng.cfg.hidden_size,
+                                    cfg.dflash_dir.as_deref(),
+                                ) {
+                                    match eng.attach_dflash2(&df_dir) {
+                                        Ok(()) => {
+                                            if cfg.dflash_full_head {
+                                                eng.set_dflash2_full_head(true);
+                                            }
+                                            eprintln!(
+                                                "[sinter] Dense Trellis-Tree DFlash2 enabled from {}",
+                                                df_dir.display()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[sinter] Skipping Dense DFlash2 drafter {}: {e}",
+                                                df_dir.display()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             let vis_ok = eng.has_vision();
                             let wb = eng.total_weight_bytes()
-                                + eng.vision.as_ref().map(|v| v.total_weight_bytes as u64).unwrap_or(0);
+                                + eng.vision.as_ref().map(|v| v.total_weight_bytes as u64).unwrap_or(0)
+                                + eng.dflash2.as_ref().map(|d| d.total_weight_bytes as u64).unwrap_or(0);
                             let dev = eng.ctx.summary().name;
                             let bk = eng.ctx.backend;
                             let gc = eng.ctx.gpu_cores;

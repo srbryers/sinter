@@ -1,0 +1,164 @@
+// Formal specification of Sinter Live Repo-Path & Symbol Constrained Decoding
+// (`RepoGroundingConstraints` / `CompiledRepoGrounding` in `src/schema_guard.rs`,
+// wired into Metal 4 `src/server.rs` and CUDA Confidential Enclave `src/cuda_server.rs`).
+//
+// Proves via bounded exhaustive exploration AND unbounded Z3 SMT induction:
+// 1. `no_hallucinated_path_emitted`: When live repo grounding is active, grounded inspection/edit
+//    tools (`read_file`, `edit_file`, `code_symbols`, `search_files`) NEVER emit a path outside
+//    the verified repo file/directory prefix set.
+// 2. `no_hallucinated_symbol_emitted`: When live symbol grounding is active, `code_symbols` NEVER
+//    emits a symbol outside the verified repo symbol set.
+// 3. `write_file_unconstrained`: File-creation tools (`write_file`) are NEVER blocked from
+//    creating brand-new file paths.
+// 4. Three can-fail negative bug models prove each violation is caught immediately.
+
+const ENFORCE_PATH_GROUNDING: Bool;
+const ENFORCE_SYMBOL_GROUNDING: Bool;
+const EXEMPT_FILE_CREATION: Bool;
+const MAX_OPS: Int;
+
+fn valid_op_bound() -> Bool {
+    MAX_OPS >= 4
+}
+
+struct State {
+    grounding_active: Bool,
+    grounded_paths_emitted: Int,
+    grounded_symbols_emitted: Int,
+    new_files_created: Int,
+
+    // Violation latches for negative bug models
+    hallucinated_path_violation: Bool,
+    hallucinated_symbol_violation: Bool,
+    blocked_new_file_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            grounding_active: true,
+            grounded_paths_emitted: 0,
+            grounded_symbols_emitted: 0,
+            new_files_created: 0,
+            hallucinated_path_violation: false,
+            hallucinated_symbol_violation: false,
+            blocked_new_file_violation: false,
+        }
+    }
+
+    action emit_valid_grounded_path(self) -> State {
+        require self.grounding_active && self.grounded_paths_emitted < MAX_OPS;
+        State {
+            ..self,
+            grounded_paths_emitted: self.grounded_paths_emitted + 1,
+        }
+    }
+
+    action attempt_hallucinated_path(self) -> State {
+        require self.grounding_active;
+        if ENFORCE_PATH_GROUNDING {
+            // Rejected at decode time before token emission
+            State { ..self }
+        } else {
+            State {
+                ..self,
+                hallucinated_path_violation: true,
+            }
+        }
+    }
+
+    action emit_valid_grounded_symbol(self) -> State {
+        require self.grounding_active && self.grounded_symbols_emitted < MAX_OPS;
+        State {
+            ..self,
+            grounded_symbols_emitted: self.grounded_symbols_emitted + 1,
+        }
+    }
+
+    action attempt_hallucinated_symbol(self) -> State {
+        require self.grounding_active;
+        if ENFORCE_SYMBOL_GROUNDING {
+            // Rejected at decode time before token emission
+            State { ..self }
+        } else {
+            State {
+                ..self,
+                hallucinated_symbol_violation: true,
+            }
+        }
+    }
+
+    action create_new_file_with_write_file(self) -> State {
+        require self.grounding_active && self.new_files_created < MAX_OPS;
+        if EXEMPT_FILE_CREATION {
+            State {
+                ..self,
+                new_files_created: self.new_files_created + 1,
+            }
+        } else {
+            State {
+                ..self,
+                blocked_new_file_violation: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.emit_valid_grounded_path(),
+            self.attempt_hallucinated_path(),
+            self.emit_valid_grounded_symbol(),
+            self.attempt_hallucinated_symbol(),
+            self.create_new_file_with_write_file(),
+        }
+    }
+
+    fn safe_repo_grounding(self) -> Bool {
+        !self.hallucinated_path_violation
+            && !self.hallucinated_symbol_violation
+            && !self.blocked_new_file_violation
+            && self.grounded_paths_emitted >= 0
+            && self.grounded_symbols_emitted >= 0
+            && self.new_files_created >= 0
+    }
+}
+
+model sinter_repo_grounding_safety {
+    const ENFORCE_PATH_GROUNDING = true;
+    const ENFORCE_SYMBOL_GROUNDING = true;
+    const EXEMPT_FILE_CREATION = true;
+    const MAX_OPS = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::safe_repo_grounding];
+    deadlock = false;
+}
+
+model bug_hallucinated_path_allowed {
+    ..sinter_repo_grounding_safety;
+    const ENFORCE_PATH_GROUNDING = false;
+    expect = invariant(State::safe_repo_grounding);
+}
+
+model bug_hallucinated_symbol_allowed {
+    ..sinter_repo_grounding_safety;
+    const ENFORCE_SYMBOL_GROUNDING = false;
+    expect = invariant(State::safe_repo_grounding);
+}
+
+model bug_write_file_blocked_by_grounding {
+    ..sinter_repo_grounding_safety;
+    const EXEMPT_FILE_CREATION = false;
+    expect = invariant(State::safe_repo_grounding);
+}
+
+model unbounded_sinter_repo_grounding_proof {
+    const ENFORCE_PATH_GROUNDING = true;
+    const ENFORCE_SYMBOL_GROUNDING = true;
+    const EXEMPT_FILE_CREATION = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_op_bound];
+    invariants = [State::safe_repo_grounding];
+    deadlock = false;
+}

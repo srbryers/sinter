@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +25,9 @@ use crate::compact::{
 };
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
+use crate::e2ee::{
+    EnclaveRuntime, PqSealedRequestEnvelope, PrivacyEnclaveConfig, seal_reply_envelope,
+};
 use crate::metal4::{detect_preferred_backend, Metal4Context, MetalBackend};
 use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
 use crate::moe::{MoeEngine, MOE_MAX_BATCH_SLOTS, MOE_MAX_SPEC_B};
@@ -590,6 +593,7 @@ pub struct ServerConfig {
     pub embed_model_id: Option<String>,
     pub media_backend: Option<crate::media::MediaBackendConfig>,
     pub alt_models: Vec<AltModelSpec>,
+    pub privacy_enclave: PrivacyEnclaveConfig,
 }
 
 #[derive(Clone)]
@@ -832,6 +836,7 @@ struct AppState {
     tokenizer: Arc<QwenTokenizer>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
     metrics: Arc<StatusMetrics>,
+    enclave: Arc<EnclaveRuntime>,
 }
 
 impl AppState {
@@ -1878,9 +1883,14 @@ fn finalize_active_slot(
     prefix_cache: &mut VecDeque<(Arc<StateSnapshot>, bool)>,
     session_bank: &mut SessionNgramBank,
     metrics: &StatusMetrics,
+    enclave: &EnclaveRuntime,
 ) {
-    session_bank.push_slice(&slot.job.prompt_tokens);
-    session_bank.push_slice(&slot.generated_ids);
+    let slot_id = slot.slot_id;
+    let enclave_mode = enclave.config.enabled;
+    if !enclave_mode {
+        session_bank.push_slice(&slot.job.prompt_tokens);
+        session_bank.push_slice(&slot.generated_ids);
+    }
 
     if !slot.client_disconnected {
         let (r_rem, c_rem) = slot.splitter.flush();
@@ -1892,8 +1902,8 @@ fn finalize_active_slot(
         }
 
         // Cache post-turn state from this request's GPU slot for fast multi-turn conversations
-        // (including multimodal image sessions via `vision_hash` + `rope_pos_delta`!)
-        if !slot.generated_ids.is_empty() {
+        // (disabled in --privacy-enclave mode so no tenant KV state persists across requests).
+        if !enclave_mode && !slot.generated_ids.is_empty() {
             let cur_pos = eng.slot_pos(slot.slot_id) as usize;
             if cur_pos < eng.max_seq().saturating_sub(16) {
                 let all_toks = slot.processed_tokens(cur_pos);
@@ -1922,6 +1932,17 @@ fn finalize_active_slot(
             spec_drafted: slot.spec_drafted,
             spec_accepted: slot.spec_accepted,
         });
+    }
+
+    if enclave_mode {
+        if let Err(e) = enclave.slot_tracker.mark_released_dirty(slot_id) {
+            eprintln!("[sinter-enclave] slot {slot_id} dirty mark error: {e}");
+        }
+        if let Err(e) = eng.reset_slot(slot_id) {
+            eprintln!("[sinter-enclave] slot {slot_id} zeroize error: {e}");
+        } else if let Err(e) = enclave.slot_tracker.mark_zeroized(slot_id) {
+            eprintln!("[sinter-enclave] slot {slot_id} zeroize tracker error: {e}");
+        }
     }
 
     metrics.requests_served.fetch_add(1, Ordering::Relaxed);
@@ -2112,6 +2133,7 @@ fn begin_job_into_slot(
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
     prefill_chunk: usize,
+    enclave: &EnclaveRuntime,
 ) -> BeginPrefillOutcome {
     if job.event_tx.is_closed() {
         return BeginPrefillOutcome::Done;
@@ -2128,6 +2150,7 @@ fn begin_job_into_slot(
             tokenizer,
             metrics,
             prefill_chunk,
+            enclave,
         ) {
             Some(slot) => BeginPrefillOutcome::Active(slot),
             None => BeginPrefillOutcome::Done,
@@ -2234,6 +2257,7 @@ fn begin_job_into_slot(
             session_bank,
             tokenizer,
             metrics,
+            enclave,
         ) {
             Some(slot) => BeginPrefillOutcome::Active(slot),
             None => BeginPrefillOutcome::Done,
@@ -2263,9 +2287,16 @@ fn step_pending_prefill_slot(
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
     chunk_limit: usize,
+    enclave: &EnclaveRuntime,
 ) -> BeginPrefillOutcome {
     if p.job.event_tx.is_closed() {
-        if p.cursor > p.cached_tokens && p.cursor >= 8 {
+        if enclave.config.enabled {
+            if let Err(e) = eng.reset_slot(p.slot_id) {
+                eprintln!("[sinter-enclave] slot {} prefill-abort zeroize error: {e}", p.slot_id);
+            } else if let Err(e) = enclave.slot_tracker.mark_zeroized(p.slot_id) {
+                eprintln!("[sinter-enclave] slot {} tracker error: {e}", p.slot_id);
+            }
+        } else if p.cursor > p.cached_tokens && p.cursor >= 8 {
             if let Ok(snap) =
                 eng.snapshot_slot(p.slot_id, p.job.prompt_tokens[..p.cursor].to_vec())
             {
@@ -2314,6 +2345,7 @@ fn step_pending_prefill_slot(
                     session_bank,
                     tokenizer,
                     metrics,
+                    enclave,
                 ) {
                     Some(slot) => BeginPrefillOutcome::Active(slot),
                     None => BeginPrefillOutcome::Done,
@@ -2341,6 +2373,7 @@ fn admit_job_into_slot(
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
     prefill_chunk: usize,
+    enclave: &EnclaveRuntime,
 ) -> Option<ActiveSlot> {
     if job.event_tx.is_closed() {
         return None;
@@ -2871,6 +2904,7 @@ fn admit_job_into_slot(
         session_bank,
         tokenizer,
         metrics,
+        enclave,
     )
 }
 
@@ -2891,6 +2925,7 @@ fn finish_prefill_and_emit_first(
     session_bank: &mut SessionNgramBank,
     tokenizer: &QwenTokenizer,
     metrics: &StatusMetrics,
+    enclave: &EnclaveRuntime,
 ) -> Option<ActiveSlot> {
 
     let eos_ids = eng.eos_token_ids().to_vec();
@@ -2981,7 +3016,7 @@ fn finish_prefill_and_emit_first(
 
     if max_gen == 0 {
         slot.done = true;
-        finalize_active_slot(slot, eng, prefix_cache, session_bank, metrics);
+        finalize_active_slot(slot, eng, prefix_cache, session_bank, metrics, enclave);
         return None;
     }
 
@@ -2989,7 +3024,8 @@ fn finish_prefill_and_emit_first(
     let done_on_first = slot.emit_verified(next_tok, &eos_ids, tokenizer);
 
     // Move full-prompt prefix snapshot OFF the TTFT critical path: execute AFTER token 0 is on the wire.
-    if exact_logits_opt.is_none()
+    if !enclave.config.enabled
+        && exact_logits_opt.is_none()
         && vision_hash == 0
         && prompt_len >= 8
         && prompt_len.saturating_sub(cached_tokens) >= 2
@@ -3002,7 +3038,7 @@ fn finish_prefill_and_emit_first(
     }
 
     if done_on_first {
-        finalize_active_slot(slot, eng, prefix_cache, session_bank, metrics);
+        finalize_active_slot(slot, eng, prefix_cache, session_bank, metrics, enclave);
         return None;
     }
 
@@ -3657,6 +3693,7 @@ fn spawn_gpu_worker(
     cfg: ServerConfig,
     models: Arc<std::sync::RwLock<Vec<RegisteredModel>>>,
     metrics: Arc<StatusMetrics>,
+    enclave: Arc<EnclaveRuntime>,
 ) -> std_mpsc::Sender<WorkerCmd> {
     let (tx, rx) = std_mpsc::channel::<WorkerCmd>();
 
@@ -3667,10 +3704,13 @@ fn spawn_gpu_worker(
             let mut loaded_model_idx: Option<usize> = None;
             let mut prefix_cache: VecDeque<(Arc<StateSnapshot>, bool)> =
                 VecDeque::with_capacity(PREFIX_CACHE_SLOTS + SYS_PREFIX_CACHE_SLOTS);
-            let disk_cache = cfg
-                .prefix_cache_dir
-                .clone()
-                .map(|dir| DiskPrefixCache::new(dir, cfg.prefix_cache_max_gb));
+            let disk_cache = if cfg.privacy_enclave.allow_disk_prefix_cache() {
+                cfg.prefix_cache_dir
+                    .clone()
+                    .map(|dir| DiskPrefixCache::new(dir, cfg.prefix_cache_max_gb))
+            } else {
+                None
+            };
             let mut session_bank = SessionNgramBank::new();
             let mut last_active = Instant::now();
 
@@ -4481,6 +4521,7 @@ fn spawn_gpu_worker(
                             &active_reg.tokenizer,
                             &metrics,
                             cfg.prefill_chunk,
+                            &enclave,
                         ) {
                             BeginPrefillOutcome::Active(slot) => {
                                 let is_mm = !slot.job.images.is_empty();
@@ -4533,6 +4574,7 @@ fn spawn_gpu_worker(
                                     &mut prefix_cache,
                                     &mut session_bank,
                                     &metrics,
+                                    &enclave,
                                 );
                             }
                         } else {
@@ -4816,6 +4858,7 @@ fn spawn_gpu_worker(
                             &tokenizer,
                             &metrics,
                             chunk_limit,
+                            &enclave,
                         ) {
                             BeginPrefillOutcome::Active(slot) => active.push(slot),
                             BeginPrefillOutcome::Prefilling(p) => prefilling.push_back(p),
@@ -4834,6 +4877,7 @@ fn spawn_gpu_worker(
                                 &mut prefix_cache,
                                 &mut session_bank,
                                 &metrics,
+                                &enclave,
                             );
                         } else {
                             i += 1;
@@ -4978,6 +5022,8 @@ struct HealthResponse {
     requests_served: u64,
     active_requests: usize,
     max_batch: usize,
+    privacy_enclave: bool,
+    slots_zeroized_total: u64,
 }
 
 async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
@@ -5021,8 +5067,90 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
             requests_served: st.metrics.requests_served.load(Ordering::Relaxed),
             active_requests: st.metrics.active_requests.load(Ordering::Relaxed),
             max_batch: st.metrics.max_batch,
+            privacy_enclave: st.enclave.config.enabled,
+            slots_zeroized_total: st.enclave.slot_tracker.zeroized_total(),
         }),
     )
+}
+
+#[derive(Deserialize)]
+struct AttestationQuery {
+    #[serde(default)]
+    nonce: String,
+}
+
+async fn handle_attestation(
+    State(st): State<AppState>,
+    Query(q): Query<AttestationQuery>,
+) -> Response {
+    match st.enclave.identity.build_attestation_document(
+        &st.enclave.config,
+        &q.nonce,
+        st.metrics.max_batch,
+        st.enclave.slot_tracker.zeroized_total(),
+    ) {
+        Ok(doc) => (StatusCode::OK, Json(doc)).into_response(),
+        Err(err) => openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_attestation_nonce", err),
+    }
+}
+
+async fn handle_e2ee_chat_completions(
+    State(st): State<AppState>,
+    SinterJson(env): SinterJson<PqSealedRequestEnvelope>,
+) -> Response {
+    let (mut plaintext, reply_key) = match st.enclave.identity.open_request_envelope(&env) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "pq_envelope_open_failed",
+                err,
+            );
+        }
+    };
+    let mut req: ChatCompletionRequest = match serde_json::from_slice(&plaintext) {
+        Ok(r) => r,
+        Err(e) => {
+            zeroize::Zeroize::zeroize(&mut plaintext);
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_decrypted_chat_request",
+                format!("invalid chat request JSON inside PQ envelope: {e}"),
+            );
+        }
+    };
+    zeroize::Zeroize::zeroize(&mut plaintext);
+    // Single encrypted envelope response prevents token-by-token size/timing side-channels over blind relay.
+    req.stream = false;
+    let inner_resp = handle_chat_completions(State(st), SinterJson(req)).await;
+    let status = inner_resp.status();
+    let body_bytes = match axum::body::to_bytes(inner_resp.into_body(), 32 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "e2ee_reply_read_failed",
+                format!("failed reading inner completion body: {e}"),
+            );
+        }
+    };
+    let aad_bytes = env
+        .aad_b64
+        .as_deref()
+        .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s.trim()).ok())
+        .unwrap_or_default();
+    match seal_reply_envelope(&reply_key, &body_bytes, &aad_bytes, env.padded.unwrap_or(true)) {
+        Ok(sealed) => (status, Json(sealed)).into_response(),
+        Err(err) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "e2ee_reply_seal_failed",
+            err,
+        ),
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -7418,8 +7546,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     }
     let no_vision = cfg.no_vision;
     let cfg_max_batch = cfg.max_batch;
+    let enclave = Arc::new(EnclaveRuntime::new(cfg.privacy_enclave.clone(), cfg_max_batch));
     let models = Arc::new(std::sync::RwLock::new(models_vec));
-    let worker_tx = spawn_gpu_worker(cfg, models.clone(), metrics.clone());
+    let worker_tx = spawn_gpu_worker(cfg, models.clone(), metrics.clone(), enclave.clone());
 
     let active_media_job = crate::media::new_active_media_job_slot();
     let shutdown_media_backend = media_backend.clone();
@@ -7455,6 +7584,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         tokenizer,
         worker_tx,
         metrics,
+        enclave,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -7465,6 +7595,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     rt.block_on(async move {
         let app = Router::new()
             .route("/health", get(handle_health))
+            .route("/v1/attestation", get(handle_attestation))
+            .route("/v1/e2ee/chat/completions", post(handle_e2ee_chat_completions))
             .route("/v1/models", get(handle_models))
             .route("/v1/models/catalog", get(handle_models_catalog))
             .route("/v1/models/load", post(handle_models_load))

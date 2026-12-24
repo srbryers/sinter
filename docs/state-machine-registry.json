@@ -83,6 +83,14 @@
       "claim_id": "output-contract-code-literal-think-preserved"
     },
     {
+      "file": "src/e2ee.rs",
+      "name": "KvSlotHygieneState",
+      "kind": "explicit-enum",
+      "status": "modeled",
+      "spec": "specs/sinter_confidential_enclave.spock",
+      "claim_id": "sinter-confidential-enclave-pq-and-vram-zeroize"
+    },
+    {
       "file": "site/src/workers/pipeline-render.worker.ts",
       "name": "PipelineMode",
       "kind": "ts-union",

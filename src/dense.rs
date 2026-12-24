@@ -19,9 +19,27 @@ const PACK_SHADER: &str = include_str!("../shaders/pack.metal");
 const DENSE_SHADER: &str = include_str!("../shaders/dense.metal");
 
 pub const DENSE_PREFILL_CHUNK: usize = 128;
-pub const DENSE_MAX_SPEC_B: usize = 4;
+pub const DENSE_MAX_SPEC_B: usize = 16;
 pub const DENSE_MAX_BATCH_SLOTS: usize = 8;
 pub const DENSE_BURST_CHUNK: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DenseTapArgs {
+    b: u32,
+    tap_slot: u32,
+    h: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DenseCompactKvArgs {
+    prefix_len: u32,
+    num_accept: u32,
+    max_seq: u32,
+    pad: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -146,6 +164,9 @@ struct DenseScratchDesc {
     burst_next_tok: u64,
     attn_gate_tmp: u64,
     residual_tmp: u64,
+    df_taps: u64,
+    df_tap_layers: [u32; 5],
+    df_pad0: u32,
 }
 
 #[repr(C)]
@@ -1296,6 +1317,7 @@ pub struct DenseEngine {
     pub cfg: DenseConfig,
     pub weights: DenseWeights,
     pub vision: Option<crate::vision::VisionEncoder>,
+    pub dflash2: Option<crate::dflash2::Dflash2State>,
     pub max_seq: usize,
     pub pos: u32,
 
@@ -1312,8 +1334,10 @@ pub struct DenseEngine {
     p_post_norm_res_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q4_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q4_gemm_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_q4_gemm_b16_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gate_up_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gate_up_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gate_up_b16_mma: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_prescale_inter: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_attn_prep_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gqa_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1323,6 +1347,12 @@ pub struct DenseEngine {
     p_lm_subset_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_attn_prep_tree: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_gqa_tree: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_copy_tap_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_compact_kv_layer: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    b_df_taps: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    b_tap_args: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_compact_slots: Retained<ProtocolObject<dyn MTLBuffer>>,
+    b_compact_args: Retained<ProtocolObject<dyn MTLBuffer>>,
 
     kv_caches: Vec<DenseKvCache>,
     extra_kv_slots: Vec<Option<Vec<DenseKvCache>>>,
@@ -1484,8 +1514,10 @@ impl DenseEngine {
         let p_post_norm_res_batch = ctx.make_pipeline(&lib, "dense_post_norm_res_batch", false, None)?;
         let p_q4_matmul = ctx.make_pipeline(&lib, "dense_q4_matmul_batch", false, None)?;
         let p_q4_gemm_mma = ctx.make_pipeline(&lib, "dense_q4_gemm_mma", false, None)?;
+        let p_q4_gemm_b16_mma = ctx.make_pipeline(&lib, "dense_q4_gemm_b16_mma", false, None)?;
         let p_gate_up_batch = ctx.make_pipeline(&lib, "dense_gate_up_batch", false, None)?;
         let p_gate_up_mma = ctx.make_pipeline(&lib, "dense_gate_up_mma", false, None)?;
+        let p_gate_up_b16_mma = ctx.make_pipeline(&lib, "dense_gate_up_b16_mma", false, None)?;
         let p_prescale_inter = ctx.make_pipeline(&lib, "dense_prescale_inter_batch", false, None)?;
         let p_attn_prep_batch = ctx.make_pipeline(&lib, "dense_attn_prep_batch", false, None)?;
         let p_gqa_batch = ctx.make_pipeline(&lib, "dense_gqa_batch", false, None)?;
@@ -1495,6 +1527,8 @@ impl DenseEngine {
         let p_lm_subset_batch = ctx.make_pipeline(&lib, "dense_lm_subset_batch", false, None)?;
         let p_attn_prep_tree = ctx.make_pipeline(&lib, "dense_attn_prep_tree", false, None)?;
         let p_gqa_tree = ctx.make_pipeline(&lib, "dense_gqa_tree", false, None)?;
+        let p_copy_tap_batch = ctx.make_pipeline(&lib, "dense_copy_tap_batch", false, None)?;
+        let p_compact_kv_layer = ctx.make_pipeline(&lib, "dense_compact_kv_layer", false, None)?;
 
         let h = cfg.hidden_size;
         let i_dim = cfg.intermediate_size;
@@ -1603,6 +1637,9 @@ impl DenseEngine {
                 burst_next_tok: burst_next_tok.gpuAddress(),
                 attn_gate_tmp: attn_gate_tmp.gpuAddress(),
                 residual_tmp: residual_tmp.gpuAddress(),
+                df_taps: 0,
+                df_tap_layers: [u32::MAX; 5],
+                df_pad0: 0,
             };
         }
 
@@ -1651,6 +1688,9 @@ impl DenseEngine {
         let b_subset_vocab_ids = ctx.alloc_shared_zeroed(256 * 4)?;
         let b_subset_logits = ctx.alloc_shared_zeroed(c * 256 * 4)?;
         let b_subset_args = ctx.alloc_shared_zeroed(64)?;
+        let b_tap_args = ctx.alloc_shared_zeroed(5 * 64)?;
+        let b_compact_slots = ctx.alloc_shared_zeroed(DENSE_MAX_SPEC_B * 4)?;
+        let b_compact_args = ctx.alloc_shared_zeroed(64)?;
         buf_slice_mut::<DenseMultiSlotScratch>(&b_multi_slot_scratch, 1)[0] = DenseMultiSlotScratch {
             hidden: b_hidden.gpuAddress(),
             x_scaled: b_x_scaled.gpuAddress(),
@@ -1685,6 +1725,7 @@ impl DenseEngine {
             cfg,
             weights,
             vision: None,
+            dflash2: None,
             max_seq,
             pos: 0,
             p_persistent,
@@ -1700,8 +1741,10 @@ impl DenseEngine {
             p_post_norm_res_batch,
             p_q4_matmul,
             p_q4_gemm_mma,
+            p_q4_gemm_b16_mma,
             p_gate_up_batch,
             p_gate_up_mma,
+            p_gate_up_b16_mma,
             p_prescale_inter,
             p_attn_prep_batch,
             p_gqa_batch,
@@ -1711,6 +1754,12 @@ impl DenseEngine {
             p_lm_subset_batch,
             p_attn_prep_tree,
             p_gqa_tree,
+            p_copy_tap_batch,
+            p_compact_kv_layer,
+            b_df_taps: None,
+            b_tap_args,
+            b_compact_slots,
+            b_compact_args,
             kv_caches,
             extra_kv_slots: (0..DENSE_MAX_BATCH_SLOTS - 1).map(|_| None).collect(),
             extra_slot_pos: [0; DENSE_MAX_BATCH_SLOTS],
@@ -1795,6 +1844,68 @@ impl DenseEngine {
 
     pub fn reset_state(&mut self) {
         self.pos = 0;
+        if let Some(ref mut df) = self.dflash2 {
+            df.reset();
+        }
+    }
+
+    pub fn attach_dflash2(&mut self, dflash_dir: &Path) -> Result<(), String> {
+        let target = crate::dflash2::Dflash2TargetSpec {
+            hidden_size: self.cfg.hidden_size,
+            vocab_size: self.cfg.vocab_size,
+            non_expert_bits: self.cfg.quant_bits as u32,
+            scale_is_fp16: self.weights.is_f16,
+            embed_rmsnorm: false,
+            rms_norm_eps: self.cfg.rms_norm_eps,
+            target_embed_p: self.weights.embed_tokens.packed,
+            target_lm_p: self.weights.lm_head.packed,
+        };
+        let df = crate::dflash2::Dflash2State::load_with_target(&mut self.ctx, dflash_dir, &target)?;
+        if self.b_df_taps.is_none() {
+            let max_rows = DENSE_PREFILL_CHUNK.max(DENSE_MAX_SPEC_B);
+            let tap_bytes = max_rows * 5 * self.cfg.hidden_size * 4;
+            let buf = self.ctx.alloc_shared_zeroed(tap_bytes)?;
+            self.ctx.commit_residency();
+            self.b_df_taps = Some(buf);
+        }
+        {
+            let mut tap_layers = [u32::MAX; 5];
+            for (i, &lid) in df.cfg.target_layer_ids.iter().take(5).enumerate() {
+                tap_layers[i] = lid as u32;
+            }
+            let sc = &mut buf_slice_mut::<DenseScratchDesc>(&self.persist_scratch, 1)[0];
+            sc.df_taps = self.b_df_taps.as_ref().map(|b| b.gpuAddress()).unwrap_or(0);
+            sc.df_tap_layers = tap_layers;
+        }
+        eprintln!(
+            "[sinter] Attached Dense DFlash2 drafter: {:.2} MB (H={}, block={}, layers={}, taps={:?}) in {:.2}s",
+            df.total_weight_bytes as f64 / 1e6,
+            df.cfg.hidden_size,
+            df.cfg.block_size,
+            df.cfg.num_hidden_layers,
+            df.cfg.target_layer_ids,
+            df.load_seconds,
+        );
+        self.dflash2 = Some(df);
+        Ok(())
+    }
+
+    pub fn set_dflash2_full_head(&mut self, full: bool) {
+        if let Some(ref mut df) = self.dflash2 {
+            df.full_head = full;
+        }
+    }
+
+    pub fn prepare_dflash2_vocab(&mut self, prompt_tokens: &[u32], eos_ids: &[u32]) {
+        if let Some(ref mut df) = self.dflash2 {
+            df.prepare_vocab_slot(0, prompt_tokens, eos_ids);
+        }
+    }
+
+    pub fn observe_dflash2_tokens(&mut self, tokens: &[u32]) {
+        if let Some(ref mut df) = self.dflash2 {
+            df.observe_tokens_slot(0, tokens);
+        }
     }
 
     pub fn snapshot_state(&self, tokens: Vec<u32>) -> StateSnapshot {
@@ -1900,10 +2011,18 @@ impl DenseEngine {
             }
         }
         StateSnapshot::new_dense(tokens, kv_len, kv_k, kv_v)
+            .with_dflash2(self.dflash2.as_ref().map(|d| d.snapshot()))
     }
 
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
         self.pos = snap.kv_len() as u32;
+        if let Some(ref mut df) = self.dflash2 {
+            if let Some(df_snap) = snap.dflash2_snapshot() {
+                df.restore(df_snap);
+            } else {
+                df.reset();
+            }
+        }
         let nkv = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
         if snap.kv_len() > 0 {
@@ -2013,10 +2132,19 @@ impl DenseEngine {
         if (self.pos as usize) >= self.max_seq {
             return Err(format!("Sequence exceeded max_seq={}", self.max_seq));
         }
+        let pos_before = self.pos;
+        {
+            let sc = &mut buf_slice_mut::<DenseScratchDesc>(&self.persist_scratch, 1)[0];
+            sc.df_taps = if self.dflash2.is_some() {
+                self.b_df_taps.as_ref().map(|b| b.gpuAddress()).unwrap_or(0)
+            } else {
+                0
+            };
+        }
         buf_slice_mut::<GridBarrier>(&self.grid_bar, 1)[0] = GridBarrier::ZERO;
         buf_slice_mut::<DenseRunArgs>(&self.run_args, 1)[0] = DenseRunArgs {
             token_id,
-            pos: self.pos,
+            pos: pos_before,
             max_seq: self.max_seq as u32,
             num_layers: self.cfg.num_layers as u32,
             eps: self.cfg.rms_norm_eps,
@@ -2043,6 +2171,9 @@ impl DenseEngine {
         );
         enc.endEncoding();
         self.ctx.submit_and_wait4_fast(&cb)?;
+        if let (Some(df), Some(taps_buf)) = (&mut self.dflash2, &self.b_df_taps) {
+            df.commit(&mut self.ctx, taps_buf, 1, pos_before)?;
+        }
         self.pos += 1;
 
         let tok = buf_slice::<u32>(&self.argmax_id, 1)[0];
@@ -2190,6 +2321,18 @@ impl DenseEngine {
         tree_cfg: Option<(usize, &[u32], &[u32], &[u32], &[u32], &[u32])>,
         vis_chunk: Option<&[(u32, &[f32])]>,
     ) -> Result<Vec<(u32, f32)>, String> {
+        self.run_batch_forward_full(tokens, logits_mode, multi_slot, tree_cfg, false, vis_chunk)
+    }
+
+    fn run_batch_forward_full(
+        &mut self,
+        tokens: &[u32],
+        logits_mode: u32,
+        multi_slot: bool,
+        tree_cfg: Option<(usize, &[u32], &[u32], &[u32], &[u32], &[u32])>,
+        tree_bitmask_mode: bool,
+        vis_chunk: Option<&[(u32, &[f32])]>,
+    ) -> Result<Vec<(u32, f32)>, String> {
         // logits_mode:
         //   0 = none (prefill body),
         //   1 = last token full LM head + argmax,
@@ -2213,7 +2356,8 @@ impl DenseEngine {
         let q_dim = self.cfg.q_dim();
         let kv_dim = self.cfg.kv_dim();
         let i_dim = self.cfg.intermediate_size;
-        let use_mma = b > 4;
+        let use_b16_mma = b <= 16 && h % 64 == 0 && q_dim % 64 == 0 && i_dim % 64 == 0;
+        let use_mma = use_b16_mma || b > 4;
         let tgs_b = (b + 7) / 8;
         let tgs_b_mma = (b + 63) / 64;
 
@@ -2258,7 +2402,10 @@ impl DenseEngine {
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_v, 1)[0] = mk(kv_dim, h, 0, if self.weights.has_qkv_bias && self.weights.layers[0].v_bias != 0 { 1 } else { 0 });
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_gate, 1)[0] = mk(q_dim, h, 0, 0);
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_o, 1)[0] = mk(h, q_dim, if sandwich { 0 } else { 1 }, 0);
+        let mut b_lm_mma_args = mk(self.cfg.vocab_size, h, 0, 2);
+        b_lm_mma_args.eps = self.cfg.rms_norm_eps;
         buf_slice_mut::<DenseBatchArgs>(&self.b_args_dn, 1)[0] = mk(h, i_dim, if sandwich { 0 } else { 1 }, 0);
+        buf_slice_mut::<DenseBatchArgs>(&self.b_subset_args, 1)[0] = b_lm_mma_args;
         {
             let attn_base = self.b_args_attn_layers.contents().as_ptr() as *mut u8;
             let gqa_base = self.b_args_gqa_layers.contents().as_ptr() as *mut u8;
@@ -2275,7 +2422,7 @@ impl DenseEngine {
                 let g_arg = DenseBatchArgs {
                     layer_flags: lflags,
                     sliding_window: sw,
-                    ..mk(h, h, gqa_raw, 0)
+                    ..mk(h, h, gqa_raw, if tree_bitmask_mode { 1 } else { 0 })
                 };
                 unsafe {
                     *(attn_base.add(l * 64) as *mut DenseBatchArgs) = a_arg;
@@ -2341,7 +2488,42 @@ impl DenseEngine {
             self.ctx.barrier_dispatch(&enc);
 
             // 2. Q, K, V projections
-            if use_mma {
+            if use_b16_mma {
+                enc.setComputePipelineState(&self.p_q4_gemm_b16_mma);
+                self.ctx.bind_addr(lw.q_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_addr(if lw.q_bias != 0 { lw.q_bias } else { dummy_addr }, 2);
+                self.ctx.bind_buf(&self.b_q_tmp, 0, 3);
+                self.ctx.bind_buf(&self.b_args_q, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 31) / 32, 1, 1), mtl_size(256, 1, 1));
+
+                self.ctx.bind_addr(lw.k_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_addr(if lw.k_bias != 0 { lw.k_bias } else { dummy_addr }, 2);
+                self.ctx.bind_buf(&self.b_k_tmp, 0, 3);
+                self.ctx.bind_buf(&self.b_args_k, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 31) / 32, 1, 1), mtl_size(256, 1, 1));
+
+                self.ctx.bind_addr(lw.v_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_addr(if lw.v_bias != 0 { lw.v_bias } else { dummy_addr }, 2);
+                self.ctx.bind_buf(&self.b_v_tmp, 0, 3);
+                self.ctx.bind_buf(&self.b_args_v, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((kv_dim + 31) / 32, 1, 1), mtl_size(256, 1, 1));
+
+                if let Some(ref gate_w) = lw.attn_gate_proj {
+                    self.ctx.bind_addr(gate_w.packed, 0);
+                    self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                    self.ctx.bind_addr(dummy_addr, 2);
+                    self.ctx.bind_buf(&self.b_attn_gate_tmp, 0, 3);
+                    self.ctx.bind_buf(&self.b_args_gate, 0, 4);
+                    enc.setArgumentTable(Some(&self.ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((q_dim + 31) / 32, 1, 1), mtl_size(256, 1, 1));
+                }
+            } else if use_mma {
                 enc.setComputePipelineState(&self.p_q4_gemm_mma);
                 self.ctx.bind_addr(lw.q_proj.packed, 0);
                 self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
@@ -2526,7 +2708,16 @@ impl DenseEngine {
 
             // 5. O-proj + residual (or sandwich post-attention norm + residual)
             let o_dst = if sandwich { &self.b_residual_tmp } else { &self.b_hidden };
-            if use_mma {
+            if use_b16_mma {
+                enc.setComputePipelineState(&self.p_q4_gemm_b16_mma);
+                self.ctx.bind_addr(lw.o_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
+                self.ctx.bind_addr(dummy_addr, 2);
+                self.ctx.bind_buf(o_dst, 0, 3);
+                self.ctx.bind_buf(&self.b_args_o, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 31) / 32, 1, 1), mtl_size(256, 1, 1));
+            } else if use_mma {
                 enc.setComputePipelineState(&self.p_q4_gemm_mma);
                 self.ctx.bind_addr(lw.o_proj.packed, 0);
                 self.ctx.bind_buf(&self.b_attn_scaled, 0, 1);
@@ -2573,7 +2764,25 @@ impl DenseEngine {
 
             // 7. Fused Gate+Up+SwiGLU + 8. Down-proj + residual (or sandwich post-FFN norm + residual)
             let dn_dst = if sandwich { &self.b_residual_tmp } else { &self.b_hidden };
-            if use_mma {
+            if use_b16_mma {
+                enc.setComputePipelineState(&self.p_gate_up_b16_mma);
+                self.ctx.bind_addr(lw.gate_up.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_inter, 0, 2);
+                self.ctx.bind_buf(&self.b_args_base, 0, 3);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((i_dim + 15) / 16, 1, 1), mtl_size(256, 1, 1));
+                self.ctx.barrier_dispatch(&enc);
+
+                enc.setComputePipelineState(&self.p_q4_gemm_b16_mma);
+                self.ctx.bind_addr(lw.down_proj.packed, 0);
+                self.ctx.bind_buf(&self.b_inter, 0, 1);
+                self.ctx.bind_addr(dummy_addr, 2);
+                self.ctx.bind_buf(dn_dst, 0, 3);
+                self.ctx.bind_buf(&self.b_args_dn, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size((h + 31) / 32, 1, 1), mtl_size(256, 1, 1));
+            } else if use_mma {
                 enc.setComputePipelineState(&self.p_gate_up_mma);
                 self.ctx.bind_addr(lw.gate_up.packed, 0);
                 self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
@@ -2634,6 +2843,35 @@ impl DenseEngine {
                 enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
                 self.ctx.barrier_dispatch(&enc);
             }
+
+            // Capture DFlash2 5-layer hidden tap right after layer `l` completes (exact `hidden_states[l+1]`)!
+            if !multi_slot && logits_mode != 4 {
+                if let (Some(df), Some(taps_buf)) = (&self.dflash2, &self.b_df_taps) {
+                    if let Some(tap_slot) = df.cfg.target_layer_ids.iter().position(|&tid| tid == l) {
+                        let tap_off = (tap_slot * 64) as u64;
+                        unsafe {
+                            let ptr = (self.b_tap_args.contents().as_ptr() as *mut u8).add(tap_slot * 64)
+                                as *mut DenseTapArgs;
+                            *ptr = DenseTapArgs {
+                                b: b as u32,
+                                tap_slot: tap_slot as u32,
+                                h: h as u32,
+                                pad: 0,
+                            };
+                        }
+                        enc.setComputePipelineState(&self.p_copy_tap_batch);
+                        self.ctx.bind_buf(&self.b_hidden, 0, 0);
+                        self.ctx.bind_buf(taps_buf, 0, 1);
+                        self.ctx.bind_buf(&self.b_tap_args, tap_off, 2);
+                        enc.setArgumentTable(Some(&self.ctx.arg_table));
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size((h + 255) / 256, b, 1),
+                            mtl_size(256, 1, 1),
+                        );
+                        self.ctx.barrier_dispatch(&enc);
+                    }
+                }
+            }
         }
 
         if logits_mode == 1 {
@@ -2684,12 +2922,13 @@ impl DenseEngine {
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(64, 1, 1));
         } else if logits_mode == 2 {
+            // High-bandwidth BM=32 MMA LM head (~3-4 ms vs 40 ms scalar FP32!)
             enc.setComputePipelineState(&self.p_rmsnorm_batch);
             self.ctx.bind_buf(&self.b_hidden, 0, 0);
             self.ctx.bind_addr(self.weights.final_norm, 1);
             self.ctx.bind_buf(&self.b_x_scaled, 0, 2);
             self.ctx.bind_buf(&self.b_x_gsum, 0, 3);
-            self.ctx.bind_buf(&self.b_args_final_base, 0, 4);
+            self.ctx.bind_buf(if use_b16_mma { &self.b_args_final_raw } else { &self.b_args_final_base }, 0, 4);
             enc.setArgumentTable(Some(&self.ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             self.ctx.barrier_dispatch(&enc);
@@ -2698,17 +2937,31 @@ impl DenseEngine {
                 vocab_size: self.cfg.vocab_size as u32,
                 b: b as u32,
             };
-            enc.setComputePipelineState(&self.p_lm_batch);
-            self.ctx.bind_addr(self.weights.lm_head.packed, 0);
-            self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
-            self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
-            self.ctx.bind_buf(&self.b_logits, 0, 3);
-            self.ctx.bind_buf(&self.lm_args, 0, 4);
-            enc.setArgumentTable(Some(&self.ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((self.cfg.vocab_size + 7) / 8, 1, 1),
-                mtl_size(256, 1, 1),
-            );
+            if use_b16_mma {
+                enc.setComputePipelineState(&self.p_q4_gemm_b16_mma);
+                self.ctx.bind_addr(self.weights.lm_head.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_addr(dummy_addr, 2);
+                self.ctx.bind_buf(&self.b_logits, 0, 3);
+                self.ctx.bind_buf(&self.b_subset_args, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size((self.cfg.vocab_size + 31) / 32, 1, 1),
+                    mtl_size(256, 1, 1),
+                );
+            } else {
+                enc.setComputePipelineState(&self.p_lm_batch);
+                self.ctx.bind_addr(self.weights.lm_head.packed, 0);
+                self.ctx.bind_buf(&self.b_x_scaled, 0, 1);
+                self.ctx.bind_buf(&self.b_x_gsum, 0, 2);
+                self.ctx.bind_buf(&self.b_logits, 0, 3);
+                self.ctx.bind_buf(&self.lm_args, 0, 4);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size((self.cfg.vocab_size + 7) / 8, 1, 1),
+                    mtl_size(256, 1, 1),
+                );
+            }
             self.ctx.barrier_dispatch(&enc);
 
             enc.setComputePipelineState(&self.p_argmax_part);
@@ -2783,7 +3036,11 @@ impl DenseEngine {
         self.ctx.submit_and_wait4(&cb)?;
 
         if tree_cfg.is_none() && logits_mode != 2 && !multi_slot {
+            let pos_before = self.pos;
             self.pos += b as u32;
+            if let (Some(df), Some(taps_buf)) = (&mut self.dflash2, &self.b_df_taps) {
+                df.commit(&mut self.ctx, taps_buf, b, pos_before)?;
+            }
         }
         if logits_mode == 1 {
             let tok = buf_slice::<u32>(&self.argmax_id, 1)[0];
@@ -2917,7 +3174,7 @@ impl DenseEngine {
     /// weight matrix is read ONCE across all B draft tokens (10x faster than staged matmuls on 30B!).
     pub fn verify_spec_batch(&mut self, tokens: &[u32]) -> Result<Vec<(u32, f32)>, String> {
         let b = tokens.len();
-        if b == 0 || b > DENSE_MAX_SPEC_B {
+        if b == 0 || b > 4 {
             return self.run_batch_forward(tokens, 2);
         }
         if (self.pos as usize) + b > self.max_seq {
@@ -2985,6 +3242,109 @@ impl DenseEngine {
     /// Zero-copy commit for dense KV caches: advancing `pos` drops any rejected tail slots!
     pub fn commit_spec_batch(&mut self, num_accept: usize) {
         self.pos += num_accept as u32;
+    }
+
+    /// 1-pass speculative verification for an arbitrary prefix-closed verification tree (`1 <= B <= 16`)
+    /// using Metal 4 hardware MMA (`B > 4`) + 16-bit bitmask tree GQA (`dense_gqa_tree`).
+    /// Also captures DFlash2 5-layer hidden taps for all B nodes in the same dispatch!
+    pub fn verify_spec_tree(
+        &mut self,
+        plan: &crate::trellis_spec::TreeVerifyPlan,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let b = plan.tokens.len();
+        if b == 0 || b > DENSE_MAX_SPEC_B {
+            return Err(format!("verify_spec_tree size {b} out of range 1..={DENSE_MAX_SPEC_B}"));
+        }
+        if (self.pos as usize) + b > self.max_seq {
+            return Err(format!(
+                "verify_spec_tree length {} exceeds max_seq={}",
+                (self.pos as usize) + b,
+                self.max_seq
+            ));
+        }
+        if plan.is_linear {
+            // Linear path: if DFlash2 is NOT attached and B <= 4, use 1-dispatch persistent megakernel;
+            // otherwise use standard causal batch forward (captures DFlash2 taps + uses MMA for B > 4!).
+            if self.dflash2.is_none() && b <= 4 {
+                return self.verify_spec_batch(&plan.tokens);
+            }
+            return self.run_batch_forward_full(&plan.tokens, 2, false, None, false, None);
+        }
+        let prefix = self.pos as usize;
+        let rope_pos: Vec<u32> = plan.depth.iter().map(|&d| (prefix + d) as u32).collect();
+        let kv_pos: Vec<u32> = (0..b).map(|i| (prefix + i) as u32).collect();
+        self.run_batch_forward_full(
+            &plan.tokens,
+            2,
+            false,
+            Some((prefix, &rope_pos, &kv_pos, &plan.ancestor_mask, &[], &[])),
+            true,
+            None,
+        )
+    }
+
+    /// Commit accepted nodes from a verified `TreeVerifyPlan`:
+    /// - Zero-copy fast path when `outcome.is_contiguous_prefix` (most linear steps!).
+    /// - In-place GPU KV compaction (`dense_compact_kv_layer`, ~10 us) + tap compaction when a
+    ///   secondary tree branch wins!
+    /// - Commits accepted 5-layer hidden taps into DFlash2 sliding-window KV rings.
+    pub fn commit_spec_tree(
+        &mut self,
+        outcome: &crate::trellis_spec::VerifiedTreeOutcome,
+    ) -> Result<(), String> {
+        let n_acc = outcome.accepted_slots.len();
+        if n_acc == 0 {
+            return Ok(());
+        }
+        let pos_before = self.pos;
+        if !outcome.is_contiguous_prefix {
+            // 1. In-place ascending KV cache compaction across all layers in ONE Metal 4 CB!
+            let slots_u32: Vec<u32> = outcome.accepted_slots.iter().map(|&s| s as u32).collect();
+            buf_slice_mut::<u32>(&self.b_compact_slots, n_acc).copy_from_slice(&slots_u32);
+            buf_slice_mut::<DenseCompactKvArgs>(&self.b_compact_args, 1)[0] = DenseCompactKvArgs {
+                prefix_len: pos_before,
+                num_accept: n_acc as u32,
+                max_seq: self.max_seq as u32,
+                pad: 0,
+            };
+            let cb = self.ctx.new_command_buffer4()?;
+            let enc = cb.computeCommandEncoder().ok_or("Dense compact KV encoder failed")?;
+            enc.setComputePipelineState(&self.p_compact_kv_layer);
+            for l in 0..self.cfg.num_layers {
+                let kv = &self.kv_caches[l];
+                self.ctx.bind_buf(&kv.k_cache, 0, 0);
+                self.ctx.bind_buf(&kv.v_cache, 0, 1);
+                self.ctx.bind_buf(&self.b_compact_slots, 0, 2);
+                self.ctx.bind_buf(&self.b_compact_args, 0, 3);
+                enc.setArgumentTable(Some(&self.ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(self.cfg.num_key_value_heads, 1, 1),
+                    mtl_size(self.cfg.head_dim, 1, 1),
+                );
+            }
+            enc.endEncoding();
+            self.ctx.submit_and_wait4(&cb)?;
+
+            // 2. Compact DFlash2 hidden taps in unified shared memory (ascending -> in-place safe!)
+            if let Some(ref taps_buf) = self.b_df_taps {
+                let row_elems = 5 * self.cfg.hidden_size;
+                let max_slot = *outcome.accepted_slots.last().unwrap_or(&0);
+                let taps = buf_slice_mut::<f32>(taps_buf, (max_slot + 1) * row_elems);
+                for (dst_i, &src_i) in outcome.accepted_slots.iter().enumerate() {
+                    if src_i != dst_i {
+                        let src_off = src_i * row_elems;
+                        let dst_off = dst_i * row_elems;
+                        taps.copy_within(src_off..src_off + row_elems, dst_off);
+                    }
+                }
+            }
+        }
+
+        if let (Some(df), Some(taps_buf)) = (&mut self.dflash2, &self.b_df_taps) {
+            df.commit(&mut self.ctx, taps_buf, n_acc, pos_before)?;
+        }
+        self.pos += n_acc as u32;
+        Ok(())
     }
 
     /// Lazily allocate per-slot KV cache buffers for continuous batching (`slot` in `0..DENSE_MAX_BATCH_SLOTS`).

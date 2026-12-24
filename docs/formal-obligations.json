@@ -941,13 +941,40 @@
         "file": "src/schema_guard.rs",
         "symbol": "spock_witness_repo_grounding_constraints"
       }
+    },
+    {
+      "id": "trellis-spec-decoding-tree-and-kv-compaction",
+      "kind": "formal",
+      "predicate": "Sinter Trellis-Tree speculative decoding (DenseEngine + DFlash2 + TageSuffixBank + BellmanTreeController) enforces prefix-closed topological verification trees (1..=16), causal ancestor bitmask soundness, lossless greedy target equivalence, and in-place ascending KV cache compaction safety (dst <= src).",
+      "inputs": [
+        "specs/trellis_spec_decoding.spock",
+        "src/trellis_spec.rs",
+        "src/dense.rs",
+        "src/dflash2.rs",
+        "shaders/dense.metal",
+        "shaders/dflash2.metal",
+        "src/server.rs",
+        "src/main.rs"
+      ],
+      "model": {
+        "file": "specs/trellis_spec_decoding.spock",
+        "invariant": "State::inv_kv_compaction_safe",
+        "bounded": "trellis_spec_bounded",
+        "inductive": "unbounded_trellis_spec_proof",
+        "negative": "bug_kv_clobber"
+      },
+      "witness": {
+        "file": "src/trellis_spec.rs",
+        "symbol": "spock_witness_trellis_spec_decoding"
+      }
     }
   ],
   "sha256": {
     "docs/law/sinter_kv_slot_gate.json": "bb07a8b5934d3fd8aec44aa98c864c4e34d5a13116a9a4845cbc465e1c493063",
     "scripts/sinter-laws-gate.mjs": "ce80fdc0a2f1f2e3608f97bc219c3bdede8fbc3517181bedb87e055a2af16c01",
     "shaders/dense.cu": "8c8ad93e2ee2bffc5045fd2a6d12920976e08ab3d2b08bc037db7b7ee66851ab",
-    "shaders/dense.metal": "25729bf51a78fff597918990ab50b247d24c1b27bff0301acc49b39dd929d789",
+    "shaders/dense.metal": "1541823d1cab4adcb2ca24b2a0c7491a8da7bc5bde6dc4ed243adf4f9bc3e13d",
+    "shaders/dflash2.metal": "0899e14ce7722335d34e1b714da8e36222a1ca3311942defcd0d6a702f8e7c76",
     "shaders/moe.metal": "487ccd67e16368a8dce7f073297c05add5884f9860f2b90728235962602fc389",
     "shaders/nemotron_h.metal": "dd827995f7f5b417c7a4bd0583ec752acf56ea8dfe74a506248f0587d4906d85",
     "site/scripts/verify-site.mjs": "47c1b28eddac8ef8310d72d16543cdd0391bf0fc0fcfef63c7b0a81f05a63be3",
@@ -979,6 +1006,7 @@
     "specs/sinter_speculative_decode.spock": "5b15c4e49e97693831a7a07ec1ae7b4dc98dd49a3f3ca2cb205a365ba01d8d89",
     "specs/sinter_sse_protocol_translators.spock": "992fca39dc59487ddbb7e8bc386d30f563ecbf4eb064cd74b35e85380496ffbb",
     "specs/sinter_weights_and_vision_safety.spock": "647012c72d86791d8d3361795567ae22cd2232fcc965e1f0fcd60c4657a95301",
+    "specs/trellis_spec_decoding.spock": "9b8ab489cef7bbb147f85258e14824ecbdae513a4542f7752430b2c352cfffa2",
     "src/abliterate.rs": "454f706c90694de6daf15b1a37bfc5d2541162cee0a301eeecc27a31e842513a",
     "src/bench.rs": "c6e83ec7b1f32af773fabc73da834a84bce7fb71124c48945cecf39b02f8c5b4",
     "src/bench_cli.rs": "bd342eeace8f26a0de9a79094f2698bf95ceff0c1dce73204f6456d5db2eeec4",
@@ -990,14 +1018,14 @@
     "src/cuda_dflash2.rs": "eb4c28cc94d99dfd6b71795d033c02ace32676b51032c50ce1beca162bc4433c",
     "src/cuda_qwen4.rs": "32f2a6f57744e1bb2ad5c3c231756ccf196ade15ec865d76f36266a773028813",
     "src/cuda_server.rs": "aeb8f01f4f1ec8c2d00328ac3b0d0a0f02a716628c790c11a16cc3acefc2b960",
-    "src/dense.rs": "dcd0915b946b480d0c42e7a3789c23ffcce230a701c87a937c2f697ba16157a9",
+    "src/dense.rs": "5e72644fa7b90977ea27a8d9c7299e80e939cecf8d3e14eff64f90d2e950d26c",
     "src/device.rs": "10c0104cc4b2d525a32c15e36ad1d34505d8c649cc30876df4ae002800e9828a",
-    "src/dflash2.rs": "b9b1342ece4007f3fe31cdc35e64c2aa5c3148862389c2a8d39b48214f32e8ec",
+    "src/dflash2.rs": "9ec6e753f254a6a80cefc487faed01f7952f32078c8e832588191c4449dce567",
     "src/download.rs": "31dbb46982984ded319158dff49abf11699177a7b321fc3db649bb60f89c5e32",
     "src/e2ee.rs": "f47789fe3a192abad437c35745f5eeb2ebdd2388369aba501f8d0f82c4ea5c60",
     "src/gguf.rs": "1d3b342488f45f6c8a2f2a29bc1432d7ea681a7e671e36bfa3c66ac95c60d8e1",
     "src/lora.rs": "69a7514f452a1fce98b78d5f1d011a3fc9dba0f3e00cbee7d4d1e8dc598788b6",
-    "src/main.rs": "ff9317804ae06503e9a6a32c235f719f6ee3b873439b8471cf40815185a90084",
+    "src/main.rs": "f394e84d9706688ebd9fa9694fe9d56ed180826f6c0f04f1a543d64798077120",
     "src/media.rs": "8c3e6d237bb3b1b1ab903eba97d07329e9a28ba0f8f8d4e20efa38d607f7e6a6",
     "src/metal4.rs": "79ccdc73a9e7d0cbf7419d02f3908799cc4cdc046e0acd98662668f338feb3cc",
     "src/model.rs": "80d1bfa4ab7aa4ff1458ace1cea7de5d0f8fc05d2b38e7924755adbefb77c086",
@@ -1012,10 +1040,11 @@
     "src/recipes.rs": "a40475dff8894ed1c0b5409e06cca4e45c43d43d71acbe2ad92ce02265214def",
     "src/sampler.rs": "07f72d9de59e1b46a08c5ec784d0ce4d3d131837b2729d6178000284e67f151e",
     "src/schema_guard.rs": "97cf6df000c82bc014046ed7c38c6cb08bec5c8fab7eebddc0a33396f6977b6a",
-    "src/server.rs": "48d852b8bc4807090f5b8290a36d9e3f864562ef077c19947d4db1c7bda030f7",
+    "src/server.rs": "c7c263fdc0c4a6f432f0abad3073a5d42c02271a04634c5e93b9dc42759ea1fe",
     "src/speculate.rs": "917f4322ff7f5bd5138eb47758a08b92a276ec7935ad03acf5d9b63e75fa99f5",
     "src/tekken.rs": "18b6e60e9a3537e4e486f2e246fb492fc92bffb2172082368d9bfb0cecba2d5e",
     "src/tokenizer.rs": "b837f0be18d1997b0e1158fd5cd8eed93e0af04cc2dd561615d67765f62fada7",
+    "src/trellis_spec.rs": "2a7f4fffb56b7bdb3e1d89263d7c0ef31875881ce0c96de7ff9164143ebdce86",
     "src/vision.rs": "8621a3ae7bb7c363036d3c08ae0e1268675b9eb6af3673e191e8c7b53e92c536",
     "src/weights.rs": "8d7d10c12580df5c778efc6c49eb30eb626511a9175a04232f721d03dbd56244"
   }

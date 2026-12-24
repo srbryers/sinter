@@ -91,6 +91,14 @@
       "claim_id": "sinter-confidential-enclave-pq-and-vram-zeroize"
     },
     {
+      "file": "src/dense.rs",
+      "name": "DenseEngine",
+      "kind": "stateful-struct",
+      "status": "modeled",
+      "spec": "specs/trellis_spec_decoding.spock",
+      "claim_id": "trellis-spec-decoding-tree-and-kv-compaction"
+    },
+    {
       "file": "site/src/workers/pipeline-render.worker.ts",
       "name": "PipelineMode",
       "kind": "ts-union",

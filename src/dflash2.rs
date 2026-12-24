@@ -25,6 +25,18 @@ pub const DEFAULT_DFLASH2_VOCAB_LIMIT: u32 = 65_536;
 pub const MAX_DFLASH2_SUPP: usize = 512;
 
 #[derive(Clone, Debug)]
+pub struct Dflash2TargetSpec {
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub non_expert_bits: u32,
+    pub scale_is_fp16: bool,
+    pub embed_rmsnorm: bool,
+    pub rms_norm_eps: f32,
+    pub target_embed_p: u64,
+    pub target_lm_p: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Dflash2Config {
     pub hidden_size: usize,
     pub vocab_size: usize,
@@ -89,6 +101,12 @@ impl Dflash2Config {
             tids_vec[4],
         ];
 
+        let rope_theta = v
+            .get("rope_parameters")
+            .and_then(|rp| rp.get("rope_theta"))
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or_else(|| f(&v, "rope_theta", 10_000_000.0));
         let cfg = Self {
             hidden_size: u(&v, "hidden_size", 2048),
             vocab_size: u(&v, "vocab_size", 248_320),
@@ -98,7 +116,7 @@ impl Dflash2Config {
             num_key_value_heads: u(&v, "num_key_value_heads", 2),
             head_dim: u(&v, "head_dim", 128),
             sliding_window: u(&v, "sliding_window", 2048),
-            rope_theta: f(&v, "rope_theta", 10_000_000.0),
+            rope_theta,
             rms_norm_eps: f(&v, "rms_norm_eps", 1e-6),
             block_size: u(df, "block_size", u(&v, "block_size", 8)),
             mask_token_id: u(df, "mask_token_id", 248_077) as u32,
@@ -107,15 +125,21 @@ impl Dflash2Config {
             selector_top_k: u(df, "selector_top_k", 16),
             target_layer_ids,
         };
-        if cfg.hidden_size != 2048 {
+        if cfg.hidden_size == 0 || cfg.hidden_size % 256 != 0 {
             return Err(format!(
-                "DFlash2 hidden_size={} not supported (expected 2048)",
+                "DFlash2 hidden_size={} not supported (must be a non-zero multiple of 256)",
                 cfg.hidden_size
             ));
         }
-        if cfg.block_size < 2 || cfg.block_size > 8 {
+        if cfg.intermediate_size == 0 || cfg.intermediate_size % 256 != 0 {
             return Err(format!(
-                "DFlash2 block_size={} out of supported range 2..=8",
+                "DFlash2 intermediate_size={} not supported (must be a non-zero multiple of 256)",
+                cfg.intermediate_size
+            ));
+        }
+        if cfg.block_size < 2 || cfg.block_size > 16 {
+            return Err(format!(
+                "DFlash2 block_size={} out of supported range 2..=16",
                 cfg.block_size
             ));
         }
@@ -143,7 +167,7 @@ impl Dflash2Config {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DfEmbedArgs {
-    tokens: [u32; 8],
+    tokens: [u32; 16],
     b: u32,
     hidden_size: u32,
 }
@@ -210,6 +234,7 @@ struct DfLmArgs {
     d1: u32,
     top_k: u32,
     supp_count: u32,
+    hidden_size: u32,
 }
 
 #[repr(C)]
@@ -364,6 +389,30 @@ fn f32_to_f16(x: f32) -> u16 {
     sign | ((exp as u16) << 10) | ((frac + 0x1000) >> 13) as u16
 }
 
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let frac = (h & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = frac;
+        let mut e = -14i32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (frac << 13));
+    }
+    f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13))
+}
+
 fn decode_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
     match dtype {
         "BF16" => {
@@ -371,6 +420,14 @@ fn decode_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 out.push(bf16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])));
+            }
+            Ok(out)
+        }
+        "F16" => {
+            let n = raw.len() / 2;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(f16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])));
             }
             Ok(out)
         }
@@ -389,6 +446,65 @@ fn decode_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
         }
         _ => Err(format!("Unsupported DFlash2 tensor dtype `{dtype}`")),
     }
+}
+
+/// Zero-loss MLX 4-bit group-64 packing matching `df2_q4_gemm`:
+/// Per row: `[n_groups * bfloat2(scale, bias)][(K/8) * u32]`, total `(K/64) * 36` bytes/row!
+fn pack_mlx_q4_matrix(
+    tensors: &HashMap<String, TensorEntry>,
+    prefix: &str,
+    rows: usize,
+    k: usize,
+) -> Result<Vec<u8>, String> {
+    if k % 64 != 0 {
+        return Err(format!("pack_mlx_q4_matrix requires k%64==0, got k={k}"));
+    }
+    let (w_raw, w_dt, w_sh) = read_tensor_bytes(tensors, &format!("{prefix}.weight"))?;
+    let (s_raw, s_dt, s_sh) = read_tensor_bytes(tensors, &format!("{prefix}.scales"))?;
+    let (b_raw, b_dt, b_sh) = read_tensor_bytes(tensors, &format!("{prefix}.biases"))?;
+    let n_groups = k / 64;
+    let w_words = k / 8;
+    if w_dt != "U32" || w_sh != vec![rows, w_words] {
+        return Err(format!(
+            "DFlash2 Q4 `{prefix}.weight` dtype={w_dt} shape={w_sh:?} != U32 [{rows}, {w_words}]"
+        ));
+    }
+    if s_sh != vec![rows, n_groups] || b_sh != vec![rows, n_groups] {
+        return Err(format!(
+            "DFlash2 Q4 `{prefix}` scales/biases shapes {:?}/{:?} != [{rows}, {n_groups}]",
+            s_sh, b_sh
+        ));
+    }
+    let sb_bytes = n_groups * 4;
+    let w_row_bytes = w_words * 4;
+    let row_bytes = sb_bytes + w_row_bytes;
+    let mut out = vec![0u8; rows * row_bytes];
+    let s_is_bf16 = s_dt == "BF16";
+    let b_is_bf16 = b_dt == "BF16";
+    let s_f32 = if s_is_bf16 { Vec::new() } else { decode_to_f32(&s_raw, &s_dt)? };
+    let b_f32 = if b_is_bf16 { Vec::new() } else { decode_to_f32(&b_raw, &b_dt)? };
+
+    for r in 0..rows {
+        let dst = &mut out[r * row_bytes..(r + 1) * row_bytes];
+        for g in 0..n_groups {
+            let idx = r * n_groups + g;
+            let sb_s = if s_is_bf16 {
+                u16::from_le_bytes([s_raw[2 * idx], s_raw[2 * idx + 1]])
+            } else {
+                f32_to_bf16(s_f32[idx])
+            };
+            let sb_b = if b_is_bf16 {
+                u16::from_le_bytes([b_raw[2 * idx], b_raw[2 * idx + 1]])
+            } else {
+                f32_to_bf16(b_f32[idx])
+            };
+            dst[g * 4..g * 4 + 2].copy_from_slice(&sb_s.to_le_bytes());
+            dst[g * 4 + 2..g * 4 + 4].copy_from_slice(&sb_b.to_le_bytes());
+        }
+        dst[sb_bytes..row_bytes]
+            .copy_from_slice(&w_raw[r * w_row_bytes..(r + 1) * w_row_bytes]);
+    }
+    Ok(out)
 }
 
 /// Affine group-64 Q8 packing matching `df2_q8_gemm`:
@@ -474,6 +590,51 @@ fn pack_bf16_matrix_to_q8(raw: &[u8], dtype: &str, rows: usize, k: usize) -> Res
     Ok(out)
 }
 
+impl Dflash2State {
+    /// Check whether `dir` contains a valid DFlash-2 drafter matching `target_hidden` (`hidden_size`).
+    pub fn matches_target_hidden(dir: &Path, target_hidden: usize) -> bool {
+        Dflash2Config::from_dir(dir)
+            .map(|c| c.hidden_size == target_hidden)
+            .unwrap_or(false)
+    }
+
+    /// Auto-discover a compatible cached Dense DFlash-2 drafter (for example
+    /// `seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit` when serving Muse Glimmer 1.5,
+    /// even when `explicit` points to a different family's drafter like Qwen4!).
+    pub fn discover_dense_dflash2_dir(
+        model_dir: &Path,
+        target_hidden: usize,
+        explicit: Option<&Path>,
+    ) -> Option<std::path::PathBuf> {
+        if let Some(dir) = explicit {
+            if Self::matches_target_hidden(dir, target_hidden) {
+                return Some(dir.to_path_buf());
+            }
+        }
+        let model_name = model_dir.to_string_lossy().to_ascii_lowercase();
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            let hub = std::path::PathBuf::from(home).join(".cache/huggingface/hub");
+            if model_name.contains("muse-glimmer") || target_hidden == 6656 {
+                for repo in [
+                    "models--seudonym--Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit",
+                    "models--seudonym--Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+                ] {
+                    let snaps = hub.join(repo).join("snapshots");
+                    if let Ok(rd) = std::fs::read_dir(&snaps) {
+                        for entry in rd.flatten() {
+                            candidates.push(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        candidates
+            .into_iter()
+            .find(|p| Self::matches_target_hidden(p, target_hidden))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Dflash2LayerAddrs {
     in_norm: u64,
@@ -491,6 +652,10 @@ struct Dflash2LayerAddrs {
     attn_conv_proj: u64,
     mlp_conv_base: u64,
     mlp_conv_proj: u64,
+    attn_is_q4: bool,
+    mlp_is_q4: bool,
+    attn_conv_is_q4: bool,
+    mlp_conv_is_q4: bool,
 }
 
 struct Dflash2SlotRings {
@@ -529,6 +694,8 @@ pub struct Dflash2State {
     #[allow(dead_code)]
     arena: Retained<ProtocolObject<dyn MTLBuffer>>,
     fc_p: u64,
+    fc_is_q4: bool,
+    commit_chunk_cap: usize,
     hidden_norm_p: u64,
     final_norm_p: u64,
     hidden_proj_fp16_p: u64,
@@ -567,11 +734,12 @@ pub struct Dflash2State {
     g_proj: Retained<ProtocolObject<dyn MTLBuffer>>,    // [7, 256] f32
     part_val: Retained<ProtocolObject<dyn MTLBuffer>>,  // [7, 256, 16] f32
     part_idx: Retained<ProtocolObject<dyn MTLBuffer>>,  // [7, 256, 16] u32
-    top16_val: Retained<ProtocolObject<dyn MTLBuffer>>, // [7, 16] f32
-    top16_idx: Retained<ProtocolObject<dyn MTLBuffer>>, // [7, 16] u32
-    draft_out: Retained<ProtocolObject<dyn MTLBuffer>>, // [8] u32
-    draft_conf: Retained<ProtocolObject<dyn MTLBuffer>>, // [8] f32
-    args_ring: Retained<ProtocolObject<dyn MTLBuffer>>, // [256 * 64] u8
+    top16_val: Retained<ProtocolObject<dyn MTLBuffer>>, // [D1, 16] f32
+    top16_idx: Retained<ProtocolObject<dyn MTLBuffer>>, // [D1, 16] u32
+    trellis_scores: Retained<ProtocolObject<dyn MTLBuffer>>, // [D1, 16, 16] f32
+    draft_out: Retained<ProtocolObject<dyn MTLBuffer>>, // [16] u32
+    draft_conf: Retained<ProtocolObject<dyn MTLBuffer>>, // [16] f32
+    args_ring: Retained<ProtocolObject<dyn MTLBuffer>>, // [256 * 128] u8
 
     // Pipelines
     p_embed_gather: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -581,6 +749,8 @@ pub struct Dflash2State {
     p_half_gsum: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q8_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_q8_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_q4_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_q4_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_conv2_pre: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_conv2_post_add: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_commit_kv_rope: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -590,6 +760,7 @@ pub struct Dflash2State {
     p_lm_head_top16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_top16_final: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_bilinear_select: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_bilinear_trellis: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 impl Dflash2State {
@@ -600,12 +771,36 @@ impl Dflash2State {
         target_embed_p: u64,
         target_lm_p: u64,
     ) -> Result<Self, String> {
+        let target = Dflash2TargetSpec {
+            hidden_size: target_cfg.hidden_size,
+            vocab_size: target_cfg.vocab_size,
+            non_expert_bits: target_cfg.non_expert_bits as u32,
+            scale_is_fp16: false,
+            embed_rmsnorm: false,
+            rms_norm_eps: target_cfg.rms_norm_eps,
+            target_embed_p,
+            target_lm_p,
+        };
+        Self::load_with_target(ctx, dflash_dir, &target)
+    }
+
+    pub fn load_with_target(
+        ctx: &mut Metal4Context,
+        dflash_dir: &Path,
+        target: &Dflash2TargetSpec,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let cfg = Dflash2Config::from_dir(dflash_dir)?;
-        if cfg.vocab_size != target_cfg.vocab_size {
+        if cfg.vocab_size != target.vocab_size {
             return Err(format!(
-                "DFlash2 vocab_size ({}) != target Qwen4 vocab_size ({})",
-                cfg.vocab_size, target_cfg.vocab_size
+                "DFlash2 vocab_size ({}) != target vocab_size ({})",
+                cfg.vocab_size, target.vocab_size
+            ));
+        }
+        if cfg.hidden_size != target.hidden_size {
+            return Err(format!(
+                "DFlash2 hidden_size ({}) != target hidden_size ({})",
+                cfg.hidden_size, target.hidden_size
             ));
         }
 
@@ -629,15 +824,22 @@ impl Dflash2State {
             };
             Ok(push_bytes(buf, bytes))
         };
-        let push_q8 = |buf: &mut Vec<u8>, name: &str, expect_m: usize, expect_k: usize| -> Result<usize, String> {
-            let (raw, dt, sh) = read_tensor_bytes(&tensors, name)?;
-            if sh.len() != 2 || sh[0] != expect_m || sh[1] != expect_k {
-                return Err(format!(
-                    "DFlash2 tensor `{name}` shape {sh:?} != [{expect_m}, {expect_k}]"
-                ));
+        let push_linear = |buf: &mut Vec<u8>, prefix: &str, expect_m: usize, expect_k: usize| -> Result<(usize, bool), String> {
+            let scales_key = format!("{prefix}.scales");
+            if tensors.contains_key(&scales_key) {
+                let packed = pack_mlx_q4_matrix(&tensors, prefix, expect_m, expect_k)?;
+                Ok((push_bytes(buf, &packed), true))
+            } else {
+                let w_name = format!("{prefix}.weight");
+                let (raw, dt, sh) = read_tensor_bytes(&tensors, &w_name)?;
+                if sh.len() != 2 || sh[0] != expect_m || sh[1] != expect_k {
+                    return Err(format!(
+                        "DFlash2 tensor `{w_name}` shape {sh:?} != [{expect_m}, {expect_k}]"
+                    ));
+                }
+                let packed = pack_bf16_matrix_to_q8(&raw, &dt, expect_m, expect_k)?;
+                Ok((push_bytes(buf, &packed), false))
             }
-            let packed = pack_bf16_matrix_to_q8(&raw, &dt, expect_m, expect_k)?;
-            Ok(push_bytes(buf, &packed))
         };
 
         let n = cfg.hidden_size;
@@ -646,7 +848,7 @@ impl Dflash2State {
         let kv = cfg.num_key_value_heads * cfg.head_dim;
         let conv_out = 4 * (n / cfg.conv_group_size);
 
-        let fc_off = push_q8(&mut staging, "fc.weight", n, 5 * n)?;
+        let (fc_off, fc_is_q4) = push_linear(&mut staging, "fc", n, 5 * n)?;
         let hidden_norm_off = push_f32(&mut staging, "hidden_norm.weight")?;
         let final_norm_off = push_f32(&mut staging, "norm.weight")?;
 
@@ -666,8 +868,16 @@ impl Dflash2State {
             push_bytes(&mut staging, bytes)
         };
 
+        let read_codebook = |base: &str| -> Result<(Vec<u8>, String, Vec<usize>), String> {
+            if tensors.contains_key(base) {
+                read_tensor_bytes(&tensors, base)
+            } else {
+                read_tensor_bytes(&tensors, &format!("{base}.weight"))
+            }
+        };
+
         let pred_cb_off = {
-            let (raw, dt, sh) = read_tensor_bytes(&tensors, "candidate_selector.predecessor_codebook")?;
+            let (raw, dt, sh) = read_codebook("candidate_selector.predecessor_codebook")?;
             if sh != vec![cfg.vocab_size, cfg.selector_rank] {
                 return Err(format!("predecessor_codebook shape {sh:?} mismatch"));
             }
@@ -683,7 +893,7 @@ impl Dflash2State {
             }
         };
         let succ_cb_off = {
-            let (raw, dt, sh) = read_tensor_bytes(&tensors, "candidate_selector.successor_codebook")?;
+            let (raw, dt, sh) = read_codebook("candidate_selector.successor_codebook")?;
             if sh != vec![cfg.vocab_size, cfg.selector_rank] {
                 return Err(format!("successor_codebook shape {sh:?} mismatch"));
             }
@@ -702,22 +912,31 @@ impl Dflash2State {
         let mut layer_offs = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let p = format!("layers.{l}");
+            let in_norm = push_f32(&mut staging, &format!("{p}.input_layernorm.weight"))?;
+            let post_norm = push_f32(&mut staging, &format!("{p}.post_attention_layernorm.weight"))?;
+            let (q_off, q_q4) = push_linear(&mut staging, &format!("{p}.self_attn.q_proj"), aq, n)?;
+            let (k_off, k_q4) = push_linear(&mut staging, &format!("{p}.self_attn.k_proj"), kv, n)?;
+            let (v_off, v_q4) = push_linear(&mut staging, &format!("{p}.self_attn.v_proj"), kv, n)?;
+            let (o_off, o_q4) = push_linear(&mut staging, &format!("{p}.self_attn.o_proj"), n, aq)?;
+            if !(q_q4 == k_q4 && k_q4 == v_q4 && v_q4 == o_q4) {
+                return Err(format!("DFlash2 layer {l} mixed Q4/Q8 attention projections unsupported"));
+            }
+            let q_norm = push_f32(&mut staging, &format!("{p}.self_attn.q_norm.weight"))?;
+            let k_norm = push_f32(&mut staging, &format!("{p}.self_attn.k_norm.weight"))?;
+            let (g_off, g_q4) = push_linear(&mut staging, &format!("{p}.mlp.gate_proj"), i_dim, n)?;
+            let (u_off, u_q4) = push_linear(&mut staging, &format!("{p}.mlp.up_proj"), i_dim, n)?;
+            let (d_off, d_q4) = push_linear(&mut staging, &format!("{p}.mlp.down_proj"), n, i_dim)?;
+            if !(g_q4 == u_q4 && u_q4 == d_q4) {
+                return Err(format!("DFlash2 layer {l} mixed Q4/Q8 MLP projections unsupported"));
+            }
+            let ac_base = push_f32(&mut staging, &format!("{p}.attention_conv.base_kernel"))?;
+            let (ac_proj, ac_q4) = push_linear(&mut staging, &format!("{p}.attention_conv.kernel_projection"), conv_out, n)?;
+            let mc_base = push_f32(&mut staging, &format!("{p}.mlp_conv.base_kernel"))?;
+            let (mc_proj, mc_q4) = push_linear(&mut staging, &format!("{p}.mlp_conv.kernel_projection"), conv_out, n)?;
             layer_offs.push((
-                push_f32(&mut staging, &format!("{p}.input_layernorm.weight"))?,
-                push_f32(&mut staging, &format!("{p}.post_attention_layernorm.weight"))?,
-                push_q8(&mut staging, &format!("{p}.self_attn.q_proj.weight"), aq, n)?,
-                push_q8(&mut staging, &format!("{p}.self_attn.k_proj.weight"), kv, n)?,
-                push_q8(&mut staging, &format!("{p}.self_attn.v_proj.weight"), kv, n)?,
-                push_q8(&mut staging, &format!("{p}.self_attn.o_proj.weight"), n, aq)?,
-                push_f32(&mut staging, &format!("{p}.self_attn.q_norm.weight"))?,
-                push_f32(&mut staging, &format!("{p}.self_attn.k_norm.weight"))?,
-                push_q8(&mut staging, &format!("{p}.mlp.gate_proj.weight"), i_dim, n)?,
-                push_q8(&mut staging, &format!("{p}.mlp.up_proj.weight"), i_dim, n)?,
-                push_q8(&mut staging, &format!("{p}.mlp.down_proj.weight"), n, i_dim)?,
-                push_f32(&mut staging, &format!("{p}.attention_conv.base_kernel"))?,
-                push_q8(&mut staging, &format!("{p}.attention_conv.kernel_projection.weight"), conv_out, n)?,
-                push_f32(&mut staging, &format!("{p}.mlp_conv.base_kernel"))?,
-                push_q8(&mut staging, &format!("{p}.mlp_conv.kernel_projection.weight"), conv_out, n)?,
+                in_norm, post_norm, q_off, k_off, v_off, o_off, q_norm, k_norm,
+                g_off, u_off, d_off, ac_base, ac_proj, mc_base, mc_proj,
+                q_q4, g_q4, ac_q4, mc_q4,
             ));
         }
 
@@ -767,11 +986,22 @@ impl Dflash2State {
                 attn_conv_proj: base_addr + o.12 as u64,
                 mlp_conv_base: base_addr + o.13 as u64,
                 mlp_conv_proj: base_addr + o.14 as u64,
+                attn_is_q4: o.15,
+                mlp_is_q4: o.16,
+                attn_conv_is_q4: o.17,
+                mlp_conv_is_q4: o.18,
             })
             .collect();
 
-        // Compile DFlash2 shader library (inherits Q4_NE_BITS for zero-copy target embed & lm_head!)
-        let hdr = format!("#define Q4_NE_BITS {}u\n", target_cfg.non_expert_bits);
+        // Compile DFlash2 shader library (inherits Q4_NE_BITS, SB2_TYPE & embed_rmsnorm for zero-copy target embed & lm_head!)
+        let sb2_ty = if target.scale_is_fp16 { "half2" } else { "bfloat2" };
+        let hdr = format!(
+            "#define Q4_NE_BITS {}u\n#define DF_SB2_TYPE {}\n#define DF_HAS_EMBED_NORM {}u\n#define DF_EMBED_NORM_EPS {:.8e}f\n",
+            target.non_expert_bits,
+            sb2_ty,
+            if target.embed_rmsnorm { 1 } else { 0 },
+            target.rms_norm_eps,
+        );
         let lib = ctx.compile_library(&format!("{hdr}{DFLASH2_SHADER}"))?;
         let p_embed_gather = ctx.make_pipeline(&lib, "df2_embed_gather", false, None)?;
         let p_rmsnorm_batch = ctx.make_pipeline(&lib, "df2_rmsnorm_batch", false, None)?;
@@ -779,6 +1009,8 @@ impl Dflash2State {
         let p_half_gsum = ctx.make_pipeline(&lib, "df2_half_gsum", false, None)?;
         let p_q8_gemm = ctx.make_pipeline(&lib, "df2_q8_gemm", false, None)?;
         let p_q8_swiglu = ctx.make_pipeline(&lib, "df2_q8_swiglu", false, None)?;
+        let p_q4_gemm = ctx.make_pipeline(&lib, "df2_q4_gemm", false, None)?;
+        let p_q4_swiglu = ctx.make_pipeline(&lib, "df2_q4_swiglu", false, None)?;
         let p_conv2_pre = ctx.make_pipeline(&lib, "df2_conv2_pre", false, None)?;
         let p_conv2_post_add = ctx.make_pipeline(&lib, "df2_conv2_post_add", false, None)?;
         let p_commit_kv_rope = ctx.make_pipeline(&lib, "df2_commit_kv_rope", false, None)?;
@@ -788,6 +1020,7 @@ impl Dflash2State {
         let p_lm_head_top16 = ctx.make_pipeline(&lib, "df2_lm_head_top16", false, None)?;
         let p_top16_final = ctx.make_pipeline(&lib, "df2_top16_final", false, None)?;
         let p_bilinear_select = ctx.make_pipeline(&lib, "df2_bilinear_select", false, None)?;
+        let p_bilinear_trellis = ctx.make_pipeline(&lib, "df2_bilinear_trellis", false, None)?;
 
         let ring_bytes = cfg.num_key_value_heads * cfg.sliding_window * cfg.head_dim * 2;
         let mut k_rings = Vec::with_capacity(cfg.num_hidden_layers);
@@ -797,7 +1030,9 @@ impl Dflash2State {
             v_rings.push(ctx.alloc_shared_zeroed(ring_bytes)?);
         }
 
-        let bmax = MAX_COMMIT_CHUNK;
+        let bmax = if n > 4096 { 256 } else { MAX_COMMIT_CHUNK };
+        let b_blk = cfg.block_size; // 8 or 16
+        let d1_max = b_blk - 1;     // 7 or 15
         let full_head_env = std::env::var("SINTER_DFLASH_VOCAB")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -814,10 +1049,12 @@ impl Dflash2State {
             slot_vocab_limit: 0,
             slot_supp_ids: Vec::with_capacity(MAX_DFLASH2_SUPP),
             supp_ids_buf: ctx.alloc_shared_zeroed(MAX_DFLASH2_SUPP * 4)?,
-            target_embed_p,
-            target_lm_p,
+            target_embed_p: target.target_embed_p,
+            target_lm_p: target.target_lm_p,
             arena,
             fc_p: base_addr + fc_off as u64,
+            fc_is_q4,
+            commit_chunk_cap: bmax,
             hidden_norm_p: base_addr + hidden_norm_off as u64,
             final_norm_p: base_addr + final_norm_off as u64,
             hidden_proj_fp16_p: base_addr + hidden_proj_off as u64,
@@ -833,35 +1070,38 @@ impl Dflash2State {
             xn_f32: ctx.alloc_shared(bmax * n * 4)?,
             xn_half: ctx.alloc_shared(bmax * n * 2)?,
             xn_gsum: ctx.alloc_shared(bmax * (n / 64) * 4)?,
-            x_f32: ctx.alloc_shared(8 * n * 4)?,
-            dyn_buf: ctx.alloc_shared(8 * conv_out * 4)?,
-            bh_half: ctx.alloc_shared(8 * n * 2)?,
-            bh_gsum: ctx.alloc_shared(8 * (n / 64) * 4)?,
-            q_tmp: ctx.alloc_shared(8 * aq * 4)?,
+            x_f32: ctx.alloc_shared(b_blk * n * 4)?,
+            dyn_buf: ctx.alloc_shared(b_blk * conv_out * 4)?,
+            bh_half: ctx.alloc_shared(b_blk * n * 2)?,
+            bh_gsum: ctx.alloc_shared(b_blk * (n / 64) * 4)?,
+            q_tmp: ctx.alloc_shared(b_blk * aq * 4)?,
             k_tmp: ctx.alloc_shared(bmax * kv * 4)?,
             v_tmp: ctx.alloc_shared(bmax * kv * 4)?,
-            q_rope: ctx.alloc_shared(8 * aq * 4)?,
-            k_blk: ctx.alloc_shared(8 * kv * 2)?,
-            v_blk: ctx.alloc_shared(8 * kv * 2)?,
-            attn_half: ctx.alloc_shared(8 * aq * 2)?,
-            attn_gsum: ctx.alloc_shared(8 * (aq / 64) * 4)?,
-            y_out: ctx.alloc_shared(8 * n * 4)?,
-            inter_half: ctx.alloc_shared(8 * i_dim * 2)?,
-            inter_gsum: ctx.alloc_shared(8 * (i_dim / 64) * 4)?,
-            g_proj: ctx.alloc_shared(7 * 256 * 4)?,
-            part_val: ctx.alloc_shared(7 * 256 * 16 * 4)?,
-            part_idx: ctx.alloc_shared(7 * 256 * 16 * 4)?,
-            top16_val: ctx.alloc_shared(7 * 16 * 4)?,
-            top16_idx: ctx.alloc_shared(7 * 16 * 4)?,
-            draft_out: ctx.alloc_shared(64)?,
-            draft_conf: ctx.alloc_shared(64)?,
-            args_ring: ctx.alloc_shared(256 * 64)?,
+            q_rope: ctx.alloc_shared(b_blk * aq * 4)?,
+            k_blk: ctx.alloc_shared(b_blk * kv * 2)?,
+            v_blk: ctx.alloc_shared(b_blk * kv * 2)?,
+            attn_half: ctx.alloc_shared(b_blk * aq * 2)?,
+            attn_gsum: ctx.alloc_shared(b_blk * (aq / 64) * 4)?,
+            y_out: ctx.alloc_shared(b_blk * n * 4)?,
+            inter_half: ctx.alloc_shared(b_blk * i_dim * 2)?,
+            inter_gsum: ctx.alloc_shared(b_blk * (i_dim / 64) * 4)?,
+            g_proj: ctx.alloc_shared(d1_max * 256 * 4)?,
+            part_val: ctx.alloc_shared(d1_max * 256 * 16 * 4)?,
+            part_idx: ctx.alloc_shared(d1_max * 256 * 16 * 4)?,
+            top16_val: ctx.alloc_shared(d1_max * 16 * 4)?,
+            top16_idx: ctx.alloc_shared(d1_max * 16 * 4)?,
+            trellis_scores: ctx.alloc_shared(d1_max * 16 * 16 * 4)?,
+            draft_out: ctx.alloc_shared(128)?,
+            draft_conf: ctx.alloc_shared(128)?,
+            args_ring: ctx.alloc_shared(256 * 128)?,
             p_embed_gather,
             p_rmsnorm_batch,
             p_f32_to_half_gsum,
             p_half_gsum,
             p_q8_gemm,
             p_q8_swiglu,
+            p_q4_gemm,
+            p_q4_swiglu,
             p_conv2_pre,
             p_conv2_post_add,
             p_commit_kv_rope,
@@ -871,6 +1111,7 @@ impl Dflash2State {
             p_lm_head_top16,
             p_top16_final,
             p_bilinear_select,
+            p_bilinear_trellis,
         };
         ctx.commit_residency();
         Ok(state)
@@ -1117,22 +1358,34 @@ impl Dflash2State {
             return Ok(());
         }
         let t0 = Instant::now();
-        let cb = ctx.new_command_buffer4()?;
-        let enc = cb.computeCommandEncoder().ok_or("dflash2 commit enc")?;
-        let mut arg_slot = 0usize;
-        self.encode_commit_offset(ctx, &enc, &mut arg_slot, taps_buf, taps_row_offset, n_rows, pos0)?;
-        enc.endEncoding();
-        ctx.submit_and_wait4(&cb)?;
+        let cap = self.commit_chunk_cap;
+        let mut done = 0usize;
+        while done < n_rows {
+            let chunk = (n_rows - done).min(cap);
+            let cb = ctx.new_command_buffer4()?;
+            let enc = cb.computeCommandEncoder().ok_or("dflash2 commit enc")?;
+            let mut arg_slot = 0usize;
+            self.encode_commit_offset(
+                ctx,
+                &enc,
+                &mut arg_slot,
+                taps_buf,
+                taps_row_offset + done,
+                chunk,
+                pos0 + done as u32,
+            )?;
+            enc.endEncoding();
+            ctx.submit_and_wait4(&cb)?;
+            done += chunk;
+        }
         self.last_commit_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn commit_chunk_overflow_err(n_rows: usize) -> String {
-        format!(
-            "DFlash2 commit n_rows={n_rows} > MAX_COMMIT_CHUNK ({MAX_COMMIT_CHUNK})"
-        )
+    fn commit_chunk_overflow_err(n_rows: usize, cap: usize) -> String {
+        format!("DFlash2 commit n_rows={n_rows} > commit_chunk_cap ({cap})")
     }
 
     /// Encode DFlash2 sliding-window KV ring commit into an existing Metal 4 compute encoder,
@@ -1150,18 +1403,18 @@ impl Dflash2State {
         if n_rows == 0 {
             return Ok(());
         }
-        if n_rows > MAX_COMMIT_CHUNK {
-            return Err(Self::commit_chunk_overflow_err(n_rows));
+        if n_rows > self.commit_chunk_cap {
+            return Err(Self::commit_chunk_overflow_err(n_rows, self.commit_chunk_cap));
         }
         let n = self.cfg.hidden_size;
         let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let args_base = self.args_ring.contents().as_ptr() as *mut u8;
         let mut push_arg = |val_bytes: &[u8]| -> u64 {
-            let off = (*arg_slot * 64) as u64;
+            let off = (*arg_slot * 128) as u64;
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     val_bytes.as_ptr(),
-                    args_base.add(*arg_slot * 64),
+                    args_base.add(*arg_slot * 128),
                     val_bytes.len(),
                 );
             }
@@ -1178,7 +1431,7 @@ impl Dflash2State {
             }};
         }
 
-        // 1. Convert taps[n_rows, 10240] f32 -> taps_half + taps_gsum
+        // 1. Convert taps[n_rows, 5*N] f32 -> taps_half + taps_gsum
         let a_q = push_pod!(DfQuantInArgs {
             b: n_rows as u32,
             k: (5 * n) as u32,
@@ -1196,15 +1449,16 @@ impl Dflash2State {
         );
         ctx.barrier_dispatch(enc);
 
-        // 2. ctx_f32[n_rows, 2048] = taps @ fc^T
-        let b_chunks = (n_rows + 7) / 8;
+        // 2. ctx_f32[n_rows, N] = taps @ fc^T
+        let b_chunks = if self.fc_is_q4 { (n_rows + 15) / 16 } else { (n_rows + 7) / 8 };
+        let m_div_fc = if self.fc_is_q4 { 16 } else { 8 };
         let a_fc = push_pod!(DfGemmArgs {
             m: n as u32,
             k: (5 * n) as u32,
             b: n_rows as u32,
             out_is_half: 0,
         });
-        enc.setComputePipelineState(&self.p_q8_gemm);
+        enc.setComputePipelineState(if self.fc_is_q4 { &self.p_q4_gemm } else { &self.p_q8_gemm });
         ctx.bind_addr(self.fc_p, 0);
         ctx.bind_buf(&self.taps_half, 0, 1);
         ctx.bind_buf(&self.taps_gsum, 0, 2);
@@ -1212,7 +1466,7 @@ impl Dflash2State {
         ctx.bind_buf(&self.args_ring, a_fc, 4);
         enc.setArgumentTable(Some(&ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            mtl_size((n + 7) / 8, b_chunks, 1),
+            mtl_size((n + m_div_fc - 1) / m_div_fc, b_chunks, 1),
             mtl_size(256, 1, 1),
         );
         ctx.barrier_dispatch(enc);
@@ -1255,7 +1509,9 @@ impl Dflash2State {
 
         for l in 0..self.cfg.num_hidden_layers {
             let lw = self.layers[l];
-            enc.setComputePipelineState(&self.p_q8_gemm);
+            let kv_b_chunks = if lw.attn_is_q4 { (n_rows + 15) / 16 } else { (n_rows + 7) / 8 };
+            let m_div_kv = if lw.attn_is_q4 { 16 } else { 8 };
+            enc.setComputePipelineState(if lw.attn_is_q4 { &self.p_q4_gemm } else { &self.p_q8_gemm });
             ctx.bind_addr(lw.k_proj, 0);
             ctx.bind_buf(&self.xn_half, 0, 1);
             ctx.bind_buf(&self.xn_gsum, 0, 2);
@@ -1263,7 +1519,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_kv, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((kv + 7) / 8, b_chunks, 1),
+                mtl_size((kv + m_div_kv - 1) / m_div_kv, kv_b_chunks, 1),
                 mtl_size(256, 1, 1),
             );
 
@@ -1274,7 +1530,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_kv, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((kv + 7) / 8, b_chunks, 1),
+                mtl_size((kv + m_div_kv - 1) / m_div_kv, kv_b_chunks, 1),
                 mtl_size(256, 1, 1),
             );
             ctx.barrier_dispatch(enc);
@@ -1327,6 +1583,30 @@ impl Dflash2State {
         )
     }
 
+    /// Run DFlash2 block diffusion AND evaluate the full `D1 x 16 x 16` bilinear factor-graph trellis
+    /// (`df2_bilinear_trellis`, ~25 us) for optimal Trellis-Tree speculative verification.
+    pub fn draft_trellis(
+        &mut self,
+        ctx: &mut Metal4Context,
+        anchor_tok: u32,
+        pos: u32,
+        vocab_limit: Option<u32>,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<u32>, Vec<f32>), String> {
+        let t0 = Instant::now();
+        let cb = ctx.new_command_buffer4()?;
+        let enc = cb.computeCommandEncoder().ok_or("dflash2 draft trellis enc")?;
+        let mut arg_slot = 0usize;
+        self.encode_draft_core(ctx, &enc, &mut arg_slot, anchor_tok, pos, vocab_limit, true)?;
+        enc.endEncoding();
+        ctx.submit_and_wait4(&cb)?;
+        self.last_draft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let d1 = self.cfg.block_size - 1;
+        let top16_idx = buf_slice::<u32>(&self.top16_idx, d1 * 16).to_vec();
+        let trellis = buf_slice::<f32>(&self.trellis_scores, d1 * 16 * 16).to_vec();
+        let (lin_toks, lin_conf) = self.read_draft_output();
+        Ok((top16_idx, trellis, lin_toks, lin_conf))
+    }
+
     /// Encode DFlash2 5-layer parallel block draft into an existing Metal 4 compute encoder
     /// (zero extra CB submission when fused right after `encode_commit_offset`!).
     pub fn encode_draft_with_conf(
@@ -1338,22 +1618,37 @@ impl Dflash2State {
         pos: u32,
         vocab_limit: Option<u32>,
     ) -> Result<(), String> {
-        let b = self.cfg.block_size; // 8
-        let d1 = b - 1; // 7
-        let n = self.cfg.hidden_size; // 2048
-        let i_dim = self.cfg.intermediate_size; // 6144
-        let aq = self.cfg.num_attention_heads * self.cfg.head_dim; // 2048
-        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim; // 256
-        let num_groups = n / self.cfg.conv_group_size; // 128
-        let conv_out = 4 * num_groups; // 512
+        self.encode_draft_core(ctx, enc, arg_slot, anchor_tok, pos, vocab_limit, false)
+    }
+
+    fn encode_draft_core(
+        &mut self,
+        ctx: &mut Metal4Context,
+        enc: &ComputeEncoder,
+        arg_slot: &mut usize,
+        anchor_tok: u32,
+        pos: u32,
+        vocab_limit: Option<u32>,
+        with_trellis: bool,
+    ) -> Result<(), String> {
+        let b = self.cfg.block_size; // 8 or 16
+        let d1 = b - 1;              // 7 or 15
+        let b_tiles_q8 = (b + 7) / 8;   // 1 or 2
+        let b_tiles_q4 = (b + 15) / 16; // 1 for B<=16 (reads weights ONCE!)
+        let n = self.cfg.hidden_size;
+        let i_dim = self.cfg.intermediate_size;
+        let aq = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let num_groups = n / self.cfg.conv_group_size;
+        let conv_out = 4 * num_groups;
 
         let args_base = self.args_ring.contents().as_ptr() as *mut u8;
         let mut push_arg = |val_bytes: &[u8]| -> u64 {
-            let off = (*arg_slot * 64) as u64;
+            let off = (*arg_slot * 128) as u64;
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     val_bytes.as_ptr(),
-                    args_base.add(*arg_slot * 64),
+                    args_base.add(*arg_slot * 128),
                     val_bytes.len(),
                 );
             }
@@ -1370,7 +1665,7 @@ impl Dflash2State {
             }};
         }
 
-        let mut toks = [self.cfg.mask_token_id; 8];
+        let mut toks = [self.cfg.mask_token_id; 16];
         toks[0] = anchor_tok;
         let a_emb = push_pod!(DfEmbedArgs {
             tokens: toks,
@@ -1471,6 +1766,7 @@ impl Dflash2State {
             d1: d1 as u32,
             top_k: self.cfg.selector_top_k as u32,
             supp_count: supp_count as u32,
+            hidden_size: n as u32,
         });
         let a_sel = push_pod!(DfSelectArgs {
             anchor_tok,
@@ -1505,7 +1801,9 @@ impl Dflash2State {
             ctx.barrier_dispatch(enc);
 
             // dyn = xn @ attn_conv_proj^T
-            enc.setComputePipelineState(&self.p_q8_gemm);
+            let bt_ac = if lw.attn_conv_is_q4 { b_tiles_q4 } else { b_tiles_q8 };
+            let md_ac = if lw.attn_conv_is_q4 { 16 } else { 8 };
+            enc.setComputePipelineState(if lw.attn_conv_is_q4 { &self.p_q4_gemm } else { &self.p_q8_gemm });
             ctx.bind_addr(lw.attn_conv_proj, 0);
             ctx.bind_buf(&self.xn_half, 0, 1);
             ctx.bind_buf(&self.xn_gsum, 0, 2);
@@ -1513,7 +1811,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_dyn, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((conv_out + 7) / 8, 1, 1),
+                mtl_size((conv_out + md_ac - 1) / md_ac, bt_ac, 1),
                 mtl_size(256, 1, 1),
             );
             ctx.barrier_dispatch(enc);
@@ -1531,7 +1829,9 @@ impl Dflash2State {
             ctx.barrier_dispatch(enc);
 
             // Q, K, V projections (can run concurrently before 1 barrier!)
-            enc.setComputePipelineState(&self.p_q8_gemm);
+            let bt_attn = if lw.attn_is_q4 { b_tiles_q4 } else { b_tiles_q8 };
+            let md_attn = if lw.attn_is_q4 { 16 } else { 8 };
+            enc.setComputePipelineState(if lw.attn_is_q4 { &self.p_q4_gemm } else { &self.p_q8_gemm });
             ctx.bind_addr(lw.q_proj, 0);
             ctx.bind_buf(&self.bh_half, 0, 1);
             ctx.bind_buf(&self.bh_gsum, 0, 2);
@@ -1539,7 +1839,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_q, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((aq + 7) / 8, 1, 1),
+                mtl_size((aq + md_attn - 1) / md_attn, bt_attn, 1),
                 mtl_size(256, 1, 1),
             );
 
@@ -1550,7 +1850,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_kv, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((kv + 7) / 8, 1, 1),
+                mtl_size((kv + md_attn - 1) / md_attn, bt_attn, 1),
                 mtl_size(256, 1, 1),
             );
 
@@ -1561,7 +1861,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_kv, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((kv + 7) / 8, 1, 1),
+                mtl_size((kv + md_attn - 1) / md_attn, bt_attn, 1),
                 mtl_size(256, 1, 1),
             );
             ctx.barrier_dispatch(enc);
@@ -1601,7 +1901,7 @@ impl Dflash2State {
             ctx.barrier_dispatch(enc);
 
             // o_proj (hardware MMA reads attn_half directly, no gsum needed!) -> y_out
-            enc.setComputePipelineState(&self.p_q8_gemm);
+            enc.setComputePipelineState(if lw.attn_is_q4 { &self.p_q4_gemm } else { &self.p_q8_gemm });
             ctx.bind_addr(lw.o_proj, 0);
             ctx.bind_buf(&self.attn_half, 0, 1);
             ctx.bind_buf(&self.attn_gsum, 0, 2);
@@ -1609,7 +1909,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_o, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((n + 7) / 8, 1, 1),
+                mtl_size((n + md_attn - 1) / md_attn, bt_attn, 1),
                 mtl_size(256, 1, 1),
             );
             ctx.barrier_dispatch(enc);
@@ -1640,7 +1940,9 @@ impl Dflash2State {
             enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(b, 1, 1), mtl_size(256, 1, 1));
             ctx.barrier_dispatch(enc);
 
-            enc.setComputePipelineState(&self.p_q8_gemm);
+            let bt_mc = if lw.mlp_conv_is_q4 { b_tiles_q4 } else { b_tiles_q8 };
+            let md_mc = if lw.mlp_conv_is_q4 { 16 } else { 8 };
+            enc.setComputePipelineState(if lw.mlp_conv_is_q4 { &self.p_q4_gemm } else { &self.p_q8_gemm });
             ctx.bind_addr(lw.mlp_conv_proj, 0);
             ctx.bind_buf(&self.xn_half, 0, 1);
             ctx.bind_buf(&self.xn_gsum, 0, 2);
@@ -1648,7 +1950,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_dyn, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((conv_out + 7) / 8, 1, 1),
+                mtl_size((conv_out + md_mc - 1) / md_mc, bt_mc, 1),
                 mtl_size(256, 1, 1),
             );
             ctx.barrier_dispatch(enc);
@@ -1665,7 +1967,9 @@ impl Dflash2State {
             ctx.barrier_dispatch(enc);
 
             // Fused Hardware MMA SwiGLU(gate, up) -> inter_half
-            enc.setComputePipelineState(&self.p_q8_swiglu);
+            let bt_mlp = if lw.mlp_is_q4 { b_tiles_q4 } else { b_tiles_q8 };
+            let md_mlp = if lw.mlp_is_q4 { 16 } else { 8 };
+            enc.setComputePipelineState(if lw.mlp_is_q4 { &self.p_q4_swiglu } else { &self.p_q8_swiglu });
             ctx.bind_addr(lw.gate_proj, 0);
             ctx.bind_addr(lw.up_proj, 1);
             ctx.bind_buf(&self.bh_half, 0, 2);
@@ -1674,13 +1978,13 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_swiglu, 5);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((i_dim + 7) / 8, 1, 1),
+                mtl_size((i_dim + md_mlp - 1) / md_mlp, bt_mlp, 1),
                 mtl_size(256, 1, 1),
             );
             ctx.barrier_dispatch(enc);
 
             // down_proj (hardware MMA reads inter_half directly!) -> y_out
-            enc.setComputePipelineState(&self.p_q8_gemm);
+            enc.setComputePipelineState(if lw.mlp_is_q4 { &self.p_q4_gemm } else { &self.p_q8_gemm });
             ctx.bind_addr(lw.down_proj, 0);
             ctx.bind_buf(&self.inter_half, 0, 1);
             ctx.bind_buf(&self.inter_gsum, 0, 2);
@@ -1688,7 +1992,7 @@ impl Dflash2State {
             ctx.bind_buf(&self.args_ring, a_down, 4);
             enc.setArgumentTable(Some(&ctx.arg_table));
             enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size((n + 7) / 8, 1, 1),
+                mtl_size((n + md_mlp - 1) / md_mlp, bt_mlp, 1),
                 mtl_size(256, 1, 1),
             );
             ctx.barrier_dispatch(enc);
@@ -1753,7 +2057,7 @@ impl Dflash2State {
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(d1, 1, 1), mtl_size(256, 1, 1));
         ctx.barrier_dispatch(enc);
 
-        // 9. Rank-256 7-step Bilinear Candidate Selector -> draft_out[7] + draft_conf[7]!
+        // 9. Rank-256 Bilinear Candidate Selector -> draft_out[D1] + draft_conf[D1]!
         enc.setComputePipelineState(&self.p_bilinear_select);
         ctx.bind_addr(self.pred_cb_p, 0);
         ctx.bind_addr(self.succ_cb_p, 1);
@@ -1765,6 +2069,23 @@ impl Dflash2State {
         ctx.bind_buf(&self.args_ring, a_sel, 7);
         enc.setArgumentTable(Some(&ctx.arg_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(256, 1, 1));
+
+        if with_trellis {
+            // 9b. Full D1 x 16 x 16 pairwise bilinear trellis (~25 us, concurrent with selector!)
+            enc.setComputePipelineState(&self.p_bilinear_trellis);
+            ctx.bind_addr(self.pred_cb_p, 0);
+            ctx.bind_addr(self.succ_cb_p, 1);
+            ctx.bind_buf(&self.g_proj, 0, 2);
+            ctx.bind_buf(&self.top16_val, 0, 3);
+            ctx.bind_buf(&self.top16_idx, 0, 4);
+            ctx.bind_buf(&self.trellis_scores, 0, 5);
+            ctx.bind_buf(&self.args_ring, a_sel, 6);
+            enc.setArgumentTable(Some(&ctx.arg_table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(d1, self.cfg.selector_top_k, 1),
+                mtl_size(256, 1, 1),
+            );
+        }
         Ok(())
     }
 }
@@ -1788,6 +2109,8 @@ mod tests {
                 "df2_half_gsum",
                 "df2_q8_gemm",
                 "df2_q8_swiglu",
+                "df2_q4_gemm",
+                "df2_q4_swiglu",
                 "df2_conv2_pre",
                 "df2_conv2_post_add",
                 "df2_commit_kv_rope",
@@ -1797,6 +2120,7 @@ mod tests {
                 "df2_lm_head_top16",
                 "df2_top16_final",
                 "df2_bilinear_select",
+                "df2_bilinear_trellis",
             ] {
                 ctx.make_pipeline(&lib, name, false, None)
                     .unwrap_or_else(|e| panic!("pipeline {name} (ne={ne_bits}) failed: {e}"));
@@ -2043,6 +2367,7 @@ mod tests {
             d1: d1 as u32,
             top_k: 16,
             supp_count: supp_ids.len() as u32,
+            hidden_size: 2048,
         };
 
         let cb = ctx.new_command_buffer4().unwrap();

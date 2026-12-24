@@ -6438,7 +6438,10 @@ async fn handle_chat_completions(
             );
         }
     };
-    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken) {
+    let started_in_thinking = if !matches!(
+        reg.chat_format,
+        ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken | ChatFormat::MuseGlimmer
+    ) {
         false
     } else if continue_final_message && last_is_assistant {
         let last_txt = messages
@@ -8101,7 +8104,10 @@ async fn handle_anthropic_messages(
         }
     };
     let input_tok_count = prompt_tokens.len();
-    let started_in_thinking = if !matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken) {
+    let started_in_thinking = if !matches!(
+        reg.chat_format,
+        ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken | ChatFormat::MuseGlimmer
+    ) {
         false
     } else if last_is_assistant {
         let last_txt = chat_msgs
@@ -8961,7 +8967,10 @@ async fn handle_openai_responses(
         }
     };
 
-    let started_in_thinking = matches!(reg.chat_format, ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken) && enable_thinking;
+    let started_in_thinking = matches!(
+        reg.chat_format,
+        ChatFormat::QwenChatMl | ChatFormat::Qwen4 | ChatFormat::MistralTekken | ChatFormat::MuseGlimmer
+    ) && enable_thinking;
     let cache_breakpoints = compute_cache_breakpoints(
         reg.chat_format,
         &reg.tokenizer,

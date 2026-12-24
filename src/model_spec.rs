@@ -193,9 +193,32 @@ pub struct LlmShaderSpec {
     /// Attention QK logit softcapping (`0.0` = disabled; e.g. `50.0` for Gemma 2).
     #[serde(default)]
     pub attn_logit_softcap: f32,
-    /// Final LM-head logit softcapping (`0.0` = disabled; e.g. `30.0` for Gemma 2).
+    /// Final LM-head logit softcapping (`0.0` = disabled; e.g. `30.0` for Gemma 2, `20.0` for Muse Glimmer).
     #[serde(default)]
     pub final_logit_softcap: f32,
+    /// Apply parameter-free RMSNorm directly after token embedding lookup (Muse Glimmer).
+    #[serde(default)]
+    pub embed_rmsnorm: bool,
+    /// Apply parameter-free QK RMSNorm without learned weights (Muse Glimmer).
+    #[serde(default)]
+    pub weightless_qk_norm: bool,
+    /// Multiplier applied to Q after QK-norm (`0.0` or `1.0` = disabled; e.g. `3.87` for Muse Glimmer).
+    #[serde(default)]
+    pub qk_scale_factor: f32,
+    /// 4-norm sandwich transformer block (`post_attention_layernorm` on attn output before residual add,
+    /// `pre_feedforward_layernorm` before MLP, `post_feedforward_layernorm` on MLP output before residual add).
+    #[serde(default)]
+    pub sandwich_norm: bool,
+    /// Optional separate epsilon for post-attention / post-feedforward norms (`0.0` = inherit `rms_norm_eps`).
+    #[serde(default)]
+    pub post_norm_eps: f32,
+    /// Optional override for final norm unit-offset (`None` = inherit `rms_norm_unit_offset`;
+    /// `Some(false)` for Muse Glimmer whose 4 layer norms use `1+w` while final `model.norm` uses `w`).
+    #[serde(default)]
+    pub final_norm_unit_offset: Option<bool>,
+    /// Final logit multiplier applied before `final_logit_softcap` (`0.0` or `1.0` = disabled).
+    #[serde(default)]
+    pub output_multiplier: f32,
     /// Optional override for caching activation vector `x` in threadgroup SRAM (clamped safe for H <= 8192).
     #[serde(default)]
     pub use_tg_x: Option<bool>,
@@ -217,6 +240,13 @@ pub struct CompiledShaderSpec {
     pub rms_norm_unit_offset: bool,
     pub attn_logit_softcap: f32,
     pub final_logit_softcap: f32,
+    pub embed_rmsnorm: bool,
+    pub weightless_qk_norm: bool,
+    pub qk_scale_factor: f32,
+    pub sandwich_norm: bool,
+    pub post_norm_eps: f32,
+    pub final_norm_unit_offset: Option<bool>,
+    pub output_multiplier: f32,
     pub use_tg_x: Option<bool>,
     pub use_tg_x_f32: Option<bool>,
     pub use_tg_q: Option<bool>,
@@ -230,6 +260,13 @@ impl Default for CompiledShaderSpec {
             rms_norm_unit_offset: false,
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
+            embed_rmsnorm: false,
+            weightless_qk_norm: false,
+            qk_scale_factor: 1.0,
+            sandwich_norm: false,
+            post_norm_eps: 0.0,
+            final_norm_unit_offset: None,
+            output_multiplier: 1.0,
             use_tg_x: None,
             use_tg_x_f32: None,
             use_tg_q: None,
@@ -266,11 +303,38 @@ impl CompiledShaderSpec {
                 ));
             }
         }
+        let qk_scale_factor = if spec.qk_scale_factor == 0.0 { 1.0 } else { spec.qk_scale_factor };
+        if !qk_scale_factor.is_finite() || qk_scale_factor <= 0.0 || qk_scale_factor > 100.0 {
+            return Err(format!(
+                "shader.qk_scale_factor={} must be finite and in (0.0, 100.0]",
+                spec.qk_scale_factor
+            ));
+        }
+        let output_multiplier = if spec.output_multiplier == 0.0 { 1.0 } else { spec.output_multiplier };
+        if !output_multiplier.is_finite() || output_multiplier <= 0.0 || output_multiplier > 100.0 {
+            return Err(format!(
+                "shader.output_multiplier={} must be finite and in (0.0, 100.0]",
+                spec.output_multiplier
+            ));
+        }
+        if !spec.post_norm_eps.is_finite() || spec.post_norm_eps < 0.0 || spec.post_norm_eps > 1.0 {
+            return Err(format!(
+                "shader.post_norm_eps={} must be in 0.0..=1.0",
+                spec.post_norm_eps
+            ));
+        }
         Ok(Self {
             activation,
             rms_norm_unit_offset: spec.rms_norm_unit_offset,
             attn_logit_softcap: spec.attn_logit_softcap,
             final_logit_softcap: spec.final_logit_softcap,
+            embed_rmsnorm: spec.embed_rmsnorm,
+            weightless_qk_norm: spec.weightless_qk_norm,
+            qk_scale_factor,
+            sandwich_norm: spec.sandwich_norm,
+            post_norm_eps: spec.post_norm_eps,
+            final_norm_unit_offset: spec.final_norm_unit_offset,
+            output_multiplier,
             use_tg_x: spec.use_tg_x,
             use_tg_x_f32: spec.use_tg_x_f32,
             use_tg_q: spec.use_tg_q,
@@ -407,9 +471,15 @@ pub struct LlmWeightSpec {
     #[serde(default)]
     pub o_proj: Option<String>,
     #[serde(default)]
+    pub attn_gate_proj: Option<String>,
+    #[serde(default)]
     pub q_norm: Option<String>,
     #[serde(default)]
     pub k_norm: Option<String>,
+    #[serde(default)]
+    pub pre_feedforward_layernorm: Option<String>,
+    #[serde(default)]
+    pub post_feedforward_layernorm: Option<String>,
     /// MLP / MoE submodule prefix (default: `"mlp"`, or auto-detect `"block_sparse_mlp"` for MoE).
     #[serde(default)]
     pub mlp_prefix: Option<String>,
@@ -444,8 +514,11 @@ pub struct CompiledWeightNames {
     pub k_proj: String,
     pub v_proj: String,
     pub o_proj: String,
+    pub attn_gate_proj: String,
     pub q_norm: String,
     pub k_norm: String,
+    pub pre_feedforward_layernorm: String,
+    pub post_feedforward_layernorm: String,
     pub mlp_prefix: Option<String>,
     pub gate_proj: String,
     pub up_proj: String,
@@ -469,8 +542,11 @@ impl Default for CompiledWeightNames {
             k_proj: "k_proj".to_string(),
             v_proj: "v_proj".to_string(),
             o_proj: "o_proj".to_string(),
+            attn_gate_proj: "gate_proj".to_string(),
             q_norm: "q_norm.weight".to_string(),
             k_norm: "k_norm.weight".to_string(),
+            pre_feedforward_layernorm: "pre_feedforward_layernorm.weight".to_string(),
+            post_feedforward_layernorm: "post_feedforward_layernorm.weight".to_string(),
             mlp_prefix: None,
             gate_proj: "gate_proj".to_string(),
             up_proj: "up_proj".to_string(),
@@ -518,11 +594,20 @@ impl CompiledWeightNames {
         if let Some(v) = spec.o_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.o_proj = v.to_string();
         }
+        if let Some(v) = spec.attn_gate_proj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.attn_gate_proj = v.to_string();
+        }
         if let Some(v) = spec.q_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.q_norm = v.to_string();
         }
         if let Some(v) = spec.k_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.k_norm = v.to_string();
+        }
+        if let Some(v) = spec.pre_feedforward_layernorm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.pre_feedforward_layernorm = v.to_string();
+        }
+        if let Some(v) = spec.post_feedforward_layernorm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.post_feedforward_layernorm = v.to_string();
         }
         if let Some(v) = spec.mlp_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.mlp_prefix = Some(v.to_string());
@@ -1961,7 +2046,15 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                     {
                         if let Some(ref ctx) = metal_ctx {
                             let t0 = std::time::Instant::now();
-                            let hdr = cand_cfg.shader_header(false, false, false);
+                            let has_attn_gate = cfg.model_type.eq_ignore_ascii_case("muse_glimmer")
+                                || cfg.model_type.eq_ignore_ascii_case("muse_glimmer_text");
+                            let hdr = cand_cfg.shader_header_with_features(
+                                false,
+                                false,
+                                false,
+                                has_attn_gate,
+                                cand_cfg.shader_spec.sandwich_norm,
+                            );
                             let src = format!("{hdr}\n{}", include_str!("../shaders/dense.metal"));
                             let ok = ctx
                                 .compile_library(&src)
@@ -2013,6 +2106,37 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                 .cloned()
                 .ok_or_else(|| "Autotuner found zero safe compilable candidates".to_string())?;
 
+            let mut extra_shader_lines = String::new();
+            if cfg.shader_spec.embed_rmsnorm {
+                extra_shader_lines.push_str("embed_rmsnorm = true\n");
+            }
+            if cfg.shader_spec.weightless_qk_norm {
+                extra_shader_lines.push_str("weightless_qk_norm = true\n");
+            }
+            if (cfg.shader_spec.qk_scale_factor - 1.0).abs() > 1e-6 {
+                extra_shader_lines.push_str(&format!(
+                    "qk_scale_factor = {:.6}\n",
+                    cfg.shader_spec.qk_scale_factor
+                ));
+            }
+            if cfg.shader_spec.sandwich_norm {
+                extra_shader_lines.push_str("sandwich_norm = true\n");
+            }
+            if cfg.shader_spec.post_norm_eps > 0.0 {
+                extra_shader_lines.push_str(&format!(
+                    "post_norm_eps = {:.1e}\n",
+                    cfg.shader_spec.post_norm_eps
+                ));
+            }
+            if let Some(fnu) = cfg.shader_spec.final_norm_unit_offset {
+                extra_shader_lines.push_str(&format!("final_norm_unit_offset = {fnu}\n"));
+            }
+            if (cfg.shader_spec.output_multiplier - 1.0).abs() > 1e-6 {
+                extra_shader_lines.push_str(&format!(
+                    "output_multiplier = {:.10}\n",
+                    cfg.shader_spec.output_multiplier
+                ));
+            }
             let generated_toml = format!(
                 "# Auto-tuned Sinter ModelSpec for `{}` on {}\n\
                  schema_version = 1\n\
@@ -2027,6 +2151,7 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                  rms_norm_unit_offset = {}\n\
                  attn_logit_softcap = {:.1}\n\
                  final_logit_softcap = {:.1}\n\
+                 {}\
                  use_tg_x = {}\n\
                  use_tg_x_f32 = {}\n\
                  use_tg_q = {}\n\
@@ -2044,6 +2169,7 @@ pub fn tune_model_dir(model_dir: &Path) -> Result<AutotuneResult, String> {
                 cfg.shader_spec.rms_norm_unit_offset,
                 cfg.shader_spec.attn_logit_softcap,
                 cfg.shader_spec.final_logit_softcap,
+                extra_shader_lines,
                 winner.use_tg_x,
                 winner.use_tg_x_f32,
                 winner.use_tg_q,
@@ -2683,6 +2809,7 @@ cfg_scale = 1.0
             use_tg_x_f32: Some(true),
             use_tg_q: Some(true),
             inter_tile_groups: Some(64),
+            ..CompiledShaderSpec::default()
         };
         let (tg_x, tg_f32, tg_q, i_tile) = oversized_shader.resolve_dense_tg_sram(8192, 8192, 24576);
         assert_eq!(tg_x, 1);
@@ -3051,5 +3178,47 @@ cache_mode = "taylorseer"
         assert_eq!(plan.architecture, "hidream_i1");
         assert_eq!(plan.sd_recipe, "hidream-i1-fast");
         assert_eq!(plan.defaults.cache_mode, "taylorseer");
+    }
+
+    #[test]
+    fn dense_model_spec_supports_muse_glimmer_reusable_primitives() {
+        let toml = r#"
+schema_version = 1
+name = "muse-glimmer-custom"
+kind = "llm"
+
+[llm]
+family = "dense"
+match_model_types = ["muse_glimmer_test"]
+
+[llm.shader]
+activation = "swiglu"
+rms_norm_unit_offset = true
+final_norm_unit_offset = false
+embed_rmsnorm = true
+weightless_qk_norm = true
+qk_scale_factor = 3.87
+sandwich_norm = true
+post_norm_eps = 1.0e-8
+output_multiplier = 0.196116135
+final_logit_softcap = 20.0
+use_tg_x = true
+use_tg_q = true
+
+[llm.weights]
+attn_gate_proj = "gate_proj"
+pre_feedforward_layernorm = "pre_feedforward_layernorm.weight"
+post_feedforward_layernorm = "post_feedforward_layernorm.weight"
+"#;
+        let spec = parse_spec_str(toml, Path::new("muse-glimmer.toml")).unwrap();
+        let resolved = resolve_llm_spec_for_model_type(&[spec], "muse_glimmer_test").unwrap();
+        assert!(resolved.shader.embed_rmsnorm);
+        assert!(resolved.shader.weightless_qk_norm);
+        assert!((resolved.shader.qk_scale_factor - 3.87).abs() < 1e-4);
+        assert!(resolved.shader.sandwich_norm);
+        assert!((resolved.shader.post_norm_eps - 1e-8).abs() < 1e-10);
+        assert_eq!(resolved.shader.final_norm_unit_offset, Some(false));
+        assert!((resolved.shader.output_multiplier - 0.196116135).abs() < 1e-6);
+        assert_eq!(resolved.weight_names.attn_gate_proj, "gate_proj");
     }
 }

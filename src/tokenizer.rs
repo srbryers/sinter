@@ -127,6 +127,7 @@ pub enum ChatFormat {
     Llama3,
     Tulu,
     MistralTekken,
+    MuseGlimmer,
 }
 
 pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
@@ -157,6 +158,7 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
                 });
             match mt {
                 Some("qwen4" | "qwen4_moe" | "qwen4_moe_text") => return ChatFormat::Qwen4,
+                Some("muse_glimmer" | "muse_glimmer_text") => return ChatFormat::MuseGlimmer,
                 Some("llama") => return ChatFormat::Llama3,
                 Some("olmoe") => return ChatFormat::Tulu,
                 Some("mistral_large5") | Some("mistral4") | Some("mistral5") | Some("nemochonk") => {
@@ -167,6 +169,9 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
         }
     }
     if let Ok(jinja) = std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
+        if jinja.contains("<|start|>assistant to=self<|message|>") {
+            return ChatFormat::MuseGlimmer;
+        }
         if jinja.contains("Reasoning effort is set to ") && jinja.contains("<|im_start|>tool") {
             return ChatFormat::Qwen4;
         }
@@ -177,9 +182,12 @@ pub fn detect_chat_format(model_dir: &Path) -> ChatFormat {
 /// Detect whether the checkpoint's chat template enables `<think>` reasoning by default.
 /// Returns `false` for Llama 3, Tulu, legacy non-thinking families (Qwen2, Mistral, Mixtral,
 /// Phi-MoE), and non-thinking Qwen3-Coder / Qwen3-Next checkpoints whose template does not
-/// contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6/3.8/4 and Mistral 5 models.
+/// contain `<think>`, and `true` for thinking-capable Qwen3/3.5/3.6/3.8/4, Muse Glimmer, and Mistral 5 models.
 pub fn detect_thinking_default(model_dir: &Path, chat_format: ChatFormat) -> bool {
-    if matches!(chat_format, ChatFormat::MistralTekken | ChatFormat::Qwen4) {
+    if matches!(
+        chat_format,
+        ChatFormat::MistralTekken | ChatFormat::Qwen4 | ChatFormat::MuseGlimmer
+    ) {
         return true;
     }
     if chat_format != ChatFormat::QwenChatMl {
@@ -553,7 +561,305 @@ pub fn apply_chat_template(
         ChatFormat::Llama3 => apply_llama3_chat_template(messages, opts),
         ChatFormat::Tulu => apply_tulu_chat_template(messages, opts),
         ChatFormat::MistralTekken => apply_mistral_tekken_chat_template(messages, tools, opts),
+        ChatFormat::MuseGlimmer => apply_muse_glimmer_chat_template(messages, tools, opts),
     }
+}
+
+fn muse_esc(s: &str) -> String {
+    s.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn muse_esc_header(s: &str) -> String {
+    muse_esc(s).replace('\r', " ").replace('\n', " ")
+}
+
+fn muse_esc_attr(s: &str) -> String {
+    muse_esc_header(s)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn resolve_muse_reasoning_strength(opts: &ChatTemplateOptions) -> u32 {
+    if !opts.enable_thinking {
+        return 8;
+    }
+    match opts
+        .reasoning_effort
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("off" | "none" | "low" | "minimal") => 8,
+        Some("medium") => 32,
+        Some("xhigh" | "max") => 512,
+        _ => 256,
+    }
+}
+
+/// Native Rust renderer for Meta's Muse Glimmer 1.5 chat & `<atem:function_calls>` template.
+/// Note: `<|begin_of_text|>` is prepended automatically by the HF tokenizer's TemplateProcessing
+/// post-processor when `encode(prompt)` runs, matching `chat_template.jinja` without double BOS.
+pub fn apply_muse_glimmer_chat_template(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    opts: &ChatTemplateOptions,
+) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+    let normalized = normalize_chat_messages(messages);
+    let messages = normalized.as_slice();
+
+    let (instructions, rest) = if matches!(messages[0].role.as_str(), "system" | "developer") {
+        let txt = render_content(&messages[0].content)
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH");
+        (Some(muse_esc(&txt)), &messages[1..])
+    } else {
+        (None, messages)
+    };
+
+    let mut sys_parts: Vec<String> = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs"
+            .to_string(),
+        "Knowledge cutoff: 2026-02-28.".to_string(),
+    ];
+    if let Some(ref instr) = instructions {
+        if !instr.is_empty() {
+            sys_parts.push(instr.clone());
+        }
+    }
+
+    let tool_list = tools.filter(|t| !t.is_empty());
+    if let Some(tlist) = tool_list {
+        let mut td = String::from(
+            "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+             You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+             <atem:function_calls>\n\
+             <atem:invoke name=\"$FUNCTION_NAME\">\n\
+             <atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n\
+             ...\n\
+             </atem:invoke>\n\
+             </atem:function_calls>\n\n\
+             String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
+             Here are the functions available in JSONSchema format:\n\
+             // Tool metadata\n\
+             {\"name\": \"\", \"description\": \"\"}\n\
+             // Function schemas",
+        );
+        for tool in tlist {
+            let func = tool.get("function").unwrap_or(tool);
+            let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = func
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut params = func
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(obj) = params.as_object_mut() {
+                if obj.is_empty() {
+                    obj.insert("type".into(), Value::String("object".into()));
+                    obj.insert("properties".into(), Value::Object(serde_json::Map::new()));
+                }
+                obj.entry("additionalProperties".to_string())
+                    .or_insert(Value::Bool(false));
+            }
+            let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
+            let desc_json = serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".into());
+            let p_json = serde_json::to_string(&params).unwrap_or_else(|_| "{}".into());
+            td.push_str(&format!(
+                "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                muse_esc(&name_json),
+                muse_esc(&desc_json),
+                muse_esc(&p_json)
+            ));
+        }
+        td.push_str(
+            "\n\nTool Use Constraints:\n\
+             You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+        );
+        sys_parts.push(td);
+    }
+
+    let has_strength = instructions
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("reasoning strength:"));
+    if !has_strength {
+        sys_parts.push(format!(
+            "Reasoning strength: {}.",
+            resolve_muse_reasoning_strength(opts)
+        ));
+    }
+
+    let mut recipients = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    let mut rec_block = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    if let Some(tlist) = tool_list {
+        if let Some(first_name) = tlist
+            .first()
+            .and_then(|t| t.get("function").unwrap_or(t).get("name"))
+            .and_then(|v| v.as_str())
+        {
+            recipients.push(format!("\"[func_name] (e.g., {})\"", muse_esc_header(first_name)));
+        }
+        rec_block.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recipients.push("\"user\"".to_string());
+    rec_block.push_str(
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+         # Valid recipients: ",
+    );
+    rec_block.push_str(&recipients.join(", "));
+    rec_block.push('.');
+    sys_parts.push(rec_block);
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("<|start|>system<|message|>");
+    out.push_str(&sys_parts.join("\n\n"));
+    out.push_str("<|eot|>");
+
+    let last_user_idx: isize = if !opts.preserve_thinking {
+        rest.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, m)| (m.role == "user").then_some(idx as isize))
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
+
+    let last_idx = rest.len().saturating_sub(1);
+    let continuing_assistant =
+        opts.continue_final_message && rest.last().is_some_and(|m| m.role == "assistant");
+
+    for (i, msg) in rest.iter().enumerate() {
+        let raw_content = muse_esc(&render_content(&msg.content));
+        let end_tok = if i + 1 < rest.len() && rest[i + 1].role == msg.role {
+            "<|eom|>"
+        } else {
+            "<|eot|>"
+        };
+        match msg.role.as_str() {
+            "system" | "developer" => {
+                out.push_str("<|start|>");
+                out.push_str(&msg.role);
+                out.push_str("<|message|>");
+                out.push_str(&raw_content);
+                out.push_str("<|eot|>");
+            }
+            "user" => {
+                out.push_str("<|start|>user<|message|>");
+                out.push_str(&raw_content);
+                out.push_str("<|eot|>");
+            }
+            "tool" => {
+                let tname = "tool";
+                out.push_str("<|start|>tool ");
+                out.push_str(tname);
+                out.push_str("<|message|><tool_output name=\"");
+                out.push_str(tname);
+                out.push_str("\">\n");
+                out.push_str(&raw_content);
+                out.push_str("\n</tool_output><|eot|>");
+            }
+            "assistant" => {
+                if continuing_assistant && i == last_idx {
+                    out.push_str("<|start|>assistant to=user<|message|>");
+                    out.push_str(&raw_content);
+                    continue;
+                }
+                let reasoning = if !opts.preserve_thinking && (i as isize) < last_user_idx {
+                    String::new()
+                } else {
+                    msg.reasoning_content
+                        .as_deref()
+                        .map(muse_esc)
+                        .unwrap_or_default()
+                };
+                if !reasoning.is_empty() {
+                    out.push_str("<|start|>assistant to=self<|message|>");
+                    out.push_str(&reasoning);
+                    out.push_str("<|eom|>");
+                }
+                if let Some(tool_calls) = msg.tool_calls.as_ref().filter(|tc| !tc.is_empty()) {
+                    if !raw_content.is_empty() {
+                        out.push_str("<|start|>assistant to=commentary<|message|>");
+                        out.push_str(&raw_content);
+                        out.push_str("<|eom|>");
+                    }
+                    for (tc_idx, tc_val) in tool_calls.iter().enumerate() {
+                        let func = tc_val.get("function").unwrap_or(tc_val);
+                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        out.push_str("<|start|>assistant to=");
+                        out.push_str(&muse_esc_header(name));
+                        out.push_str("<|message|><atem:function_calls>\n<atem:invoke name=\"");
+                        out.push_str(&muse_esc_attr(name));
+                        out.push_str("\">\n");
+                        if let Some(args_val) = func.get("arguments") {
+                            let parsed_map = match args_val {
+                                Value::Object(m) => Some(m.clone()),
+                                Value::String(s) => {
+                                    serde_json::from_str::<serde_json::Map<String, Value>>(s).ok()
+                                }
+                                _ => None,
+                            };
+                            if let Some(map) = parsed_map {
+                                for (k, v) in map {
+                                    out.push_str("<atem:parameter name=\"");
+                                    out.push_str(&muse_esc_attr(&k));
+                                    out.push_str("\">");
+                                    match v {
+                                        Value::String(s) => out.push_str(&muse_esc(&s)),
+                                        Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                                        Value::Null => out.push_str("null"),
+                                        other => out.push_str(&muse_esc(
+                                            &serde_json::to_string(&other).unwrap_or_default(),
+                                        )),
+                                    }
+                                    out.push_str("</atem:parameter>\n");
+                                }
+                            }
+                        }
+                        out.push_str("</atem:invoke>\n</atem:function_calls>");
+                        if tc_idx + 1 == tool_calls.len() {
+                            out.push_str(end_tok);
+                        } else {
+                            out.push_str("<|eom|>");
+                        }
+                    }
+                } else if !raw_content.is_empty() || reasoning.is_empty() {
+                    out.push_str("<|start|>assistant to=user<|message|>");
+                    out.push_str(&raw_content);
+                    out.push_str("<|eot|>");
+                }
+            }
+            other => {
+                return Err(format!("Unexpected message role: {other}"));
+            }
+        }
+    }
+
+    if opts.add_generation_prompt && !continuing_assistant {
+        if opts.enable_thinking {
+            out.push_str("<|start|>assistant");
+        } else {
+            out.push_str("<|start|>assistant to=user<|message|>");
+        }
+    }
+
+    Ok(out)
 }
 
 fn resolve_qwen4_effort(opts: &ChatTemplateOptions) -> &'static str {
@@ -936,6 +1242,9 @@ pub struct QwenTokenizer {
     think_end_id: Option<u32>,
     tool_call_start_id: Option<u32>,
     tool_call_end_id: Option<u32>,
+    muse_start_id: Option<u32>,
+    muse_message_id: Option<u32>,
+    muse_eom_id: Option<u32>,
 }
 
 impl QwenTokenizer {
@@ -944,12 +1253,18 @@ impl QwenTokenizer {
         let think_end_id = inner.token_to_id("</think>");
         let tool_call_start_id = inner.token_to_id("<tool_call>");
         let tool_call_end_id = inner.token_to_id("</tool_call>");
+        let muse_start_id = inner.token_to_id("<|start|>");
+        let muse_message_id = inner.token_to_id("<|message|>");
+        let muse_eom_id = inner.token_to_id("<|eom|>");
         Self {
             inner: InnerTokenizer::Hf(inner),
             think_start_id,
             think_end_id,
             tool_call_start_id,
             tool_call_end_id,
+            muse_start_id,
+            muse_message_id,
+            muse_eom_id,
         }
     }
 
@@ -964,6 +1279,9 @@ impl QwenTokenizer {
             think_end_id,
             tool_call_start_id,
             tool_call_end_id,
+            muse_start_id: None,
+            muse_message_id: None,
+            muse_eom_id: None,
         }
     }
 
@@ -1063,6 +1381,8 @@ pub struct StreamTextSplitter {
     in_inline_code_len: usize,
     in_fence: Option<(char, usize)>,
     at_line_start: bool,
+    muse_header_buf: Option<String>,
+    muse_saw_first_header: bool,
 }
 
 fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
@@ -1173,6 +1493,8 @@ impl StreamTextSplitter {
             in_inline_code_len: 0,
             in_fence: None,
             at_line_start: true,
+            muse_header_buf: None,
+            muse_saw_first_header: false,
         }
     }
 
@@ -1194,6 +1516,43 @@ impl StreamTextSplitter {
 
     /// Push a newly generated token and return `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
+        if tok.muse_start_id.is_some() && tok.muse_message_id.is_some() {
+            // Muse Glimmer segment protocol: `<|start|>assistant to={recipient}<|message|>...<|eom|>`
+            // When the generation prompt ended with `<|start|>assistant` (thinking enabled), the
+            // very first generated tokens are the recipient header (` to=self<|message|>` or ` to=user<|message|>`).
+            if self.in_thinking && !self.muse_saw_first_header && self.muse_header_buf.is_none() {
+                self.muse_header_buf = Some(String::new());
+            }
+            if tok.muse_start_id == Some(id) {
+                let (r, c) = self.drain(true);
+                self.in_thinking = false;
+                self.muse_header_buf = Some(String::new());
+                self.muse_saw_first_header = true;
+                return (r, c);
+            }
+            if tok.muse_message_id == Some(id) {
+                let hdr = self.muse_header_buf.take().unwrap_or_default();
+                self.muse_saw_first_header = true;
+                let recipient = hdr
+                    .rsplit("to=")
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                self.in_thinking = recipient == "self";
+                self.skip_leading_newlines = false;
+                self.at_line_start = true;
+                return (String::new(), String::new());
+            }
+            if tok.muse_eom_id == Some(id) {
+                let (r, c) = self.drain(true);
+                self.in_thinking = false;
+                self.muse_header_buf = None;
+                self.skip_leading_newlines = true;
+                self.at_line_start = true;
+                return (r, c);
+            }
+        }
         if tok.think_start_id == Some(id) {
             if self.in_thinking {
                 return (String::new(), String::new());
@@ -1276,6 +1635,11 @@ impl StreamTextSplitter {
 
         let new_text = full[self.emitted_bytes..safe_end].to_string();
         self.emitted_bytes = safe_end;
+
+        if let Some(ref mut hdr) = self.muse_header_buf {
+            hdr.push_str(&new_text);
+            return (String::new(), String::new());
+        }
 
         self.route_delta(&new_text)
     }
@@ -2162,5 +2526,67 @@ mod tests {
             apply_chat_template(ChatFormat::Qwen4, &msgs[..2], None, &opts_off).unwrap();
         assert!(rendered_off.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
         assert!(rendered_off.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
+
+    #[test]
+    fn muse_glimmer_chat_template_renders_segments_tools_and_thinking_toggle() {
+        let dir = std::env::temp_dir().join(format!("sinter_muse_tpl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_chat_format(&dir), ChatFormat::MuseGlimmer);
+        assert!(detect_thinking_default(&dir, ChatFormat::MuseGlimmer));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(Value::String("Be concise.".into())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Weather in Tokyo?".into())),
+                reasoning_content: None,
+                tool_calls: None,
+                cache_control: None,
+            },
+        ];
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        })];
+        let opts = ChatTemplateOptions {
+            enable_thinking: true,
+            preserve_thinking: false,
+            add_generation_prompt: true,
+            continue_final_message: false,
+            reasoning_effort: Some("low".into()),
+        };
+        let rendered =
+            apply_chat_template(ChatFormat::MuseGlimmer, &msgs, Some(&tools), &opts).unwrap();
+        assert!(rendered.starts_with("<|start|>system<|message|>"));
+        assert!(rendered.contains("Reasoning strength: 8."));
+        assert!(rendered.contains("<atem:function_calls>"));
+        assert!(rendered.contains("<|start|>user<|message|>Weather in Tokyo?<|eot|>"));
+        assert!(rendered.ends_with("<|start|>assistant"));
+
+        let opts_off = ChatTemplateOptions {
+            enable_thinking: false,
+            ..opts
+        };
+        let rendered_off =
+            apply_chat_template(ChatFormat::MuseGlimmer, &msgs, None, &opts_off).unwrap();
+        assert!(rendered_off.ends_with("<|start|>assistant to=user<|message|>"));
     }
 }

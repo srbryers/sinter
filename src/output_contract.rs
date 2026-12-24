@@ -345,6 +345,78 @@ fn coerce_param_value(raw: &str, schema_type: Option<&str>) -> Value {
 
 pub fn parse_tool_call_body(body: &str, param_types: &ToolParamTypes) -> Option<(String, String)> {
     let trimmed = body.trim();
+    // Meta Muse Glimmer `<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>`
+    if let Some(inv_start) = trimmed.find("<atem:invoke") {
+        let after_inv = &trimmed[inv_start + "<atem:invoke".len()..];
+        let gt_idx = after_inv.find('>')?;
+        let header = &after_inv[..gt_idx];
+        let name_key = "name=\"";
+        let nk_idx = header.find(name_key)?;
+        let after_nk = &header[nk_idx + name_key.len()..];
+        let end_q = after_nk.find('"')?;
+        let name = unescape_xml_entities(after_nk[..end_q].trim());
+        if name.is_empty() {
+            return None;
+        }
+        let rest = &after_inv[gt_idx + 1..];
+        let params_region = rest.find("</atem:invoke>").map(|i| &rest[..i]).unwrap_or(rest);
+        let schema_map = param_types.get(&name);
+        let mut args_map = serde_json::Map::new();
+        let mut cursor = params_region;
+        while let Some(p_start) = cursor.find("<atem:parameter") {
+            let after_p = &cursor[p_start + "<atem:parameter".len()..];
+            let Some(p_gt) = after_p.find('>') else {
+                break;
+            };
+            let p_hdr = &after_p[..p_gt];
+            let Some(pk_idx) = p_hdr.find("name=\"") else {
+                cursor = &after_p[p_gt + 1..];
+                continue;
+            };
+            let after_pk = &p_hdr[pk_idx + "name=\"".len()..];
+            let Some(p_end_q) = after_pk.find('"') else {
+                cursor = &after_p[p_gt + 1..];
+                continue;
+            };
+            let pname = unescape_xml_entities(after_pk[..p_end_q].trim());
+            let val_rest = &after_p[p_gt + 1..];
+            let (raw_val, next_cursor) = if let Some(p_end) = val_rest.find("</atem:parameter>") {
+                (&val_rest[..p_end], &val_rest[p_end + "</atem:parameter>".len()..])
+            } else {
+                (val_rest, "")
+            };
+            if !pname.is_empty() {
+                let stype = schema_map.and_then(|m| m.get(&pname)).map(|s| s.as_str());
+                let val = unescape_xml_entities(raw_val);
+                let parsed = match stype {
+                    Some("string") => Value::String(val),
+                    Some("integer" | "number" | "boolean" | "array" | "object" | "null") => {
+                        serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| Value::String(val))
+                    }
+                    _ => {
+                        let t = val.trim();
+                        if t == "true"
+                            || t == "false"
+                            || t == "null"
+                            || t.starts_with('{')
+                            || t.starts_with('[')
+                            || t.parse::<i64>().is_ok()
+                            || t.parse::<f64>().is_ok()
+                        {
+                            serde_json::from_str::<Value>(t).unwrap_or_else(|_| Value::String(val))
+                        } else {
+                            Value::String(val)
+                        }
+                    }
+                };
+                args_map.insert(pname, parsed);
+            }
+            cursor = next_cursor;
+        }
+        let args_json = serde_json::to_string(&Value::Object(args_map)).ok()?;
+        return Some((name, args_json));
+    }
+
     if let Some(fn_start) = trimmed.find("<function=") {
         let after_fn = &trimmed[fn_start + "<function=".len()..];
         let gt_idx = after_fn.find('>')?;
@@ -413,6 +485,7 @@ fn longest_tag_prefix_suffix(s: &str, tag: &str) -> usize {
 pub enum OpenCallKind {
     ToolCall,
     BareFunction,
+    AtemCalls,
 }
 
 /// Unified streaming tool-call parser shared across Metal 4 (`src/server.rs`) and CUDA
@@ -434,6 +507,8 @@ impl ToolCallStreamParser {
     const CLOSE_TAG: &'static str = "</tool_call>";
     const FN_OPEN_TAG: &'static str = "<function=";
     const FN_CLOSE_TAG: &'static str = "</function>";
+    const ATEM_OPEN_TAG: &'static str = "<atem:function_calls>";
+    const ATEM_CLOSE_TAG: &'static str = "</atem:function_calls>";
 
     pub fn new(req_id: &str, param_types: ToolParamTypes) -> Self {
         let short = req_id.trim_start_matches("chatcmpl-");
@@ -457,18 +532,19 @@ impl ToolCallStreamParser {
     }
 
     fn find_next_open(s: &str) -> Option<(usize, OpenCallKind)> {
-        match (s.find(Self::OPEN_TAG), s.find(Self::FN_OPEN_TAG)) {
-            (Some(a), Some(b)) => {
-                if a <= b {
-                    Some((a, OpenCallKind::ToolCall))
-                } else {
-                    Some((b, OpenCallKind::BareFunction))
+        let mut best: Option<(usize, OpenCallKind)> = None;
+        for (pos, kind) in [
+            (s.find(Self::OPEN_TAG), OpenCallKind::ToolCall),
+            (s.find(Self::FN_OPEN_TAG), OpenCallKind::BareFunction),
+            (s.find(Self::ATEM_OPEN_TAG), OpenCallKind::AtemCalls),
+        ] {
+            if let Some(p) = pos {
+                if best.is_none_or(|(bp, _)| p < bp) {
+                    best = Some((p, kind));
                 }
             }
-            (Some(a), None) => Some((a, OpenCallKind::ToolCall)),
-            (None, Some(b)) => Some((b, OpenCallKind::BareFunction)),
-            (None, None) => None,
         }
+        best
     }
 
     pub fn push(&mut self, chunk: &str) -> (String, Vec<ParsedToolCall>) {
@@ -497,11 +573,15 @@ impl ToolCallStreamParser {
                             OpenCallKind::BareFunction => {
                                 self.pending.drain(..start);
                             }
+                            OpenCallKind::AtemCalls => {
+                                self.pending.drain(..start + Self::ATEM_OPEN_TAG.len());
+                            }
                         }
                         self.in_call = Some(kind);
                     } else {
                         let hold = longest_tag_prefix_suffix(&self.pending, Self::OPEN_TAG)
-                            .max(longest_tag_prefix_suffix(&self.pending, Self::FN_OPEN_TAG));
+                            .max(longest_tag_prefix_suffix(&self.pending, Self::FN_OPEN_TAG))
+                            .max(longest_tag_prefix_suffix(&self.pending, Self::ATEM_OPEN_TAG));
                         let safe_end = self.pending.len() - hold;
                         if safe_end > 0 {
                             let safe = &self.pending[..safe_end];
@@ -576,6 +656,32 @@ impl ToolCallStreamParser {
                         break;
                     }
                 }
+                Some(OpenCallKind::AtemCalls) => {
+                    if let Some(end) = self.pending.find(Self::ATEM_CLOSE_TAG) {
+                        let body = self.pending[..end].to_string();
+                        self.pending.drain(..end + Self::ATEM_CLOSE_TAG.len());
+                        self.in_call = None;
+                        if let Some((name, arguments)) =
+                            parse_tool_call_body(&body, &self.param_types)
+                        {
+                            let idx = self.next_index;
+                            self.next_index += 1;
+                            emit_calls.push(ParsedToolCall {
+                                index: idx,
+                                id: format!("call_{}_{}", self.call_prefix, idx),
+                                name,
+                                arguments,
+                            });
+                        } else {
+                            emit_content.push_str(Self::ATEM_OPEN_TAG);
+                            emit_content.push_str(&body);
+                            emit_content.push_str(Self::ATEM_CLOSE_TAG);
+                            self.emitted_non_ws_content = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
             }
         }
 
@@ -594,9 +700,14 @@ impl ToolCallStreamParser {
                 Some(last_close) => {
                     !body[last_close + "</parameter>".len()..].contains("<parameter=")
                 }
-                None => false,
+                None => match body.rfind("</atem:parameter>") {
+                    Some(last_close) => {
+                        !body[last_close + "</atem:parameter>".len()..].contains("<atem:parameter")
+                    }
+                    None => false,
+                },
             };
-            if body.contains(Self::FN_CLOSE_TAG) || all_params_closed {
+            if body.contains(Self::FN_CLOSE_TAG) || body.contains("</atem:invoke>") || all_params_closed {
                 if let Some((name, arguments)) = parse_tool_call_body(&body, &self.param_types) {
                     let idx = self.next_index;
                     self.next_index += 1;
@@ -612,6 +723,8 @@ impl ToolCallStreamParser {
             self.had_unclosed_tool_call = true;
             if kind == OpenCallKind::ToolCall {
                 emit_content.push_str(Self::OPEN_TAG);
+            } else if kind == OpenCallKind::AtemCalls {
+                emit_content.push_str(Self::ATEM_OPEN_TAG);
             }
             emit_content.push_str(&body);
         } else if !self.pending.is_empty() {
@@ -1367,5 +1480,49 @@ mod tests {
                 assert_eq!(resolve_tool_finish_reason("stop", &parser), "tool_calls");
             }
         }
+    }
+
+    #[test]
+    fn parses_muse_glimmer_atem_function_calls_streaming_and_batch() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                    }
+                }
+            }
+        })];
+        let ptypes = extract_tool_param_types(&tools);
+        let input = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Tokyo</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let (batch_c, batch_calls, unclosed) =
+            parse_tool_calls_full("chatcmpl-atem", input, &ptypes);
+        assert!(!unclosed);
+        assert!(batch_c.trim().is_empty());
+        assert_eq!(batch_calls.len(), 1);
+        assert_eq!(batch_calls[0].name, "get_weather");
+        let args: Value = serde_json::from_str(&batch_calls[0].arguments).unwrap();
+        assert_eq!(args["city"], json!("Tokyo"));
+        assert_eq!(args["days"], json!(3));
+
+        let mut parser = ToolCallStreamParser::new("chatcmpl-atem", ptypes);
+        let mut streamed_c = String::new();
+        let mut streamed_calls = Vec::new();
+        for ch in input.chars() {
+            let s = ch.to_string();
+            let (c, tcs) = parser.push(&s);
+            streamed_c.push_str(&c);
+            streamed_calls.extend(tcs);
+        }
+        let (tc, tcs) = parser.finish();
+        streamed_c.push_str(&tc);
+        streamed_calls.extend(tcs);
+        assert!(streamed_c.trim().is_empty());
+        assert_eq!(streamed_calls, batch_calls);
+        assert_eq!(resolve_tool_finish_reason("stop", &parser), "tool_calls");
     }
 }

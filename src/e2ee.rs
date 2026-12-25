@@ -140,26 +140,23 @@ impl EnclavePqIdentity {
         B64.encode(self.metering_pk_bytes)
     }
 
-    /// Computes `SHA-384(nonce || ml_kem_ek || x25519_pk)` bound into TEE `REPORT_DATA`.
+    /// Computes `SHA-384("sinter-attestation-report-data-v2:" || nonce || ml_kem_ek || x25519_pk || metering_ed25519_pk)`
+    /// bound directly into TEE hardware `REPORT_DATA` so neither an untrusted host nor MITM can
+    /// swap the enclave's blind metering Ed25519 key independently of the silicon quote.
     pub fn compute_report_data_hex(&self, nonce_b64: &str) -> String {
         let mut hasher = Sha384::new();
-        hasher.update(b"sinter-attestation-report-data-v1:");
-        hasher.update(nonce_b64.as_bytes());
-        hasher.update(&self.ml_kem_ek_bytes);
-        hasher.update(self.x25519_pk_bytes);
-        hex_encode(&hasher.finalize())
-    }
-
-    /// Computes `SHA-384("sinter-metering-key-binding-v1:" || nonce || ml_kem_ek || x25519_pk || metering_ed25519_pk)`
-    /// binding the enclave's blind metering Ed25519 key to the same attested boot identity.
-    pub fn compute_metering_key_report_data_hex(&self, nonce_b64: &str) -> String {
-        let mut hasher = Sha384::new();
-        hasher.update(b"sinter-metering-key-binding-v1:");
+        hasher.update(b"sinter-attestation-report-data-v2:");
         hasher.update(nonce_b64.as_bytes());
         hasher.update(&self.ml_kem_ek_bytes);
         hasher.update(self.x25519_pk_bytes);
         hasher.update(self.metering_pk_bytes);
         hex_encode(&hasher.finalize())
+    }
+
+    /// Alias preserving field compatibility with v1 clients while returning the unified v2
+    /// hardware `REPORT_DATA` digest covering `(nonce, ml_kem_ek, x25519_pk, metering_ed25519_pk)`.
+    pub fn compute_metering_key_report_data_hex(&self, nonce_b64: &str) -> String {
+        self.compute_report_data_hex(nonce_b64)
     }
 
     /// Signs a blind token-count metering receipt for a completed encrypted inference reply.
@@ -1075,8 +1072,16 @@ mod tests {
             .expect("attestation doc");
         assert!(!doc.enclave_metering_ed25519_pk_b64.is_empty());
         assert_eq!(
-            doc.metering_key_report_data_hex,
-            rt.identity.compute_metering_key_report_data_hex(nonce)
+            doc.report_data_hex,
+            rt.identity.compute_report_data_hex(nonce),
+            "hardware REPORT_DATA must bind Ed25519 metering key alongside PQ KEM keys (v2)"
+        );
+        assert_eq!(doc.metering_key_report_data_hex, doc.report_data_hex);
+        // Swapping the metering key must produce a different hardware REPORT_DATA digest
+        let other_enclave = EnclaveRuntime::new(cfg.clone(), 16);
+        assert_ne!(
+            doc.report_data_hex,
+            other_enclave.identity.compute_report_data_hex(nonce)
         );
 
         let reply_json = br#"{"id":"chatcmpl-1","model":"qwen3.6-35b-a3b","choices":[{"message":{"role":"assistant","content":"Top secret diagnosis"}}],"usage":{"prompt_tokens":1420,"completion_tokens":380,"prompt_tokens_details":{"cached_tokens":200}}}"#;

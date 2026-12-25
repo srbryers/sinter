@@ -13,6 +13,7 @@ categories = ["science", "command-line-utilities"]
 aes-gcm = "0.10"
 axum = "0.8"
 base64 = "0.22"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["rand_core", "zeroize"] }
 fancy-regex = "0.14"
 hkdf = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

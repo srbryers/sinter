@@ -16,6 +16,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, SigningKey as Ed25519SigningKey, Verifier as _, VerifyingKey as Ed25519VerifyingKey};
 use hkdf::Hkdf;
 use ml_kem::{
     EncodedSizeUser, KemCore, MlKem1024, MlKem1024Params,
@@ -25,6 +26,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -33,8 +35,11 @@ use zeroize::Zeroizing;
 pub const PQ_ENCLAVE_PROTOCOL_VERSION: &str = "pq-host-v1";
 pub const PQ_ENCLAVE_KEM_SUITE: &str = "ml-kem-1024+x25519+hkdf-sha512";
 pub const PQ_ENCLAVE_AEAD_SUITE: &str = "aes-256-gcm";
+pub const METERING_RECEIPT_VERSION: &str = "sinter-meter-v1";
 const PQ_REQUEST_HKDF_INFO: &[u8] = b"mahi-sinter-pq-e2ee-request-v1";
 const PQ_REPLY_HKDF_INFO: &[u8] = b"mahi-sinter-pq-e2ee-reply-v1";
+
+static RECEIPT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Fixed traffic-analysis padding buckets (bytes), mirroring `mahi-vault-pq`.
 const TRAFFIC_BUCKETS: &[usize] = &[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
@@ -80,13 +85,15 @@ impl PrivacyEnclaveConfig {
     }
 }
 
-/// Ephemeral hybrid post-quantum keypair generated in encrypted RAM at enclave boot.
-/// Private keys never leave process memory and are zeroized on drop.
+/// Ephemeral hybrid post-quantum keypair + Ed25519 blind metering signing key generated in
+/// encrypted RAM at enclave boot. Private keys never leave process memory and are zeroized on drop.
 pub struct EnclavePqIdentity {
     ml_kem_dk: DecapsulationKey<MlKem1024Params>,
     ml_kem_ek_bytes: Vec<u8>,
     x25519_sk: X25519StaticSecret,
     x25519_pk_bytes: [u8; 32],
+    metering_sk: Ed25519SigningKey,
+    metering_pk_bytes: [u8; 32],
     binary_measurement_hex: String,
     cpu_tee_kind: String,
     hardware_quote_source: String,
@@ -99,6 +106,8 @@ impl EnclavePqIdentity {
         let x25519_sk = X25519StaticSecret::random_from_rng(OsRng);
         let x25519_pk = X25519PublicKey::from(&x25519_sk);
         let x25519_pk_bytes = x25519_pk.to_bytes();
+        let metering_sk = Ed25519SigningKey::generate(&mut OsRng);
+        let metering_pk_bytes = metering_sk.verifying_key().to_bytes();
 
         let (cpu_tee_kind, hardware_quote_source) = probe_cpu_tee_kind();
         let binary_measurement_hex = cfg
@@ -111,6 +120,8 @@ impl EnclavePqIdentity {
             ml_kem_ek_bytes,
             x25519_sk,
             x25519_pk_bytes,
+            metering_sk,
+            metering_pk_bytes,
             binary_measurement_hex,
             cpu_tee_kind,
             hardware_quote_source,
@@ -125,6 +136,10 @@ impl EnclavePqIdentity {
         B64.encode(self.x25519_pk_bytes)
     }
 
+    pub fn metering_ed25519_pk_b64(&self) -> String {
+        B64.encode(self.metering_pk_bytes)
+    }
+
     /// Computes `SHA-384(nonce || ml_kem_ek || x25519_pk)` bound into TEE `REPORT_DATA`.
     pub fn compute_report_data_hex(&self, nonce_b64: &str) -> String {
         let mut hasher = Sha384::new();
@@ -133,6 +148,72 @@ impl EnclavePqIdentity {
         hasher.update(&self.ml_kem_ek_bytes);
         hasher.update(self.x25519_pk_bytes);
         hex_encode(&hasher.finalize())
+    }
+
+    /// Computes `SHA-384("sinter-metering-key-binding-v1:" || nonce || ml_kem_ek || x25519_pk || metering_ed25519_pk)`
+    /// binding the enclave's blind metering Ed25519 key to the same attested boot identity.
+    pub fn compute_metering_key_report_data_hex(&self, nonce_b64: &str) -> String {
+        let mut hasher = Sha384::new();
+        hasher.update(b"sinter-metering-key-binding-v1:");
+        hasher.update(nonce_b64.as_bytes());
+        hasher.update(&self.ml_kem_ek_bytes);
+        hasher.update(self.x25519_pk_bytes);
+        hasher.update(self.metering_pk_bytes);
+        hex_encode(&hasher.finalize())
+    }
+
+    /// Signs a blind token-count metering receipt for a completed encrypted inference reply.
+    /// Zero prompt or completion text is ever included — only integer token counts, model ID,
+    /// enclave measurement digest, and SHA-256 commitments to the request AAD and sealed reply.
+    pub fn sign_metering_receipt(
+        &self,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+        request_aad: &[u8],
+        reply_ciphertext_b64: &str,
+    ) -> SignedMeteringReceipt {
+        let issued_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut rand_suffix = [0u8; 8];
+        OsRng.fill_bytes(&mut rand_suffix);
+        let seq = RECEIPT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let receipt_id = format!("smr-{issued_at:x}-{seq:x}-{}", hex_encode(&rand_suffix));
+
+        let request_aad_sha256_hex = sha256_hex(request_aad);
+        let reply_ciphertext_sha256_hex = sha256_hex(reply_ciphertext_b64.trim().as_bytes());
+        let clean_model = model
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
+            .take(160)
+            .collect::<String>();
+        let payload = MeteringReceiptPayload {
+            version: METERING_RECEIPT_VERSION.to_string(),
+            receipt_id,
+            enclave_measurement_hex: self.binary_measurement_hex.clone(),
+            model: if clean_model.is_empty() {
+                "unknown".to_string()
+            } else {
+                clean_model
+            },
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            request_aad_sha256_hex,
+            reply_ciphertext_sha256_hex,
+            issued_at,
+        };
+        let canonical = canonical_metering_receipt_bytes(&payload);
+        let sig = self.metering_sk.sign(&canonical);
+        SignedMeteringReceipt {
+            payload,
+            enclave_metering_ed25519_pk_b64: self.metering_ed25519_pk_b64(),
+            signature_b64: B64.encode(sig.to_bytes()),
+        }
     }
 
     /// Builds a hardware-bound `/v1/attestation` response matching Mahi Cloud's verifier contract.
@@ -148,6 +229,7 @@ impl EnclavePqIdentity {
             return Err("invalid_attestation_nonce".to_string());
         }
         let report_data_hex = self.compute_report_data_hex(clean_nonce);
+        let metering_key_report_data_hex = self.compute_metering_key_report_data_hex(clean_nonce);
         let cpu_measurement_hex = read_hardware_quote_measurement(&report_data_hex)
             .unwrap_or_else(|| self.binary_measurement_hex.clone());
         let gpu_measurement_hex = if cfg.gpu_cc_enabled {
@@ -173,6 +255,8 @@ impl EnclavePqIdentity {
             aead_suite: PQ_ENCLAVE_AEAD_SUITE.to_string(),
             enclave_ml_kem_ek_b64: self.ml_kem_ek_b64(),
             enclave_x25519_pk_b64: self.x25519_pk_b64(),
+            enclave_metering_ed25519_pk_b64: self.metering_ed25519_pk_b64(),
+            metering_key_report_data_hex,
             privacy_enclave: cfg.enabled,
             zero_logging: cfg.enabled,
             kv_zeroize_on_evict: cfg.enabled,
@@ -349,7 +433,158 @@ pub fn seal_reply_envelope(
         aad_b64: if aad.is_empty() { None } else { Some(B64.encode(aad)) },
         ciphertext_b64: B64.encode(ciphertext),
         padded: pad_bucket,
+        metering_receipt: None,
     })
+}
+
+/// Encrypts the enclave's JSON response payload and attaches an Ed25519-signed blind metering
+/// receipt containing strictly integer token counts, model ID, measurement digest, and SHA-256
+/// commitments to the request AAD and sealed reply ciphertext.
+pub fn seal_reply_envelope_with_receipt(
+    identity: &EnclavePqIdentity,
+    reply_key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+    pad_bucket: bool,
+    fallback_model: &str,
+) -> Result<PqSealedResponseEnvelope, String> {
+    let mut env = seal_reply_envelope(reply_key, plaintext, aad, pad_bucket)?;
+    let (model, prompt_tokens, completion_tokens, cached_tokens) =
+        extract_usage_from_completion_json(plaintext, fallback_model);
+    let receipt = identity.sign_metering_receipt(
+        &model,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        aad,
+        &env.ciphertext_b64,
+    );
+    env.metering_receipt = Some(receipt);
+    Ok(env)
+}
+
+/// Deterministic canonical signing bytes shared identically across Sinter Rust, Mahi WASM,
+/// and Cloudflare Workers WebCrypto Ed25519 verification.
+pub fn canonical_metering_receipt_bytes(p: &MeteringReceiptPayload) -> Vec<u8> {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        p.version.trim(),
+        p.receipt_id.trim(),
+        p.enclave_measurement_hex.trim().to_ascii_lowercase(),
+        p.model.trim(),
+        p.prompt_tokens,
+        p.completion_tokens,
+        p.cached_tokens,
+        p.request_aad_sha256_hex.trim().to_ascii_lowercase(),
+        p.reply_ciphertext_sha256_hex.trim().to_ascii_lowercase(),
+        p.issued_at,
+    )
+    .into_bytes()
+}
+
+/// Extracts ONLY `(model, prompt_tokens, completion_tokens, cached_tokens)` from an OpenAI-style
+/// completion response JSON. Never copies prompt text, response text, or tool arguments.
+pub fn extract_usage_from_completion_json(
+    body_bytes: &[u8],
+    fallback_model: &str,
+) -> (String, u64, u64, u64) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
+        return (fallback_model.trim().to_string(), 0, 0, 0);
+    };
+    let model = val
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_model.trim())
+        .to_string();
+    let usage = val.get("usage");
+    let prompt_tokens = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let completion_tokens = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cached_tokens = usage
+        .and_then(|u| {
+            u.get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .or_else(|| u.get("cached_tokens"))
+        })
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    (model, prompt_tokens, completion_tokens, cached_tokens)
+}
+
+/// Verifies a `SignedMeteringReceipt` Ed25519 signature plus optional pinned key, measurement,
+/// and sealed reply ciphertext SHA-256 commitments.
+pub fn verify_metering_receipt(
+    receipt: &SignedMeteringReceipt,
+    expected_enclave_pk_b64: Option<&str>,
+    expected_measurement_hex: Option<&str>,
+    expected_reply_ciphertext_sha256_hex: Option<&str>,
+) -> Result<(), String> {
+    if receipt.payload.version != METERING_RECEIPT_VERSION {
+        return Err(format!("unsupported_metering_receipt_version:{}", receipt.payload.version));
+    }
+    if receipt.payload.receipt_id.trim().len() < 8 {
+        return Err("invalid_metering_receipt_id".to_string());
+    }
+    if let Some(pin_pk) = expected_enclave_pk_b64.map(str::trim).filter(|s| !s.is_empty())
+        && receipt.enclave_metering_ed25519_pk_b64.trim() != pin_pk
+    {
+        return Err("metering_receipt_enclave_key_mismatch".to_string());
+    }
+    if let Some(pin_meas) = expected_measurement_hex
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        && !receipt
+            .payload
+            .enclave_measurement_hex
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with(&pin_meas)
+    {
+        return Err("metering_receipt_measurement_mismatch".to_string());
+    }
+    if let Some(exp_ct_hash) = expected_reply_ciphertext_sha256_hex
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        && receipt
+            .payload
+            .reply_ciphertext_sha256_hex
+            .trim()
+            .to_ascii_lowercase()
+            != exp_ct_hash
+    {
+        return Err("metering_receipt_ciphertext_hash_mismatch".to_string());
+    }
+
+    let pk_bytes = B64
+        .decode(receipt.enclave_metering_ed25519_pk_b64.trim())
+        .map_err(|_| "invalid_metering_pk_b64".to_string())?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid_metering_pk_len".to_string())?;
+    let verifying_key =
+        Ed25519VerifyingKey::from_bytes(&pk_arr).map_err(|_| "invalid_metering_ed25519_pk".to_string())?;
+
+    let sig_bytes = B64
+        .decode(receipt.signature_b64.trim())
+        .map_err(|_| "invalid_metering_sig_b64".to_string())?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid_metering_sig_len".to_string())?;
+    let sig = Ed25519Signature::from_bytes(&sig_arr);
+
+    let canonical = canonical_metering_receipt_bytes(&receipt.payload);
+    verifying_key
+        .verify(&canonical, &sig)
+        .map_err(|_| "metering_receipt_signature_invalid".to_string())
 }
 
 /// Decrypts an enclave's `PqSealedResponseEnvelope` on the client.
@@ -452,6 +687,27 @@ pub struct PqSealedRequestEnvelope {
     pub padded: Option<bool>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeteringReceiptPayload {
+    pub version: String,
+    pub receipt_id: String,
+    pub enclave_measurement_hex: String,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub request_aad_sha256_hex: String,
+    pub reply_ciphertext_sha256_hex: String,
+    pub issued_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedMeteringReceipt {
+    pub payload: MeteringReceiptPayload,
+    pub enclave_metering_ed25519_pk_b64: String,
+    pub signature_b64: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqSealedResponseEnvelope {
     pub version: String,
@@ -461,6 +717,8 @@ pub struct PqSealedResponseEnvelope {
     pub aad_b64: Option<String>,
     pub ciphertext_b64: String,
     pub padded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metering_receipt: Option<SignedMeteringReceipt>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -478,6 +736,8 @@ pub struct EnclaveAttestationDocument {
     pub aead_suite: String,
     pub enclave_ml_kem_ek_b64: String,
     pub enclave_x25519_pk_b64: String,
+    pub enclave_metering_ed25519_pk_b64: String,
+    pub metering_key_report_data_hex: String,
     pub privacy_enclave: bool,
     pub zero_logging: bool,
     pub kv_zeroize_on_evict: bool,
@@ -684,6 +944,12 @@ fn compute_gpu_measurement_hex(cpu_measurement_hex: &str) -> String {
     hex_encode(&h.finalize())
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex_encode(&h.finalize())
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -791,5 +1057,100 @@ mod tests {
         let padded_med = pad_traffic_bucket(&medium);
         assert_eq!(padded_med.len(), 1024);
         assert_eq!(unpad_traffic_bucket(&padded_med).expect("unpad"), medium);
+    }
+
+    // spock_witness: specs/sinter_blind_metering_receipt.spock
+    #[test]
+    fn spock_witness_sinter_blind_metering_receipt_sign_verify_and_tamper() {
+        let cfg = PrivacyEnclaveConfig {
+            enabled: true,
+            measurement_override_hex: Some("9f41deadbeef00001111222233334444".to_string()),
+            gpu_cc_enabled: true,
+        };
+        let rt = EnclaveRuntime::new(cfg.clone(), 16);
+        let nonce = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let doc = rt
+            .identity
+            .build_attestation_document(&cfg, nonce, 16, 0)
+            .expect("attestation doc");
+        assert!(!doc.enclave_metering_ed25519_pk_b64.is_empty());
+        assert_eq!(
+            doc.metering_key_report_data_hex,
+            rt.identity.compute_metering_key_report_data_hex(nonce)
+        );
+
+        let reply_json = br#"{"id":"chatcmpl-1","model":"qwen3.6-35b-a3b","choices":[{"message":{"role":"assistant","content":"Top secret diagnosis"}}],"usage":{"prompt_tokens":1420,"completion_tokens":380,"prompt_tokens_details":{"cached_tokens":200}}}"#;
+        let aad = b"space-ws-1|turn-99";
+        let reply_key = [0x42u8; 32];
+        let sealed = seal_reply_envelope_with_receipt(
+            &rt.identity,
+            &reply_key,
+            reply_json,
+            aad,
+            true,
+            "fallback-model",
+        )
+        .expect("seal reply with blind metering receipt");
+
+        let receipt = sealed.metering_receipt.as_ref().expect("metering receipt attached");
+        assert_eq!(receipt.payload.version, METERING_RECEIPT_VERSION);
+        assert_eq!(receipt.payload.model, "qwen3.6-35b-a3b");
+        assert_eq!(receipt.payload.prompt_tokens, 1420);
+        assert_eq!(receipt.payload.completion_tokens, 380);
+        assert_eq!(receipt.payload.cached_tokens, 200);
+        assert_eq!(receipt.enclave_metering_ed25519_pk_b64, doc.enclave_metering_ed25519_pk_b64);
+
+        // Receipt JSON must contain ZERO prompt/completion plaintext!
+        let receipt_json = serde_json::to_string(receipt).expect("serialize receipt");
+        assert!(!receipt_json.contains("Top secret diagnosis"));
+        assert!(!receipt_json.contains("assistant"));
+
+        let expected_ct_hash = sha256_hex(sealed.ciphertext_b64.as_bytes());
+        verify_metering_receipt(
+            receipt,
+            Some(&doc.enclave_metering_ed25519_pk_b64),
+            Some(&doc.cpu_measurement_hex),
+            Some(&expected_ct_hash),
+        )
+        .expect("valid Ed25519 metering receipt verifies");
+
+        // Tampered token count MUST fail Ed25519 verification
+        let mut tampered_tokens = receipt.clone();
+        tampered_tokens.payload.completion_tokens = 1;
+        assert!(verify_metering_receipt(&tampered_tokens, None, None, None).is_err());
+
+        // Mismatched attested key MUST fail closed
+        let other = EnclaveRuntime::new(cfg.clone(), 4);
+        assert!(verify_metering_receipt(
+            receipt,
+            Some(&other.identity.metering_ed25519_pk_b64()),
+            None,
+            None,
+        )
+        .is_err());
+
+        // Mismatched sealed ciphertext commitment MUST fail closed
+        assert!(verify_metering_receipt(
+            receipt,
+            Some(&doc.enclave_metering_ed25519_pk_b64),
+            Some(&doc.cpu_measurement_hex),
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        .is_err());
+
+        // Unique receipt IDs on subsequent calls
+        let sealed2 = seal_reply_envelope_with_receipt(
+            &rt.identity,
+            &reply_key,
+            reply_json,
+            aad,
+            true,
+            "fallback-model",
+        )
+        .expect("second receipt");
+        assert_ne!(
+            sealed.metering_receipt.as_ref().unwrap().payload.receipt_id,
+            sealed2.metering_receipt.as_ref().unwrap().payload.receipt_id
+        );
     }
 }

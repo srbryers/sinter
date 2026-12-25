@@ -26,7 +26,7 @@ use crate::compact::{
 use crate::config::{detect_model_family, ModelFamily};
 use crate::dense::{DenseEngine, DENSE_MAX_BATCH_SLOTS, DENSE_MAX_SPEC_B};
 use crate::e2ee::{
-    EnclaveRuntime, PqSealedRequestEnvelope, PrivacyEnclaveConfig, seal_reply_envelope,
+    EnclaveRuntime, PqSealedRequestEnvelope, PrivacyEnclaveConfig, seal_reply_envelope_with_receipt,
 };
 use crate::metal4::{detect_preferred_backend, Metal4Context, MetalBackend};
 use crate::model::{Qwen36Engine, StateSnapshot, QWEN36_MAX_BATCH_SLOTS};
@@ -5340,6 +5340,8 @@ async fn handle_e2ee_chat_completions(
     zeroize::Zeroize::zeroize(&mut plaintext);
     // Single encrypted envelope response prevents token-by-token size/timing side-channels over blind relay.
     req.stream = false;
+    let fallback_model = req.model.clone().unwrap_or_default();
+    let enclave = Arc::clone(&st.enclave);
     let inner_resp = handle_chat_completions(State(st), SinterJson(req)).await;
     let status = inner_resp.status();
     let body_bytes = match axum::body::to_bytes(inner_resp.into_body(), 32 * 1024 * 1024).await {
@@ -5358,7 +5360,14 @@ async fn handle_e2ee_chat_completions(
         .as_deref()
         .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s.trim()).ok())
         .unwrap_or_default();
-    match seal_reply_envelope(&reply_key, &body_bytes, &aad_bytes, env.padded.unwrap_or(true)) {
+    match seal_reply_envelope_with_receipt(
+        &enclave.identity,
+        &reply_key,
+        &body_bytes,
+        &aad_bytes,
+        env.padded.unwrap_or(true),
+        &fallback_model,
+    ) {
         Ok(sealed) => (status, Json(sealed)).into_response(),
         Err(err) => openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,

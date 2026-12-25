@@ -11,6 +11,7 @@
 //      up to the symbolic `MAX_RECEIPTS` bound.
 
 const ENFORCE_ATTESTED_KEY_BINDING: Bool;
+const ENFORCE_REPORT_DATA_V2_BINDING: Bool;
 const ENFORCE_ZERO_PLAINTEXT_RECEIPT: Bool;
 const ENFORCE_CIPHERTEXT_BINDING: Bool;
 const ENFORCE_UNIQUE_RECEIPT_ID: Bool;
@@ -22,9 +23,11 @@ fn valid_receipt_bound() -> Bool {
 
 struct State {
     attested_ed25519_key_bound: Bool,
+    report_data_v2_covers_metering_key: Bool,
     receipts_issued: Int,
     last_receipt_id: Int,
     unattested_key_violation: Bool,
+    swapped_quote_key_violation: Bool,
     plaintext_leak_violation: Bool,
     unbound_ciphertext_violation: Bool,
     duplicate_id_violation: Bool,
@@ -34,9 +37,11 @@ impl State {
     action init() -> State {
         State {
             attested_ed25519_key_bound: true,
+            report_data_v2_covers_metering_key: true,
             receipts_issued: 0,
             last_receipt_id: 0,
             unattested_key_violation: false,
+            swapped_quote_key_violation: false,
             plaintext_leak_violation: false,
             unbound_ciphertext_violation: false,
             duplicate_id_violation: false,
@@ -60,6 +65,18 @@ impl State {
             Self {
                 ..self,
                 unattested_key_violation: true,
+            }
+        }
+    }
+
+    action attempt_swap_metering_key_in_quote_json(self) -> State {
+        if ENFORCE_REPORT_DATA_V2_BINDING {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                report_data_v2_covers_metering_key: false,
+                swapped_quote_key_violation: true,
             }
         }
     }
@@ -102,6 +119,7 @@ impl State {
         any {
             self.issue_valid_blind_receipt(),
             self.attempt_unattested_signing_key(),
+            self.attempt_swap_metering_key_in_quote_json(),
             self.attempt_plaintext_in_receipt(),
             self.attempt_detached_receipt(),
             self.attempt_duplicate_receipt_id(),
@@ -110,7 +128,9 @@ impl State {
 
     fn safe_blind_metering_receipts(self) -> Bool {
         self.attested_ed25519_key_bound
+            && self.report_data_v2_covers_metering_key
             && !self.unattested_key_violation
+            && !self.swapped_quote_key_violation
             && !self.plaintext_leak_violation
             && !self.unbound_ciphertext_violation
             && !self.duplicate_id_violation
@@ -122,6 +142,7 @@ impl State {
 
 model sinter_blind_metering_safety {
     const ENFORCE_ATTESTED_KEY_BINDING = true;
+    const ENFORCE_REPORT_DATA_V2_BINDING = true;
     const ENFORCE_ZERO_PLAINTEXT_RECEIPT = true;
     const ENFORCE_CIPHERTEXT_BINDING = true;
     const ENFORCE_UNIQUE_RECEIPT_ID = true;
@@ -135,6 +156,12 @@ model sinter_blind_metering_safety {
 model bug_unattested_metering_key {
     ..sinter_blind_metering_safety;
     const ENFORCE_ATTESTED_KEY_BINDING = false;
+    expect = invariant(State::safe_blind_metering_receipts);
+}
+
+model bug_swaps_unattested_metering_key_in_quote_json {
+    ..sinter_blind_metering_safety;
+    const ENFORCE_REPORT_DATA_V2_BINDING = false;
     expect = invariant(State::safe_blind_metering_receipts);
 }
 
@@ -158,6 +185,7 @@ model bug_duplicate_metering_receipt_id {
 
 model unbounded_sinter_blind_metering_proof {
     const ENFORCE_ATTESTED_KEY_BINDING = true;
+    const ENFORCE_REPORT_DATA_V2_BINDING = true;
     const ENFORCE_ZERO_PLAINTEXT_RECEIPT = true;
     const ENFORCE_CIPHERTEXT_BINDING = true;
     const ENFORCE_UNIQUE_RECEIPT_ID = true;

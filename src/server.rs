@@ -4239,7 +4239,10 @@ fn spawn_gpu_worker(
                             // Cap flat KV + indexer cache to 32k tokens (~335 MB/slot) so NemoChonk
                             // stays ~58.4 GB even when the primary Qwen4 server sets --max-seq 1048576.
                             let nc_max_seq = cfg.max_seq.min(32_768);
-                            let eng = NemoChonkEngine::load(&reg.model_dir, nc_max_seq)?;
+                            let mut eng = NemoChonkEngine::load(&reg.model_dir, nc_max_seq)?;
+                            eng.prefill_chunk = cfg
+                                .prefill_chunk
+                                .clamp(64, crate::nemochonk::NEMOCHONK_PREFILL_CHUNK);
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary());
                             let wb = eng.total_weight_bytes;
                             let dev = eng.ctx.summary().name;

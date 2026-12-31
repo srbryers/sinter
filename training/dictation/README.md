@@ -59,6 +59,21 @@ python -m dictation_data.build --real real.jsonl --clean clean.jsonl \
 
 Remaining pilot gap for the full 10k-clip v2 pass: `filler_removal` hit `87.5%` (2.5 pts shy of the `90%` gate) because the 310-clip pilot only inserted mid-sentence fillers (`wi > 0`), leaving sentence-initial `"So,"` / `"You know,"` fillers under-represented.
 
+### v2 Prompt-Aligned Run (`colab_train_qwen3_asr_v2.py` — 840 clips, exact Sinter prompt)
+
+`colab_train_qwen3_asr_v2.py` aligns byte-for-byte with Sinter's `build_dictation_context` (`[mode: dictate]` / `[mode: verbatim]` + `[Space vocab: ...]`), mixes 65% forced-English and 35% auto-language supervision, adds sentence-leading discourse fillers + time/currency/preposition self-corrections, and trains on 840 clips (`52.4%` real AMI speech, 3 epochs on NVIDIA L4):
+
+| Metric | Gate | Zero-shot `Qwen3-ASR-1.7B` | v2 LoRA (Forced EN & Auto-Lang) | Change |
+|---|---|---|---|---|
+| `wer` | max 15% | 18.5% | **4.3%** | -14.1 pts |
+| `filler_removal` | min 90% | 43.8% | **81.2%** | +37.5 pts |
+| `self_correction` | min 80% | 0.0% | **100.0%** | +100.0 pts |
+| `space_vocab` | min 90% | 73.9% | **100.0%** | +26.1 pts |
+| `formatting` | min 90% | 96.9% | **100.0%** | +3.1 pts |
+| `prompt_hallucination` | **max 0%** | 33.3% | **0.0%** | -33.3 pts |
+
+Live-verified fused into Sinter Metal 4 (`196` decoder LoRA modules, `1.16 GB` weights): **103.6–129.7 ms** on 5.6–6.3s audio clips across forced-English, auto-language, and `verbatim` modes.
+
 ## Tests
 
 ```sh

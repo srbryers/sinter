@@ -912,7 +912,10 @@ pub fn apply_muse_glimmer_chat_template_with_placeholder(
     }
 
     if opts.add_generation_prompt && !continuing_assistant {
-        if opts.enable_thinking {
+        // When tools are declared, never lock the recipient to `to=user<|message|>`, because
+        // Muse Glimmer must be able to emit `<|start|>assistant to=<tool_name><|message|><atem:function_calls>...`
+        // even when thinking/reasoning effort is disabled.
+        if opts.enable_thinking || tool_list.is_some() {
             out.push_str("<|start|>assistant");
         } else {
             out.push_str("<|start|>assistant to=user<|message|>");
@@ -1578,9 +1581,13 @@ impl StreamTextSplitter {
     pub fn push(&mut self, tok: &QwenTokenizer, id: u32) -> (String, String) {
         if tok.muse_start_id.is_some() && tok.muse_message_id.is_some() {
             // Muse Glimmer segment protocol: `<|start|>assistant to={recipient}<|message|>...<|eom|>`
-            // When the generation prompt ended with `<|start|>assistant` (thinking enabled), the
-            // very first generated tokens are the recipient header (` to=self<|message|>` or ` to=user<|message|>`).
-            if self.in_thinking && !self.muse_saw_first_header && self.muse_header_buf.is_none() {
+            // When the generation prompt ended with `<|start|>assistant` (thinking enabled OR tools
+            // declared), the very first generated tokens are the recipient header
+            // (` to=self<|message|>`, ` to=user<|message|>`, or ` to=<tool_name><|message|>`).
+            if (self.in_thinking || self.has_tools)
+                && !self.muse_saw_first_header
+                && self.muse_header_buf.is_none()
+            {
                 self.muse_header_buf = Some(String::new());
             }
             if tok.muse_start_id == Some(id) {
@@ -2648,5 +2655,71 @@ mod tests {
         let rendered_off =
             apply_chat_template(ChatFormat::MuseGlimmer, &msgs, None, &opts_off).unwrap();
         assert!(rendered_off.ends_with("<|start|>assistant to=user<|message|>"));
+
+        // With tools present and enable_thinking=false, recipient must remain unlocked so
+        // Muse Glimmer can emit `to=<tool_name><|message|><atem:function_calls>...`.
+        let rendered_off_tools =
+            apply_chat_template(ChatFormat::MuseGlimmer, &msgs, Some(&tools), &opts_off).unwrap();
+        assert!(rendered_off_tools.ends_with("<|start|>assistant"));
+    }
+
+    #[test]
+    fn muse_glimmer_stream_splitter_parses_tool_recipient_when_thinking_disabled() {
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 1, "content": "<|start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<|message|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<|eom|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "<|start|>": 1,
+                    "<|message|>": 2,
+                    "<|eom|>": 3,
+                    " to=get_weather": 4,
+                    "<atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls>": 5
+                },
+                "unk_token": "<unk>"
+            }
+        });
+        let inner = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+        let tok = QwenTokenizer::from_inner(inner);
+        assert_eq!(tok.muse_start_id, Some(1));
+        assert_eq!(tok.muse_message_id, Some(2));
+        assert_eq!(tok.muse_eom_id, Some(3));
+
+        // Thinking disabled, tools enabled: prompt ended at `<|start|>assistant`, so the first
+        // emitted header ` to=get_weather<|message|>` must be stripped cleanly without leaking
+        // into content or reasoning, leaving the `<atem:function_calls>` payload in content.
+        let mut sp = StreamTextSplitter::new_with_tools(false, true);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for id in [4u32, 2, 5, 3] {
+            let (r, c) = sp.push(&tok, id);
+            reasoning.push_str(&r);
+            content.push_str(&c);
+        }
+        let (rf, cf) = sp.flush();
+        reasoning.push_str(&rf);
+        content.push_str(&cf);
+
+        assert!(reasoning.is_empty(), "expected no reasoning when thinking disabled, got {reasoning:?}");
+        assert!(
+            !content.contains("to=get_weather"),
+            "recipient header leaked into content: {content:?}"
+        );
+        assert!(
+            content.contains("<atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls>"),
+            "tool call payload missing from content: {content:?}"
+        );
     }
 }

@@ -22,6 +22,23 @@ use objc2_metal::{
 };
 
 pub const MAX_ARG_SLOTS: usize = 24;
+pub const DEFAULT_GPU_EVENT_TIMEOUT_MS: u64 = 45_000;
+const MIN_GPU_EVENT_TIMEOUT_MS: u64 = 5_000;
+const MAX_GPU_EVENT_TIMEOUT_MS: u64 = 300_000;
+
+/// Resolve the `MTLSharedEvent` wait timeout in milliseconds from `SINTER_GPU_TIMEOUT_MS`
+/// (defaults to 45s so long prefills / vision passes under memory pressure don't trip
+/// spurious timeouts, clamped to `[5s, 300s]`).
+pub fn resolve_gpu_event_timeout_ms_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(MIN_GPU_EVENT_TIMEOUT_MS, MAX_GPU_EVENT_TIMEOUT_MS))
+        .unwrap_or(DEFAULT_GPU_EVENT_TIMEOUT_MS)
+}
+
+pub fn resolve_gpu_event_timeout_ms() -> u64 {
+    let raw = std::env::var("SINTER_GPU_TIMEOUT_MS").ok();
+    resolve_gpu_event_timeout_ms_from(raw.as_deref())
+}
 
 static FORCE_METAL3: AtomicBool = AtomicBool::new(false);
 
@@ -575,6 +592,9 @@ impl DecodeCommandSlot {
     }
 
     pub fn begin(&self, ctx: &Metal4Context) -> Result<ComputeCommandBuffer, String> {
+        if ctx.is_gpu_wedged() {
+            return Err("Timed out waiting on MTLSharedEvent: GPU command queue is wedged and awaiting reload".to_string());
+        }
         match (self, &ctx.residency_set) {
             (
                 DecodeCommandSlot::Metal4 { allocator, cb },
@@ -615,6 +635,8 @@ pub struct Metal4Context {
     pub persistent_tgs: usize,
     pub mtp_persistent_tgs: usize,
     next_event_val: u64,
+    gpu_event_timeout_ms: u64,
+    gpu_wedged: std::cell::Cell<bool>,
 }
 
 /// Lightweight Metal device probe used by `sinter --device` and pre-load adaptive planning
@@ -760,6 +782,8 @@ impl Metal4Context {
                     persistent_tgs,
                     mtp_persistent_tgs,
                     next_event_val: 0,
+                    gpu_event_timeout_ms: resolve_gpu_event_timeout_ms(),
+                    gpu_wedged: std::cell::Cell::new(false),
                 });
             }
         }
@@ -784,6 +808,8 @@ impl Metal4Context {
             persistent_tgs,
             mtp_persistent_tgs,
             next_event_val: 0,
+            gpu_event_timeout_ms: resolve_gpu_event_timeout_ms(),
+            gpu_wedged: std::cell::Cell::new(false),
         })
     }
 
@@ -990,7 +1016,19 @@ impl Metal4Context {
         self.arg_table.clear_metal3();
     }
 
+    pub fn is_gpu_wedged(&self) -> bool {
+        self.gpu_wedged.get()
+    }
+
+    fn format_timeout_error(&self) -> String {
+        let secs = self.gpu_event_timeout_ms.div_ceil(1000);
+        format!("Timed out waiting on MTLSharedEvent ({secs}s)")
+    }
+
     pub fn new_command_buffer4(&self) -> Result<ComputeCommandBuffer, String> {
+        if self.is_gpu_wedged() {
+            return Err("Timed out waiting on MTLSharedEvent: GPU command queue is wedged and awaiting reload".to_string());
+        }
         if let (Some(m4), ResidencySet::Metal4(rs4)) = (&self.m4, &self.residency_set) {
             m4.allocator.reset();
             let cb = self
@@ -1027,9 +1065,10 @@ impl Metal4Context {
         let target = self.submit_async4(cb);
         let ok = self
             .shared_event
-            .waitUntilSignaledValue_timeoutMS(target, 15_000);
+            .waitUntilSignaledValue_timeoutMS(target, self.gpu_event_timeout_ms);
         if !ok {
-            return Err("Timed out waiting on MTLSharedEvent (15s)".to_string());
+            self.gpu_wedged.set(true);
+            return Err(self.format_timeout_error());
         }
         Ok(())
     }
@@ -1069,9 +1108,10 @@ impl Metal4Context {
             if t0.elapsed().as_millis() >= 8 {
                 let ok = self
                     .shared_event
-                    .waitUntilSignaledValue_timeoutMS(target, 15_000);
+                    .waitUntilSignaledValue_timeoutMS(target, self.gpu_event_timeout_ms);
                 if !ok {
-                    return Err("Timed out waiting on MTLSharedEvent (15s)".to_string());
+                    self.gpu_wedged.set(true);
+                    return Err(self.format_timeout_error());
                 }
                 break;
             }
@@ -1180,7 +1220,9 @@ impl Drop for Metal4Context {
         self.reset_residency();
         if let (Some(m4), ResidencySet::Metal4(rs4)) = (&self.m4, &self.residency_set) {
             m4.queue4.removeResidencySet(rs4);
-            m4.allocator.reset();
+            if !self.is_gpu_wedged() {
+                m4.allocator.reset();
+            }
         }
     }
 }
@@ -1193,6 +1235,7 @@ pub fn mtl_size(w: usize, h: usize, d: usize) -> MTLSize {
     }
 }
 
+#[allow(clippy::mut_from_ref)]
 pub fn buf_slice_mut<T>(buf: &ProtocolObject<dyn MTLBuffer>, count: usize) -> &mut [T] {
     let ptr = buf.contents().as_ptr() as *mut T;
     unsafe { std::slice::from_raw_parts_mut(ptr, count) }
@@ -1291,5 +1334,60 @@ mod tests {
         ctx.remove_from_residency(&b1);
         assert!(reg.borrow().resolve(a1).is_none());
         assert!(reg.borrow().resolve(a2 + 16).is_some());
+    }
+
+    #[test]
+    fn gpu_event_timeout_parses_and_clamps_bounds() {
+        assert_eq!(
+            resolve_gpu_event_timeout_ms_from(None),
+            DEFAULT_GPU_EVENT_TIMEOUT_MS
+        );
+        assert_eq!(
+            resolve_gpu_event_timeout_ms_from(Some("not-a-number")),
+            DEFAULT_GPU_EVENT_TIMEOUT_MS
+        );
+        assert_eq!(
+            resolve_gpu_event_timeout_ms_from(Some("100")),
+            MIN_GPU_EVENT_TIMEOUT_MS
+        );
+        assert_eq!(
+            resolve_gpu_event_timeout_ms_from(Some("5000")),
+            MIN_GPU_EVENT_TIMEOUT_MS
+        );
+        assert_eq!(
+            resolve_gpu_event_timeout_ms_from(Some(" 12000 ")),
+            12_000
+        );
+        assert_eq!(
+            resolve_gpu_event_timeout_ms_from(Some("300000")),
+            MAX_GPU_EVENT_TIMEOUT_MS
+        );
+        assert_eq!(
+            resolve_gpu_event_timeout_ms_from(Some("9999999")),
+            MAX_GPU_EVENT_TIMEOUT_MS
+        );
+        assert_eq!(resolve_gpu_event_timeout_ms_from(Some("60000")), 60_000);
+    }
+
+    #[test]
+    fn wedged_context_refuses_new_command_buffer_before_allocator_reset() {
+        let ctx = Metal4Context::new().expect("Metal context");
+        let slot = DecodeCommandSlot::new(&ctx, "test-wedge").expect("DecodeCommandSlot");
+        assert!(!ctx.is_gpu_wedged());
+        ctx.gpu_wedged.set(true);
+        assert!(ctx.is_gpu_wedged());
+        let err = ctx
+            .new_command_buffer4()
+            .err()
+            .expect("wedged context must fail closed");
+        assert!(err.contains("MTLSharedEvent"), "unexpected error: {err}");
+        let slot_err = slot
+            .begin(&ctx)
+            .err()
+            .expect("wedged decode slot must fail closed");
+        assert!(
+            slot_err.contains("MTLSharedEvent"),
+            "unexpected slot error: {slot_err}"
+        );
     }
 }

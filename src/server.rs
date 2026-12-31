@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -602,6 +603,9 @@ pub struct ServerConfig {
     pub judge_model_id: Option<String>,
     pub embed_model_dir: Option<PathBuf>,
     pub embed_model_id: Option<String>,
+    pub dictation_model_dir: Option<PathBuf>,
+    pub dictation_model_id: Option<String>,
+    pub dictation_lora_dir: Option<PathBuf>,
     pub media_backend: Option<crate::media::MediaBackendConfig>,
     pub alt_models: Vec<AltModelSpec>,
     pub privacy_enclave: PrivacyEnclaveConfig,
@@ -895,6 +899,7 @@ struct AppState {
     main_is_dense: bool,
     judge_sidecar: Option<DenseSidecarClient>,
     embed_sidecar: Option<DenseSidecarClient>,
+    dictation_sidecar: Option<DictationSidecarClient>,
     media_backend: Option<crate::media::MediaBackendConfig>,
     media_gpu_lock: Arc<tokio::sync::Mutex<()>>,
     active_media_job: crate::media::ActiveMediaJobSlot,
@@ -5375,6 +5380,10 @@ struct HealthResponse {
     max_batch: usize,
     privacy_enclave: bool,
     slots_zeroized_total: u64,
+    dictation_model: Option<String>,
+    dictation_loaded: bool,
+    dictation_weight_bytes: u64,
+    dictation_lora_loaded: bool,
 }
 
 async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
@@ -5420,6 +5429,10 @@ async fn handle_health(State(st): State<AppState>) -> (StatusCode, Json<HealthRe
             max_batch: st.metrics.max_batch,
             privacy_enclave: st.enclave.config.enabled,
             slots_zeroized_total: st.enclave.slot_tracker.zeroized_total(),
+            dictation_model: st.dictation_sidecar.as_ref().map(|d| d.model_id.clone()),
+            dictation_loaded: st.dictation_sidecar.is_some(),
+            dictation_weight_bytes: st.dictation_sidecar.as_ref().map(|d| d.weight_bytes).unwrap_or(0),
+            dictation_lora_loaded: st.dictation_sidecar.as_ref().map(|d| d.lora_loaded).unwrap_or(false),
         }),
     )
 }
@@ -5740,6 +5753,26 @@ async fn handle_models(State(st): State<AppState>) -> Json<Value> {
                     m_effort_caps,
                 ));
             }
+        }
+    }
+    if let Some(ref ds) = st.dictation_sidecar {
+        if let Some(arr) = body.get_mut("data").and_then(Value::as_array_mut) {
+            arr.push(json!({
+                "id": ds.model_id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "sinter",
+                "sinter": {
+                    "role": "dictation",
+                    "architecture": "qwen3_asr",
+                    "dictation_loaded": true,
+                    "dictation_weight_bytes": ds.weight_bytes,
+                    "dictation_lora_loaded": ds.lora_loaded,
+                    "residency": "pinned",
+                    "pinned": true,
+                    "endpoints": ["/v1/audio/transcriptions", "/v1/audio/stream"]
+                }
+            }));
         }
     }
     Json(body)
@@ -6739,6 +6772,998 @@ fn spawn_metal_dense_sidecar(
         tokenizer: tok,
         model_id,
     })
+}
+
+// ============================================================================
+// Resident Qwen3-ASR Dictation Sidecar (<1.5 GB) & OpenAI Audio Endpoints
+// ============================================================================
+
+struct DictationJob {
+    samples: Vec<f32>,
+    req: crate::qwen3_asr::TranscriptionRequest,
+    delta_tx: Option<mpsc::UnboundedSender<String>>,
+    reply_tx: oneshot::Sender<Result<crate::qwen3_asr::TranscriptionResult, String>>,
+}
+
+struct DictationStreamSession {
+    samples: Vec<f32>,
+    last_decoded_samples: usize,
+    chunk_count: usize,
+    last_raw_text: String,
+    last_language: String,
+    mode: crate::qwen3_asr::DictationMode,
+    explicit_mode: bool,
+    space_vocab: Vec<String>,
+    prompt: Option<String>,
+    language: Option<String>,
+    updated_at: Instant,
+}
+
+#[derive(Clone)]
+struct DictationSidecarClient {
+    tx: std_mpsc::Sender<DictationJob>,
+    model_id: String,
+    weight_bytes: u64,
+    lora_loaded: bool,
+    streams: Arc<tokio::sync::Mutex<std::collections::HashMap<String, DictationStreamSession>>>,
+}
+
+fn spawn_metal_dictation_sidecar(
+    model_dir: PathBuf,
+    model_id: String,
+    lora_dir: Option<PathBuf>,
+) -> Result<DictationSidecarClient, String> {
+    let (tx, rx) = std_mpsc::channel::<DictationJob>();
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(u64, bool), String>>(1);
+    let thread_dir = model_dir.clone();
+    let thread_lora = lora_dir.clone();
+    std::thread::Builder::new()
+        .name("sinter-dictation-sidecar".into())
+        .spawn(move || {
+            let mut engine = match crate::qwen3_asr::Qwen3AsrEngine::load(
+                &thread_dir,
+                thread_lora.as_deref(),
+                crate::qwen3_asr::DEFAULT_DICTATION_MAX_SEQ,
+            ) {
+                Ok(e) => {
+                    if ready_tx.send(Ok((e.total_weight_bytes(), e.lora_loaded))).is_err() {
+                        eprintln!("[sinter/dictation] ready_tx closed before reporting initialization");
+                    }
+                    e
+                }
+                Err(e) => {
+                    if ready_tx.send(Err(e)).is_err() {
+                        eprintln!("[sinter/dictation] ready_tx closed before reporting load error");
+                    }
+                    return;
+                }
+            };
+            while let Ok(job) = rx.recv() {
+                objc2::rc::autoreleasepool(|_| {
+                    let delta_tx = job.delta_tx;
+                    let mut forward_delta = |chunk: &str| {
+                        if let Some(ref dtx) = delta_tx {
+                            if dtx.send(chunk.to_string()).is_err() {
+                                eprintln!("[sinter/dictation] SSE delta receiver closed mid-stream");
+                            }
+                        }
+                    };
+                    let res = engine.transcribe_pcm16k(
+                        &job.samples,
+                        &job.req,
+                        if delta_tx.is_some() {
+                            Some(&mut forward_delta)
+                        } else {
+                            None
+                        },
+                    );
+                    deliver_reply(job.reply_tx, res, "dictation");
+                });
+            }
+        })
+        .map_err(|e| format!("Failed spawning Qwen3-ASR dictation sidecar thread: {e}"))?;
+
+    let (weight_bytes, lora_loaded) = match ready_rx.recv() {
+        Ok(Ok(info)) => info,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err("Qwen3-ASR dictation sidecar thread exited during initialization".to_string())
+        }
+    };
+    eprintln!(
+        "[sinter] Loaded Qwen3-ASR dictation sidecar `{model_id}` ({:.1} MB weights, lora={lora_loaded}) from {}",
+        weight_bytes as f64 / 1e6,
+        model_dir.display()
+    );
+    Ok(DictationSidecarClient {
+        tx,
+        model_id,
+        weight_bytes,
+        lora_loaded,
+        streams: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+    })
+}
+
+#[derive(Debug, Default)]
+struct ParsedTranscriptionHttp {
+    audio_bytes: Vec<u8>,
+    format_hint: Option<String>,
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
+    prompt: Option<String>,
+    language: Option<String>,
+    response_format: String,
+    mode: crate::qwen3_asr::DictationMode,
+    explicit_mode: bool,
+    space_vocab: Vec<String>,
+    stream: bool,
+    max_new_tokens: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonTranscriptionPayload {
+    audio_base64: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    channels: Option<u16>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    response_format: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    space_vocab: Vec<String>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    max_new_tokens: Option<usize>,
+}
+
+fn parse_space_vocab_field(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return arr
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    trimmed
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let p = part.trim();
+        if let Some(rest) = p
+            .strip_prefix("boundary=")
+            .or_else(|| p.strip_prefix("BOUNDARY="))
+        {
+            let b = rest.trim().trim_matches('"').trim();
+            if !b.is_empty() {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_multipart_transcription(
+    content_type: &str,
+    body: &[u8],
+) -> Result<ParsedTranscriptionHttp, String> {
+    let boundary = extract_multipart_boundary(content_type)
+        .ok_or("Missing `boundary` parameter in multipart/form-data Content-Type header")?;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut out = ParsedTranscriptionHttp {
+        response_format: "json".to_string(),
+        ..Default::default()
+    };
+
+    let mut pos = find_subslice(body, &delim)
+        .ok_or("Multipart body missing initial boundary")?;
+
+    while pos < body.len() {
+        pos += delim.len();
+        if body.get(pos..pos + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        } else if body.get(pos..pos + 1) == Some(b"\n") {
+            pos += 1;
+        }
+        let next_pos = match find_subslice(&body[pos..], &delim) {
+            Some(rel) => pos + rel,
+            None => break,
+        };
+        let mut part = &body[pos..next_pos];
+        if part.ends_with(b"\r\n") {
+            part = &part[..part.len() - 2];
+        } else if part.ends_with(b"\n") {
+            part = &part[..part.len() - 1];
+        }
+        let (hdr_bytes, val_bytes) = if let Some(h_end) = find_subslice(part, b"\r\n\r\n") {
+            (&part[..h_end], &part[h_end + 4..])
+        } else if let Some(h_end) = find_subslice(part, b"\n\n") {
+            (&part[..h_end], &part[h_end + 2..])
+        } else {
+            pos = next_pos;
+            continue;
+        };
+        let hdr_str = String::from_utf8_lossy(hdr_bytes);
+        let mut field_name: Option<String> = None;
+        let mut filename: Option<String> = None;
+        for line in hdr_str.lines() {
+            if line.to_ascii_lowercase().starts_with("content-disposition:") {
+                for seg in line.split(';') {
+                    let s = seg.trim();
+                    if let Some(v) = s.strip_prefix("name=") {
+                        field_name = Some(v.trim_matches('"').to_string());
+                    } else if let Some(v) = s.strip_prefix("filename=") {
+                        filename = Some(v.trim_matches('"').to_string());
+                    }
+                }
+            }
+        }
+        match field_name.as_deref() {
+            Some("file") | Some("audio") => {
+                out.audio_bytes = val_bytes.to_vec();
+                if out.format_hint.is_none() {
+                    if let Some(fname) = filename {
+                        if let Some(ext) = std::path::Path::new(&fname)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                        {
+                            out.format_hint = Some(ext.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            Some("prompt") => {
+                let v = String::from_utf8_lossy(val_bytes).trim().to_string();
+                if !v.is_empty() {
+                    out.prompt = Some(v);
+                }
+            }
+            Some("language") => {
+                let v = String::from_utf8_lossy(val_bytes).trim().to_string();
+                if !v.is_empty() {
+                    out.language = Some(v);
+                }
+            }
+            Some("response_format") => {
+                let v = String::from_utf8_lossy(val_bytes).trim().to_ascii_lowercase();
+                if !v.is_empty() {
+                    out.response_format = v;
+                }
+            }
+            Some("mode") => {
+                let v = String::from_utf8_lossy(val_bytes).trim().to_string();
+                if !v.is_empty() {
+                    out.mode = crate::qwen3_asr::DictationMode::parse(Some(&v));
+                    out.explicit_mode = true;
+                }
+            }
+            Some("space_vocab") => {
+                let v = String::from_utf8_lossy(val_bytes);
+                out.space_vocab.extend(parse_space_vocab_field(&v));
+            }
+            Some("stream") => {
+                let v = String::from_utf8_lossy(val_bytes).trim().to_ascii_lowercase();
+                out.stream = matches!(v.as_str(), "true" | "1" | "yes");
+            }
+            Some("format") => {
+                let v = String::from_utf8_lossy(val_bytes).trim().to_ascii_lowercase();
+                if !v.is_empty() {
+                    out.format_hint = Some(v);
+                }
+            }
+            Some("sample_rate") => {
+                if let Ok(sr) = String::from_utf8_lossy(val_bytes).trim().parse::<u32>() {
+                    out.sample_rate = Some(sr);
+                }
+            }
+            Some("channels") => {
+                if let Ok(ch) = String::from_utf8_lossy(val_bytes).trim().parse::<u16>() {
+                    out.channels = Some(ch);
+                }
+            }
+            Some("max_new_tokens") => {
+                if let Ok(n) = String::from_utf8_lossy(val_bytes).trim().parse::<usize>() {
+                    out.max_new_tokens = Some(n);
+                }
+            }
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    if out.audio_bytes.is_empty() {
+        return Err("Multipart request missing non-empty `file` audio part".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_transcription_http_request(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<ParsedTranscriptionHttp, String> {
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ct_lower = ct.to_ascii_lowercase();
+    if ct_lower.starts_with("multipart/form-data") {
+        return parse_multipart_transcription(ct, body);
+    }
+    let payload: JsonTranscriptionPayload = serde_json::from_slice(body)
+        .map_err(|e| format!("Invalid JSON transcription payload: {e}"))?;
+    let b64_clean = payload
+        .audio_base64
+        .trim()
+        .split_once(',')
+        .map(|(_, rest)| rest)
+        .unwrap_or(payload.audio_base64.trim());
+    let audio_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        b64_clean,
+    )
+    .map_err(|e| format!("Invalid base64 in `audio_base64`: {e}"))?;
+    let explicit_mode = payload
+        .mode
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    Ok(ParsedTranscriptionHttp {
+        audio_bytes,
+        format_hint: payload.format,
+        sample_rate: payload.sample_rate,
+        channels: payload.channels,
+        prompt: payload.prompt,
+        language: payload.language,
+        response_format: payload
+            .response_format
+            .unwrap_or_else(|| "json".to_string())
+            .to_ascii_lowercase(),
+        mode: crate::qwen3_asr::DictationMode::parse(payload.mode.as_deref()),
+        explicit_mode,
+        space_vocab: payload.space_vocab,
+        stream: payload.stream,
+        max_new_tokens: payload.max_new_tokens,
+    })
+}
+
+fn format_transcription_response(
+    res: &crate::qwen3_asr::TranscriptionResult,
+    response_format: &str,
+    model_id: &str,
+) -> Response {
+    match response_format {
+        "text" => (StatusCode::OK, res.text.clone()).into_response(),
+        "srt" => {
+            let secs = res.duration_secs.max(0.1);
+            let h = (secs as u32) / 3600;
+            let m = ((secs as u32) % 3600) / 60;
+            let s = (secs as u32) % 60;
+            let ms = ((secs - secs.floor()) * 1000.0).round() as u32;
+            let body = format!("1\n00:00:00,000 --> {h:02}:{m:02}:{s:02},{ms:03}\n{}\n", res.text);
+            (StatusCode::OK, body).into_response()
+        }
+        "vtt" => {
+            let secs = res.duration_secs.max(0.1);
+            let h = (secs as u32) / 3600;
+            let m = ((secs as u32) % 3600) / 60;
+            let s = (secs as u32) % 60;
+            let ms = ((secs - secs.floor()) * 1000.0).round() as u32;
+            let body = format!("WEBVTT\n\n00:00:00.000 --> {h:02}:{m:02}:{s:02}.{ms:03}\n{}\n", res.text);
+            (StatusCode::OK, body).into_response()
+        }
+        "verbose_json" => (
+            StatusCode::OK,
+            Json(json!({
+                "task": "transcribe",
+                "language": res.language,
+                "duration": res.duration_secs,
+                "text": res.text,
+                "model": model_id,
+                "sinter": {
+                    "audio_tokens": res.audio_tokens,
+                    "generated_tokens": res.generated_tokens,
+                    "audio_encode_ms": res.audio_encode_ms,
+                    "prefill_ms": res.prefill_ms,
+                    "decode_ms": res.decode_ms,
+                    "total_ms": res.total_ms,
+                }
+            })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::OK,
+            Json(json!({
+                "text": res.text,
+                "language": res.language,
+                "duration": res.duration_secs,
+                "latency_ms": res.total_ms,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_audio_transcriptions(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(ref sidecar) = st.dictation_sidecar else {
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "dictation_sidecar_not_configured",
+            "Audio transcription requires `--dictation-model <repo_or_path>` sidecar (e.g. Qwen/Qwen3-ASR-0.6B)".to_string(),
+        );
+    };
+    let parsed = match parse_transcription_http_request(&headers, &body) {
+        Ok(p) => p,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_audio_request",
+                e,
+            );
+        }
+    };
+    let decoded = match crate::audio::decode_audio_bytes(
+        &parsed.audio_bytes,
+        parsed.format_hint.as_deref(),
+        parsed.sample_rate,
+        parsed.channels,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "audio_decode_failed",
+                e,
+            );
+        }
+    };
+
+    let req = crate::qwen3_asr::TranscriptionRequest {
+        prompt: parsed.prompt,
+        language: parsed.language,
+        mode: parsed.mode,
+        explicit_mode: parsed.explicit_mode,
+        space_vocab: parsed.space_vocab,
+        max_new_tokens: parsed.max_new_tokens,
+        prefix_text: None,
+    };
+
+    if parsed.stream {
+        let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if sidecar
+            .tx
+            .send(DictationJob {
+                samples: decoded.samples,
+                req,
+                delta_tx: Some(delta_tx),
+                reply_tx,
+            })
+            .is_err()
+        {
+            return openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "dictation_sidecar_unavailable",
+                "Dictation sidecar worker channel closed".to_string(),
+            );
+        }
+        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        tokio::spawn(async move {
+            while let Some(delta) = delta_rx.recv().await {
+                let ev = json!({
+                    "type": "transcript.text.delta",
+                    "delta": delta,
+                });
+                if sse_tx
+                    .send(Ok(Event::default().data(ev.to_string())))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            match reply_rx.await {
+                Ok(Ok(res)) => {
+                    let done = json!({
+                        "type": "transcript.text.done",
+                        "text": res.text,
+                        "language": res.language,
+                        "duration": res.duration_secs,
+                        "latency_ms": res.total_ms,
+                    });
+                    if sse_tx
+                        .send(Ok(Event::default().data(done.to_string())))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(Err(err)) => {
+                    let ev = json!({
+                        "type": "error",
+                        "error": { "message": err, "type": "server_error" }
+                    });
+                    if sse_tx
+                        .send(Ok(Event::default().data(ev.to_string())))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let ev = json!({
+                        "type": "error",
+                        "error": { "message": "Dictation worker cancelled", "type": "server_error" }
+                    });
+                    if sse_tx
+                        .send(Ok(Event::default().data(ev.to_string())))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            if sse_tx.send(Ok(Event::default().data("[DONE]"))).is_err() {
+                eprintln!("[sinter/dictation] SSE client disconnected before [DONE]");
+            }
+        });
+        return Sse::new(UnboundedReceiverStream::new(sse_rx))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if sidecar
+        .tx
+        .send(DictationJob {
+            samples: decoded.samples,
+            req,
+            delta_tx: None,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "dictation_sidecar_unavailable",
+            "Dictation sidecar worker channel closed".to_string(),
+        );
+    }
+
+    match reply_rx.await {
+        Ok(Ok(res)) => {
+            format_transcription_response(&res, &parsed.response_format, &sidecar.model_id)
+        }
+        Ok(Err(e)) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "transcription_failed",
+            e,
+        ),
+        Err(_) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "dictation_worker_dropped",
+            "Dictation sidecar worker dropped response channel".to_string(),
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AudioStreamQuery {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    channels: Option<u16>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    space_vocab: Option<String>,
+    #[serde(default)]
+    r#final: Option<bool>,
+    #[serde(default)]
+    reset: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AudioStreamJsonPayload {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    audio_base64: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    channels: Option<u16>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    space_vocab: Option<Vec<String>>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    r#final: bool,
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    decode_now: Option<bool>,
+}
+
+/// Chunked streaming clause endpoint (`POST /v1/audio/stream`) for Mahi's `AVAudioEngine` + VAD.
+///
+/// Accepts either JSON (`audio_base64` + `session_id` + `final`) or raw binary PCM
+/// (`Content-Type: audio/pcm` / `application/octet-stream` with query params) so 20 ms+ PCM frames
+/// can be pushed incrementally and decoded with Qwen3-ASR streaming prefix rollback.
+async fn handle_audio_stream(
+    State(st): State<AppState>,
+    Query(q): Query<AudioStreamQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(ref sidecar) = st.dictation_sidecar else {
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "dictation_sidecar_not_configured",
+            "Streaming dictation requires `--dictation-model <repo_or_path>` sidecar".to_string(),
+        );
+    };
+
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (
+        session_id,
+        chunk_samples,
+        mode_opt,
+        vocab_opt,
+        prompt_opt,
+        lang_opt,
+        is_final,
+        reset,
+        decode_now,
+    ) = if ct.starts_with("application/json") {
+        let p: AudioStreamJsonPayload = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_audio_stream_json",
+                    format!("Invalid /v1/audio/stream JSON: {e}"),
+                );
+            }
+        };
+        let samples = if let Some(ref b64) = p.audio_base64 {
+            let clean = b64
+                .trim()
+                .split_once(',')
+                .map(|(_, rest)| rest)
+                .unwrap_or(b64.trim());
+            if clean.is_empty() {
+                Vec::new()
+            } else {
+                let raw = match base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    clean,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return openai_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "invalid_base64_audio",
+                            format!("Invalid base64 audio chunk: {e}"),
+                        );
+                    }
+                };
+                match crate::audio::decode_audio_bytes(
+                    &raw,
+                    p.format.as_deref().or(Some("pcm_s16le")),
+                    p.sample_rate.or(Some(crate::audio::QWEN3_ASR_SAMPLE_RATE)),
+                    p.channels.or(Some(1)),
+                ) {
+                    Ok(d) => d.samples,
+                    Err(e) => {
+                        return openai_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "audio_decode_failed",
+                            e,
+                        );
+                    }
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        (
+            p.session_id
+                .or(q.session_id)
+                .unwrap_or_else(|| format!("asr-{}", now_unix_ms())),
+            samples,
+            p.mode.or(q.mode),
+            p.space_vocab
+                .or_else(|| q.space_vocab.as_deref().map(parse_space_vocab_field)),
+            p.prompt.or(q.prompt),
+            p.language.or(q.language),
+            p.r#final || q.r#final.unwrap_or(false),
+            p.reset || q.reset.unwrap_or(false),
+            p.decode_now,
+        )
+    } else {
+        let samples = if body.is_empty() {
+            Vec::new()
+        } else {
+            match crate::audio::decode_audio_bytes(
+                &body,
+                q.format.as_deref().or(Some("pcm_s16le")),
+                q.sample_rate.or(Some(crate::audio::QWEN3_ASR_SAMPLE_RATE)),
+                q.channels.or(Some(1)),
+            ) {
+                Ok(d) => d.samples,
+                Err(e) => {
+                    return openai_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "audio_decode_failed",
+                        e,
+                    );
+                }
+            }
+        };
+        (
+            q.session_id
+                .unwrap_or_else(|| format!("asr-{}", now_unix_ms())),
+            samples,
+            q.mode,
+            q.space_vocab.as_deref().map(parse_space_vocab_field),
+            q.prompt,
+            q.language,
+            q.r#final.unwrap_or(false),
+            q.reset.unwrap_or(false),
+            None,
+        )
+    };
+
+    // Cap per-session accumulated audio at 60 s (960,000 samples = ~3.8 MB) and prune stale sessions (>5m).
+    const MAX_STREAM_SAMPLES: usize = 16_000 * 60;
+    const MIN_INCREMENTAL_STEP_SAMPLES: usize = 16_000 / 2; // 500 ms default cadence
+
+    let (should_decode, snap_samples, req, prev_text) = {
+        let mut guard = sidecar.streams.lock().await;
+        let now = Instant::now();
+        guard.retain(|_, s| now.duration_since(s.updated_at) < Duration::from_secs(300));
+        if reset {
+            guard.remove(&session_id);
+        }
+        let sess = guard.entry(session_id.clone()).or_insert_with(|| DictationStreamSession {
+            samples: Vec::new(),
+            last_decoded_samples: 0,
+            chunk_count: 0,
+            last_raw_text: String::new(),
+            last_language: String::new(),
+            mode: crate::qwen3_asr::DictationMode::Verbatim,
+            explicit_mode: false,
+            space_vocab: Vec::new(),
+            prompt: None,
+            language: None,
+            updated_at: now,
+        });
+        sess.updated_at = now;
+        if let Some(ref m) = mode_opt {
+            sess.mode = crate::qwen3_asr::DictationMode::parse(Some(m));
+            sess.explicit_mode = true;
+        }
+        if let Some(v) = vocab_opt {
+            sess.space_vocab = v;
+        }
+        if let Some(p) = prompt_opt {
+            sess.prompt = Some(p);
+        }
+        if let Some(l) = lang_opt {
+            sess.language = Some(l);
+        }
+        if !chunk_samples.is_empty() {
+            let room = MAX_STREAM_SAMPLES.saturating_sub(sess.samples.len());
+            let take = chunk_samples.len().min(room);
+            sess.samples.extend_from_slice(&chunk_samples[..take]);
+        }
+
+        let new_samples = sess.samples.len().saturating_sub(sess.last_decoded_samples);
+        let trigger = is_final
+            || decode_now.unwrap_or(false)
+            || new_samples >= MIN_INCREMENTAL_STEP_SAMPLES;
+
+        // Prefix rollback strategy matching Qwen3-ASR streaming (`unfixed_chunk_num=2`, rollback last 3 words)
+        let prefix_text = if sess.chunk_count >= 2 && !sess.last_raw_text.is_empty() {
+            let words: Vec<&str> = sess.last_raw_text.split_whitespace().collect();
+            if words.len() > 3 {
+                Some(format!("{} ", words[..words.len() - 3].join(" ")))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let effective_language = sess.language.clone().or_else(|| {
+            if prefix_text.is_some() && !sess.last_language.is_empty() {
+                Some(sess.last_language.clone())
+            } else {
+                None
+            }
+        });
+        let req = crate::qwen3_asr::TranscriptionRequest {
+            prompt: sess.prompt.clone(),
+            language: effective_language,
+            mode: sess.mode,
+            explicit_mode: sess.explicit_mode,
+            space_vocab: sess.space_vocab.clone(),
+            max_new_tokens: None,
+            prefix_text,
+        };
+        let prev = sess.last_raw_text.clone();
+        let snap = if trigger {
+            sess.samples.clone()
+        } else {
+            Vec::new()
+        };
+        (trigger, snap, req, prev)
+    };
+
+    if !should_decode || snap_samples.is_empty() {
+        if is_final {
+            let mut guard = sidecar.streams.lock().await;
+            let removed = guard.remove(&session_id);
+            let (text, lang, dur) = removed
+                .map(|s| {
+                    let dur = s.samples.len() as f32 / 16_000.0;
+                    (s.last_raw_text, s.last_language, dur)
+                })
+                .unwrap_or_default();
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": session_id,
+                    "text": text,
+                    "delta": "",
+                    "language": lang,
+                    "is_final": true,
+                    "duration_secs": dur,
+                    "latency_ms": 0.0,
+                })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "session_id": session_id,
+                "text": prev_text,
+                "delta": "",
+                "is_final": false,
+                "buffered": true,
+            })),
+        )
+            .into_response();
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if sidecar
+        .tx
+        .send(DictationJob {
+            samples: snap_samples.clone(),
+            req,
+            delta_tx: None,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "dictation_sidecar_unavailable",
+            "Dictation sidecar worker channel closed".to_string(),
+        );
+    }
+
+    match reply_rx.await {
+        Ok(Ok(res)) => {
+            let delta = if res.text.starts_with(&prev_text) {
+                res.text[prev_text.len()..].to_string()
+            } else {
+                res.text.clone()
+            };
+            {
+                let mut guard = sidecar.streams.lock().await;
+                if is_final {
+                    guard.remove(&session_id);
+                } else if let Some(sess) = guard.get_mut(&session_id) {
+                    sess.last_decoded_samples = snap_samples.len();
+                    sess.chunk_count += 1;
+                    sess.last_raw_text = res.text.clone();
+                    sess.last_language = res.language.clone();
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": session_id,
+                    "text": res.text,
+                    "delta": delta,
+                    "language": res.language,
+                    "is_final": is_final,
+                    "duration_secs": res.duration_secs,
+                    "latency_ms": res.total_ms,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "stream_transcription_failed",
+            e,
+        ),
+        Err(_) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "dictation_worker_dropped",
+            "Dictation sidecar worker dropped response channel".to_string(),
+        ),
+    }
 }
 
 fn load_prefix_into_metal_slot(
@@ -7872,6 +8897,19 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         }
         (None, _, _) => None,
     };
+    let dictation_sidecar = if let Some(ref ddir) = cfg.dictation_model_dir {
+        let did = cfg
+            .dictation_model_id
+            .clone()
+            .unwrap_or_else(|| ddir.display().to_string());
+        Some(spawn_metal_dictation_sidecar(
+            ddir.clone(),
+            did,
+            cfg.dictation_lora_dir.clone(),
+        )?)
+    } else {
+        None
+    };
     let device_profile = cfg.device_profile.clone();
     let media_backend = cfg.media_backend.clone();
     let mut models_vec: Vec<RegisteredModel> = Vec::with_capacity(1 + cfg.alt_models.len());
@@ -7947,6 +8985,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         main_is_dense,
         judge_sidecar,
         embed_sidecar,
+        dictation_sidecar,
         media_backend,
         media_gpu_lock: Arc::new(tokio::sync::Mutex::new(())),
         active_media_job,
@@ -7982,6 +9021,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             .route("/v1/score", post(handle_score))
             .route("/v1/compact", post(handle_compact))
             .route("/v1/embeddings", post(handle_embeddings))
+            .route("/v1/audio/transcriptions", post(handle_audio_transcriptions))
+            .route("/v1/audio/stream", post(handle_audio_stream))
             .route("/v1/images/generations", post(handle_images_generations))
             .route("/v1/videos/generations", post(handle_videos_generations))
             .route("/v1/media/models", get(handle_media_models))
@@ -11288,5 +12329,74 @@ mod models_api_tests {
             bounded_flat_kv_max_seq(1_048_576, 128, 16, 128, false, false, 256 * 1024 * 1024),
             MIN_FLAT_KV_MAX_SEQ
         );
+    }
+
+    #[test]
+    fn audio_transcriptions_multipart_and_json_parsers_handle_dictation_fields() {
+        let wav = crate::audio::encode_wav_pcm16(&vec![0.0f32; 1600], 16_000);
+        let boundary = "----SinterTestBoundary7MA4YWxkTrZu0gW";
+        let mut mp = Vec::new();
+        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+        );
+        mp.extend_from_slice(&wav);
+        mp.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"mode\"\r\n\r\ndictate",
+        );
+        mp.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"space_vocab\"\r\n\r\n[\"Sinter\", \"Mahi\", \"Taura\"]",
+        );
+        mp.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"language\"\r\n\r\nen",
+        );
+        mp.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json",
+        );
+        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            axum::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        let parsed = parse_transcription_http_request(&hdrs, &Bytes::from(mp))
+            .expect("parse multipart transcription");
+        assert_eq!(parsed.audio_bytes, wav);
+        assert_eq!(parsed.format_hint.as_deref(), Some("wav"));
+        assert_eq!(parsed.mode, crate::qwen3_asr::DictationMode::Dictate);
+        assert!(parsed.explicit_mode);
+        assert_eq!(parsed.space_vocab, vec!["Sinter", "Mahi", "Taura"]);
+        assert_eq!(parsed.language.as_deref(), Some("en"));
+        assert_eq!(parsed.response_format, "verbose_json");
+
+        // JSON base64 payload path
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wav);
+        let jbody = serde_json::to_vec(&json!({
+            "audio_base64": b64,
+            "format": "wav",
+            "mode": "verbatim",
+            "space_vocab": ["Spock", "Tipu"],
+            "stream": true
+        }))
+        .unwrap();
+        let mut jhdrs = HeaderMap::new();
+        jhdrs.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let jparsed = parse_transcription_http_request(&jhdrs, &Bytes::from(jbody))
+            .expect("parse json transcription");
+        assert_eq!(jparsed.audio_bytes, wav);
+        assert_eq!(jparsed.mode, crate::qwen3_asr::DictationMode::Verbatim);
+        assert!(jparsed.explicit_mode);
+        assert_eq!(jparsed.space_vocab, vec!["Spock", "Tipu"]);
+        assert!(jparsed.stream);
     }
 }

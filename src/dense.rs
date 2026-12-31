@@ -706,6 +706,7 @@ impl DenseWeights {
 
             staging_rs.remove_all();
             staging_rs.commit();
+            staging_rs.end_residency();
             drop(args_buf);
             drop(staging_rs);
             Ok((priv_buf, priv_addr, alloc_sz as u64))
@@ -989,6 +990,7 @@ impl DenseWeights {
 
             staging_rs.remove_all();
             staging_rs.commit();
+            staging_rs.end_residency();
             drop(args_buf);
             drop(staging_rs);
             Ok((priv_buf, priv_addr, alloc_sz as u64))
@@ -1186,6 +1188,7 @@ impl DenseWeights {
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for chunk_start in (0..cfg.num_layers).step_by(layers_per_arena) {
+            objc2::rc::autoreleasepool(|_| -> Result<(), String> {
             let chunk_end = (chunk_start + layers_per_arena).min(cfg.num_layers);
             let mut cur = 0usize;
             let mut reserve = |bytes: usize| -> usize {
@@ -1288,6 +1291,605 @@ impl DenseWeights {
                     down_proj: QWeight { packed: base_addr + o.dn as u64, m: h as u32, k: i_dim as u32 },
                 });
             }
+            Ok(())
+            })?;
+        }
+
+        Ok(Self {
+            private_arenas,
+            total_weight_bytes,
+            load_seconds: t0.elapsed().as_secs_f64(),
+            is_f16: false,
+            has_qk_norm,
+            has_qkv_bias,
+            has_attn_gate: false,
+            has_sandwich_norm: false,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+        })
+    }
+
+    /// Load an unquantized BF16/F16/F32 safetensors Dense checkpoint (such as the Qwen3 text
+    /// decoder inside `Qwen/Qwen3-ASR-0.6B` / `1.7B` under `thinker.model.*`) and pack every 2D
+    /// linear matrix on the fly into Sinter's native 4-bit BF16-scale format (`group_size=64`),
+    /// optionally fusing a PEFT/MLX LoRA adapter in FP32 prior to quantization.
+    ///
+    /// If the checkpoint already contains MLX 4-bit `.scales`/`.biases` tensors (and no LoRA
+    /// fusion is requested), delegates to `DenseWeights::load`.
+    pub fn load_bf16_q4_with_lora(
+        ctx: &mut Metal4Context,
+        model_dir: &Path,
+        cfg: &DenseConfig,
+        lora: Option<&crate::lora::LoraAdapter>,
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let index_path = model_dir.join("model.safetensors.index.json");
+        let shard_files: Vec<String> = if index_path.is_file() {
+            let index_text = std::fs::read_to_string(&index_path)
+                .map_err(|e| format!("Failed reading {}: {e}", index_path.display()))?;
+            let index_json: Value = serde_json::from_str(&index_text)
+                .map_err(|e| format!("Invalid index JSON: {e}"))?;
+            let weight_map = index_json["weight_map"]
+                .as_object()
+                .ok_or("Missing weight_map in model.safetensors.index.json")?;
+            let mut set = BTreeSet::new();
+            for v in weight_map.values() {
+                if let Some(s) = v.as_str() {
+                    set.insert(s.to_string());
+                }
+            }
+            set.into_iter().collect()
+        } else if model_dir.join("model.safetensors").is_file() {
+            vec!["model.safetensors".to_string()]
+        } else {
+            return Err(format!("No safetensors weights found in {}", model_dir.display()));
+        };
+
+        struct SfLoc {
+            shard_idx: usize,
+            file_offset: u64,
+            byte_len: usize,
+            dtype: String,
+            shape: Vec<usize>,
+        }
+
+        let mut shard_paths: Vec<std::path::PathBuf> = Vec::with_capacity(shard_files.len());
+        let mut tensor_locs: HashMap<String, SfLoc> = HashMap::with_capacity(1024);
+
+        for fname in &shard_files {
+            let shard_idx = shard_paths.len();
+            let path = model_dir.join(fname);
+            let (data_start, metas, _) = crate::lora::parse_safetensors_header(&path)?;
+            for (name, m) in metas {
+                tensor_locs.insert(
+                    name,
+                    SfLoc {
+                        shard_idx,
+                        file_offset: (data_start + m.start) as u64,
+                        byte_len: m.end - m.start,
+                        dtype: m.dtype,
+                        shape: m.shape,
+                    },
+                );
+            }
+            shard_paths.push(path);
+        }
+
+        let wn = &cfg.weight_names;
+        let l0 = wn.layer_prefix(0);
+        let q0_scales = format!("{l0}.{}.{}.scales", wn.attn_prefix, wn.q_proj);
+        if tensor_locs.contains_key(&q0_scales) && lora.is_none() {
+            return Self::load(ctx, model_dir, cfg);
+        }
+
+        let has_qk_norm = tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.q_norm))
+            && tensor_locs.contains_key(&format!("{l0}.{}.{}", wn.attn_prefix, wn.k_norm));
+        let has_qkv_bias = tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.q_proj))
+            || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.k_proj))
+            || tensor_locs.contains_key(&format!("{l0}.{}.{}.bias", wn.attn_prefix, wn.v_proj));
+
+        let pack_lib = ctx.compile_library(PACK_SHADER)?;
+        let p_copy_u32 = ctx.make_pipeline(&pack_lib, "copy_raw_u32", false, None)?;
+
+        let copy_stage_to_private = |ctx: &mut Metal4Context,
+                                     stage_buf: &Retained<ProtocolObject<dyn MTLBuffer>>,
+                                     total_sz: usize|
+         -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64), String> {
+            let alloc_sz = align256(total_sz).max(256);
+            let priv_buf = ctx.alloc_private(alloc_sz)?;
+            let priv_addr = priv_buf.gpuAddress();
+
+            let staging_rs = ctx.new_residency_set(4)?;
+            staging_rs.add_buffer(stage_buf);
+            let args_buf = ctx.alloc_shared_untracked(64)?;
+            staging_rs.add_buffer(&args_buf);
+            staging_rs.commit();
+            staging_rs.request_residency();
+            ctx.commit_residency();
+
+            {
+                let count_u32 = (alloc_sz / 4) as u32;
+                unsafe {
+                    *(args_buf.contents().as_ptr() as *mut u32) = count_u32;
+                }
+                let cb = ctx.new_command_buffer4_with_extra_residency(&staging_rs)?;
+                let enc = cb.computeCommandEncoder().ok_or("Dense BF16->Q4 copy encoder failed")?;
+                enc.setComputePipelineState(&p_copy_u32);
+                ctx.bind_addr(stage_buf.gpuAddress(), 0);
+                ctx.bind_addr(priv_addr, 1);
+                ctx.bind_addr(args_buf.gpuAddress(), 2);
+                enc.setArgumentTable(Some(&ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size((count_u32 as usize).div_ceil(256), 1, 1),
+                    mtl_size(256, 1, 1),
+                );
+                enc.endEncoding();
+                ctx.submit_and_wait4(&cb)?;
+            }
+
+            staging_rs.remove_all();
+            staging_rs.commit();
+            staging_rs.end_residency();
+            drop(args_buf);
+            drop(staging_rs);
+            Ok((priv_buf, priv_addr, alloc_sz as u64))
+        };
+
+        let read_raw_tensor = |name: &str| -> Result<(Vec<u8>, String, Vec<usize>), String> {
+            let loc = tensor_locs
+                .get(name)
+                .ok_or_else(|| format!("Missing tensor `{name}` in checkpoint"))?;
+            let file = File::open(&shard_paths[loc.shard_idx])
+                .map_err(|e| format!("Failed opening {}: {e}", shard_paths[loc.shard_idx].display()))?;
+            let mut raw = vec![0u8; loc.byte_len];
+            file.read_exact_at(&mut raw, loc.file_offset)
+                .map_err(|e| format!("Failed reading tensor `{name}`: {e}"))?;
+            Ok((raw, loc.dtype.clone(), loc.shape.clone()))
+        };
+
+        let decode_elem_f32 = |raw: &[u8], dtype: &str, idx: usize| -> f32 {
+            match dtype {
+                "BF16" => {
+                    let b = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
+                    f32::from_bits((b as u32) << 16)
+                }
+                "F16" => {
+                    let b = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
+                    crate::gguf::f16_to_f32(b)
+                }
+                "F32" => f32::from_le_bytes([
+                    raw[idx * 4],
+                    raw[idx * 4 + 1],
+                    raw[idx * 4 + 2],
+                    raw[idx * 4 + 3],
+                ]),
+                _ => 0.0,
+            }
+        };
+
+        let write_1d_bf16 = |dst: &mut [u8], name: &str, len: usize| -> Result<(), String> {
+            let (raw, dtype, shape) = read_raw_tensor(name)?;
+            if shape != [len] {
+                return Err(format!("Tensor `{name}` shape mismatch: expected [{len}], got {shape:?}"));
+            }
+            if dtype == "BF16" {
+                dst[..len * 2].copy_from_slice(&raw[..len * 2]);
+            } else {
+                for i in 0..len {
+                    let v = decode_elem_f32(&raw, &dtype, i);
+                    let bf = crate::gguf::f32_to_bf16(v).to_le_bytes();
+                    dst[i * 2] = bf[0];
+                    dst[i * 2 + 1] = bf[1];
+                }
+            }
+            Ok(())
+        };
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 16))
+            .unwrap_or(8);
+
+        let write_2d_q4 = |dst_slice: &mut [u8],
+                           name: &str,
+                           lora_prefix: &str,
+                           m: usize,
+                           k: usize|
+         -> Result<bool, String> {
+            let loc = tensor_locs
+                .get(name)
+                .ok_or_else(|| format!("Missing tensor `{name}` in checkpoint"))?;
+            if loc.shape != [m, k] {
+                return Err(format!(
+                    "Tensor `{name}` shape mismatch: expected [{m}, {k}], got {:?}",
+                    loc.shape
+                ));
+            }
+            if k % 64 != 0 {
+                return Err(format!("Tensor `{name}` K={k} not divisible by 64"));
+            }
+            let dtype = loc.dtype.as_str();
+            let dst_row_bytes = (k / 64) * 36;
+            let elem_bytes = if dtype == "F32" { 4 } else { 2 };
+            let src_row_bytes = k * elem_bytes;
+            let lora_hit = std::sync::atomic::AtomicBool::new(false);
+            let file = File::open(&shard_paths[loc.shard_idx])
+                .map_err(|e| format!("Failed opening {}: {e}", shard_paths[loc.shard_idx].display()))?;
+
+            // Stream large 2D matrices (e.g. 622 MB BF16 embed_tokens) in bounded row stripes (~16 MB)
+            // so load-time host heap stays tiny and never inflates `ri_phys_footprint`.
+            let stripe_rows = ((16 * 1024 * 1024) / src_row_bytes.max(1)).clamp(64, m.max(1));
+            let mut stripe_buf = vec![0u8; stripe_rows * src_row_bytes];
+            let mut base_r = 0usize;
+            while base_r < m {
+                let s_cnt = (m - base_r).min(stripe_rows);
+                let s_bytes = s_cnt * src_row_bytes;
+                file.read_exact_at(
+                    &mut stripe_buf[..s_bytes],
+                    loc.file_offset + (base_r * src_row_bytes) as u64,
+                )
+                .map_err(|e| format!("Failed reading stripe of `{name}`: {e}"))?;
+                let stripe_dst = &mut dst_slice[base_r * dst_row_bytes..(base_r + s_cnt) * dst_row_bytes];
+                let rows_per_t = s_cnt.div_ceil(n_threads).max(1);
+                std::thread::scope(|s| -> Result<(), String> {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    let mut rem_dst = stripe_dst;
+                    let mut lr0 = 0usize;
+                    while lr0 < s_cnt {
+                        let lr1 = (lr0 + rows_per_t).min(s_cnt);
+                        let count = lr1 - lr0;
+                        let (chunk_dst, rest) = rem_dst.split_at_mut(count * dst_row_bytes);
+                        rem_dst = rest;
+                        let raw_ref = &stripe_buf[..s_bytes];
+                        let hit_ref = &lora_hit;
+                        handles.push(s.spawn(move || {
+                            let mut f32_row = vec![0.0f32; k];
+                            for local_r in 0..count {
+                                let sr = lr0 + local_r;
+                                let r = base_r + sr;
+                                let src = &raw_ref[sr * src_row_bytes..(sr + 1) * src_row_bytes];
+                                for j in 0..k {
+                                    f32_row[j] = decode_elem_f32(src, dtype, j);
+                                }
+                                if let Some(ad) = lora
+                                    && ad.add_row_delta_f32(lora_prefix, r, k, &mut f32_row)
+                                {
+                                    hit_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                let out = &mut chunk_dst[local_r * dst_row_bytes..(local_r + 1) * dst_row_bytes];
+                                crate::gguf::quantize_row_to_packed_q4_bf16(&f32_row, out);
+                            }
+                        }));
+                        lr0 = lr1;
+                    }
+                    for h_res in handles {
+                        h_res.join().map_err(|_| format!("BF16->Q4 pack thread panicked on `{name}`"))?;
+                    }
+                    Ok(())
+                })?;
+                base_r += s_cnt;
+            }
+            Ok(lora_hit.load(std::sync::atomic::Ordering::Relaxed))
+        };
+
+        let write_gate_up_q4 = |dst_slice: &mut [u8],
+                                g_name: &str,
+                                g_lora_pfx: &str,
+                                u_name: &str,
+                                u_lora_pfx: &str,
+                                m: usize,
+                                k: usize|
+         -> Result<usize, String> {
+            let (g_raw, g_dtype, g_shape) = read_raw_tensor(g_name)?;
+            let (u_raw, u_dtype, u_shape) = read_raw_tensor(u_name)?;
+            if g_shape != [m, k] || u_shape != [m, k] {
+                return Err(format!(
+                    "gate/up shape mismatch for `{g_name}`/`{u_name}`: expected [{m}, {k}], got {g_shape:?} / {u_shape:?}"
+                ));
+            }
+            let half_dst_rb = (k / 64) * 36;
+            let full_dst_rb = half_dst_rb * 2;
+            let g_src_rb = k * if g_dtype == "F32" { 4 } else { 2 };
+            let u_src_rb = k * if u_dtype == "F32" { 4 } else { 2 };
+            let g_hit = std::sync::atomic::AtomicBool::new(false);
+            let u_hit = std::sync::atomic::AtomicBool::new(false);
+
+            let rows_per_t = m.div_ceil(n_threads).max(1);
+            std::thread::scope(|s| -> Result<(), String> {
+                let mut handles = Vec::with_capacity(n_threads);
+                let mut rem_dst = dst_slice;
+                let mut r0 = 0usize;
+                while r0 < m {
+                    let r1 = (r0 + rows_per_t).min(m);
+                    let count = r1 - r0;
+                    let (chunk_dst, rest) = rem_dst.split_at_mut(count * full_dst_rb);
+                    rem_dst = rest;
+                    let g_ref = &g_raw;
+                    let u_ref = &u_raw;
+                    let gd_ref = g_dtype.as_str();
+                    let ud_ref = u_dtype.as_str();
+                    let gh_ref = &g_hit;
+                    let uh_ref = &u_hit;
+                    handles.push(s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; k];
+                        for local_r in 0..count {
+                            let r = r0 + local_r;
+                            let row_out = &mut chunk_dst[local_r * full_dst_rb..(local_r + 1) * full_dst_rb];
+                            let g_src = &g_ref[r * g_src_rb..(r + 1) * g_src_rb];
+                            for j in 0..k {
+                                f32_row[j] = decode_elem_f32(g_src, gd_ref, j);
+                            }
+                            if let Some(ad) = lora {
+                                if ad.add_row_delta_f32(g_lora_pfx, r, k, &mut f32_row) {
+                                    gh_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            crate::gguf::quantize_row_to_packed_q4_bf16(&f32_row, &mut row_out[..half_dst_rb]);
+
+                            let u_src = &u_ref[r * u_src_rb..(r + 1) * u_src_rb];
+                            for j in 0..k {
+                                f32_row[j] = decode_elem_f32(u_src, ud_ref, j);
+                            }
+                            if let Some(ad) = lora {
+                                if ad.add_row_delta_f32(u_lora_pfx, r, k, &mut f32_row) {
+                                    uh_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            crate::gguf::quantize_row_to_packed_q4_bf16(&f32_row, &mut row_out[half_dst_rb..]);
+                        }
+                    }));
+                    r0 = r1;
+                }
+                for h_res in handles {
+                    h_res.join().map_err(|_| format!("BF16->Q4 gate/up pack thread panicked on `{g_name}`"))?;
+                }
+                Ok(())
+            })?;
+            Ok(usize::from(g_hit.load(std::sync::atomic::Ordering::Relaxed))
+                + usize::from(u_hit.load(std::sync::atomic::Ordering::Relaxed)))
+        };
+
+        let h = cfg.hidden_size;
+        let i_dim = cfg.intermediate_size;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let hd = cfg.head_dim;
+        let v = cfg.vocab_size;
+
+        let packed_q4_bytes = |m: usize, k: usize| -> usize { m * (k / 64) * 36 };
+
+        let layers_per_arena = 4usize;
+        let mut private_arenas = Vec::with_capacity(1 + cfg.num_layers.div_ceil(layers_per_arena));
+        let mut total_weight_bytes = 0u64;
+        let mut fused_lora_modules = 0usize;
+
+        // Pass 0: embed_tokens, final_norm, optional untied lm_head
+        // Wrap staging buffers in an inner autoreleasepool so transient upload memory
+        // is reclaimed immediately instead of inflating `ri_phys_footprint`.
+        let (embed_tokens, final_norm, lm_head) = objc2::rc::autoreleasepool(|_| -> Result<_, String> {
+            let mut cur = 0usize;
+            let mut reserve = |bytes: usize| -> usize {
+                let off = align256(cur);
+                cur = off + bytes;
+                off
+            };
+            let embed_bytes = packed_q4_bytes(v, h);
+            let embed_off = reserve(embed_bytes);
+            let fn_bytes = h * 2;
+            let fn_off = reserve(fn_bytes);
+            let lm_key = format!("{}.weight", wn.lm_head);
+            let has_lm = !cfg.tie_word_embeddings && tensor_locs.contains_key(&lm_key);
+            let lm_off = if has_lm { reserve(embed_bytes) } else { embed_off };
+            let total_sz = align256(cur);
+
+            let stage_buf = ctx.alloc_shared_untracked(total_sz)?;
+            let sb = unsafe {
+                std::slice::from_raw_parts_mut(stage_buf.contents().as_ptr() as *mut u8, total_sz)
+            };
+            let emb_key = format!("{}.weight", wn.embed_tokens);
+            if write_2d_q4(&mut sb[embed_off..embed_off + embed_bytes], &emb_key, &wn.embed_tokens, v, h)? {
+                fused_lora_modules += 1;
+            }
+            write_1d_bf16(&mut sb[fn_off..fn_off + fn_bytes], &wn.final_norm, h)?;
+            if has_lm && write_2d_q4(&mut sb[lm_off..lm_off + embed_bytes], &lm_key, &wn.lm_head, v, h)? {
+                fused_lora_modules += 1;
+            }
+
+            let (priv_buf, base_addr, sz) = copy_stage_to_private(ctx, &stage_buf, total_sz)?;
+            total_weight_bytes += sz;
+            private_arenas.push(priv_buf);
+            drop(stage_buf);
+
+            Ok((
+                QWeight { packed: base_addr + embed_off as u64, m: v as u32, k: h as u32 },
+                base_addr + fn_off as u64,
+                QWeight { packed: base_addr + lm_off as u64, m: v as u32, k: h as u32 },
+            ))
+        })?;
+
+        struct SfLayerOffsets {
+            in_ln: usize,
+            post_ln: usize,
+            q: usize,
+            k: usize,
+            v: usize,
+            q_bias: Option<usize>,
+            k_bias: Option<usize>,
+            v_bias: Option<usize>,
+            q_norm: Option<usize>,
+            k_norm: Option<usize>,
+            o: usize,
+            gu: usize,
+            dn: usize,
+        }
+
+        let q_bytes = packed_q4_bytes(q_dim, h);
+        let kv_bytes = packed_q4_bytes(kv_dim, h);
+        let o_bytes = packed_q4_bytes(h, q_dim);
+        let gu_bytes = packed_q4_bytes(i_dim, h) * 2;
+        let dn_bytes = packed_q4_bytes(h, i_dim);
+
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        for chunk_start in (0..cfg.num_layers).step_by(layers_per_arena) {
+            objc2::rc::autoreleasepool(|_| -> Result<(), String> {
+            let chunk_end = (chunk_start + layers_per_arena).min(cfg.num_layers);
+            let mut cur = 0usize;
+            let mut reserve = |bytes: usize| -> usize {
+                let off = align256(cur);
+                cur = off + bytes;
+                off
+            };
+            let mut offs = Vec::with_capacity(chunk_end - chunk_start);
+            for l in chunk_start..chunk_end {
+                let lp = wn.layer_prefix(l);
+                let in_ln = reserve(h * 2);
+                let post_ln = reserve(h * 2);
+                let q = reserve(q_bytes);
+                let k = reserve(kv_bytes);
+                let v_off = reserve(kv_bytes);
+                let q_bias = if tensor_locs.contains_key(&format!("{lp}.{}.{}.bias", wn.attn_prefix, wn.q_proj)) {
+                    Some(reserve(q_dim * 2))
+                } else {
+                    None
+                };
+                let k_bias = if tensor_locs.contains_key(&format!("{lp}.{}.{}.bias", wn.attn_prefix, wn.k_proj)) {
+                    Some(reserve(kv_dim * 2))
+                } else {
+                    None
+                };
+                let v_bias = if tensor_locs.contains_key(&format!("{lp}.{}.{}.bias", wn.attn_prefix, wn.v_proj)) {
+                    Some(reserve(kv_dim * 2))
+                } else {
+                    None
+                };
+                let q_norm = if has_qk_norm { Some(reserve(hd * 2)) } else { None };
+                let k_norm = if has_qk_norm { Some(reserve(hd * 2)) } else { None };
+                let o = reserve(o_bytes);
+                let gu = reserve(gu_bytes);
+                let dn = reserve(dn_bytes);
+                offs.push(SfLayerOffsets {
+                    in_ln,
+                    post_ln,
+                    q,
+                    k,
+                    v: v_off,
+                    q_bias,
+                    k_bias,
+                    v_bias,
+                    q_norm,
+                    k_norm,
+                    o,
+                    gu,
+                    dn,
+                });
+            }
+            let total_sz = align256(cur);
+            let stage_buf = ctx.alloc_shared_untracked(total_sz)?;
+            let sb = unsafe {
+                std::slice::from_raw_parts_mut(stage_buf.contents().as_ptr() as *mut u8, total_sz)
+            };
+
+            for (idx, l) in (chunk_start..chunk_end).enumerate() {
+                let o = &offs[idx];
+                let lp = wn.layer_prefix(l);
+                write_1d_bf16(&mut sb[o.in_ln..o.in_ln + h * 2], &format!("{lp}.{}", wn.input_layernorm), h)?;
+                write_1d_bf16(&mut sb[o.post_ln..o.post_ln + h * 2], &format!("{lp}.{}", wn.post_attention_layernorm), h)?;
+                let qp = format!("{lp}.{}.{}", wn.attn_prefix, wn.q_proj);
+                let kp = format!("{lp}.{}.{}", wn.attn_prefix, wn.k_proj);
+                let vp = format!("{lp}.{}.{}", wn.attn_prefix, wn.v_proj);
+                let op = format!("{lp}.{}.{}", wn.attn_prefix, wn.o_proj);
+                let mlp_pfx = wn.mlp_prefix.as_deref().unwrap_or("mlp");
+                let gp = if mlp_pfx.is_empty() {
+                    format!("{lp}.{}", wn.gate_proj)
+                } else {
+                    format!("{lp}.{mlp_pfx}.{}", wn.gate_proj)
+                };
+                let up = if mlp_pfx.is_empty() {
+                    format!("{lp}.{}", wn.up_proj)
+                } else {
+                    format!("{lp}.{mlp_pfx}.{}", wn.up_proj)
+                };
+                let dp = if mlp_pfx.is_empty() {
+                    format!("{lp}.{}", wn.down_proj)
+                } else {
+                    format!("{lp}.{mlp_pfx}.{}", wn.down_proj)
+                };
+
+                if write_2d_q4(&mut sb[o.q..o.q + q_bytes], &format!("{qp}.weight"), &qp, q_dim, h)? {
+                    fused_lora_modules += 1;
+                }
+                if write_2d_q4(&mut sb[o.k..o.k + kv_bytes], &format!("{kp}.weight"), &kp, kv_dim, h)? {
+                    fused_lora_modules += 1;
+                }
+                if write_2d_q4(&mut sb[o.v..o.v + kv_bytes], &format!("{vp}.weight"), &vp, kv_dim, h)? {
+                    fused_lora_modules += 1;
+                }
+                if let Some(off) = o.q_bias {
+                    write_1d_bf16(&mut sb[off..off + q_dim * 2], &format!("{qp}.bias"), q_dim)?;
+                }
+                if let Some(off) = o.k_bias {
+                    write_1d_bf16(&mut sb[off..off + kv_dim * 2], &format!("{kp}.bias"), kv_dim)?;
+                }
+                if let Some(off) = o.v_bias {
+                    write_1d_bf16(&mut sb[off..off + kv_dim * 2], &format!("{vp}.bias"), kv_dim)?;
+                }
+                if let Some(off) = o.q_norm {
+                    write_1d_bf16(&mut sb[off..off + hd * 2], &format!("{lp}.{}.{}", wn.attn_prefix, wn.q_norm), hd)?;
+                }
+                if let Some(off) = o.k_norm {
+                    write_1d_bf16(&mut sb[off..off + hd * 2], &format!("{lp}.{}.{}", wn.attn_prefix, wn.k_norm), hd)?;
+                }
+                if write_2d_q4(&mut sb[o.o..o.o + o_bytes], &format!("{op}.weight"), &op, h, q_dim)? {
+                    fused_lora_modules += 1;
+                }
+                fused_lora_modules += write_gate_up_q4(
+                    &mut sb[o.gu..o.gu + gu_bytes],
+                    &format!("{gp}.weight"),
+                    &gp,
+                    &format!("{up}.weight"),
+                    &up,
+                    i_dim,
+                    h,
+                )?;
+                if write_2d_q4(&mut sb[o.dn..o.dn + dn_bytes], &format!("{dp}.weight"), &dp, h, i_dim)? {
+                    fused_lora_modules += 1;
+                }
+            }
+
+            let (priv_buf, base_addr, sz) = copy_stage_to_private(ctx, &stage_buf, total_sz)?;
+            total_weight_bytes += sz;
+            private_arenas.push(priv_buf);
+            drop(stage_buf);
+
+            for o in offs {
+                layers.push(DenseLayerWeights {
+                    input_layernorm: base_addr + o.in_ln as u64,
+                    post_attention_layernorm: base_addr + o.post_ln as u64,
+                    pre_feedforward_layernorm: 0,
+                    post_feedforward_layernorm: 0,
+                    q_proj: QWeight { packed: base_addr + o.q as u64, m: q_dim as u32, k: h as u32 },
+                    k_proj: QWeight { packed: base_addr + o.k as u64, m: kv_dim as u32, k: h as u32 },
+                    v_proj: QWeight { packed: base_addr + o.v as u64, m: kv_dim as u32, k: h as u32 },
+                    attn_gate_proj: None,
+                    q_bias: o.q_bias.map(|off| base_addr + off as u64).unwrap_or(0),
+                    k_bias: o.k_bias.map(|off| base_addr + off as u64).unwrap_or(0),
+                    v_bias: o.v_bias.map(|off| base_addr + off as u64).unwrap_or(0),
+                    q_norm: o.q_norm.map(|off| base_addr + off as u64).unwrap_or(0),
+                    k_norm: o.k_norm.map(|off| base_addr + off as u64).unwrap_or(0),
+                    o_proj: QWeight { packed: base_addr + o.o as u64, m: h as u32, k: q_dim as u32 },
+                    gate_up: QWeight { packed: base_addr + o.gu as u64, m: i_dim as u32, k: h as u32 },
+                    down_proj: QWeight { packed: base_addr + o.dn as u64, m: h as u32, k: i_dim as u32 },
+                });
+            }
+            Ok(())
+            })?;
+        }
+
+        if lora.is_some() {
+            eprintln!(
+                "[sinter/qwen3-asr] Fused {fused_lora_modules} decoder LoRA modules in FP32 prior to Q4 packing"
+            );
         }
 
         Ok(Self {
@@ -1490,6 +2092,15 @@ impl DenseEngine {
             cfg.kv_int8 = ov_int8;
             cfg.kv_q4 = ov_q4;
         }
+        Self::from_ctx_cfg_weights(ctx, cfg, weights, max_seq)
+    }
+
+    pub(crate) fn from_ctx_cfg_weights(
+        ctx: Metal4Context,
+        cfg: DenseConfig,
+        weights: DenseWeights,
+        max_seq: usize,
+    ) -> Result<Self, String> {
 
         let hdr = cfg.shader_header_with_features(
             weights.is_f16,

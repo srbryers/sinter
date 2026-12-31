@@ -1360,9 +1360,119 @@ impl QwenTokenizer {
             return Ok(Self::from_tekken(tk));
         }
         let path = model_dir.join("tokenizer.json");
-        let inner = Tokenizer::from_file(&path)
-            .map_err(|e| format!("Failed to load tokenizer from {}: {e}", path.display()))?;
-        Ok(Self::from_inner(inner))
+        if path.exists() {
+            let inner = Tokenizer::from_file(&path)
+                .map_err(|e| format!("Failed to load tokenizer from {}: {e}", path.display()))?;
+            return Ok(Self::from_inner(inner));
+        }
+        let vocab_path = model_dir.join("vocab.json");
+        let merges_path = model_dir.join("merges.txt");
+        if vocab_path.exists() && merges_path.exists() {
+            let inner = Self::load_qwen_vocab_merges(model_dir, &vocab_path, &merges_path)?;
+            return Ok(Self::from_inner(inner));
+        }
+        Err(format!(
+            "Failed to load tokenizer from {} (missing tokenizer.json and vocab.json+merges.txt)",
+            model_dir.display()
+        ))
+    }
+
+    /// Build a Qwen2/Qwen3 ByteLevel BPE tokenizer from `vocab.json` + `merges.txt`
+    /// + optional `tokenizer_config.json` (`added_tokens_decoder`), used by checkpoints
+    /// such as `Qwen/Qwen3-ASR-0.6B` and `Qwen/Qwen3-ASR-1.7B` that omit `tokenizer.json`.
+    fn load_qwen_vocab_merges(
+        model_dir: &Path,
+        vocab_path: &Path,
+        merges_path: &Path,
+    ) -> Result<Tokenizer, String> {
+        let vocab_text = std::fs::read_to_string(vocab_path)
+            .map_err(|e| format!("Failed reading {}: {e}", vocab_path.display()))?;
+        let vocab_val: serde_json::Value = serde_json::from_str(&vocab_text)
+            .map_err(|e| format!("Invalid {}: {e}", vocab_path.display()))?;
+        let merges_text = std::fs::read_to_string(merges_path)
+            .map_err(|e| format!("Failed reading {}: {e}", merges_path.display()))?;
+        let merges: Vec<serde_json::Value> = merges_text
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with("#version:"))
+            .map(|line| serde_json::Value::String(line.to_string()))
+            .collect();
+
+        let mut added_tokens: Vec<serde_json::Value> = Vec::new();
+        let tok_cfg_path = model_dir.join("tokenizer_config.json");
+        if tok_cfg_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&tok_cfg_path) {
+                if let Ok(cfg_v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(atd) = cfg_v.get("added_tokens_decoder").and_then(|x| x.as_object()) {
+                        let mut entries: Vec<(u64, &serde_json::Value)> = atd
+                            .iter()
+                            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
+                            .collect();
+                        entries.sort_by_key(|(id, _)| *id);
+                        for (id, v) in entries {
+                            if let Some(content) = v.get("content").and_then(|c| c.as_str()) {
+                                added_tokens.push(serde_json::json!({
+                                    "id": id,
+                                    "content": content,
+                                    "single_word": v.get("single_word").and_then(|b| b.as_bool()).unwrap_or(false),
+                                    "lstrip": v.get("lstrip").and_then(|b| b.as_bool()).unwrap_or(false),
+                                    "rstrip": v.get("rstrip").and_then(|b| b.as_bool()).unwrap_or(false),
+                                    "normalized": v.get("normalized").and_then(|b| b.as_bool()).unwrap_or(false),
+                                    "special": v.get("special").and_then(|b| b.as_bool()).unwrap_or(false),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let regex_pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": { "type": "NFC" },
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": regex_pat },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": "",
+                "end_of_word_suffix": "",
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "vocab": vocab_val,
+                "merges": merges
+            }
+        });
+        let bytes = serde_json::to_vec(&tok_json)
+            .map_err(|e| format!("Failed serializing Qwen BPE tokenizer JSON: {e}"))?;
+        Tokenizer::from_bytes(&bytes)
+            .map_err(|e| format!("Failed constructing Qwen BPE tokenizer from vocab.json+merges.txt: {e}"))
     }
 
     pub fn think_end_id(&self) -> Option<u32> {

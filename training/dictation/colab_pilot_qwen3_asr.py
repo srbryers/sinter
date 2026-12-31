@@ -57,7 +57,7 @@ def pip_install() -> None:
         "scipy",
     ]
     print("[setup] Installing packages:", " ".join(pkgs), flush=True)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs], timeout=300)
 
 
 VOICES = [

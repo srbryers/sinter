@@ -1297,6 +1297,12 @@ pub struct NemoChonkEngine {
     dsa_sort_scratch: Vec<(f32, i32)>,
 }
 
+impl Drop for NemoChonkEngine {
+    fn drop(&mut self) {
+        self.ctx.reset_residency();
+    }
+}
+
 impl NemoChonkEngine {
     pub fn load(model_dir: &Path, max_seq: usize) -> Result<Self, String> {
         let cfg = NemoChonkConfig::from_dir(model_dir)?;

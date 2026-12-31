@@ -960,6 +960,12 @@ pub struct NemotronHEngine {
     slots: Vec<Option<SequenceSlot>>,
 }
 
+impl Drop for NemotronHEngine {
+    fn drop(&mut self) {
+        self.ctx.reset_residency();
+    }
+}
+
 impl NemotronHEngine {
     pub fn load(model_dir: &Path, max_seq: usize) -> Result<Self, String> {
         let cfg = NemotronHConfig::from_dir(model_dir)?;

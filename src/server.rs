@@ -135,6 +135,17 @@ impl SinterEngine {
         }
     }
 
+    fn is_gpu_wedged(&self) -> bool {
+        match self {
+            SinterEngine::Hybrid(e) => e.ctx.is_gpu_wedged(),
+            SinterEngine::Qwen4(e) => e.ctx.is_gpu_wedged(),
+            SinterEngine::StandardMoe(e) => e.ctx.is_gpu_wedged(),
+            SinterEngine::Dense(e) => e.ctx.is_gpu_wedged(),
+            SinterEngine::NemoChonk(e) => e.ctx.is_gpu_wedged(),
+            SinterEngine::NemotronH(e) => e.ctx.is_gpu_wedged(),
+        }
+    }
+
     fn ensure_slot(&mut self, slot: usize) -> Result<(), String> {
         match self {
             SinterEngine::Hybrid(e) => e.ensure_slot(slot),
@@ -624,7 +635,7 @@ fn match_registered_model_idx(models: &[RegisteredModel], req_model: Option<&str
             return m.idx;
         }
     }
-    // 2. Friendly alias match (e.g. "mistral5-nano" / "nemochonk" -> NemoChonk-Nano)
+    // 2. Friendly alias match (e.g. "mistral5-nano" / "nemochonk" -> NemoChonk-Nano, "muse-glimmer" -> Muse-Glimmer)
     let is_mistral5_alias = bare.contains("mistral5")
         || bare.contains("mistral-5")
         || bare.contains("nemochonk");
@@ -636,8 +647,64 @@ fn match_registered_model_idx(models: &[RegisteredModel], req_model: Option<&str
             }
         }
     }
+    let is_muse_alias = bare.contains("muse-glimmer") || bare.contains("muse_glimmer");
+    if is_muse_alias {
+        for m in models {
+            let mid = m.model_id.to_ascii_lowercase();
+            if mid.contains("muse-glimmer") || mid.contains("muse_glimmer") {
+                return m.idx;
+            }
+        }
+    }
     // 3. Fallback to primary model (index 0) for OpenAI clients sending arbitrary model names
     0
+}
+
+const DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB per flat-KV slot
+const MIN_FLAT_KV_MAX_SEQ: usize = 16_384;
+
+fn resolve_flat_kv_budget_bytes() -> usize {
+    std::env::var("SINTER_FLAT_KV_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&b| b >= 256 * 1024 * 1024)
+        .unwrap_or(DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES)
+}
+
+/// Cap flat-KV engines (`Dense`, `StandardMoe`) so passing `--max-seq 1048576` for paged-KV
+/// primary models (Qwen4) never allocates 25+ GB of zeroed flat KV buffers per slot on alt models
+/// like Muse Glimmer 1.5 30B (52L × 2 × 264 MB = 27.5 GB at 1M vs <= 4 GB at ~155k).
+fn bounded_flat_kv_max_seq(
+    requested_max_seq: usize,
+    num_layers: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    kv_int8: bool,
+    kv_q4: bool,
+    budget_bytes: usize,
+) -> usize {
+    if requested_max_seq <= MIN_FLAT_KV_MAX_SEQ || num_layers == 0 || num_kv_heads == 0 || head_dim == 0 {
+        return requested_max_seq;
+    }
+    let bytes_per_head_tok = if kv_q4 {
+        head_dim / 2 + head_dim / 8
+    } else if kv_int8 {
+        head_dim + 4
+    } else {
+        head_dim * 2
+    };
+    let bytes_per_tok = 2usize
+        .saturating_mul(num_layers)
+        .saturating_mul(num_kv_heads)
+        .saturating_mul(bytes_per_head_tok);
+    if bytes_per_tok == 0 {
+        return requested_max_seq;
+    }
+    let raw_cap = budget_bytes / bytes_per_tok;
+    // Align down to 4096-token pages (keeping at least MIN_FLAT_KV_MAX_SEQ).
+    let aligned = (raw_cap / 4096) * 4096;
+    let effective_cap = aligned.max(MIN_FLAT_KV_MAX_SEQ);
+    requested_max_seq.min(effective_cap)
 }
 
 const ACTIVE_MODEL_NONE: usize = usize::MAX;
@@ -4054,8 +4121,25 @@ fn spawn_gpu_worker(
                             metrics.vision_loaded.store(vis_ok, Ordering::Relaxed);
                             (SinterEngine::Qwen4(eng), wb, dev, bk, gc, pt, mt)
                         }
-                        ModelFamily::StandardMoe(_) => {
-                            let mut eng = MoeEngine::load_with_kv_mode(&reg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
+                        ModelFamily::StandardMoe(mcfg) => {
+                            let moe_max_seq = bounded_flat_kv_max_seq(
+                                cfg.max_seq,
+                                mcfg.num_layers,
+                                mcfg.num_key_value_heads,
+                                mcfg.head_dim,
+                                cfg.kv_int8 && !cfg.kv_q4,
+                                cfg.kv_q4,
+                                resolve_flat_kv_budget_bytes(),
+                            );
+                            if moe_max_seq < cfg.max_seq {
+                                eprintln!(
+                                    "[sinter] Capped StandardMoe flat KV max_seq {} -> {} (<= {:.2} GB/slot budget)",
+                                    cfg.max_seq,
+                                    moe_max_seq,
+                                    resolve_flat_kv_budget_bytes() as f64 / 1e9,
+                                );
+                            }
+                            let mut eng = MoeEngine::load_with_kv_mode(&reg.model_dir, moe_max_seq, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -4073,8 +4157,25 @@ fn spawn_gpu_worker(
                             let pt = eng.ctx.persistent_tgs;
                             (SinterEngine::StandardMoe(eng), wb, dev, bk, gc, pt, 0)
                         }
-                        ModelFamily::Dense(_) => {
-                            let mut eng = DenseEngine::load_with_kv_mode(&reg.model_dir, cfg.max_seq, cfg.kv_int8, cfg.kv_q4)?;
+                        ModelFamily::Dense(dcfg) => {
+                            let dense_max_seq = bounded_flat_kv_max_seq(
+                                cfg.max_seq,
+                                dcfg.num_layers,
+                                dcfg.num_key_value_heads,
+                                dcfg.head_dim,
+                                cfg.kv_int8 && !cfg.kv_q4,
+                                cfg.kv_q4,
+                                resolve_flat_kv_budget_bytes(),
+                            );
+                            if dense_max_seq < cfg.max_seq {
+                                eprintln!(
+                                    "[sinter] Capped Dense flat KV max_seq {} -> {} (<= {:.2} GB/slot budget)",
+                                    cfg.max_seq,
+                                    dense_max_seq,
+                                    resolve_flat_kv_budget_bytes() as f64 / 1e9,
+                                );
+                            }
+                            let mut eng = DenseEngine::load_with_kv_mode(&reg.model_dir, dense_max_seq, cfg.kv_int8, cfg.kv_q4)?;
                             eprintln!("[sinter] Model config: {}", eng.cfg.summary_line());
                             if let Some(tgs) = cfg.tgs_override {
                                 eng.ctx.persistent_tgs = (tgs & !1).max(16);
@@ -4211,13 +4312,23 @@ fn spawn_gpu_worker(
                     unsafe {
                         let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
                     }
-                    // Metal 4 releases shared MTLBuffer backing pages asynchronously after
-                    // residency teardown; wait briefly and purge libmalloc magazines again so
-                    // MALLOC_REALLOC/MALLOC_LARGE empty pools return cleanly to the OS before
-                    // handing unified memory to diffusion/video backends.
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    unsafe {
-                        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                    // Metal 4 releases shared/private MTLBuffer backing pages asynchronously after
+                    // residency teardown; poll briefly (up to ~1.2s) with libmalloc purges until
+                    // `ri_phys_footprint` finishes dropping and stabilizes so hot-swaps never stack
+                    // a 58 GB model on top of 25+ GB of still-reclaiming previous weights.
+                    let mut prev_fp = current_phys_footprint_bytes();
+                    for step in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        unsafe {
+                            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                        }
+                        let cur_fp = current_phys_footprint_bytes();
+                        let dropped = prev_fp.saturating_sub(cur_fp);
+                        // Stop early once memory dropped meaningfully and stabilized (< 64 MB delta).
+                        if step >= 1 && dropped < 64 * 1024 * 1024 && cur_fp < before.saturating_sub(before / 3) {
+                            break;
+                        }
+                        prev_fp = cur_fp;
                     }
                     *loaded_idx = None;
                     metrics.loaded.store(false, Ordering::Relaxed);
@@ -5098,6 +5209,27 @@ fn spawn_gpu_worker(
                         }
                     }
 
+                    // 4b. Self-heal wedged Metal 4 queues: if any step timed out on `MTLSharedEvent`,
+                    // fail remaining in-flight slots cleanly and unload the wedged engine immediately
+                    // so the next request constructs a fresh healthy `Metal4Context` automatically.
+                    if engine.as_ref().is_some_and(|e| e.is_gpu_wedged()) {
+                        let wedge_msg = "Timed out waiting on MTLSharedEvent: resetting wedged Metal GPU context; please retry".to_string();
+                        eprintln!("[sinter] Metal GPU queue wedged after MTLSharedEvent timeout — unloading engine to recreate fresh Metal context");
+                        for slot in active.drain(..) {
+                            emit_gen_event(&slot.job.event_tx, GenEvent::Error(wedge_msg.clone()));
+                        }
+                        for p in prefilling.drain(..) {
+                            emit_gen_event(&p.job.event_tx, GenEvent::Error(wedge_msg.clone()));
+                        }
+                        unload_model(
+                            &mut engine,
+                            &mut loaded_model_idx,
+                            &mut prefix_cache,
+                            &mut session_bank,
+                            &metrics,
+                        );
+                    }
+
                     metrics
                         .active_requests
                         .store(active.len() + prefilling.len(), Ordering::Relaxed);
@@ -5737,7 +5869,13 @@ async fn resolve_or_register_chat_model(
         return Ok(reg);
     }
     // Check friendly aliases for already-registered models first
-    if bare.contains("mistral5") || bare.contains("mistral-5") || bare.contains("nemochonk") || bare.contains("qwen4") {
+    if bare.contains("mistral5")
+        || bare.contains("mistral-5")
+        || bare.contains("nemochonk")
+        || bare.contains("qwen4")
+        || bare.contains("muse-glimmer")
+        || bare.contains("muse_glimmer")
+    {
         let idx = {
             let guard = st.models.read().unwrap_or_else(|e| e.into_inner());
             match_registered_model_idx(&guard, Some(raw))
@@ -5747,7 +5885,9 @@ async fn resolve_or_register_chat_model(
         let mid = candidate.model_id.to_ascii_lowercase();
         let matched_alias = ((bare.contains("mistral5") || bare.contains("mistral-5") || bare.contains("nemochonk"))
             && (mid.contains("nemochonk") || mid.contains("mistral5")))
-            || (bare.contains("qwen4") && mid.contains("qwen4"));
+            || (bare.contains("qwen4") && mid.contains("qwen4"))
+            || ((bare.contains("muse-glimmer") || bare.contains("muse_glimmer"))
+                && (mid.contains("muse-glimmer") || mid.contains("muse_glimmer")));
         if matched_alias {
             return Ok(candidate.clone());
         }
@@ -11072,5 +11212,78 @@ mod models_api_tests {
                 "successful image gen with unload_on_success=false must keep sd-server warm"
             );
         });
+    }
+
+    #[test]
+    fn bounded_flat_kv_max_seq_caps_muse_glimmer_1m_to_budget() {
+        // Muse Glimmer 1.5 30B: 52 layers, 2 KV heads, hd=128, KV-int8 -> 27,456 B/tok.
+        // At 1M tokens that would allocate 28.8 GB per slot; 4 GiB budget caps it to 155,648 tokens (~4.0 GB).
+        let capped = bounded_flat_kv_max_seq(
+            1_048_576,
+            52,
+            2,
+            128,
+            true,
+            false,
+            DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES,
+        );
+        assert_eq!(capped, 155_648);
+        let bytes = 2 * 52 * 2 * (128 + 4) * capped;
+        assert!(bytes <= DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES);
+        assert!(capped >= 131_072);
+
+        // Small requested max_seq is preserved verbatim.
+        assert_eq!(
+            bounded_flat_kv_max_seq(
+                32_768,
+                52,
+                2,
+                128,
+                true,
+                false,
+                DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES
+            ),
+            32_768
+        );
+        // Q4 KV allows roughly 2x more sequence length than int8 within the same byte budget.
+        let capped_q4 = bounded_flat_kv_max_seq(
+            1_048_576,
+            52,
+            2,
+            128,
+            false,
+            true,
+            DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES,
+        );
+        assert!(capped_q4 > capped);
+        // FP16 KV uses ~2x bytes/tok vs int8 and caps proportionally lower.
+        let capped_fp16 = bounded_flat_kv_max_seq(
+            1_048_576,
+            52,
+            2,
+            128,
+            false,
+            false,
+            DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES,
+        );
+        assert!(capped_fp16 < capped && capped_fp16 >= MIN_FLAT_KV_MAX_SEQ);
+        // Zero-dimension defensive guard returns requested_max_seq unchanged.
+        assert_eq!(
+            bounded_flat_kv_max_seq(
+                65_536,
+                0,
+                2,
+                128,
+                true,
+                false,
+                DEFAULT_FLAT_KV_SLOT_BUDGET_BYTES
+            ),
+            65_536
+        );
+        // Never drops below MIN_FLAT_KV_MAX_SEQ even for huge-layer models.
+        assert_eq!(
+            bounded_flat_kv_max_seq(1_048_576, 128, 16, 128, false, false, 256 * 1024 * 1024),
+            MIN_FLAT_KV_MAX_SEQ
+        );
     }
 }

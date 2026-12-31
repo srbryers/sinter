@@ -1436,118 +1436,149 @@ impl<'a> ArenaLoader<'a> {
             priv_cursor: 0,
         };
         let res_placeholder_check = build(&mut b)?;
-        let priv_size = align256(b.priv_cursor.max(256));
-        let stg_size = align256(b.staging_bytes.len().max(256));
+        let ArenaBatchBuilder {
+            staging_bytes,
+            raw_copies,
+            q4_jobs,
+            gu_jobs,
+            priv_cursor,
+            ..
+        } = b;
+        let priv_size = align256(priv_cursor.max(256));
+        let stg_size = align256(staging_bytes.len().max(256));
 
         let priv_buf = self.ctx.alloc_private(priv_size)?;
-        let stg_buf = self.ctx.alloc_shared(stg_size)?;
-        if !b.staging_bytes.is_empty() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    b.staging_bytes.as_ptr(),
-                    stg_buf.contents().as_ptr() as *mut u8,
-                    b.staging_bytes.len(),
-                );
-            }
-        }
-        let n_jobs = b.raw_copies.len() + b.q4_jobs.len() + b.gu_jobs.len();
-        let args_buf = self.ctx.alloc_shared((n_jobs.max(1)) * 64)?;
-        // Commit newly allocated priv_buf + stg_buf + args_buf to residency set BEFORE encoding!
-        self.ctx.commit_residency();
-
-        let cb = self.ctx.new_command_buffer4()?;
-        let enc = cb.computeCommandEncoder().ok_or("pack encoder failed")?;
-
-        // 1. Copy raw FP32/FP16 blobs from staging to private via copy_raw_u32
-        let args_ptr = args_buf.contents().as_ptr() as *mut u8;
-        let mut job_idx = 0usize;
-
-        if !b.raw_copies.is_empty() {
-            enc.setComputePipelineState(&self.p_copy_u32);
-            for (s_off, p_off, len) in &b.raw_copies {
-                let count_u32 = ((*len + 3) / 4) as u32;
+        // Wrap transient staging/upload buffers in an inner autorelease pool + temporary
+        // residency set so ~25 GB of weight staging buffers release immediately after each batch
+        // instead of lingering inside `load_model`'s outer pool.
+        let staging_result: Result<(), String> = objc2::rc::autoreleasepool(|_| {
+            let stg_buf = self.ctx.alloc_shared_untracked(stg_size)?;
+            if !staging_bytes.is_empty() {
                 unsafe {
-                    *(args_ptr.add(job_idx * 64) as *mut u32) = count_u32;
+                    std::ptr::copy_nonoverlapping(
+                        staging_bytes.as_ptr(),
+                        stg_buf.contents().as_ptr() as *mut u8,
+                        staging_bytes.len(),
+                    );
                 }
-                self.ctx.bind_buf(&stg_buf, *s_off as u64, 0);
-                self.ctx.bind_buf(&priv_buf, *p_off as u64, 1);
-                self.ctx.bind_buf(&args_buf, (job_idx * 64) as u64, 2);
-                enc.setArgumentTable(Some(&self.ctx.arg_table));
-                enc.dispatchThreadgroups_threadsPerThreadgroup(
-                    mtl_size(((count_u32 as usize) + 255) / 256, 1, 1),
-                    mtl_size(256, 1, 1),
-                );
-                job_idx += 1;
             }
-        }
-        if !b.raw_copies.is_empty() && (!b.q4_jobs.is_empty() || !b.gu_jobs.is_empty()) {
-            self.ctx.barrier_dispatch(&enc);
-        }
+            let n_jobs = raw_copies.len() + q4_jobs.len() + gu_jobs.len();
+            let args_buf = self.ctx.alloc_shared_untracked((n_jobs.max(1)) * 64)?;
+            let staging_rs = self.ctx.new_residency_set(4)?;
+            staging_rs.add_buffer(&stg_buf);
+            staging_rs.add_buffer(&args_buf);
+            staging_rs.commit();
+            staging_rs.request_residency();
+            // Commit newly allocated priv_buf to primary residency set BEFORE encoding!
+            self.ctx.commit_residency();
 
-        // 2. Pack quantized matrices (Q4 / Q5 / Q6->Q8 / Q8)
-        if !b.q4_jobs.is_empty() {
-            for j in &b.q4_jobs {
-                let pso = match (j.src_bits, j.dst_bits) {
-                    (4, 4) => &self.p_pack_q4,
-                    (5, 5) => &self.p_pack_q5,
-                    (6, 8) => &self.p_pack_q6_to_q8,
-                    (8, 8) => &self.p_pack_q8,
-                    (s, d) => return Err(format!("Unsupported pack job {s}-bit -> {d}-bit")),
-                };
-                enc.setComputePipelineState(pso);
-                unsafe {
-                    *(args_ptr.add(job_idx * 64) as *mut PackQ4Args) = PackQ4Args {
-                        total_rows: j.total_rows,
-                        k: j.k,
+            let cb = self.ctx.new_command_buffer4_with_extra_residency(&staging_rs)?;
+            let enc = cb.computeCommandEncoder().ok_or("pack encoder failed")?;
+
+            // 1. Copy raw FP32/FP16 blobs from staging to private via copy_raw_u32
+            let args_ptr = args_buf.contents().as_ptr() as *mut u8;
+            let mut job_idx = 0usize;
+
+            if !raw_copies.is_empty() {
+                enc.setComputePipelineState(&self.p_copy_u32);
+                for (s_off, p_off, len) in &raw_copies {
+                    let count_u32 = ((*len + 3) / 4) as u32;
+                    unsafe {
+                        *(args_ptr.add(job_idx * 64) as *mut u32) = count_u32;
+                    }
+                    self.ctx.bind_buf(&stg_buf, *s_off as u64, 0);
+                    self.ctx.bind_buf(&priv_buf, *p_off as u64, 1);
+                    self.ctx.bind_buf(&args_buf, (job_idx * 64) as u64, 2);
+                    enc.setArgumentTable(Some(&self.ctx.arg_table));
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((count_u32 as usize) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    job_idx += 1;
+                }
+            }
+            if !raw_copies.is_empty() && (!q4_jobs.is_empty() || !gu_jobs.is_empty()) {
+                self.ctx.barrier_dispatch(&enc);
+            }
+
+            // 2. Pack quantized matrices (Q4 / Q5 / Q6->Q8 / Q8)
+            if !q4_jobs.is_empty() {
+                for j in &q4_jobs {
+                    let pso = match (j.src_bits, j.dst_bits) {
+                        (4, 4) => &self.p_pack_q4,
+                        (5, 5) => &self.p_pack_q5,
+                        (6, 8) => &self.p_pack_q6_to_q8,
+                        (8, 8) => &self.p_pack_q8,
+                        (s, d) => {
+                            enc.endEncoding();
+                            staging_rs.remove_all();
+                            staging_rs.commit();
+                            staging_rs.end_residency();
+                            return Err(format!("Unsupported pack job {s}-bit -> {d}-bit"));
+                        }
                     };
+                    enc.setComputePipelineState(pso);
+                    unsafe {
+                        *(args_ptr.add(job_idx * 64) as *mut PackQ4Args) = PackQ4Args {
+                            total_rows: j.total_rows,
+                            k: j.k,
+                        };
+                    }
+                    self.ctx.bind_buf(&stg_buf, j.w_off as u64, 0);
+                    self.ctx.bind_buf(&stg_buf, j.s_off as u64, 1);
+                    self.ctx.bind_buf(&stg_buf, j.b_off as u64, 2);
+                    self.ctx.bind_buf(&priv_buf, j.dst_off as u64, 3);
+                    self.ctx.bind_buf(&args_buf, (job_idx * 64) as u64, 4);
+                    enc.setArgumentTable(Some(&self.ctx.arg_table));
+                    let tgs = ((j.total_rows as usize) + 7) / 8;
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(tgs, 1, 1), mtl_size(256, 1, 1));
+                    job_idx += 1;
                 }
-                self.ctx.bind_buf(&stg_buf, j.w_off as u64, 0);
-                self.ctx.bind_buf(&stg_buf, j.s_off as u64, 1);
-                self.ctx.bind_buf(&stg_buf, j.b_off as u64, 2);
-                self.ctx.bind_buf(&priv_buf, j.dst_off as u64, 3);
-                self.ctx.bind_buf(&args_buf, (job_idx * 64) as u64, 4);
-                enc.setArgumentTable(Some(&self.ctx.arg_table));
-                let tgs = ((j.total_rows as usize) + 7) / 8;
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(tgs, 1, 1), mtl_size(256, 1, 1));
-                job_idx += 1;
             }
-        }
 
-        if !b.gu_jobs.is_empty() {
-            for j in &b.gu_jobs {
-                let pso = match j.dst_bits {
-                    4 => &self.p_pack_q4_gu,
-                    8 => &self.p_pack_q8_gu,
-                    d => return Err(format!("Unsupported gate_up pack bit-width {d}")),
-                };
-                enc.setComputePipelineState(pso);
-                unsafe {
-                    *(args_ptr.add(job_idx * 64) as *mut PackQ4Args) = PackQ4Args {
-                        total_rows: j.total_rows,
-                        k: j.k,
+            if !gu_jobs.is_empty() {
+                for j in &gu_jobs {
+                    let pso = match j.dst_bits {
+                        4 => &self.p_pack_q4_gu,
+                        8 => &self.p_pack_q8_gu,
+                        d => {
+                            enc.endEncoding();
+                            staging_rs.remove_all();
+                            staging_rs.commit();
+                            staging_rs.end_residency();
+                            return Err(format!("Unsupported gate_up pack bit-width {d}"));
+                        }
                     };
+                    enc.setComputePipelineState(pso);
+                    unsafe {
+                        *(args_ptr.add(job_idx * 64) as *mut PackQ4Args) = PackQ4Args {
+                            total_rows: j.total_rows,
+                            k: j.k,
+                        };
+                    }
+                    self.ctx.bind_buf(&stg_buf, j.gw_off as u64, 0);
+                    self.ctx.bind_buf(&stg_buf, j.gs_off as u64, 1);
+                    self.ctx.bind_buf(&stg_buf, j.gb_off as u64, 2);
+                    self.ctx.bind_buf(&stg_buf, j.uw_off as u64, 3);
+                    self.ctx.bind_buf(&stg_buf, j.us_off as u64, 4);
+                    self.ctx.bind_buf(&stg_buf, j.ub_off as u64, 5);
+                    self.ctx.bind_buf(&priv_buf, j.dst_off as u64, 6);
+                    self.ctx.bind_buf(&args_buf, (job_idx * 64) as u64, 7);
+                    enc.setArgumentTable(Some(&self.ctx.arg_table));
+                    let tgs = ((j.total_rows as usize) + 7) / 8;
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(tgs, 1, 1), mtl_size(256, 1, 1));
+                    job_idx += 1;
                 }
-                self.ctx.bind_buf(&stg_buf, j.gw_off as u64, 0);
-                self.ctx.bind_buf(&stg_buf, j.gs_off as u64, 1);
-                self.ctx.bind_buf(&stg_buf, j.gb_off as u64, 2);
-                self.ctx.bind_buf(&stg_buf, j.uw_off as u64, 3);
-                self.ctx.bind_buf(&stg_buf, j.us_off as u64, 4);
-                self.ctx.bind_buf(&stg_buf, j.ub_off as u64, 5);
-                self.ctx.bind_buf(&priv_buf, j.dst_off as u64, 6);
-                self.ctx.bind_buf(&args_buf, (job_idx * 64) as u64, 7);
-                enc.setArgumentTable(Some(&self.ctx.arg_table));
-                let tgs = ((j.total_rows as usize) + 7) / 8;
-                enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(tgs, 1, 1), mtl_size(256, 1, 1));
-                job_idx += 1;
             }
-        }
 
-        enc.endEncoding();
-        self.ctx.submit_and_wait4(&cb)?;
-
-        self.ctx.residency_set.remove_buffer(&stg_buf);
-        self.ctx.residency_set.remove_buffer(&args_buf);
-        self.ctx.residency_set.commit();
+            enc.endEncoding();
+            let wait_res = self.ctx.submit_and_wait4(&cb);
+            staging_rs.remove_all();
+            staging_rs.commit();
+            staging_rs.end_residency();
+            wait_res
+        });
+        staging_result?;
 
         let base_addr = priv_buf.gpuAddress();
         self.total_weight_bytes += priv_size as u64;
@@ -2420,38 +2451,47 @@ impl Qwen4Weights {
         let mut upload_arena = |staging: Vec<u8>| -> Result<u64, String> {
             let sz = align256(staging.len().max(256));
             let priv_buf = ctx.alloc_private(sz)?;
-            let stg_buf = ctx.alloc_shared(sz)?;
-            if !staging.is_empty() {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        staging.as_ptr(),
-                        stg_buf.contents().as_ptr() as *mut u8,
-                        staging.len(),
-                    );
+            let copy_res: Result<(), String> = objc2::rc::autoreleasepool(|_| {
+                let stg_buf = ctx.alloc_shared_untracked(sz)?;
+                if !staging.is_empty() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            staging.as_ptr(),
+                            stg_buf.contents().as_ptr() as *mut u8,
+                            staging.len(),
+                        );
+                    }
                 }
-            }
-            let args_buf = ctx.alloc_shared(64)?;
-            let count_u32 = ((staging.len() + 3) / 4) as u32;
-            unsafe {
-                *(args_buf.contents().as_ptr() as *mut u32) = count_u32;
-            }
-            ctx.commit_residency();
-            let cb = ctx.new_command_buffer4()?;
-            let enc = cb.computeCommandEncoder().ok_or("gguf copy encoder failed")?;
-            enc.setComputePipelineState(&p_copy_u32);
-            ctx.bind_buf(&stg_buf, 0, 0);
-            ctx.bind_buf(&priv_buf, 0, 1);
-            ctx.bind_buf(&args_buf, 0, 2);
-            enc.setArgumentTable(Some(&ctx.arg_table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size(((count_u32 as usize) + 255) / 256, 1, 1),
-                mtl_size(256, 1, 1),
-            );
-            enc.endEncoding();
-            ctx.submit_and_wait4(&cb)?;
-            ctx.residency_set.remove_buffer(&stg_buf);
-            ctx.residency_set.remove_buffer(&args_buf);
-            ctx.residency_set.commit();
+                let args_buf = ctx.alloc_shared_untracked(64)?;
+                let count_u32 = ((staging.len() + 3) / 4) as u32;
+                unsafe {
+                    *(args_buf.contents().as_ptr() as *mut u32) = count_u32;
+                }
+                let staging_rs = ctx.new_residency_set(4)?;
+                staging_rs.add_buffer(&stg_buf);
+                staging_rs.add_buffer(&args_buf);
+                staging_rs.commit();
+                staging_rs.request_residency();
+                ctx.commit_residency();
+                let cb = ctx.new_command_buffer4_with_extra_residency(&staging_rs)?;
+                let enc = cb.computeCommandEncoder().ok_or("gguf copy encoder failed")?;
+                enc.setComputePipelineState(&p_copy_u32);
+                ctx.bind_buf(&stg_buf, 0, 0);
+                ctx.bind_buf(&priv_buf, 0, 1);
+                ctx.bind_buf(&args_buf, 0, 2);
+                enc.setArgumentTable(Some(&ctx.arg_table));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(((count_u32 as usize) + 255) / 256, 1, 1),
+                    mtl_size(256, 1, 1),
+                );
+                enc.endEncoding();
+                let wait_res = ctx.submit_and_wait4(&cb);
+                staging_rs.remove_all();
+                staging_rs.commit();
+                staging_rs.end_residency();
+                wait_res
+            });
+            copy_res?;
             let base = priv_buf.gpuAddress();
             total_weight_bytes += sz as u64;
             private_buffers.push(priv_buf);

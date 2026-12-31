@@ -892,6 +892,40 @@ pub fn discover_vision_path(model_dir: &Path, spec: Option<&LlmVisionSpec>) -> O
     None
 }
 
+/// Decode standard or URL-safe base64 (with or without `=` padding and ignoring whitespace).
+fn decode_base64_flexible(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.contains('-') || cleaned.contains('_') {
+        base64::engine::general_purpose::URL_SAFE
+            .decode(cleaned.as_bytes())
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned.as_bytes()))
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(cleaned.as_bytes())
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned.as_bytes()))
+    }
+}
+
+fn decode_percent_encoded_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 /// Decode an OpenAI `image_url.url` (`data:image/...;base64,...`, `file://...`, local path, or `http(s)://...`)
 /// or Anthropic raw base64 string into raw encoded image bytes.
 pub fn decode_image_source(spec: &str) -> Result<Vec<u8>, String> {
@@ -900,14 +934,14 @@ pub fn decode_image_source(spec: &str) -> Result<Vec<u8>, String> {
         let Some((_meta, b64)) = rest.split_once(",") else {
             return Err("Invalid data: URI for image (missing comma)".into());
         };
-        let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-        return base64::engine::general_purpose::STANDARD
-            .decode(cleaned.as_bytes())
+        return decode_base64_flexible(b64)
             .map_err(|e| format!("Failed decoding base64 image data URI: {e}"));
     }
-    if let Some(path_str) = s.strip_prefix("file://") {
-        return std::fs::read(path_str)
-            .map_err(|e| format!("Failed reading image file `{path_str}`: {e}"));
+    if let Some(raw_path) = s.strip_prefix("file://") {
+        let path_str = raw_path.strip_prefix("localhost").unwrap_or(raw_path);
+        let decoded = decode_percent_encoded_path(path_str);
+        return std::fs::read(&decoded)
+            .map_err(|e| format!("Failed reading image file `{decoded}`: {e}"));
     }
     if s.starts_with("http://") || s.starts_with("https://") {
         let out = std::process::Command::new("curl")
@@ -926,9 +960,12 @@ pub fn decode_image_source(spec: &str) -> Result<Vec<u8>, String> {
     if p.is_file() {
         return std::fs::read(p).map_err(|e| format!("Failed reading image `{s}`: {e}"));
     }
-    let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_bytes())
+    if s.starts_with("/api/") || s.starts_with("./") || s.starts_with("../") {
+        return Err(format!(
+            "Unresolved relative image path `{s}` does not exist on the Sinter host; resolve to an inline data: URI before sending"
+        ));
+    }
+    decode_base64_flexible(s)
         .map_err(|e| format!("Invalid image source (not file/URL/base64): {e}"))
 }
 
@@ -1318,7 +1355,9 @@ impl VisionEncoder {
 
         let total_weight_bytes = staging.len();
         let arena = ctx.alloc_private(total_weight_bytes)?;
-        let stage_buf = ctx.alloc_shared(total_weight_bytes)?;
+        // Use an untracked staging buffer for the one-shot queue3 blit so the multi-GB staging
+        // allocation is never pinned in `ctx.residency_set` for the lifetime of the model.
+        let stage_buf = ctx.alloc_shared_untracked(total_weight_bytes)?;
         buf_slice_mut::<u8>(&stage_buf, total_weight_bytes).copy_from_slice(&staging);
         let blit_cb = ctx.queue3.commandBuffer().ok_or("vision blit cb")?;
         let blit = blit_cb.blitCommandEncoder().ok_or("vision blit enc")?;
@@ -2269,5 +2308,52 @@ mod tests {
         assert!(scan_vision_tensors(&short_arr).is_err(), "short offset array must fail closed");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_image_source_handles_urlsafe_unpadded_file_uri_and_relative_paths() {
+        // Payload whose URL-safe base64 encoding includes both `-` (0xFB) and `_` (0xFF)
+        let payload: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0xFB, 0xEF, 0xFF, 0x00, 0x3E, 0x3F];
+        let std_b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let url_b64 = base64::engine::general_purpose::URL_SAFE.encode(&payload);
+        let url_nopad = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload);
+        let std_nopad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&payload);
+        assert!(url_b64.contains('-') && url_b64.contains('_'));
+
+        assert_eq!(decode_image_source(&format!("data:image/png;base64,{std_b64}")).unwrap(), payload);
+        assert_eq!(decode_image_source(&format!("data:image/png;base64,{url_b64}")).unwrap(), payload);
+        assert_eq!(decode_image_source(&format!("data:image/png;base64,{url_nopad}")).unwrap(), payload);
+        assert_eq!(decode_image_source(&format!("data:image/png;base64,{std_nopad}")).unwrap(), payload);
+        assert_eq!(decode_image_source(&url_b64).unwrap(), payload);
+        assert_eq!(decode_image_source(&url_nopad).unwrap(), payload);
+        let spaced_url = format!("{}\n  {}", &url_b64[..4], &url_b64[4..]);
+        assert_eq!(
+            decode_image_source(&format!("data:image/png;base64,{spaced_url}")).unwrap(),
+            payload
+        );
+
+        let dir = std::env::temp_dir().join(format!("sinter-vis-uri-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let spaced = dir.join("my image.png");
+        std::fs::write(&spaced, &payload).unwrap();
+        let encoded_path = spaced.display().to_string().replace(' ', "%20");
+        let uri = format!("file://{encoded_path}");
+        let localhost_uri = format!("file://localhost{encoded_path}");
+        assert_eq!(decode_image_source(&uri).unwrap(), payload);
+        assert_eq!(decode_image_source(&localhost_uri).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for rel in [
+            "/api/attachments/abc123/att-test-1.png?exp=1&sig=2",
+            "./local-missing.png",
+            "../parent-missing.png",
+        ] {
+            let rel_err = decode_image_source(rel)
+                .expect_err("unresolved relative path must fail with clear diagnostic");
+            assert!(
+                rel_err.contains("Unresolved relative image path"),
+                "unexpected error for {rel}: {rel_err}"
+            );
+        }
     }
 }

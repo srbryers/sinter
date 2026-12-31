@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 mod abliterate;
+mod audio;
 #[cfg(target_os = "macos")]
 mod bench;
 mod bench_cli;
@@ -45,6 +46,7 @@ mod nemochonk;
 #[cfg(target_os = "macos")]
 mod nemotron_h;
 mod output_contract;
+mod qwen3_asr;
 #[cfg(target_os = "macos")]
 mod qwen4;
 #[cfg(target_os = "macos")]
@@ -219,6 +221,9 @@ fn main() {
         let ranked_compaction = parse_ranked_compaction_flags(&args);
         let (judge_model_dir, judge_model_id) = resolve_optional_model_flag(&args, "--judge-model");
         let (embed_model_dir, embed_model_id) = resolve_optional_model_flag(&args, "--embed-model");
+        if flag_val(&args, "--dictation-model").is_some() {
+            eprintln!("[sinter] Note: --dictation-model Metal 4 Qwen3-ASR sidecar is macOS Apple Silicon only; ignoring on CUDA.");
+        }
         if let Err(e) = cuda_server::run_cuda_server(
             model_path,
             model_id,
@@ -510,6 +515,9 @@ fn print_usage() {
          \t--compact-at <n>         Token threshold triggering --ranked-compaction (default: ~85% of --max-seq)\n\
          \t--judge-model <repo>     Dedicated Dense sidecar model for /v1/score and Stage-2 compaction judging (e.g. Qwen/Qwen3-Reranker-0.6B)\n\
          \t--embed-model <repo>     Dedicated Dense sidecar model for /v1/embeddings and hybrid recall (e.g. Qwen/Qwen3-Embedding-0.6B)\n\
+         \t--dictation-model <repo> Dedicated <1.5 GB resident Metal 4 Qwen3-ASR sidecar for /v1/audio/transcriptions & /v1/audio/stream (e.g. Qwen/Qwen3-ASR-0.6B)\n\
+         \t--dictation-lora <path>  Optional PEFT/MLX LoRA adapter fused into --dictation-model prior to 4-bit packing\n\
+         \t--transcribe <audio>     One-shot CLI Metal 4 Qwen3-ASR transcription benchmark (requires --dictation-model)\n\
          \t--lazy                   Defer weight load until first request\n\
          \t--no-mtp                 Disable MTP neural drafter\n\
          \t--no-speculative         Disable speculative decoding (B=1 persistent only)\n\
@@ -1011,6 +1019,8 @@ fn main() {
         let ranked_compaction = parse_ranked_compaction_flags(&args);
         let (judge_model_dir, judge_model_id) = resolve_optional_model_flag(&args, "--judge-model");
         let (embed_model_dir, embed_model_id) = resolve_optional_model_flag(&args, "--embed-model");
+        let (dictation_model_dir, dictation_model_id) = resolve_optional_model_flag(&args, "--dictation-model");
+        let (dictation_lora_dir, _) = resolve_optional_model_flag(&args, "--dictation-lora");
         let media_backend = flag_val(&args, "--media-url").map(|base_url| {
             let out_dir = flag_val(&args, "--media-out-dir")
                 .map(PathBuf::from)
@@ -1085,6 +1095,9 @@ fn main() {
             judge_model_id,
             embed_model_dir,
             embed_model_id,
+            dictation_model_dir,
+            dictation_model_id,
+            dictation_lora_dir,
             media_backend,
             alt_models,
             privacy_enclave,
@@ -1092,6 +1105,99 @@ fn main() {
         if let Err(e) = server::run_server(cfg) {
             eprintln!("sinter serve failed: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(audio_path_str) = flag_val(&args, "--transcribe") {
+        let (dictation_dir, dictation_id) = resolve_optional_model_flag(&args, "--dictation-model");
+        let model_dir = dictation_dir.unwrap_or_else(|| {
+            let (d, _) = resolve_model_dir(&args, true);
+            d
+        });
+        let (lora_dir, _) = resolve_optional_model_flag(&args, "--dictation-lora");
+        let mode_raw = flag_val(&args, "--mode");
+        let explicit_mode = mode_raw.is_some();
+        let mode = qwen3_asr::DictationMode::parse(mode_raw.as_deref());
+        let language = flag_val(&args, "--language");
+        let prompt = flag_val(&args, "--prompt");
+        let space_vocab: Vec<String> = flag_val(&args, "--space-vocab")
+            .map(|s| {
+                s.split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let repeats: usize = flag_val(&args, "--repeats")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 20);
+        let decoded = audio::decode_audio_file(std::path::Path::new(&audio_path_str))
+            .unwrap_or_else(|e| {
+                eprintln!("Audio decode failed for `{audio_path_str}`: {e}");
+                std::process::exit(1);
+            });
+        let mut engine = qwen3_asr::Qwen3AsrEngine::load(
+            &model_dir,
+            lora_dir.as_deref(),
+            qwen3_asr::DEFAULT_DICTATION_MAX_SEQ,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Qwen3AsrEngine::load failed: {e}");
+            std::process::exit(1);
+        });
+        let req = qwen3_asr::TranscriptionRequest {
+            prompt,
+            language,
+            mode,
+            explicit_mode,
+            space_vocab,
+            max_new_tokens: flag_val(&args, "--gen").and_then(|s| s.parse().ok()),
+            prefix_text: None,
+        };
+        let phys_bytes_after_load = server::current_phys_footprint_bytes();
+        let mut last_res = None;
+        for run in 0..repeats {
+            let res = engine
+                .transcribe_pcm16k(&decoded.samples, &req, None)
+                .unwrap_or_else(|e| {
+                    eprintln!("Transcription failed: {e}");
+                    std::process::exit(1);
+                });
+            eprintln!(
+                "[sinter/transcribe] run={}/{repeats} total={:.1}ms (audio_enc={:.1}ms prefill={:.1}ms decode={:.1}ms) audio_tok={} gen_tok={} lang={:?} text={:?}",
+                run + 1,
+                res.total_ms,
+                res.audio_encode_ms,
+                res.prefill_ms,
+                res.decode_ms,
+                res.audio_tokens,
+                res.generated_tokens,
+                res.language,
+                res.text,
+            );
+            last_res = Some(res);
+        }
+        let phys_bytes = server::current_phys_footprint_bytes();
+        if let Some(res) = last_res {
+            let out = serde_json::json!({
+                "model": dictation_id.unwrap_or_else(|| model_dir.display().to_string()),
+                "text": res.text,
+                "language": res.language,
+                "duration_secs": res.duration_secs,
+                "audio_tokens": res.audio_tokens,
+                "generated_tokens": res.generated_tokens,
+                "audio_encode_ms": res.audio_encode_ms,
+                "prefill_ms": res.prefill_ms,
+                "decode_ms": res.decode_ms,
+                "total_ms": res.total_ms,
+                "weight_bytes": engine.total_weight_bytes(),
+                "phys_footprint_after_load_bytes": phys_bytes_after_load,
+                "phys_footprint_bytes": phys_bytes,
+                "lora_loaded": engine.lora_loaded,
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         }
         return;
     }

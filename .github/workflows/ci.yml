@@ -74,6 +74,7 @@ jobs:
           cargo test -- --test-threads=1 \
             abliterate::tests:: \
             architecture_integrity_tests:: \
+            audio::tests:: \
             catalog::tests:: \
             compact:: \
             config::effort_capabilities_tests:: \
@@ -82,6 +83,7 @@ jobs:
             lora::tests:: \
             media::tests:: \
             output_contract::tests:: \
+            qwen3_asr::tests:: \
             recipes::tests:: \
             metal4::tests::address_range_map_resolves_offsets_and_bounds \
             model::disk_prefix_cache_tests:: \

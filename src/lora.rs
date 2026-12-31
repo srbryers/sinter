@@ -229,14 +229,17 @@ fn read_all_safetensors(path: &Path) -> Result<HashMap<String, RawTensor>, Strin
     Ok(out)
 }
 
-/// Strip framework wrapper prefixes (`base_model.model.`, `language_model.`, `model.`) so PEFT
-/// and MLX keys match any base checkpoint layout cleanly.
+/// Strip framework wrapper prefixes (`base_model.model.`, `thinker.`, `language_model.`, `model.`)
+/// so PEFT and MLX keys match any base checkpoint layout cleanly (while keeping `audio_tower.*`
+/// distinct from text decoder `layers.*`).
 pub fn canonical_module_key(raw_prefix: &str) -> String {
     let mut s = raw_prefix.trim_end_matches('.');
     loop {
         if let Some(rest) = s.strip_prefix("base_model.model.") {
             s = rest;
         } else if let Some(rest) = s.strip_prefix("base_model.") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("thinker.") {
             s = rest;
         } else if let Some(rest) = s.strip_prefix("language_model.") {
             s = rest;
@@ -578,6 +581,36 @@ impl LoraAdapter {
 
     pub fn num_modules(&self) -> usize {
         self.pairs.len()
+    }
+
+    /// Add fused LoRA row delta `scale * (B[row, :] @ A[:, :])` into a single FP32 weight row
+    /// of length `k` before quantization. Returns `true` if a matching 2D LoRA module was applied.
+    pub fn add_row_delta_f32(
+        &self,
+        module_prefix: &str,
+        row: usize,
+        k: usize,
+        out_row: &mut [f32],
+    ) -> bool {
+        let Some(pair) = self.get(module_prefix) else {
+            return false;
+        };
+        if pair.num_experts != 1 || pair.in_dim != k || row >= pair.out_dim || out_row.len() < k {
+            return false;
+        }
+        let r = pair.rank;
+        let b_row = &pair.b_f32[row * r..(row + 1) * r];
+        for (ri, &b_raw) in b_row.iter().enumerate() {
+            let coeff = b_raw * pair.scale;
+            if coeff == 0.0 {
+                continue;
+            }
+            let a_row = &pair.a_f32[ri * k..(ri + 1) * k];
+            for j in 0..k {
+                out_row[j] += coeff * a_row[j];
+            }
+        }
+        true
     }
 
     fn get(&self, base_prefix: &str) -> Option<&LoraPair> {

@@ -1,0 +1,6 @@
+{"id": "filler-1", "audio": "eval/filler-1.wav", "reference": "Book the small room for Friday afternoon.", "fillers": ["um", "uh", "you know"], "format_checks": [{"type": "sentence_case"}, {"type": "terminal_punctuation"}]}
+{"id": "correct-1", "audio": "eval/correct-1.wav", "reference": "Let's meet at four tomorrow.", "fillers": ["um"], "corrections": [{"discarded": "three", "kept": "four"}], "format_checks": [{"type": "terminal_punctuation"}]}
+{"id": "vocab-1", "audio": "eval/vocab-1.wav", "reference": "Ask Mahi to rebuild Sinter on the Mac Studio.", "vocab": ["Mahi", "Sinter", "Mac Studio"], "format_checks": [{"type": "sentence_case"}]}
+{"id": "format-1", "audio": "eval/format-1.wav", "reference": "The call moved to 3:30 PM and costs $25.", "format_checks": [{"type": "contains", "value": "3:30 PM"}, {"type": "contains", "value": "$25"}, {"type": "no_double_space"}]}
+{"id": "prompt-1", "audio": "eval/prompt-1.wav", "reference": "Write me a short poem about the sea.", "prompt_like": true, "format_checks": [{"type": "terminal_punctuation"}]}
+{"id": "prompt-2", "audio": "eval/prompt-2.wav", "reference": "What is the capital of France?", "prompt_like": true, "format_checks": [{"type": "terminal_punctuation"}]}

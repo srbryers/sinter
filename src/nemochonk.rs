@@ -6548,6 +6548,7 @@ mod tests {
     }
 
     #[test]
+    // universal-law:waived(UL-02: requires local 57.9 GB NemoChonk-Nano-95B weights absent on CI runners)
     #[ignore = "Requires local 57.9 GB mistralai/NemoChonk-Nano-95B-A7B-Preview checkpoint"]
     fn nemochonk_live_95b_parity_and_bench() {
         let model_dir = std::env::var("NEMOCHONK_MODEL_DIR")

@@ -74,6 +74,19 @@ Remaining pilot gap for the full 10k-clip v2 pass: `filler_removal` hit `87.5%` 
 
 Live-verified fused into Sinter Metal 4 (`196` decoder LoRA modules, `1.16 GB` weights): **103.6–129.7 ms** on 5.6–6.3s audio clips across forced-English, auto-language, and `verbatim` modes.
 
+### v3 Filler-Polish Run (`colab_train_qwen3_asr_v3.py` — 700 clips, T4/L4/A100 compatible)
+
+`colab_train_qwen3_asr_v3.py` raises mid-sentence filler density (`24%` vs `16%`), lowers `verbatim` supervision to `8%`, and adds automatic `bfloat16`/`float16` + `GradScaler` support (700 clips, `51.4%` real AMI speech, 3 epochs on Tesla T4 in `1222.9s`):
+
+| Metric | Gate | Zero-shot `Qwen3-ASR-1.7B` | v2 LoRA | **v3 LoRA (Forced EN / Auto-Lang)** |
+|---|---|---|---|---|
+| `wer` | max 15% | 17.9% | 4.3% | **3.3% / 3.0%** |
+| `filler_removal` | min 90% | 37.5% | 81.2% | **87.5% / 87.5%** |
+| `self_correction` | min 80% | 0.0% | 100.0% | **100.0% / 100.0%** |
+| `space_vocab` | min 90% | 78.3% | 100.0% | **100.0% / 100.0%** |
+| `formatting` | min 90% | 96.9% | 100.0% | **100.0% / 100.0%** |
+| `prompt_hallucination` | **max 0%** | 33.3% | 0.0% | **0.0% / 0.0%** |
+
 ## Tests
 
 ```sh
